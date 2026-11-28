@@ -864,6 +864,7 @@ impl Shell {
         let project = caller.summary.cwd.clone();
         let provider = caller.summary.provider.clone();
         let inherited = caller.settings.clone();
+        let lead_remote = caller.is_remote().then(|| caller.remote_capabilities());
         let lead_checkout = inherited
             .worktree_cwd
             .clone()
@@ -1043,24 +1044,16 @@ impl Shell {
                             .watches
                             .insert(id, Watch::new(State::Starting, monocode_core::time::now_ms()));
                         this.save_summary(lead, roster, cx);
-                        this.add(summary, cx);
-                        if let Some(view) = this.sessions.get(&id) {
-                            // Tests run agents of a fixture lead on the fixture
-                            // provider, whose turns fail without a real CLI.
+                        this.launch_started_agent(
+                            lead,
+                            summary,
+                            settings,
+                            first,
+                            lead_remote,
                             #[cfg(test)]
-                            if lead_provider == "fixture" {
-                                view.update(cx, |v, _| v.summary.provider = lead_provider.clone());
-                            }
-                            match first {
-                                // A remote agent's first turn creates its host session.
-                                Some(prompt) => view.update(cx, |v, cx| {
-                                    v.install_remote_app_launch(settings, prompt, cx)
-                                }),
-                                None => view.update(cx, |v, cx| {
-                                    v.install_app_launch(settings, true, cx)
-                                }),
-                            }
-                        }
+                            &lead_provider,
+                            cx,
+                        );
                         this.attach_agent_tab(lead, id);
                         if reveal {
                             this.open(id, window, cx);
@@ -1080,6 +1073,47 @@ impl Shell {
         })
         .detach();
         let _ = window;
+    }
+
+    fn launch_started_agent(
+        &mut self,
+        lead: i64,
+        summary: Session,
+        settings: monocode_core::agent::Settings,
+        first: Option<String>,
+        lead_remote: Option<(HashSet<String>, HashSet<String>, bool)>,
+        #[cfg(test)] lead_provider: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let id = summary.id;
+        self.add(summary, cx);
+        let remote_caps = first
+            .is_some()
+            .then(|| {
+                self.sessions
+                    .get(&lead)
+                    .map(|lead| lead.read(cx).remote_capabilities())
+                    .or(lead_remote)
+            })
+            .flatten();
+        if let Some(view) = self.sessions.get(&id) {
+            // Tests run agents of a fixture lead on the fixture
+            // provider, whose turns fail without a real CLI.
+            #[cfg(test)]
+            if lead_provider == "fixture" {
+                view.update(cx, |v, _| v.summary.provider = lead_provider.to_owned());
+            }
+            match first {
+                // A remote agent's first turn creates its host session.
+                Some(prompt) => view.update(cx, |v, cx| {
+                    if let Some((capabilities, steer_providers, online)) = remote_caps {
+                        v.seed_remote_capabilities(capabilities, steer_providers, online);
+                    }
+                    v.install_remote_app_launch(settings, prompt, cx)
+                }),
+                None => view.update(cx, |v, cx| v.install_app_launch(settings, true, cx)),
+            }
+        }
     }
 }
 

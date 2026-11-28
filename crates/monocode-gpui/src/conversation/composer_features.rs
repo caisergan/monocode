@@ -495,9 +495,9 @@ impl Conversation {
             return;
         }
         if self.busy {
-            // The lead is mid-turn (polling or working): queue the update so it
-            // lands as its own turn when the turn ends, rather than being lost
-            // because the lead never reaches a pristine idle state.
+            // The lead is mid-turn (polling or working): steer into the running
+            // turn when supported and ready, or queue behind it so it lands as
+            // its own turn when the turn ends rather than waiting for idle.
             self.enqueue_coordinator_report(prompt, cx);
             return;
         }

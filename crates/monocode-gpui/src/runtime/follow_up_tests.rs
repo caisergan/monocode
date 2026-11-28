@@ -144,3 +144,138 @@ for line in sys.stdin:
     assert_eq!(after.role, "assistant");
     assert_eq!(saved.rows.last(), Some(after));
 }
+
+#[test]
+fn steered_internal_follow_up_writes_a_mono_system_row() {
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "monocode-runtime-internal-steer-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&fixture.0).unwrap();
+    let binary = fixture.0.join("mock-provider");
+    std::fs::write(
+        &binary,
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    value = json.loads(line)
+    method = value.get('method')
+    if method == 'initialize':
+        send({'id': value['id'], 'result': {}})
+    elif method == 'thread/start':
+        send({'id': value['id'], 'result': {'thread': {'id': 'thread'}}})
+    elif method == 'turn/start':
+        send({'id': value['id'], 'result': {'turn': {'id': 'turn'}}})
+        send({'method': 'item/agentMessage/delta', 'params': {'itemId': 'before', 'delta': 'Working'}})
+    elif method == 'turn/steer':
+        send({'id': value['id'], 'result': {}})
+        send({'method': 'item/agentMessage/delta', 'params': {'itemId': 'after', 'delta': 'Integrated'}})
+        send({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
+        break
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open_monocode(&fixture.0.join("sessions.db")).unwrap();
+    let summary = store.create("codex", fixture.0.to_str().unwrap()).unwrap();
+    let session = summary.id;
+    let message = Message {
+        id: "coord-update".into(),
+        text: "[Orchestration update] api finished\n- api finished its turn.".into(),
+        mode: Some("orchestrator".into()),
+        internal: true,
+        steer: true,
+        sent_at: Some(1_800_000_001_000),
+        ..Default::default()
+    };
+    store
+        .save_follow_ups(
+            session,
+            &monocode_core::follow_up::State {
+                messages: vec![message.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let worker_store = store.clone();
+    let (updates, receive) = async_channel::bounded(64);
+    let (controls, control_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        run_turn_using(
+            TurnInput {
+                summary,
+                prompt: "Orchestrate the release".into(),
+                settings: Settings {
+                    text_only: true,
+                    orchestrator_enabled: true,
+                    turn_model: Some(monocode_core::agent::TurnInfo {
+                        provider: "codex".into(),
+                        model: "Chosen Model".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            control_rx,
+            worker_store,
+            Arc::new(AtomicBool::new(false)),
+            updates,
+            |_| Some(binary),
+        );
+    });
+    let mut delivered = false;
+    let final_status = loop {
+        let update = receive
+            .recv_blocking()
+            .expect("Runtime closed before its final update");
+        if update.turn_ready {
+            controls
+                .send(Control {
+                    id: message.id.clone(),
+                    decision: Decision::Steer(message.clone()),
+                })
+                .unwrap();
+        }
+        if !update.finished && update.follow_up_delivered.contains(&message.id) {
+            let prompt_row = update
+                .rows
+                .iter()
+                .find(|row| row.is_prompt())
+                .expect("delivered internal steer must emit a prompt row");
+            assert_eq!(prompt_row.role, "mono-system");
+            assert!(prompt_row.is_prompt());
+            assert_eq!(prompt_row.sent_at, message.sent_at);
+            assert!(prompt_row.text.starts_with("[Orchestration update]"));
+            delivered = true;
+        }
+        if update.finished {
+            break update.status;
+        }
+    };
+    worker.join().unwrap();
+    assert_eq!(final_status, "Ready");
+    assert!(delivered);
+    let store = locked(&store).unwrap();
+    assert!(store.follow_ups(session).unwrap().messages.is_empty());
+    let saved = store.load(session).unwrap();
+    let steered_ix = saved
+        .rows
+        .iter()
+        .position(|row| row.text.starts_with("[Orchestration update]"))
+        .expect("steered coordinator update must be persisted");
+    assert_eq!(
+        saved.rows[steered_ix].role, "mono-system",
+        "steered internal follow-up must not persist as a user row"
+    );
+    assert!(saved.rows[steered_ix].is_prompt());
+    let settings = store.agent_settings(session).unwrap().unwrap();
+    let turn = steered_ix + 1;
+    assert_eq!(settings.turns[&turn].joined_turn, Some(1));
+}

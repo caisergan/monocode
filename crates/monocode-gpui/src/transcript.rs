@@ -3204,9 +3204,7 @@ impl TranscriptView {
                     let provider = self.provider.clone();
                     let model = self.model.clone();
                     let provider_turn_id = self.active_provider_turn_id.clone();
-                    let joined_turn = self
-                        .active_turn()
-                        .filter(|&root| root < turn && self.source[prompt].role == "user");
+                    let joined_turn = self.active_turn().filter(|&root| root < turn);
                     self.turns
                         .entry(turn)
                         .or_insert_with(|| monocode_core::agent::TurnInfo {

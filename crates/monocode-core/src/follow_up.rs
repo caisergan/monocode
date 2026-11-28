@@ -75,7 +75,7 @@ impl Message {
         self.text = text;
     }
     pub fn can_steer(&self) -> bool {
-        self.mode.is_none()
+        self.mode.is_none() || self.internal
     }
     /// Waiting for its time: the queue leaves it alone until then.
     pub fn scheduled(&self) -> bool {
@@ -292,6 +292,39 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&retained).unwrap(),
             "original content"
+        );
+    }
+
+    #[test]
+    fn internal_coordinator_messages_can_steer_even_with_a_mode() {
+        let plain = Message {
+            text: "follow up".into(),
+            ..Default::default()
+        };
+        assert!(plain.can_steer());
+
+        for mode in ["plan", "operator", "orchestrator"] {
+            let user_mode = Message {
+                text: format!("/{mode} do this"),
+                mode: Some(mode.into()),
+                internal: false,
+                ..Default::default()
+            };
+            assert!(
+                !user_mode.can_steer(),
+                "non-internal /{mode} message must not steer"
+            );
+        }
+
+        let coordinator = Message {
+            text: "[Orchestration update] api finished".into(),
+            mode: Some("orchestrator".into()),
+            internal: true,
+            ..Default::default()
+        };
+        assert!(
+            coordinator.can_steer(),
+            "internal coordinator report must be steerable even with mode = orchestrator"
         );
     }
 }

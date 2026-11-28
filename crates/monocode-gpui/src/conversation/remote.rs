@@ -29,7 +29,7 @@ impl Conversation {
     /// Whether the running turn takes a message now. A remote one does when its
     /// host lists the provider under `steerProviders`; otherwise the message
     /// waits in the queue until the turn ends.
-    pub(super) fn turn_takes_steer(&self) -> bool {
+    pub(crate) fn turn_takes_steer(&self) -> bool {
         if self.is_remote() {
             self.remote_state.capabilities.contains("sessions.steer")
                 && self
@@ -38,6 +38,44 @@ impl Conversation {
                     .contains(&self.summary.provider)
         } else {
             Kind::from_id(&self.summary.provider).can_steer()
+        }
+    }
+    /// Snapshot this remote conversation's host capabilities, steerable
+    /// providers and online state, so a newly started remote agent on the same
+    /// machine can inherit them before its own `refresh_remote_snapshot` runs.
+    pub(crate) fn remote_capabilities(
+        &self,
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+        bool,
+    ) {
+        (
+            self.remote_state.capabilities.clone(),
+            self.remote_state.steer_providers.clone(),
+            self.remote_state.online,
+        )
+    }
+    /// Seed host capabilities and steerable providers from another session on
+    /// the same remote machine (such as an orchestrator lead starting a worker),
+    /// enabling Turn 1 steering before `refresh_remote_snapshot` populates them.
+    pub(crate) fn seed_remote_capabilities(
+        &mut self,
+        capabilities: std::collections::HashSet<String>,
+        steer_providers: std::collections::HashSet<String>,
+        online: bool,
+    ) {
+        if !self.is_remote() {
+            return;
+        }
+        if self.remote_state.capabilities.is_empty() {
+            self.remote_state.capabilities = capabilities;
+        }
+        if self.remote_state.steer_providers.is_empty() {
+            self.remote_state.steer_providers = steer_providers;
+        }
+        if online {
+            self.remote_state.online = true;
         }
     }
     pub(crate) fn remote_connection_error(&mut self, error: &str, cx: &mut Context<Self>) {

@@ -161,14 +161,15 @@ impl Conversation {
         self.follow_ups.state.messages.push(message);
         self.save_follow_ups(cx);
     }
-    /// Queue an orchestration update behind the running turn. It never steers,
-    /// so it lands as its own internal turn once the turn ends: a lead that is
-    /// polling or working still hears from its agents without waiting to idle.
-    /// It takes no composer attachments and leaves the user's draft untouched.
+    /// Queue an orchestration update on a running lead. When the running turn's
+    /// provider supports steering and its turn is ready, the update steers
+    /// mid-turn; otherwise it stays in the queue and lands as its own internal
+    /// turn when the running turn ends. It takes no composer attachments and
+    /// leaves the user's draft untouched.
     pub(crate) fn enqueue_coordinator_report(&mut self, prompt: String, cx: &mut Context<Self>) {
         let mut message = self.message(prompt, Vec::new(), Some("orchestrator".into()), cx);
         message.internal = true;
-        message.steer = false;
+        message.steer = self.turn_takes_steer();
         self.follow_ups.motion.insert(
             &message.id,
             self.follow_ups.state.messages.is_empty(),
