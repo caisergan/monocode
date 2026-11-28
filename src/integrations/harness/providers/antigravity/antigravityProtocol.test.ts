@@ -236,3 +236,191 @@ describe("antigravity model rule", () => {
     expect(collided[1].settings).toBeUndefined();
   });
 });
+
+describe("antigravity usage metrics and accumulation", () => {
+  it("parses ACP cachedReadTokens, cachedWriteTokens, and thoughtTokens from prompt results and updates", () => {
+    expect(
+      antigravity.turnMetricsFromPromptResult({
+        stopReason: "end_turn",
+        usage: {
+          inputTokens: 100,
+          cachedReadTokens: 400,
+          cachedWriteTokens: 0,
+          outputTokens: 50,
+          thoughtTokens: 20,
+          totalTokens: 550,
+        },
+      }),
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 0,
+      cacheHitPercent: 80,
+    });
+
+    // Falls back to thoughtTokens only when outputTokens is omitted.
+    expect(
+      antigravity.turnMetricsFromPromptResult({
+        stopReason: "end_turn",
+        usage: {
+          input_tokens: 60,
+          thought_tokens: 15,
+          cached_read_tokens: 40,
+        },
+      }),
+    ).toEqual({
+      inputTokens: 60,
+      outputTokens: 15,
+      cacheReadTokens: 40,
+      cacheHitPercent: 40,
+    });
+
+    // Still recognizes legacy cacheReadTokens / cache_creation_input_tokens aliases.
+    expect(
+      antigravity.usageMetricsFromRecord({
+        inputTokens: 50,
+        outputTokens: 10,
+        cacheReadTokens: 100,
+        cache_creation_input_tokens: 50,
+      }),
+    ).toEqual({
+      inputTokens: 50,
+      outputTokens: 10,
+      cacheReadTokens: 100,
+      cacheWriteTokens: 50,
+      cacheHitPercent: 50,
+    });
+
+    expect(
+      antigravity.turnMetricsFromPromptResult({ stopReason: "end_turn" }),
+    ).toBeNull();
+
+    // Update notifications emit both context usage and turn.metrics with ACP cache fields.
+    expect(
+      antigravity.eventsFromAcpUpdate({
+        update: {
+          sessionUpdate: "turn_completed",
+          usage: {
+            inputTokens: 100,
+            cachedReadTokens: 300,
+            cachedWriteTokens: 100,
+            outputTokens: 40,
+            thoughtTokens: 12,
+            totalTokens: 540,
+          },
+        },
+      }),
+    ).toEqual([
+      { type: "context", used: 540 },
+      {
+        type: "turn.metrics",
+        inputTokens: 100,
+        outputTokens: 40,
+        cacheReadTokens: 300,
+        cacheWriteTokens: 100,
+        cacheHitPercent: 60,
+      },
+    ]);
+  });
+
+  it("accumulates disjoint prompt segments and recomputes cacheHitPercent from summed totals", () => {
+    const seg1 = antigravity.turnMetricsFromPromptResult({
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 100,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 100,
+        outputTokens: 20,
+      },
+    });
+    const seg2 = antigravity.turnMetricsFromPromptResult({
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 50,
+        cachedReadTokens: 250,
+        cachedWriteTokens: 0,
+        outputTokens: 30,
+      },
+    });
+    const seg3 = antigravity.turnMetricsFromPromptResult({
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 50,
+        cachedReadTokens: 450,
+        cachedWriteTokens: 0,
+        outputTokens: 25,
+      },
+    });
+
+    const after1 = antigravity.accumulateTurnMetrics(null, seg1);
+    expect(after1).toEqual({
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 100,
+      cacheHitPercent: 0,
+    });
+
+    const after2 = antigravity.accumulateTurnMetrics(after1, seg2);
+    expect(after2).toEqual({
+      inputTokens: 150,
+      outputTokens: 50,
+      cacheReadTokens: 250,
+      cacheWriteTokens: 100,
+      cacheHitPercent: 50,
+    });
+
+    const after3 = antigravity.accumulateTurnMetrics(after2, seg3);
+    expect(after3).toEqual({
+      inputTokens: 200,
+      outputTokens: 75,
+      cacheReadTokens: 700,
+      cacheWriteTokens: 100,
+      cacheHitPercent: 70,
+    });
+
+    // Omitted usage on the first segment leaves null until a later segment reports usage.
+    expect(antigravity.accumulateTurnMetrics(null, null)).toBeNull();
+    expect(antigravity.accumulateTurnMetrics(null, seg2)).toEqual({
+      inputTokens: 50,
+      outputTokens: 30,
+      cacheReadTokens: 250,
+      cacheWriteTokens: 0,
+      cacheHitPercent: (250 / 300) * 100,
+    });
+
+    // Recomputes cacheHitPercent even when only a later segment reports cache fields.
+    const mixed = antigravity.accumulateTurnMetrics(
+      { inputTokens: 100, outputTokens: 10 },
+      { inputTokens: 50, outputTokens: 20, cacheReadTokens: 150 },
+    );
+    expect(mixed).toEqual({
+      inputTokens: 150,
+      outputTokens: 30,
+      cacheReadTokens: 150,
+      cacheHitPercent: 50,
+    });
+
+    // Omits cacheHitPercent when denominator is zero or no cache fields were reported.
+    expect(
+      antigravity.accumulateTurnMetrics(
+        { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      ),
+    ).toEqual({
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    });
+    expect(
+      antigravity.accumulateTurnMetrics(
+        { inputTokens: 40, outputTokens: 10 },
+        { inputTokens: 60, outputTokens: 20 },
+      ),
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 30,
+    });
+  });
+});

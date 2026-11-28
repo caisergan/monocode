@@ -152,6 +152,7 @@ export const hostProviders: Record<RemoteProvider, HostProvider> = {
   },
   antigravity: {
     send: antigravity.sendAntigravityTurn,
+    steer: antigravity.steerAntigravityTurn,
     cancel: antigravity.cancelAntigravityTurn,
     stop: antigravity.forgetAntigravitySession,
     bind: antigravity.bindAntigravitySession,

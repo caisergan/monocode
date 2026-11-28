@@ -1,6 +1,6 @@
 import { promptBlocks, type PromptContentBlock } from "../../../../features/sessions/model/attachments";
 import type { AgentModel, ModelSetting, ModelSettingChoice } from "../../../../features/sessions/model/models";
-import type { Attachment, RuntimeMode, ToolPreview } from "../../../../features/sessions/model/session";
+import type { Attachment, RuntimeMode, ToolPreview, TurnMetrics } from "../../../../features/sessions/model/session";
 import { normalizeTaskListStatus } from "../../../../features/sessions/model/taskList";
 import type { ApprovalDecision, HarnessEvent } from "../../core/types";
 import {
@@ -497,18 +497,150 @@ export function sessionIdFromResult(result: unknown): string | undefined {
 }
 
 
+function extractUsageRecord(
+  rec: Record<string, unknown>,
+): Record<string, unknown> | null {
+  return (
+    asRecord(rec.usage) ??
+    asRecord(rec.tokenUsage) ??
+    asRecord(rec.token_usage) ??
+    (hasUsageFields(rec) ? rec : null)
+  );
+}
+
+export function usageMetricsFromRecord(
+  usage: Record<string, unknown>,
+): TurnMetrics | null {
+  const inputTokens =
+    numberField(usage, "inputTokens") ?? numberField(usage, "input_tokens");
+  const thoughtTokens =
+    numberField(usage, "thoughtTokens") ?? numberField(usage, "thought_tokens");
+  // ACP outputTokens already includes thoughtTokens; fall back to
+  // thoughtTokens only when outputTokens itself was omitted.
+  const outputTokens =
+    numberField(usage, "outputTokens") ??
+    numberField(usage, "output_tokens") ??
+    thoughtTokens;
+  const cacheReadTokens =
+    numberField(usage, "cachedReadTokens") ??
+    numberField(usage, "cached_read_tokens") ??
+    numberField(usage, "cacheReadTokens") ??
+    numberField(usage, "cache_read_input_tokens");
+  const cacheWriteTokens =
+    numberField(usage, "cachedWriteTokens") ??
+    numberField(usage, "cached_write_tokens") ??
+    numberField(usage, "cacheWriteTokens") ??
+    numberField(usage, "cache_creation_input_tokens");
+  const cacheReported = cacheReadTokens != null || cacheWriteTokens != null;
+  if (
+    inputTokens == null &&
+    outputTokens == null &&
+    cacheReadTokens == null &&
+    cacheWriteTokens == null
+  ) {
+    return null;
+  }
+  const cacheableInput =
+    (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+  return {
+    ...(inputTokens != null ? { inputTokens } : {}),
+    ...(outputTokens != null ? { outputTokens } : {}),
+    ...(cacheReadTokens != null ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens != null ? { cacheWriteTokens } : {}),
+    ...(cacheReported && cacheableInput > 0
+      ? { cacheHitPercent: ((cacheReadTokens ?? 0) / cacheableInput) * 100 }
+      : {}),
+  };
+}
+
+export function turnMetricsFromPromptResult(
+  result: unknown,
+): TurnMetrics | null {
+  const rec = asRecord(result);
+  if (!rec) return null;
+  const usage = extractUsageRecord(rec);
+  return usage ? usageMetricsFromRecord(usage) : null;
+}
+
+function addOptional(
+  a: number | undefined,
+  b: number | undefined,
+): number | undefined {
+  if (a == null) return b;
+  if (b == null) return a;
+  return a + b;
+}
+
+/**
+ * Sum disjoint per-segment `session/prompt` usage across an initial prompt and
+ * any mid-turn steer continuations, recomputing `cacheHitPercent` from the
+ * summed totals whenever any segment reported cache fields.
+ */
+export function accumulateTurnMetrics(
+  total: TurnMetrics | null | undefined,
+  segment: TurnMetrics | null | undefined,
+): TurnMetrics | null {
+  if (!segment) return total ?? null;
+  const inputTokens = addOptional(total?.inputTokens, segment.inputTokens);
+  const outputTokens = addOptional(total?.outputTokens, segment.outputTokens);
+  const cacheReadTokens = addOptional(
+    total?.cacheReadTokens,
+    segment.cacheReadTokens,
+  );
+  const cacheWriteTokens = addOptional(
+    total?.cacheWriteTokens,
+    segment.cacheWriteTokens,
+  );
+  const cacheTtlSeconds = segment.cacheTtlSeconds ?? total?.cacheTtlSeconds;
+  const cacheReported = cacheReadTokens != null || cacheWriteTokens != null;
+  const cacheableInput =
+    (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+  if (
+    inputTokens == null &&
+    outputTokens == null &&
+    cacheReadTokens == null &&
+    cacheWriteTokens == null &&
+    cacheTtlSeconds == null &&
+    segment.cacheHitPercent == null
+  ) {
+    return total ?? null;
+  }
+  return {
+    ...(inputTokens != null ? { inputTokens } : {}),
+    ...(outputTokens != null ? { outputTokens } : {}),
+    ...(cacheReadTokens != null ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens != null ? { cacheWriteTokens } : {}),
+    ...(cacheReported && cacheableInput > 0
+      ? { cacheHitPercent: ((cacheReadTokens ?? 0) / cacheableInput) * 100 }
+      : !total && segment.cacheHitPercent != null
+        ? { cacheHitPercent: segment.cacheHitPercent }
+        : {}),
+    ...(cacheTtlSeconds != null ? { cacheTtlSeconds } : {}),
+  };
+}
+
 function usageFromUpdate(update: Record<string, unknown>): HarnessEvent[] {
-  const usage =
-    asRecord(update.usage) ??
-    asRecord(update.tokenUsage) ??
-    asRecord(update.token_usage) ??
-    (hasUsageFields(update) ? update : null);
+  const usage = extractUsageRecord(update);
   if (!usage) return [];
+  const metrics = usageMetricsFromRecord(usage);
+  const derivedUsed =
+    metrics &&
+    (metrics.inputTokens != null ||
+      metrics.outputTokens != null ||
+      metrics.cacheReadTokens != null ||
+      metrics.cacheWriteTokens != null)
+      ? (metrics.inputTokens ?? 0) +
+        (metrics.outputTokens ?? 0) +
+        (metrics.cacheReadTokens ?? 0) +
+        (metrics.cacheWriteTokens ?? 0)
+      : undefined;
   const used =
     numberField(usage, "used") ??
     numberField(usage, "usedTokens") ??
     numberField(usage, "used_tokens") ??
-    sumNumbers(usage, ["inputTokens", "outputTokens", "input_tokens", "output_tokens"]);
+    numberField(usage, "totalTokens") ??
+    numberField(usage, "total_tokens") ??
+    derivedUsed;
   const window =
     numberField(usage, "window") ??
     numberField(usage, "size") ??
@@ -524,35 +656,8 @@ function usageFromUpdate(update: Record<string, unknown>): HarnessEvent[] {
       ...(window != null ? { window } : {}),
     });
   }
-  const inputTokens =
-    numberField(usage, "inputTokens") ?? numberField(usage, "input_tokens");
-  const outputTokens =
-    numberField(usage, "outputTokens") ?? numberField(usage, "output_tokens");
-  const cacheReadTokens =
-    numberField(usage, "cacheReadTokens") ??
-    numberField(usage, "cache_read_input_tokens");
-  const cacheWriteTokens =
-    numberField(usage, "cacheWriteTokens") ??
-    numberField(usage, "cache_creation_input_tokens");
-  const cacheReported = cacheReadTokens != null || cacheWriteTokens != null;
-  if (
-    inputTokens != null ||
-    outputTokens != null ||
-    cacheReadTokens != null ||
-    cacheWriteTokens != null
-  ) {
-    const cacheableInput =
-      (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
-    events.push({
-      type: "turn.metrics",
-      ...(inputTokens != null ? { inputTokens } : {}),
-      ...(outputTokens != null ? { outputTokens } : {}),
-      ...(cacheReadTokens != null ? { cacheReadTokens } : {}),
-      ...(cacheWriteTokens != null ? { cacheWriteTokens } : {}),
-      ...(cacheReported && cacheableInput > 0
-        ? { cacheHitPercent: ((cacheReadTokens ?? 0) / cacheableInput) * 100 }
-        : {}),
-    });
+  if (metrics) {
+    events.push({ type: "turn.metrics", ...metrics });
   }
   return events;
 }
@@ -562,12 +667,20 @@ function hasUsageFields(rec: Record<string, unknown>): boolean {
     "used",
     "usedTokens",
     "used_tokens",
+    "totalTokens",
+    "total_tokens",
     "inputTokens",
     "input_tokens",
     "outputTokens",
     "output_tokens",
+    "thoughtTokens",
+    "thought_tokens",
+    "cachedReadTokens",
+    "cached_read_tokens",
     "cacheReadTokens",
     "cache_read_input_tokens",
+    "cachedWriteTokens",
+    "cached_write_tokens",
     "cacheWriteTokens",
     "cache_creation_input_tokens",
     "window",
@@ -692,19 +805,4 @@ function numberField(
 ): number | undefined {
   const value = rec[key];
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function sumNumbers(
-  rec: Record<string, unknown>,
-  keys: string[],
-): number | undefined {
-  let total = 0;
-  let found = false;
-  for (const key of keys) {
-    const value = numberField(rec, key);
-    if (value == null) continue;
-    total += value;
-    found = true;
-  }
-  return found ? total : undefined;
 }
