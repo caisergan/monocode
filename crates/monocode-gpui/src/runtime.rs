@@ -45,6 +45,9 @@ pub(crate) struct Update {
     pub(crate) config_effort: Option<String>,
     /// A title the host changed since the last update; never written back.
     pub(crate) title: Option<String>,
+    /// The name the provider gave the conversation itself (agy). It replaces
+    /// only the first-message placeholder, never a manual name.
+    pub(crate) provider_title: Option<String>,
     pub(crate) context: Option<monocode_core::context::Usage>,
     pub(crate) metrics: Option<monocode_core::agent::TurnMetrics>,
     pub(crate) usage_limit: Option<monocode_core::usage::Limit>,
@@ -250,6 +253,7 @@ fn run_turn_using(
                 config_settings: None,
                 config_effort: None,
                 title: None,
+                provider_title: None,
                 context: None,
                 metrics: None,
                 usage_limit: None,
@@ -306,6 +310,7 @@ fn run_turn_using(
                     config_settings: None,
                     config_effort: None,
                     title: None,
+                    provider_title: None,
                     context: None,
                     metrics: None,
                     usage_limit: None,
@@ -355,6 +360,7 @@ fn run_turn_using(
                     config_settings: None,
                     config_effort: None,
                     title: None,
+                    provider_title: None,
                     context: None,
                     metrics: None,
                     usage_limit: None,
@@ -416,6 +422,7 @@ fn run_turn_using(
                     config_settings: None,
                     config_effort: None,
                     title: None,
+                    provider_title: None,
                     context: None,
                     metrics: None,
                     usage_limit: None,
@@ -677,6 +684,7 @@ fn run_turn_using(
                 let mut boundary = false;
                 let mut commands = None;
                 let mut provider_turn_id = None;
+                let mut provider_title = None;
                 for event in events {
                     match event {
                         Event::Commands(discovered) => commands = Some(discovered),
@@ -814,6 +822,7 @@ fn run_turn_using(
                                 changed_id = Some(id);
                             }
                         }
+                        Event::Title(title) => provider_title = Some(title),
                         Event::Model(id) => model = Some(id),
                         Event::ConfigChanged {
                             model: changed_model,
@@ -947,6 +956,7 @@ fn run_turn_using(
                             config_settings,
                             config_effort,
                             title: None,
+                            provider_title,
                             context: context_changed.then_some(context),
                             metrics,
                             usage_limit: None,
@@ -1141,6 +1151,7 @@ fn run_turn_using(
         config_settings: None,
         config_effort: None,
         title: None,
+        provider_title: None,
         context: None,
         metrics: None,
         usage_limit: if cancelled { None } else { usage_limit },

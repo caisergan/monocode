@@ -269,6 +269,8 @@ pub(crate) struct Conversation {
     runner: Option<Entity<crate::composer_runner::Runner>>,
     cancel: Arc<AtomicBool>,
     title_cancel: Option<Arc<AtomicBool>>,
+    /// The first-message placeholder a provider-sent name may still replace.
+    provider_title_seed: Option<String>,
     worktree_name_cancel: Option<Arc<AtomicBool>>,
     _submission: Subscription,
     _alternate_submission: Subscription,
@@ -736,6 +738,7 @@ impl Conversation {
             runner: None,
             cancel: Arc::new(AtomicBool::new(false)),
             title_cancel: None,
+            provider_title_seed: None,
             worktree_name_cancel: None,
             _submission: submission,
             _alternate_submission: alternate_submission,
@@ -1352,6 +1355,9 @@ impl Conversation {
                         {
                             this.summary.title = title;
                             cx.emit(SessionChanged);
+                        }
+                        if let Some(title) = update.provider_title {
+                            this.apply_provider_title(title, cx);
                         }
                         if let Some(commands) = update.commands.filter(|_| source_selected) {
                             this.completion.update(cx, |completion, cx| {

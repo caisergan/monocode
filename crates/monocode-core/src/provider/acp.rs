@@ -1576,6 +1576,16 @@ impl Protocol {
             "usage_update" => {
                 usage_events(update, events);
             }
+            // agy names the conversation during its first turn, at no cost.
+            "session_info_update" if self.request.kind == Kind::Antigravity => {
+                if let Some(title) = update["title"]
+                    .as_str()
+                    .map(crate::session_title::sanitize)
+                    .filter(|title| !title.is_empty())
+                {
+                    events.push(Event::Title(title));
+                }
+            }
             "current_model_update" => {
                 if let Some(model) = update["currentModelId"].as_str() {
                     if self.acp.setup["models"].is_object() {
@@ -2797,6 +2807,59 @@ mod tests {
         assert!(events.contains(&Event::SessionId("replacement".into())));
         assert_eq!(p.acp.session, "replacement");
         assert_eq!(last(&mut out)["method"], "session/prompt");
+    }
+    /// Runs one read-only turn on the installed agy and checks that it names
+    /// the conversation, then deletes that throwaway conversation.
+    #[test]
+    #[ignore = "manual integration check: runs the installed agy"]
+    fn installed_agy_names_its_conversation_during_the_first_turn() {
+        let binary = super::super::resolve(Kind::Antigravity).expect("agy is not installed");
+        let cwd = std::env::temp_dir().join(format!("monocode-agy-title-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut events = Vec::new();
+        let result = super::super::run(
+            Request {
+                kind: Kind::Antigravity,
+                binary: binary.clone(),
+                cwd: cwd.clone(),
+                prompt: "Agy bazen 20 saniye donuyor, nedenini nasıl bulurum? Kısaca cevap ver, araç kullanma."
+                    .into(),
+                provider_id: None,
+                model: None,
+                settings: Settings {
+                    effort: Some("low".into()),
+                    access: AccessMode::ReadOnly,
+                    ..Default::default()
+                },
+            },
+            Arc::new(AtomicBool::new(false)),
+            |batch| {
+                events.extend(batch);
+                Ok(())
+            },
+        );
+        let session = events.iter().find_map(|event| match event {
+            Event::SessionId(id) => Some(id.clone()),
+            _ => None,
+        });
+        if let Some(session) = &session {
+            let _ = Command::new(&binary)
+                .args(["conversations", "clean", "--yes", session])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(&cwd);
+        let titles: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Title(title) => Some(title.clone()),
+                _ => None,
+            })
+            .collect();
+        eprintln!("result: {result:?}\nsession: {session:?}\ntitles: {titles:?}");
+        result.unwrap();
+        assert!(!titles.is_empty(), "agy sent no session_info_update title");
     }
     /// Drives the installed DeepSeek Harness: its catalog, a turn, a resume.
     #[test]
@@ -4281,5 +4344,29 @@ mod tests {
             events.contains(&Event::Done),
             "expected Event::Done; events: {events:?}"
         );
+    }
+    #[test]
+    fn agy_names_its_conversation_only_through_live_session_info_updates() {
+        let info = |session: &str, title: &str| {
+            json!({"method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"session_info_update","title":title}}})
+        };
+        let mut out = Vec::new();
+        let mut p = protocol(Kind::Antigravity);
+        p.acp.session = "s".into();
+        // session/load replays history before the prompt: no stale name.
+        assert!(p.frame(info("s", "Old name"), &mut out).unwrap().is_empty());
+        p.acp.stage = Stage::Prompt;
+        assert_eq!(
+            p.frame(info("s", "  \"Debug Agent Freezing Issue\"\n"), &mut out)
+                .unwrap(),
+            vec![Event::Title("Debug Agent Freezing Issue".into())]
+        );
+        assert!(p.frame(info("s", "  "), &mut out).unwrap().is_empty());
+        assert!(p.frame(info("other", "Not ours"), &mut out).unwrap().is_empty());
+        // Other ACP harnesses keep their own naming.
+        let mut devin = protocol(Kind::Devin);
+        devin.acp.session = "s".into();
+        devin.acp.stage = Stage::Prompt;
+        assert!(devin.frame(info("s", "Resume repo work"), &mut out).unwrap().is_empty());
     }
 }
