@@ -251,6 +251,7 @@ impl UsageFooter {
         .detach();
         cx.notify();
     }
+    #[cfg(test)]
     pub(crate) fn kind(&self) -> Kind {
         self.kind
     }
