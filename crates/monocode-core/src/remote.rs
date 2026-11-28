@@ -2,6 +2,7 @@
 //! saved bearer credential. Workspace requests never fall back to local calls.
 pub mod attachments;
 pub mod host_source;
+mod host_tools;
 pub mod protocol;
 mod ssh;
 pub mod ssh_askpass;
@@ -494,18 +495,34 @@ fn supported_remote_method(method: &str) -> bool {
 fn upload_source_build(
     data: &Path,
     target: &SshTarget,
+    platform: ssh::HostPlatform,
     job: &Arc<Job>,
     askpass: &ssh_askpass::Askpass,
 ) -> Result<String, String> {
+    let windows = platform == ssh::HostPlatform::Windows;
     let probe = ssh::run_script(
         target,
-        ssh::HostPlatform::Unix,
-        host_source::MACHINE_PROBE.into(),
+        platform,
+        if windows {
+            host_source::WINDOWS_MACHINE_PROBE
+        } else {
+            host_source::MACHINE_PROBE
+        }
+        .into(),
         job,
         askpass,
     )?;
     let package = host_source::build(data, &host_source::parse_machine(&probe)?, job)?;
     job.message("Uploading MonoCode Host to the machine…");
+    if windows {
+        ssh::upload_package_windows(target, &package.file, package.bytes, job, askpass)?;
+        return Ok(ssh::uploaded_package_script_windows(
+            target.remote_port,
+            &package.version,
+            &package.file,
+            &package.sha256,
+        ));
+    }
     ssh::upload_package(target, &package.file, package.bytes, job, askpass)?;
     Ok(ssh::uploaded_package_script(
         target.remote_port,
@@ -547,12 +564,13 @@ impl Connections {
                 let mut machine = if let Some(mut existing) = existing {
                     if upgrade {
                         let platform = ssh::detect_platform(&target, &job, &askpass)?;
-                        let script = if platform == ssh::HostPlatform::Unix {
-                            upload_source_build(&state.data_dir, &target, &job, &askpass)?
-                        } else {
-                            // Packages for Windows hosts need PowerShell to build.
-                            ssh::upgrade_script(platform, target.remote_port)
-                        };
+                        let script = upload_source_build(
+                            &state.data_dir,
+                            &target,
+                            platform,
+                            &job,
+                            &askpass,
+                        )?;
                         job.message("Updating MonoCode Host on the machine…");
                         let output = ssh::run_script(&target, platform, script, &job, &askpass)?;
                         let info: Value = serde_json::from_str(output.lines().last().unwrap_or(""))
@@ -973,6 +991,29 @@ mod tests {
             panic!("Expected a refused connection")
         };
         assert!(connection_refused(&error));
+    }
+
+    /// Updates a real SSH machine's host from the source branch, as "Update
+    /// Host" does, on Unix or Windows. It restarts that host:
+    /// MONOCODE_E2E_SSH=<target> MONOCODE_E2E_DATA=<scratch dir> to run.
+    #[test]
+    #[ignore = "restarts the host on MONOCODE_E2E_SSH"]
+    fn updates_a_real_host_from_the_source_branch() {
+        let target = SshTarget {
+            target: std::env::var("MONOCODE_E2E_SSH").expect("MONOCODE_E2E_SSH"),
+            port: None,
+            remote_port: 3774,
+        };
+        let data = std::env::var("MONOCODE_E2E_DATA").expect("MONOCODE_E2E_DATA");
+        let job = Job::new();
+        let askpass = job.askpass().unwrap();
+        let platform = ssh::detect_platform(&target, &job, &askpass).unwrap();
+        let started = std::time::Instant::now();
+        let script =
+            upload_source_build(Path::new(&data), &target, platform, &job, &askpass).unwrap();
+        eprintln!("{platform:?}: built and uploaded in {:?}", started.elapsed());
+        let output = ssh::run_script(&target, platform, script, &job, &askpass).unwrap();
+        eprintln!("installed: {}", output.lines().last().unwrap_or(""));
     }
 
     #[test]

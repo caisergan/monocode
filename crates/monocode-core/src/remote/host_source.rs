@@ -34,8 +34,16 @@ fn tail(bytes: &[u8]) -> String {
     text[start..].to_string()
 }
 
-fn run(job: Option<&Job>, mut command: Command, what: &str) -> Result<String, String> {
+pub(super) fn run(job: Option<&Job>, mut command: Command, what: &str) -> Result<String, String> {
+    // Keep a PATH the caller chose, such as one with portable build tools.
+    let path = command
+        .get_envs()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .and_then(|(_, value)| value.map(|value| value.to_os_string()));
     crate::scm::shell::apply_gui_env(&mut command);
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
     // An app started from a git hook or terminal must not aim git elsewhere.
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
@@ -86,8 +94,7 @@ fn run(job: Option<&Job>, mut command: Command, what: &str) -> Result<String, St
     Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
-fn git(dir: Option<&Path>) -> Command {
-    let mut command = Command::new("git");
+fn git(mut command: Command, dir: Option<&Path>) -> Command {
     if let Some(dir) = dir {
         command.arg("-C").arg(dir);
     }
@@ -107,9 +114,38 @@ fn parse_head(output: &str) -> Result<String, String> {
 
 /// The commit at the tip of the source branch.
 pub fn latest_commit() -> Result<String, String> {
-    let mut command = git(None);
+    if crate::scm::shell::resolve_gui_binary("git").is_none() {
+        return latest_commit_over_http();
+    }
+    let mut command = git(Command::new("git"), None);
     command.args(["ls-remote", REPOSITORY, &format!("refs/heads/{BRANCH}")]);
     parse_head(&run(None, command, "Checking the host source")?)
+}
+
+/// [`latest_commit`] without Git, which Windows does not ship: the refs Git's
+/// smart HTTP protocol lists before a clone.
+fn latest_commit_over_http() -> Result<String, String> {
+    let body = ureq::get(&format!("{REPOSITORY}/info/refs?service=git-upload-pack"))
+        .set("User-Agent", "git/2 (MonoCode)")
+        .timeout(Duration::from_secs(20))
+        .call()
+        .map_err(|e| format!("Checking the host source failed: {e}"))?
+        .into_string()
+        .map_err(|e| format!("Checking the host source failed: {e}"))?;
+    parse_advertised_head(&body)
+}
+
+/// Finds the branch in a `git-upload-pack` advertisement, whose pkt-lines read
+/// `<4 hex length><commit> <ref>` with capabilities after a NUL on the first.
+fn parse_advertised_head(body: &str) -> Result<String, String> {
+    let wanted = format!("refs/heads/{BRANCH}");
+    body.split('\n')
+        .filter_map(|line| line.split('\0').next()?.rsplit_once(' '))
+        .find(|(_, name)| *name == wanted)
+        .and_then(|(left, _)| left.get(left.len().checked_sub(40)?..))
+        .filter(|commit| commit.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_string)
+        .ok_or_else(|| format!("{BRANCH} was not found in {REPOSITORY}"))
 }
 
 /// [`latest_commit`], asked at most every five minutes; None when it failed.
@@ -133,6 +169,10 @@ R=$(cat "$HOME/.monocode-host/runtime-path" 2>/dev/null) && [ -x "$R/bin/node" ]
 true
 "#;
 
+/// [`MACHINE_PROBE`] for a Windows host, run by PowerShell. The package
+/// always carries its own Node there, so it reports only the architecture.
+pub const WINDOWS_MACHINE_PROBE: &str = "$arch = $env:PROCESSOR_ARCHITEW6432\nif (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }\nWrite-Output \"MONOCODE_UNAME Windows $arch\"\n";
+
 pub struct Machine {
     /// The package target, such as `linux-x64`.
     pub target: String,
@@ -153,9 +193,10 @@ pub fn parse_machine(output: &str) -> Result<Machine, String> {
     let os = match system {
         "Linux" => "linux",
         "Darwin" => "darwin",
+        "Windows" => "win32",
         _ => return Err(format!("Unsupported host platform: {system} {machine}")),
     };
-    let arch = match machine {
+    let arch = match machine.to_ascii_lowercase().as_str() {
         "x86_64" | "amd64" => "x64",
         "arm64" | "aarch64" => "arm64",
         _ => return Err(format!("Unsupported host platform: {system} {machine}")),
@@ -169,28 +210,34 @@ pub fn parse_machine(output: &str) -> Result<Machine, String> {
     })
 }
 
-fn npm() -> Command {
-    Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" })
-}
-
 /// Checks out the latest source branch under `data_dir` and packages the host
 /// for `machine`.
 pub(crate) fn build(data_dir: &Path, machine: &Machine, job: &Job) -> Result<HostPackage, String> {
+    let tools = super::host_tools::toolchain(data_dir, job)?;
+    build_with(data_dir, machine, job, &tools)
+}
+
+fn build_with(
+    data_dir: &Path,
+    machine: &Machine,
+    job: &Job,
+    tools: &super::host_tools::Toolchain,
+) -> Result<HostPackage, String> {
     let target = machine.target.as_str();
     let dir: PathBuf = data_dir.join("host-source");
     if dir.join(".git").is_dir() {
         job.message(&format!("Fetching the latest {BRANCH} branch…"));
-        let mut fetch = git(Some(&dir));
+        let mut fetch = git(tools.git(), Some(&dir));
         fetch.args(["fetch", "--depth", "1", REPOSITORY, BRANCH]);
         run(Some(job), fetch, "Fetching the host source")?;
-        let mut checkout = git(Some(&dir));
+        let mut checkout = git(tools.git(), Some(&dir));
         checkout.args(["checkout", "--force", "--detach", "FETCH_HEAD"]);
         run(Some(job), checkout, "Checking out the host source")?;
     } else {
         job.message("Downloading the MonoCode source…");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-        let mut clone = git(None);
+        let mut clone = git(tools.git(), None);
         clone
             .args([
                 "clone",
@@ -213,7 +260,7 @@ pub(crate) fn build(data_dir: &Path, machine: &Machine, job: &Job) -> Result<Hos
         != Some(lock.as_str())
     {
         job.message("Installing build tools (the first update takes a few minutes)…");
-        let mut install = npm();
+        let mut install = tools.npm();
         // Lifecycle scripts are not needed to bundle the host.
         install
             .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
@@ -223,13 +270,17 @@ pub(crate) fn build(data_dir: &Path, machine: &Machine, job: &Job) -> Result<Hos
     }
 
     job.message("Building MonoCode Host…");
-    let mut package = npm();
+    let mut package = tools.npm();
     package
         .args(["run", "host:package", "--", "--target", target])
         .current_dir(&dir);
     run(Some(job), package, "Building MonoCode Host")?;
 
-    let file = format!("monocode-host-{target}.tar.gz");
+    let windows = target.starts_with("win32-");
+    let file = format!(
+        "monocode-host-{target}.{}",
+        if windows { "zip" } else { "tar.gz" }
+    );
     let output = dir.join("build/host-packages");
     let read_json = |path: PathBuf| -> Result<serde_json::Value, String> {
         serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
@@ -248,9 +299,11 @@ pub(crate) fn build(data_dir: &Path, machine: &Machine, job: &Job) -> Result<Hos
         "nodeVersion",
     )?;
     // Node is most of the package; a slow uplink takes minutes to send it.
+    // Windows packages keep node.exe; the bootstrap there has no way to reuse one.
     let reuse_node = machine
         .node
         .as_ref()
+        .filter(|_| !windows)
         .filter(|(_, installed)| *installed == format!("v{node_version}"))
         .map(|(path, _)| path.clone());
     let archive = if reuse_node.is_some() {
@@ -308,6 +361,56 @@ mod tests {
         assert!(parse_machine("MONOCODE_UNAME FreeBSD amd64").is_err());
         assert!(parse_machine("MONOCODE_UNAME Linux riscv64").is_err());
         assert!(parse_machine("").is_err());
+    }
+
+    /// Builds a Windows host package from the source branch with portable
+    /// Git and Node.js, as a Windows desktop without either does on its first
+    /// "Update Host". MONOCODE_E2E_DATA=<scratch dir> to run.
+    #[test]
+    #[ignore = "downloads Git and Node.js, clones the source branch and builds it"]
+    fn builds_a_package_with_portable_tools() {
+        let data = PathBuf::from(std::env::var("MONOCODE_E2E_DATA").expect("MONOCODE_E2E_DATA"));
+        let job = Job::new();
+        let tools = super::super::host_tools::toolchain_with(&data, &job, |_| None).unwrap();
+        let machine = parse_machine("MONOCODE_UNAME Windows AMD64\r\n").unwrap();
+        let started = Instant::now();
+        let package = build_with(&data, &machine, &job, &tools).unwrap();
+        eprintln!(
+            "built {} ({} bytes) in {:?}",
+            package.file,
+            package.bytes.len(),
+            started.elapsed()
+        );
+        assert_eq!(package.file, "monocode-host-win32-x64.zip");
+        assert!(package.reuse_node.is_none());
+        assert!(package.bytes.len() > 10 << 20);
+    }
+
+    #[test]
+    fn reads_the_windows_architecture_from_powershell() {
+        let machine = parse_machine("noise\r\nMONOCODE_UNAME Windows AMD64\r\n").unwrap();
+        assert_eq!(machine.target, "win32-x64");
+        assert!(machine.node.is_none());
+        assert_eq!(
+            parse_machine("MONOCODE_UNAME Windows ARM64\r\n")
+                .unwrap()
+                .target,
+            "win32-arm64"
+        );
+        assert!(parse_machine("MONOCODE_UNAME Windows x86\r\n").is_err());
+        assert!(WINDOWS_MACHINE_PROBE.contains("PROCESSOR_ARCHITEW6432"));
+    }
+
+    #[test]
+    fn reads_the_branch_head_from_the_http_advertisement() {
+        let dev = "3f8ee43b2a88ec2f0c7147a082ccfd84d7bab127";
+        let main = "09d04436aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let body = format!(
+            "001e# service=git-upload-pack\n0000015a{main} HEAD\0multi_ack thin-pack symref=HEAD:refs/heads/main\n003f{dev} refs/heads/dev\n0042{dev} refs/heads/dev-old\n003f{main} refs/heads/main\n0000"
+        );
+        assert_eq!(parse_advertised_head(&body).unwrap(), dev);
+        assert!(parse_advertised_head("001e# service=git-upload-pack\n0000").is_err());
+        assert!(parse_advertised_head("0010 refs/heads/dev\n").is_err());
     }
 
     #[test]

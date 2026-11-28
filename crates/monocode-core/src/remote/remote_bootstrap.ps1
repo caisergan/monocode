@@ -64,10 +64,17 @@ try {
     New-Item -ItemType Directory -Path $temporary | Out-Null
     $archive = Join-Path $temporary $filename
     $checksum = Join-Path $temporary 'checksum'
-    try {
-      Download-MonoCode "$release/$filename" $archive
-      Download-MonoCode "$release/$filename.sha256" $checksum
-    } catch { throw "The Windows host package for version $version could not be downloaded. Install a release with host packages. $($_.Exception.Message)" }
+    if ($env:MONOCODE_HOST_ARCHIVE) {
+      # A package built on the desktop is uploaded instead of downloaded.
+      if (-not (Test-Path -LiteralPath $env:MONOCODE_HOST_ARCHIVE)) { throw 'The uploaded MonoCode Host package is missing.' }
+      Move-Item -LiteralPath $env:MONOCODE_HOST_ARCHIVE -Destination $archive
+      [IO.File]::WriteAllText($checksum, [string] $env:MONOCODE_HOST_ARCHIVE_SHA256)
+    } else {
+      try {
+        Download-MonoCode "$release/$filename" $archive
+        Download-MonoCode "$release/$filename.sha256" $checksum
+      } catch { throw "The Windows host package for version $version could not be downloaded. Install a release with host packages. $($_.Exception.Message)" }
+    }
     $expected = ((Get-Content -LiteralPath $checksum -Raw).Trim() -split '\s+')[0]
     if ($expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid host package checksum.' }
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'MonoCode Host package checksum mismatch.' }
@@ -103,6 +110,13 @@ try {
   }
   & $node $entry service install --port $hostPort | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Host service setup failed. Check the error above and sign in to the Windows desktop as the SSH user.' }
+  if ($forceUpgrade) {
+    # Earlier runtimes are unused once the new host has started. A runtime a
+    # process still holds open stays, and goes with the next upgrade.
+    Get-ChildItem -LiteralPath (Join-Path $base 'runtime') -Directory |
+      Where-Object { $_.FullName -ne $runtime -and $_.FullName -ne $temporary } |
+      ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+  }
   & $node $entry connection-info
   if ($LASTEXITCODE -ne 0) { throw 'The host did not report a connection.' }
 } finally {

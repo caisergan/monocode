@@ -163,37 +163,54 @@ impl Job {
     }
 }
 
+/// OpenSSH options shared by `ssh` and `scp`.
+const OPENSSH_OPTIONS: &[&str] = &[
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "ConnectionAttempts=1",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ForwardX11=no",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
+    "-o",
+    "PermitLocalCommand=no",
+    "-o",
+    "ExitOnForwardFailure=yes",
+    "-o",
+    "StrictHostKeyChecking=ask",
+    "-o",
+    "NumberOfPasswordPrompts=3",
+    "-o",
+    "ForkAfterAuthentication=no",
+];
+
 fn command(target: &SshTarget, interactive: bool) -> Command {
-    let mut command = Command::new("ssh");
-    command.args([
-        "-T",
-        "-o",
-        "ConnectTimeout=15",
-        "-o",
-        "ConnectionAttempts=1",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ForwardX11=no",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "PermitLocalCommand=no",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "StrictHostKeyChecking=ask",
-        "-o",
-        "NumberOfPasswordPrompts=3",
-        "-o",
-        "ForkAfterAuthentication=no",
-    ]);
+    openssh("ssh", "-p", target, interactive)
+}
+
+/// `scp` takes the same options, except that its port flag is `-P` and its
+/// `-T` means something else.
+fn scp_command(target: &SshTarget, interactive: bool) -> Command {
+    let mut command = openssh("scp", "-P", target, interactive);
+    command.arg("-q");
+    command
+}
+
+fn openssh(program: &str, port_flag: &str, target: &SshTarget, interactive: bool) -> Command {
+    let mut command = Command::new(program);
+    if program == "ssh" {
+        command.arg("-T");
+    }
+    command.args(OPENSSH_OPTIONS);
     command.args([
         "-o",
         if interactive {
@@ -203,7 +220,7 @@ fn command(target: &SshTarget, interactive: bool) -> Command {
         },
     ]);
     if let Some(port) = target.port {
-        command.args(["-p", &port.to_string()]);
+        command.args([port_flag, &port.to_string()]);
     }
     command
         .env("LC_ALL", "C")
@@ -296,6 +313,9 @@ pub fn run_script(
     askpass: &Askpass,
 ) -> Result<String, String> {
     if platform == HostPlatform::Windows {
+        if script.len() > WINDOWS_STDIN_LIMIT {
+            return run_script_from_file(target, script, job, askpass);
+        }
         let encoded = powershell_reader();
         run_remote_command(
             target,
@@ -317,6 +337,47 @@ pub fn run_script(
     }
 }
 
+/// Windows OpenSSH sometimes never hands a long stdin to PowerShell: on
+/// Windows 10 with OpenSSH 10.4p1, an 8 KB script stalled in about one run of
+/// four, a 3 KB one never. Longer scripts go over scp as a file instead.
+const WINDOWS_STDIN_LIMIT: usize = 2048;
+
+fn run_script_from_file(
+    target: &SshTarget,
+    script: String,
+    job: &Arc<Job>,
+    askpass: &Askpass,
+) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = format!(
+        ".monocode-script-{}-{}.ps1",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    scp_upload(target, &name, script.into_bytes(), job, askpass)?;
+    let encoded = powershell_file_reader(&name);
+    run_remote_command(
+        target,
+        Vec::new(),
+        job,
+        askpass,
+        command(target, true),
+        &[
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded,
+        ],
+    )
+}
+
+/// Runs the script `name` in the user's profile folder, deleting it first.
+fn powershell_file_reader(name: &str) -> String {
+    powershell_encoded(&format!("$env:PSModulePath = $PSHOME + '\\Modules;' + $env:PSModulePath; $ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $path = Join-Path ([Environment]::GetFolderPath('UserProfile')) {}; try {{ $script = [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false)) }} finally {{ Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }}; try {{ & ([ScriptBlock]::Create($script)) }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}", powershell_quote(name)))
+}
+
 fn run_script_with_command(
     target: &SshTarget,
     script: String,
@@ -335,18 +396,29 @@ fn run_remote_command(
     mut command: Command,
     remote: &[&str],
 ) -> Result<String, String> {
+    command.args(["--", &target.target]).args(remote);
+    run_openssh(script, job, askpass, command)
+}
+
+/// Runs an `ssh` or `scp` command, feeding it `input`, until it exits, the job
+/// is cancelled or five minutes pass.
+fn run_openssh(
+    input: impl Into<Vec<u8>>,
+    job: &Arc<Job>,
+    askpass: &Askpass,
+    mut command: Command,
+) -> Result<String, String> {
     if job.cancelled.load(Ordering::Relaxed) {
         return Err("Connection cancelled".into());
     }
     askpass.configure(&mut command)?;
-    command.args(["--", &target.target]).args(remote);
     let mut child = command
         .spawn()
         .map_err(|e| format!("Could not start OpenSSH: {e}"))?;
     let stdout = capture(child.stdout.take().unwrap());
     let stderr = capture(child.stderr.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
-    let input: Vec<u8> = script.into();
+    let input: Vec<u8> = input.into();
     let writer = std::thread::spawn(move || stdin.write_all(&input));
     let deadline = Instant::now() + Duration::from_secs(300);
     let result = loop {
@@ -430,6 +502,88 @@ pub fn uploaded_package_script(
         "MONOCODE_HOST_FORCE_UPGRADE=1\nMONOCODE_HOST_PORT={port}\nMONOCODE_HOST_ARCHIVE=\"$HOME/{UPLOADS}/\"{}\nMONOCODE_HOST_ARCHIVE_SHA256={}\n{node}{script}",
         shell_quote(file),
         shell_quote(sha256),
+    )
+}
+
+/// Copies a host package into `~/.monocode-host/uploads` on a Windows host.
+/// PowerShell does not pass binary stdin through (a pipe stalls after a few
+/// hundred kilobytes), so the package goes over `scp` instead.
+pub fn upload_package_windows(
+    target: &SshTarget,
+    file: &str,
+    bytes: Vec<u8>,
+    job: &Arc<Job>,
+    askpass: &Askpass,
+) -> Result<(), String> {
+    run_script(
+        target,
+        HostPlatform::Windows,
+        "New-Item -ItemType Directory -Force -Path (Join-Path ([Environment]::GetFolderPath('UserProfile')) '.monocode-host\\uploads') | Out-Null\n".into(),
+        job,
+        askpass,
+    )?;
+    scp_upload(target, &format!("{UPLOADS}/{file}"), bytes, job, askpass)
+}
+
+/// Copies `bytes` to `path` under the remote user's home folder over scp.
+/// scp runs in the local temporary folder and is given a bare file name, so a
+/// Windows desktop's drive letter is never read as a host name.
+fn scp_upload(
+    target: &SshTarget,
+    path: &str,
+    bytes: Vec<u8>,
+    job: &Arc<Job>,
+    askpass: &Askpass,
+) -> Result<(), String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let folder = std::env::temp_dir().join(format!(
+        "monocode-scp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let result = std::fs::write(folder.join("upload"), bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            let mut scp = scp_command(target, true);
+            scp.current_dir(&folder)
+                .args(["--", "upload"])
+                .arg(scp_destination(&target.target, path));
+            run_openssh(Vec::new(), job, askpass, scp)
+        });
+    let _ = std::fs::remove_dir_all(&folder);
+    result.map(|_| ())
+}
+
+/// `user@host:path` for scp, with an IPv6 address in brackets.
+fn scp_destination(target: &str, path: &str) -> String {
+    let (user, host) = match target.rsplit_once('@') {
+        Some((user, host)) => (format!("{user}@"), host),
+        None => (String::new(), target),
+    };
+    if host.contains(':') && !host.starts_with('[') {
+        format!("{user}[{host}]:{path}")
+    } else {
+        format!("{user}{host}:{path}")
+    }
+}
+
+/// Installs a package sent by [`upload_package_windows`] and restarts the
+/// host on `port`, like [`uploaded_package_script`] does on Unix.
+pub fn uploaded_package_script_windows(
+    port: u16,
+    version: &str,
+    file: &str,
+    sha256: &str,
+) -> String {
+    let script = include_str!("remote_bootstrap.ps1")
+        .replace("@@VERSION@@", &powershell_quote(version))
+        .replace("@@RELEASE@@", "''")
+        .replace("@@ACL@@", include_str!("windows-acl.ps1"));
+    format!(
+        "$env:MONOCODE_HOST_FORCE_UPGRADE = '1'\n$env:MONOCODE_HOST_PORT = '{port}'\n$env:MONOCODE_HOST_ARCHIVE = Join-Path ([Environment]::GetFolderPath('UserProfile')) {}\n$env:MONOCODE_HOST_ARCHIVE_SHA256 = {}\n{script}",
+        powershell_quote(&format!(".monocode-host\\uploads\\{file}")),
+        powershell_quote(sha256),
     )
 }
 
@@ -731,6 +885,57 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn windows_uploads_install_from_the_upload_with_their_checksum() {
+        let script =
+            uploaded_package_script_windows(3774, "0.9.0", "monocode-host-win32-x64.zip", "ab12");
+        assert!(script.starts_with(
+            "$env:MONOCODE_HOST_FORCE_UPGRADE = '1'\n$env:MONOCODE_HOST_PORT = '3774'\n"
+        ));
+        assert!(script.contains("$env:MONOCODE_HOST_ARCHIVE = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.monocode-host\\uploads\\monocode-host-win32-x64.zip'\n"));
+        assert!(script.contains("$env:MONOCODE_HOST_ARCHIVE_SHA256 = 'ab12'\n"));
+        assert!(script.contains("$version = '0.9.0'"));
+        assert!(script.contains("$release = ''"));
+        assert!(script.contains("if ($env:MONOCODE_HOST_ARCHIVE)"));
+        assert!(script.contains("Earlier runtimes are unused"));
+        assert!(script.contains("Protect-MonoCodeDirectory"));
+        assert!(!script.contains("@@"));
+    }
+
+    #[test]
+    fn scp_reuses_the_ssh_options_with_its_own_port_flag() {
+        let target = SshTarget {
+            target: "me@pc".into(),
+            port: Some(2222),
+            remote_port: 3774,
+        };
+        let scp = scp_command(&target, false);
+        let args: Vec<_> = scp
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(scp.get_program(), "scp");
+        assert!(!args.contains(&"-T".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-P", "2222"]));
+        assert!(args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-o", "StrictHostKeyChecking=ask"]));
+        let ssh: Vec<_> = command(&target, false)
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(ssh[0], "-T");
+        assert!(ssh.windows(2).any(|w| w == ["-p", "2222"]));
+        assert_eq!(scp_destination("me@pc", "a/b.zip"), "me@pc:a/b.zip");
+        assert_eq!(scp_destination("pc", "a"), "pc:a");
+        assert_eq!(scp_destination("me@fd7a::1", "a"), "me@[fd7a::1]:a");
+        assert_eq!(scp_destination("[::1]", "a"), "[::1]:a");
+        // The file reader must fit cmd.exe's command line, like the stdin reader.
+        assert!(powershell_file_reader(".monocode-script-123-4.ps1").len() < 4096);
+        assert!(bootstrap_script(HostPlatform::Windows).len() > WINDOWS_STDIN_LIMIT);
+    }
 
     #[test]
     fn stale_requests_cannot_invalidate_a_newer_tunnel() {
