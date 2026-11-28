@@ -4185,4 +4185,101 @@ mod tests {
         assert!(p.acp.deadline.is_none());
         assert!(p.steering.contains_key(steer2["id"].as_str().unwrap()));
     }
+    /// Drives the installed Antigravity CLI through a live mid-turn steer.
+    #[test]
+    #[ignore = "manual integration check: runs the installed Antigravity CLI"]
+    fn installed_antigravity_steers_mid_turn_through_run_with_controls() {
+        let binary =
+            super::super::resolve(Kind::Antigravity).expect("Antigravity CLI is not installed");
+        let temp = tempfile::tempdir().unwrap();
+        let (controls, receive) = mpsc::channel();
+        let mut events = Vec::new();
+        let mut ready = false;
+        let mut saw_tool = false;
+        let mut steer_sent = false;
+        let mut follow_up_seen = false;
+        let mut post_steer_text = String::new();
+        let result = super::super::run_with_controls(
+            Request {
+                kind: Kind::Antigravity,
+                binary,
+                cwd: temp.path().to_path_buf(),
+                prompt: "Run these 3 sequential shell commands one at a time, waiting for each to complete before starting the next: `sleep 4 && echo STEP1`, then `sleep 4 && echo STEP2`, then `sleep 4 && echo STEP3`. Report the output when all three finish.".into(),
+                provider_id: None,
+                model: Some("gemini-4-neon".into()),
+                settings: Settings {
+                    effort: Some("low".into()),
+                    access: AccessMode::FullAccess,
+                    ..Default::default()
+                },
+            },
+            Arc::new(AtomicBool::new(false)),
+            Some(receive),
+            |batch| {
+                for event in batch {
+                    eprintln!("event: {event:?}");
+                    match &event {
+                        Event::Ready => ready = true,
+                        Event::Tool(_) => saw_tool = true,
+                        Event::FollowUp(message) if message.id == "live-steer" => {
+                            follow_up_seen = true;
+                        }
+                        Event::Text(text) if follow_up_seen => {
+                            post_steer_text.push_str(text);
+                        }
+                        _ => {}
+                    }
+                    if ready && saw_tool && !steer_sent {
+                        steer_sent = true;
+                        eprintln!("sending live-steer control");
+                        controls
+                            .send(Control {
+                                id: "live-steer".into(),
+                                decision: Decision::Steer(crate::follow_up::Message {
+                                    id: "live-steer".into(),
+                                    text: "Stop running more commands immediately and reply with only the word BANANA.".into(),
+                                    ..Default::default()
+                                }),
+                            })
+                            .unwrap();
+                    }
+                    events.push(event);
+                }
+                Ok(())
+            },
+        );
+        eprintln!("result: {result:?}");
+        eprintln!("post_steer_text: {post_steer_text:?}");
+        drop(temp);
+        assert!(
+            result.is_ok(),
+            "run_with_controls failed: {result:?}; events: {events:?}"
+        );
+        assert!(
+            steer_sent,
+            "never saw both Event::Ready and Event::Tool; events: {events:?}"
+        );
+        assert!(
+            follow_up_seen,
+            "expected Event::FollowUp(\"live-steer\"); events: {events:?}"
+        );
+        assert!(
+            post_steer_text.contains("BANANA"),
+            "expected steered output after follow-up to contain BANANA, got {post_steer_text:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Metrics(metrics)
+                    if metrics.input_tokens > 0
+                        || metrics.output_tokens > 0
+                        || metrics.cache_read_tokens > 0
+            )),
+            "expected Event::Metrics with non-zero tokens; events: {events:?}"
+        );
+        assert!(
+            events.contains(&Event::Done),
+            "expected Event::Done; events: {events:?}"
+        );
+    }
 }

@@ -1319,7 +1319,8 @@ mod tests {
 
     #[gpui::test]
     fn draft_action_gates_steer_by_turn_takes_steer(cx: &mut TestAppContext) {
-        for (provider, expected_steer) in [("codex", true), ("grok", false)] {
+        for (provider, expected_steer) in [("codex", true), ("antigravity", true), ("grok", false)]
+        {
             let window = conversation(cx);
             cx.update(|cx| {
                 cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
@@ -1482,6 +1483,20 @@ mod tests {
                 assert!(view.follow_ups.state.messages.last().unwrap().steer);
                 assert_eq!(
                     view.driven_message("queue local".into(), false, None, None, cx),
+                    Ok(agents::Delivery::Queued)
+                );
+                assert!(!view.follow_ups.state.messages.last().unwrap().steer);
+
+                // Local steerable provider (antigravity): steer=true steers, steer=false queues.
+                view.summary.provider = "antigravity".into();
+                assert!(view.turn_takes_steer());
+                assert_eq!(
+                    view.driven_message("steer local antigravity".into(), true, None, None, cx),
+                    Ok(agents::Delivery::Steer)
+                );
+                assert!(view.follow_ups.state.messages.last().unwrap().steer);
+                assert_eq!(
+                    view.driven_message("queue local antigravity".into(), false, None, None, cx),
                     Ok(agents::Delivery::Queued)
                 );
                 assert!(!view.follow_ups.state.messages.last().unwrap().steer);
