@@ -1392,7 +1392,9 @@ impl Protocol {
                 }
                 // A late Hermes steer or an Antigravity mid-turn steer runs on
                 // its own `session/prompt`: keep the run open until it settles.
-                if !self.acp_trail_steers(&mut events) {
+                // Never trail pending steers when the prompt was cancelled.
+                let cancelled = result["stopReason"].as_str() == Some("cancelled");
+                if cancelled || !self.acp_trail_steers(&mut events) {
                     self.acp_turn_settled(&mut events);
                 }
             }
@@ -1671,14 +1673,12 @@ impl Protocol {
         if !matches!(self.request.kind, Kind::Hermes | Kind::Antigravity) || self.acp.cancelling {
             return false;
         }
-        let mut drained: Vec<(String, crate::follow_up::Message, Instant)> = self
+        let mut drained: Vec<(String, crate::follow_up::Message, u64)> = self
             .steering
             .drain()
-            .map(|(wire, (message, at))| (wire, message, at))
+            .map(|(wire, (message, _, seq))| (wire, message, seq))
             .collect();
-        drained.sort_by(|(wire_a, _, at_a), (wire_b, _, at_b)| {
-            at_a.cmp(at_b).then_with(|| wire_a.cmp(wire_b))
-        });
+        drained.sort_by_key(|(_, _, seq)| *seq);
         for (wire, message, _) in drained {
             self.acp.trailing.push(wire);
             self.acp.message += 1;
@@ -1717,6 +1717,7 @@ impl Protocol {
         self.acp.trailing.remove(at);
         let last = self.acp.trailing.is_empty();
         let mut events = Vec::new();
+        let cancelled = value["result"]["stopReason"].as_str() == Some("cancelled");
         if self.request.kind == Kind::Antigravity {
             self.acp.deadline = None;
             if self.acp.cancelling {
@@ -1753,7 +1754,7 @@ impl Protocol {
                 error_text(error)
             )));
         }
-        if last && !self.acp.cancelling && !self.acp_trail_steers(&mut events) {
+        if last && !self.acp.cancelling && (cancelled || !self.acp_trail_steers(&mut events)) {
             self.acp_turn_settled(&mut events);
         }
         Ok(Some(events))
@@ -3736,15 +3737,16 @@ mod tests {
         assert_eq!(events, vec![Event::Done]);
         assert!(p.done);
 
-        // Two steers queued simultaneously drain in deterministic `(at, wire)` submission order.
+        // Two steers queued simultaneously drain in strict submission sequence
+        // order even when they share an Instant and wire strings sort oppositely.
         let (mut p, mut out, prompt) = antigravity_prompting();
         let m1 = crate::follow_up::Message {
-            id: "first".into(),
+            id: "z-first".into(),
             text: "one".into(),
             ..Default::default()
         };
         let m2 = crate::follow_up::Message {
-            id: "second".into(),
+            id: "a-second".into(),
             text: "two".into(),
             ..Default::default()
         };
@@ -3754,9 +3756,14 @@ mod tests {
         let s2 = last(&mut out);
         let s1_id = s1["id"].as_str().unwrap().to_owned();
         let s2_id = s2["id"].as_str().unwrap().to_owned();
+        assert!(
+            s2_id < s1_id,
+            "lexicographic wire order must differ from submission order"
+        );
         let now = Instant::now();
         p.steering.get_mut(&s1_id).unwrap().1 = now;
-        p.steering.get_mut(&s2_id).unwrap().1 = now + Duration::from_millis(10);
+        p.steering.get_mut(&s2_id).unwrap().1 = now;
+        assert!(p.steering[&s1_id].2 < p.steering[&s2_id].2);
 
         let events = p
             .frame(
@@ -3771,7 +3778,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(follow_up_ids, vec!["first", "second"]);
+        assert_eq!(follow_up_ids, vec!["z-first", "a-second"]);
         assert_eq!(p.acp.trailing, vec![s1_id.clone(), s2_id.clone()]);
         assert!(!p.done);
 
@@ -4091,5 +4098,91 @@ mod tests {
         h.acp_cancel(&mut out).unwrap();
         assert!(h.acp.trailing.is_empty());
         assert_eq!(h.acp.unsettled, Some(h_steer["id"].clone()));
+    }
+    #[test]
+    fn antigravity_cancelled_stop_reason_does_not_trail_pending_steers() {
+        // Original prompt returns `stopReason: "cancelled"` without `acp_cancel`
+        // while a steer is pending -> do NOT emit FollowUp; settle cleanly.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m1".into(),
+                text: "pending when cancelled".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer1 = last(&mut out);
+        assert!(!p.acp.cancelling);
+
+        let events = p
+            .frame(
+                json!({"id":prompt["id"],"result":{"stopReason":"cancelled"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events, vec![Event::Done]);
+        assert!(p.done);
+        assert!(p.acp.trailing.is_empty());
+        assert!(p.acp.deadline.is_none());
+        assert!(p.steering.contains_key(steer1["id"].as_str().unwrap()));
+
+        // A subsequent `stopReason: "cancelled"` on the steer id reports FollowUpFailed.
+        let steer_events = p
+            .frame(
+                json!({"id":steer1["id"],"result":{"stopReason":"cancelled"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            steer_events,
+            vec![Event::FollowUpFailed {
+                id: "m1".into(),
+                error: "Stopped before this message ran".into(),
+            }]
+        );
+
+        // Trailing steer returns `stopReason: "cancelled"` without `acp_cancel`
+        // while a second steer is pending -> do NOT emit FollowUp for steer 2.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m1".into(),
+                text: "first steer".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer1 = last(&mut out);
+        p.frame(
+            json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m2".into(),
+                text: "second steer".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer2 = last(&mut out);
+        assert!(!p.acp.cancelling);
+
+        let events = p
+            .frame(
+                json!({"id":steer1["id"],"result":{"stopReason":"cancelled"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events, vec![Event::Done]);
+        assert!(p.done);
+        assert!(p.acp.trailing.is_empty());
+        assert!(p.acp.deadline.is_none());
+        assert!(p.steering.contains_key(steer2["id"].as_str().unwrap()));
     }
 }

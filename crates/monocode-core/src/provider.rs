@@ -300,7 +300,7 @@ struct Protocol {
     /// When a `get_settings` question stops holding the turn open.
     claude_settings_check: Option<Instant>,
     follow_up_ready: bool,
-    steering: HashMap<String, (crate::follow_up::Message, Instant)>,
+    steering: HashMap<String, (crate::follow_up::Message, Instant, u64)>,
     request: Request,
     emitted: HashMap<String, String>,
     claude_message: usize,

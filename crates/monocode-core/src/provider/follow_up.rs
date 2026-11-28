@@ -50,11 +50,8 @@ impl Protocol {
         )?;
         // A retained message can be retried after its acknowledgement deadline.
         // Never let a late reply from that attempt acknowledge the retry.
-        let wire = format!(
-            "native-steer-{}-{}",
-            message.id,
-            STEER_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        );
+        let seq = STEER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let wire = format!("native-steer-{}-{seq}", message.id);
         match request.kind {
             Kind::Codex => write_json(
                 stdin,
@@ -122,7 +119,7 @@ impl Protocol {
             }
             _ => unreachable!(),
         }
-        self.steering.insert(wire, (message, Instant::now()));
+        self.steering.insert(wire, (message, Instant::now(), seq));
         Ok(Vec::new())
     }
     pub(super) fn steer_response(&mut self, value: &Value) -> Result<Option<Vec<Event>>, String> {
@@ -146,7 +143,7 @@ impl Protocol {
         if wire.starts_with("native-steer-") && !self.steering.contains_key(wire) {
             return Ok(Some(Vec::new()));
         }
-        let Some((message, _)) = self.steering.remove(wire) else {
+        let Some((message, _, _)) = self.steering.remove(wire) else {
             return Ok(None);
         };
         // Hermes and Antigravity answer a steered `session/prompt` when that
@@ -190,13 +187,13 @@ impl Protocol {
         let expired: Vec<_> = self
             .steering
             .iter()
-            .filter(|(_, (_, at))| at.elapsed() > timeout)
+            .filter(|(_, (_, at, _))| at.elapsed() > timeout)
             .map(|(id, _)| id.clone())
             .collect();
         expired
             .into_iter()
             .filter_map(|id| self.steering.remove(&id))
-            .map(|(message, _)| Event::FollowUpFailed {
+            .map(|(message, _, _)| Event::FollowUpFailed {
                 id: message.id,
                 error: "Timed out waiting for the provider to accept this follow-up".into(),
             })
@@ -413,7 +410,7 @@ for line in sys.stdin:
 
         // No short ack expiry for Antigravity (like Hermes).
         if let Some(old) = Instant::now().checked_sub(Duration::from_secs(120)) {
-            for (_, at) in p.steering.values_mut() {
+            for (_, at, _) in p.steering.values_mut() {
                 *at = old;
             }
         }
