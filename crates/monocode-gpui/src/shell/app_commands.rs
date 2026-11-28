@@ -25,6 +25,8 @@ impl Shell {
         }
         match Server::start() {
             Ok((server, calls)) => {
+                // Agents of remote turns reach the app through this bridge too.
+                monocode_core::mono::bridge::set_remote_relay(&server);
                 self.app_bridge = Some(server);
                 cx.spawn(async move |this, cx| {
                     while let Ok(call) = calls.recv().await {
@@ -182,8 +184,15 @@ impl Shell {
         {
             return Err("Operator is not enabled for this thread.".into());
         }
-        if caller.summary.cwd.starts_with("remote://") {
-            return Err("Operator is not available on remote projects".into());
+        // A remote turn's agent reaches its agents and what briefing them
+        // needs; the user's other sessions and Operator stay local.
+        if caller.summary.cwd.starts_with("remote://")
+            && !monocode_core::orchestration::remote_app_action(&call.action)
+        {
+            return Err(format!(
+                "{} is available only in local projects; on this machine use agents.*, models.list and worktrees.* (run app help)",
+                call.action
+            ));
         }
         if call
             .input
@@ -223,6 +232,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The local CLI prints help itself; a remote host's CLI asks here.
+        if call.action == "help" {
+            let _ = call.reply.send(self.app_help(&call, cx));
+            return;
+        }
         if let Err(error) = self.authorize_app_call(&call, cx) {
             let _ = call.reply.send(Err(error));
             return;
@@ -276,6 +290,24 @@ impl Shell {
         })
         .detach();
         let _ = window;
+    }
+    fn app_help(&self, call: &Call, cx: &App) -> Result<Value, String> {
+        let caller = self
+            .sessions
+            .get(&call.session)
+            .map(|v| v.read(cx))
+            .ok_or("MonoCode app access is not available in this session")?;
+        if self.orchestration_worker(call.session) {
+            return Err(
+                "Agents cannot use MonoCode app actions; report back to your lead instead.".into(),
+            );
+        }
+        let remote = caller.summary.cwd.starts_with("remote://");
+        Ok(json!({"help": match call.input["topic"].as_str() {
+            Some("agents") => monocode_core::orchestration::HELP,
+            _ if remote => monocode_core::orchestration::REMOTE_APP_HELP,
+            _ => monocode_core::mono::bridge::HELP,
+        }}))
     }
     fn app_target(
         &self,
@@ -372,6 +404,18 @@ impl Shell {
         let inherited = caller.settings.clone();
         let input = call.input.clone();
         let action = call.action.clone();
+        if project.starts_with("remote://") {
+            let checkout = inherited.worktree_cwd.clone();
+            return self.app_background(
+                call,
+                move |store| {
+                    let value =
+                        remote_app_action(&store, &project, checkout.as_deref(), &action, &input)?;
+                    Ok((value, Effect::None))
+                },
+                cx,
+            );
+        }
         let result: Result<Value, String> = match action.as_str() {
             "sessions.list" => Ok(
                 json!({"cwd":project,"sessions":self.order.iter().filter_map(|id|{
@@ -654,6 +698,41 @@ impl Shell {
             _ => Err("Unknown Operator action".into()),
         };
         self.finish_app_call(call, result, cx);
+    }
+}
+/// models.list and worktrees.* for a remote project, answered by its host in
+/// the host's own paths. `checkout` is the caller's working copy.
+fn remote_app_action(
+    store: &Database,
+    project: &str,
+    checkout: Option<&str>,
+    action: &str,
+    input: &Value,
+) -> Result<Value, String> {
+    use monocode_core::remote::worktrees;
+    if action == "models.list" {
+        return app::remote_models_catalog(project);
+    }
+    let remote = locked(store)?.remote_project_for(project)?;
+    match action {
+        "worktrees.list" => worktrees::list(&remote),
+        "worktrees.create" => {
+            let branch = app::text(input, "branch", 400)?;
+            let base = app::optional_text(input, "base", 400)?;
+            let existing = input["existing"].as_bool().unwrap_or(false);
+            if existing && base.is_some() {
+                return Err("base cannot be set for an existing branch".into());
+            }
+            let source = checkout.map(worktrees::host_path);
+            worktrees::create(
+                &remote,
+                source.as_deref(),
+                &branch,
+                base.as_deref(),
+                existing,
+            )
+        }
+        _ => Err("Unknown app action".into()),
     }
 }
 /// Harnesses turned on in Settings, globally and for this project, in Settings

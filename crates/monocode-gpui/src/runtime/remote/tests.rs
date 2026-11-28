@@ -36,7 +36,17 @@ struct Host {
     _directory: Directory,
 }
 impl Host {
-    fn new(mut handler: impl FnMut(Value) -> Option<Value> + Send + 'static) -> Self {
+    fn new(handler: impl FnMut(Value) -> Option<Value> + Send + 'static) -> Self {
+        Self::described(
+            json!({"protocolVersion":1,"environmentId":"env","name":"Fixture","providers":["codex"]}),
+            handler,
+        )
+    }
+    /// A host whose environment.describe answers with `describe`.
+    fn described(
+        describe: Value,
+        mut handler: impl FnMut(Value) -> Option<Value> + Send + 'static,
+    ) -> Self {
         let directory = Directory::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -82,9 +92,7 @@ impl Host {
                             .unwrap()
                             .contains(&json!("devin"))
                     );
-                    Some(
-                        json!({"protocolVersion":1,"environmentId":"env","name":"Fixture","providers":["codex"]}),
-                    )
+                    Some(describe.clone())
                 } else {
                     assert_eq!(payload["environmentId"], "env");
                     handler(payload)
@@ -1000,5 +1008,173 @@ fn observer_reports_a_host_title_change_once_and_never_writes_it_back() {
             .summary
             .title,
         "Named by the host"
+    );
+}
+
+fn app_host_descriptor() -> Value {
+    json!({"protocolVersion":1,"environmentId":"env","name":"Fixture","providers":["codex"],
+        "capabilities":["sessions",monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY],
+        "appCli":"\"C:/node.exe\" \"C:/host/monocode-host.mjs\""})
+}
+fn app_settings() -> Settings {
+    Settings {
+        model: Some("codex:fixture".into()),
+        environment: [(
+            monocode_core::mono::bridge::SESSION_ENV.to_owned(),
+            "-7".to_owned(),
+        )]
+        .into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn app_instructions_name_the_hosts_cli_for_threads_that_may_use_it() {
+    let host = app_host_descriptor();
+    let old_host = json!({"capabilities":["sessions"]});
+    let thread = app_settings();
+    let hint = app_context(&thread, "Start two agents", &host)
+        .unwrap()
+        .unwrap();
+    assert!(
+        hint.contains(
+            "`\"C:/node.exe\" \"C:/host/monocode-host.mjs\" app agents.start --json JSON`"
+        )
+    );
+    assert!(hint.starts_with("<monocode_agents>"));
+    // Hosts without the relay, native commands and agents get none.
+    assert_eq!(app_context(&thread, "Start", &old_host).unwrap(), None);
+    assert_eq!(app_context(&thread, "/usage", &host).unwrap(), None);
+    let agent = Settings {
+        environment: Default::default(),
+        ..app_settings()
+    };
+    assert_eq!(app_context(&agent, "Work", &host).unwrap(), None);
+    let reading = Settings {
+        access: monocode_core::agent::AccessMode::ReadOnly,
+        ..app_settings()
+    };
+    assert_eq!(app_context(&reading, "Look", &host).unwrap(), None);
+    // A lead gets its instructions, in full on the turn Orchestrator is sent.
+    let lead = Settings {
+        orchestrator: true,
+        orchestrator_enabled: true,
+        ..app_settings()
+    };
+    let full = app_context(&lead, "Plan it", &host).unwrap().unwrap();
+    assert!(full.contains("How to run the work"));
+    let later = Settings {
+        orchestrator: false,
+        ..lead.clone()
+    };
+    let reminder = app_context(&later, "Next", &host).unwrap().unwrap();
+    assert!(
+        reminder.starts_with("<monocode_orchestration>")
+            && !reminder.contains("How to run the work")
+    );
+    // Selecting Orchestrator on an older host is refused, not silently local.
+    assert!(
+        app_context(&lead, "Plan it", &old_host)
+            .unwrap_err()
+            .contains("Update MonoCode Host")
+    );
+}
+
+#[test]
+fn a_remote_turns_app_calls_reach_the_app_and_their_answers_the_host() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut binding = binding(&store);
+    binding.session_id = Some("host-session".into());
+    journal(&store, &binding).unwrap();
+    let desktop = binding.summary.id;
+    let (bridge, calls) = monocode_core::mono::bridge::Server::start().unwrap();
+    monocode_core::mono::bridge::set_remote_relay(&bridge);
+    let app = thread::spawn(move || {
+        let call = calls.recv_blocking().unwrap();
+        assert_eq!(call.session, desktop, "the desktop session is the caller");
+        assert_eq!(
+            (call.action.as_str(), call.request_id.as_str()),
+            ("agents.list", "req-1")
+        );
+        call.reply.send(Ok(json!({"agents":[]}))).unwrap();
+    });
+    let sent = Arc::new(Mutex::new(None::<Value>));
+    let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (seen_send, seen_replies) = (sent.clone(), replies.clone());
+    let mut handed_out = false;
+    let mut polls = 0;
+    let host = Host::described(app_host_descriptor(), move |request| {
+        let params = request["params"].clone();
+        match request["method"].as_str().unwrap() {
+            "commands.dispatch" => {
+                if params["type"] == "send" {
+                    *seen_send.lock().unwrap() = Some(params.clone());
+                }
+                Some(receipt(&params))
+            }
+            "app.pending" => {
+                assert_eq!(params["sessionId"], "host-session");
+                let requests = if handed_out {
+                    json!([])
+                } else {
+                    handed_out = true;
+                    json!([{"id":"call-1","requestId":"req-1","action":"agents.list","input":{}}])
+                };
+                Some(json!({"requests":requests}))
+            }
+            "app.reply" => {
+                seen_replies.lock().unwrap().push(params);
+                Some(json!({"accepted":true}))
+            }
+            _ => {
+                polls += 1;
+                // Keep the turn running until the answer reached the host.
+                let done = !seen_replies.lock().unwrap().is_empty() && polls > 2;
+                Some(
+                    json!({"kind":"snapshot","value":snapshot(if done {"idle"} else {"running"},polls)}),
+                )
+            }
+        }
+    });
+    let (tx, rx) = async_channel::unbounded();
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let client = host.client.clone();
+    let summary = binding.summary.clone();
+    let worker = thread::spawn(move || {
+        run_with_client(
+            client,
+            summary,
+            "Hand this to two agents".into(),
+            app_settings(),
+            controls,
+            store,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+    });
+    loop {
+        let update = receive(&rx);
+        if update.finished {
+            assert_eq!(update.status, "Ready");
+            break;
+        }
+    }
+    worker.join().unwrap();
+    app.join().unwrap();
+    let send = sent.lock().unwrap().clone().unwrap();
+    assert_eq!(send["text"], "Hand this to two agents");
+    assert_eq!(send["appAccess"], true);
+    assert!(
+        send["context"]
+            .as_str()
+            .unwrap()
+            .contains("monocode-host.mjs\" app agents.start")
+    );
+    let replies = replies.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0],
+        json!({"sessionId":"host-session","id":"call-1","ok":true,"result":{"agents":[]}})
     );
 }

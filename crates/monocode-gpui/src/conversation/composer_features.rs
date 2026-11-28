@@ -64,7 +64,9 @@ impl Conversation {
         cx.notify();
     }
     pub(crate) fn toggle_mode(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.is_remote() && matches!(id, "operator" | "orchestrator") {
+        // Remote leads run their agents on the same machine; Operator's
+        // project actions stay local.
+        if self.is_remote() && id == "operator" {
             self.status = "This mode is not available on remote projects.".into();
             cx.notify();
             return;

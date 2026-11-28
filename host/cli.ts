@@ -18,6 +18,8 @@ import {
   acquireHarnessBridge,
 } from "../src/integrations/harness/core/child";
 import { HostChildBackend } from "./child-backend";
+import { AppRelay } from "./app-relay";
+import { appClient } from "./app-client";
 import { HostStore } from "./store";
 import { acquireHostOwner } from "./owner";
 import { HostEngine } from "./engine";
@@ -72,6 +74,13 @@ const lifecycle = async (state: Running, action: "status" | "stop") => {
 };
 
 async function main() {
+  if (command === "app") {
+    // A provider's call to the desktop app; never opens the host's data.
+    const result = await appClient(args.slice(1));
+    console.log(JSON.stringify(result));
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
   if (command === "--version") {
     console.log(version);
     return;
@@ -86,6 +95,7 @@ async function main() {
   status                Check the running host
   stop                  Stop the host and interrupt its running turns
   pair --name <device>  Issue a device credential (shown once)
+  app ACTION --json {}  From an agent's session: call the desktop app (app help)
   phone [--url <url>]   Make a one-use link to pair a phone over Tailscale
   devices               List paired devices
   revoke <device-id>    Revoke a device credential
@@ -247,7 +257,8 @@ Connect another computer using an SSH forward to the loopback port.`);
     throw new Error("Unknown command; run with --help");
   }
   const releaseOwner = await acquireHostOwner(directory);
-  const backend = new HostChildBackend();
+  const relay = new AppRelay();
+  const backend = new HostChildBackend({}, (id) => relay.environment(id));
   let cleanup = () => {
     rmSync(statePath, { force: true });
     store.close();
@@ -266,6 +277,16 @@ Connect another computer using an SSH forward to the loopback port.`);
       }
     }
     const engine = new HostEngine(store, hostProviders);
+    relay.authorize((id) => engine.appAccess(id));
+    try {
+      await relay.start();
+    } catch (error) {
+      // Sessions still run; only their app access is missing.
+      console.error(
+        "App access relay unavailable:",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
     const secret = randomBytes(32).toString("base64url");
     let stopping = false;
     let stop: () => Promise<void>;
@@ -298,13 +319,14 @@ Connect another computer using an SSH forward to the loopback port.`);
           response.writeHead(400).end();
         }
       });
-    }, { port });
+    }, { port, relay });
     stop = async () => {
       if (stopping) return;
       stopping = true;
       server.close();
       server.closeAllConnections();
       await engine.close();
+      relay.close();
       await backend.close();
       release();
       cleanup();
@@ -336,6 +358,7 @@ Connect another computer using an SSH forward to the loopback port.`);
       releaseOwner();
     };
   } catch (error) {
+    relay.close();
     await backend.close();
     cleanup();
     throw error;

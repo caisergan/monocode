@@ -1234,12 +1234,16 @@ fn shlex_quote(text: &str) -> String {
 /// A thread that is not a lead yet can still hand work to agents when the
 /// user asks, if this turn may change things and the thread has app access.
 fn offers_delegation(settings: &monocode_core::agent::Settings, cwd: &str) -> bool {
+    !cwd.starts_with("remote://") && may_delegate(settings)
+}
+/// A thread with app access that may change things can hand work to agents.
+/// Remote turns reach the app through their host instead (`remote.rs`).
+fn may_delegate(settings: &monocode_core::agent::Settings) -> bool {
     settings.mono.is_none()
         && !settings.master
         && !settings.text_only
         && !settings.plan
         && settings.access != monocode_core::agent::AccessMode::ReadOnly
-        && !cwd.starts_with("remote://")
         && settings
             .environment
             .contains_key(monocode_core::mono::bridge::SESSION_ENV)

@@ -170,10 +170,12 @@ export async function createHostWorktree(
     ? `refs/heads/${branch}`
     : base === "HEAD"
       ? "HEAD"
-      : refs.find(
+      : (refs.find(
           (ref) =>
             ref === `refs/heads/${base}` || ref === `refs/remotes/${base}`,
-        );
+        ) ??
+        // A commit, as an orchestrator names it for its agents' base.
+        (/^[0-9a-f]{7,64}$/i.test(base) ? base : undefined));
   if (!source || (existing && !refs.includes(source)))
     throw new Error("Choose an available base branch");
   const commit = (

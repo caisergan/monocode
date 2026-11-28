@@ -260,13 +260,9 @@ impl Store {
         sessions.sort_by_key(|s| (std::cmp::Reverse(s.updated_at), std::cmp::Reverse(s.id)));
         Ok(sessions)
     }
-    pub fn create(&self, provider: &str, cwd: &str) -> Result<Session, String> {
-        if !cwd.starts_with("remote://") {
-            return self.local_create(provider, cwd);
-        }
-        let kind = crate::provider::Kind::parse(provider).ok_or("Unknown remote provider")?;
-        let project = self
-            .remote_projects()?
+    /// The host project a remote project path belongs to.
+    pub fn remote_project_for(&self, cwd: &str) -> Result<RemoteProject, String> {
+        self.remote_projects()?
             .into_values()
             .find(|project| {
                 project.key.trim_end_matches('/') == cwd.trim_end_matches('/')
@@ -277,7 +273,16 @@ impl Store {
                     .trim_end_matches('/')
                         == cwd.trim_end_matches('/')
             })
-            .ok_or("Open this folder on its machine again to restore its project identity")?;
+            .ok_or_else(|| {
+                "Open this folder on its machine again to restore its project identity".into()
+            })
+    }
+    pub fn create(&self, provider: &str, cwd: &str) -> Result<Session, String> {
+        if !cwd.starts_with("remote://") {
+            return self.local_create(provider, cwd);
+        }
+        let kind = crate::provider::Kind::parse(provider).ok_or("Unknown remote provider")?;
+        let project = self.remote_project_for(cwd)?;
         let id = -shared::handle(&format!("remote:blank:{}", uuid::Uuid::new_v4()));
         let summary = Session {
             id,

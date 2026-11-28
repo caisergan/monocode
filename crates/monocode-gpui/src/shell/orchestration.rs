@@ -343,7 +343,11 @@ impl Shell {
         // update, so it is making progress rather than looping unanswered.
         let turns = rows
             .as_ref()
-            .map(|rows| rows.iter().filter(|r| r.first && r.role == "assistant").count())
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.first && r.role == "assistant")
+                    .count()
+            })
             .unwrap_or(0);
         // A running turn takes the update through its queue; an idle, pristine
         // lead gets it as a turn now. send_coordinator_report restores an
@@ -496,13 +500,14 @@ impl Shell {
                     .get(&id)
                     .map(|v| v.read(cx).summary.cwd.clone())
                     .or_else(|| self.session_summaries.get(&id).map(|s| s.cwd.clone()))?;
-                value["checkout"] = json!(
-                    self.session_worktrees
+                value["checkout"] = json!(monocode_core::remote::worktrees::host_path(
+                    &self
+                        .session_worktrees
                         .get(&id)
                         .cloned()
                         .flatten()
                         .unwrap_or(project)
-                );
+                ));
                 if let Some(view) = self.sessions.get(&id) {
                     let chat = view.read(cx);
                     let observation = chat.agent_observation(cx);
@@ -841,10 +846,7 @@ impl Shell {
             && let Some(other) = open.iter().find(|t| {
                 t.session
                     .and_then(|id| self.session_worktrees.get(&id).cloned().flatten())
-                    .is_some_and(|tree| {
-                        monocode_core::files::path_key(&tree)
-                            == monocode_core::files::path_key(path)
-                    })
+                    .is_some_and(|tree| super::remote_agents::same_checkout(&tree, path))
             })
         {
             Some(format!(
@@ -904,20 +906,25 @@ impl Shell {
         let work = cx.background_executor().spawn(async move {
             let name = agent;
             let harness = provider_id;
-            // launch_settings takes the sessions.start shape.
-            let mut launch = json!({});
-            for key in [
-                "prompt",
-                "harness",
-                "model",
-                "modelSettings",
-                "effort",
-                "runtimeMode",
-            ] {
-                if let Some(value) = input.get(key) {
-                    launch[key] = value.clone();
-                }
+            // A remote lead's agents run on its machine.
+            if project.starts_with("remote://") {
+                return super::remote_agents::start(super::remote_agents::RemoteStart {
+                    store: &store,
+                    lead,
+                    request: &request,
+                    fingerprint: &fingerprint,
+                    project: &project,
+                    lead_checkout: &lead_checkout,
+                    lead_worktree: inherited.worktree_cwd.clone(),
+                    name: &name,
+                    harness: &harness,
+                    kind,
+                    provider: &provider,
+                    input: &input,
+                    settings,
+                });
             }
+            let launch = super::remote_agents::launch_input(&input);
             let cached = || {
                 monocode_core::catalog::cached_models_for(kind, &settings.account)
                     .unwrap_or_default()
@@ -945,16 +952,7 @@ impl Shell {
                 app::launch_settings_for(&launch, source, settings, kind, &models, true)?;
             settings.revision = 0;
             let prompt = app::prompt(&input)?;
-            let title = app::optional_text(&input, "title", 160)?.unwrap_or_else(|| {
-                prompt
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or_default()
-                    .chars()
-                    .take(120)
-                    .collect()
-            });
-            let title = format!("{name}: {}", title.trim());
+            let title = super::remote_agents::agent_title(&name, &input, &prompt)?;
             let mut store = locked(&store)?;
             let (mut summary, fresh) =
                 store.create_app_session(lead, &request, &fingerprint, &harness, &project)?;
@@ -1007,15 +1005,18 @@ impl Shell {
                 )?;
                 summary.has_messages = true;
             }
-            Ok((summary, settings, fresh, branch, title))
+            Ok((summary, settings, fresh, branch, title, None))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.orchestrations.starting.remove(&(lead, name.clone()));
-                let result = result.map(|(summary, settings, fresh, branch, title)| {
+                let result = result.map(|(summary, settings, fresh, branch, title, first): super::remote_agents::Started| {
                     let id = summary.id;
-                    let checkout = settings.worktree_cwd.clone().unwrap_or_else(|| summary.cwd.clone());
+                    // A remote agent's checkout as its machine names it.
+                    let checkout = monocode_core::remote::worktrees::host_path(
+                        settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd),
+                    );
                     let model = settings.model.clone();
                     let effort = settings.effort.clone();
                     let access = settings.access.id();
@@ -1050,7 +1051,15 @@ impl Shell {
                             if lead_provider == "fixture" {
                                 view.update(cx, |v, _| v.summary.provider = lead_provider.clone());
                             }
-                            view.update(cx, |v, cx| v.install_app_launch(settings, true, cx));
+                            match first {
+                                // A remote agent's first turn creates its host session.
+                                Some(prompt) => view.update(cx, |v, cx| {
+                                    v.install_remote_app_launch(settings, prompt, cx)
+                                }),
+                                None => view.update(cx, |v, cx| {
+                                    v.install_app_launch(settings, true, cx)
+                                }),
+                            }
                         }
                         this.attach_agent_tab(lead, id);
                         if reveal {

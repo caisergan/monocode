@@ -7,13 +7,16 @@ import { hostname, homedir } from "node:os";
 import { execFile } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import {
+  HOST_APP_ACCESS_CAPABILITY,
   HOST_HANDOFF_CAPABILITY,
   HOST_PROTOCOL_VERSION,
   type HostModelCatalog,
   type RemoteProvider,
 } from "../src/features/connections/model/protocol";
 import { HostEngine } from "./engine";
+import type { AppRelay, AppResponse } from "./app-relay";
 import { writeAttachmentChunk, readAttachmentChunk } from "./attachments";
 import type { LinkedWorkItem } from "../src/features/sessions/model/session";
 import { parseGithubWorkItemUrl } from "../src/features/sessions/model/sessionWorkItem";
@@ -77,6 +80,28 @@ import {
 } from "../src/integrations/harness/core/child";
 
 const exec = promisify(execFile);
+
+/** How an agent on this host runs `monocode-host app`: this runtime's Node and
+ * bundle, quoted for the shells agents use here (forward slashes work in Git
+ * Bash and PowerShell alike). */
+export function hostAppCli(
+  node = process.execPath,
+  script = fileURLToPath(import.meta.url),
+  platform = process.platform,
+): string {
+  if (platform === "win32") {
+    const quote = (path: string) => `"${path.replaceAll("\\", "/")}"`;
+    return `${quote(node)} ${quote(script)}`;
+  }
+  const quote = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
+  return `${quote(node)} ${quote(script)}`;
+}
+
+function appResponse(params: Record<string, unknown>): AppResponse {
+  if (params.ok === true) return { ok: true, result: params.result ?? null };
+  const error = typeof params.error === "string" ? params.error : "";
+  return { ok: false, error: error.slice(0, 8_000) || "App request failed" };
+}
 // Providers also add models server-side, without a CLI update.
 const CATALOG_MAX_AGE_MS = 5 * 60_000;
 const resolveBinary: Record<RemoteProvider, () => Promise<{ path: string }>> = {
@@ -162,7 +187,7 @@ export function createHostServer(
   providers: RemoteProvider[],
   lifecycle?: (request: IncomingMessage, response: ServerResponse) => void,
   /** The port the host listens on, which Tailscale Serve forwards phones to. */
-  options: { port?: number; pushEndpoint?: string } = {},
+  options: { port?: number; pushEndpoint?: string; relay?: AppRelay } = {},
 ) {
   const catalogs = new Map<
     string,
@@ -329,6 +354,7 @@ export function createHostServer(
                 "sessions.draft",
                 "sessions.plan",
                 HOST_HANDOFF_CAPABILITY,
+                ...(options.relay?.available ? [HOST_APP_ACCESS_CAPABILITY] : []),
                 "sessions.steer",
                 "agentSessions.import",
                 PHONE_CAPABILITY,
@@ -336,6 +362,7 @@ export function createHostServer(
               steerProviders: providers.filter((provider) =>
                 engine.canSteer(provider),
               ),
+              ...(options.relay?.available ? { appCli: hostAppCli() } : {}),
               // Set by host/build.mjs; absent in hosts built elsewhere.
               ...(process.env.MONOCODE_HOST_COMMIT
                 ? { build: { commit: process.env.MONOCODE_HOST_COMMIT } }
@@ -437,6 +464,23 @@ export function createHostServer(
               Number(params.offset),
             );
             break;
+          case "app.pending": {
+            const sessionId = String(params.sessionId ?? "");
+            engine.store.session(sessionId);
+            result = { requests: options.relay?.take(sessionId) ?? [] };
+            break;
+          }
+          case "app.reply": {
+            if (!options.relay) throw new Error("App access is unavailable");
+            result = {
+              accepted: options.relay.reply(
+                String(params.sessionId ?? ""),
+                String(params.id ?? ""),
+                appResponse(params),
+              ),
+            };
+            break;
+          }
           case "sessions.get": {
             const value = engine.store.session(String(params.sessionId ?? ""));
             result = value.revision === params.revision ? null : value;
@@ -607,15 +651,19 @@ export function createHostServer(
               String(params.projectId ?? ""),
             );
             const cwd = await resolveHostWorktreeAsync(project.cwd, params.cwd);
-            result = await engine.withIdleProject(project.id, () =>
+            const create = () =>
               createHostWorktree(
                 project.cwd,
                 params.branch,
                 params.base,
                 params.existing,
                 cwd,
-              ),
-            );
+              );
+            // An orchestrator makes its agents' worktrees mid-turn; adding a
+            // worktree leaves every checkout as it is.
+            result = await (params.concurrent === true
+              ? engine.withUnswitchedProject(project.id, create)
+              : engine.withIdleProject(project.id, create));
             workspace.invalidateRoots();
             break;
           }

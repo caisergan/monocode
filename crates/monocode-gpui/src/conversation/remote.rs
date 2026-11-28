@@ -301,17 +301,34 @@ impl Conversation {
             return true;
         }
         if text.starts_with('/')
-            && !["/plan", "/draft"]
+            && !["/plan", "/draft", "/orchestrator"]
                 .iter()
                 .any(|command| text == *command || text.starts_with(&format!("{command} ")))
         {
             self.status =
-                "Only /plan, /compact and saved drafts are supported by this remote host.".into();
+                "Only /plan, /orchestrator, /compact and saved drafts are supported by this remote host."
+                    .into();
             cx.notify();
             return true;
         }
-        if self.settings.operator || self.settings.orchestrator {
-            self.status = "Operator and orchestration are not available on remote projects.".into();
+        // A remote lead's agents run on its machine; Operator stays local.
+        if self.settings.operator {
+            self.status = "Operator is not available on remote projects.".into();
+            cx.notify();
+            return true;
+        }
+        let orchestrating = self.settings.orchestrator
+            || text == "/orchestrator"
+            || text.starts_with("/orchestrator ");
+        if orchestrating
+            && !self
+                .remote_state
+                .capabilities
+                .contains(monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY)
+        {
+            self.status =
+                "Update MonoCode Host in Connections settings to use Orchestrator on this machine."
+                    .into();
             cx.notify();
             return true;
         }

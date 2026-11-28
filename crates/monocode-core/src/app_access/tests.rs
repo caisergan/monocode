@@ -608,3 +608,28 @@ fn launch_identity_and_unsent_prompt_survive_reopen_without_duplicate_sessions()
             .unwrap();
     }
 }
+
+#[test]
+fn a_remote_catalog_lists_the_hosts_harnesses_with_host_model_ids() {
+    let catalog = crate::catalog::RemoteCatalog {
+        providers: vec![Kind::Pi, Kind::Antigravity],
+        models: [(
+            Kind::Pi,
+            vec![Model {
+                id: "pi:explabs/deepseek".into(),
+                name: "DeepSeek".into(),
+                ..model()
+            }],
+        )]
+        .into(),
+        errors: [(Kind::Antigravity, "Please sign in".to_owned())].into(),
+    };
+    let value = remote_catalog_json(&catalog);
+    let harnesses = value["harnesses"].as_array().unwrap();
+    assert_eq!(harnesses.len(), 2);
+    assert_eq!(harnesses[0]["id"], "pi");
+    assert_eq!(harnesses[0]["models"][0]["id"], "pi:explabs/deepseek");
+    assert_eq!(harnesses[1]["models"].as_array().unwrap().len(), 0);
+    assert_eq!(harnesses[1]["error"], "Please sign in");
+    assert_eq!(value["runtimeModes"].as_array().unwrap().len(), 5);
+}

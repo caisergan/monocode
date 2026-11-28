@@ -854,6 +854,29 @@ Also available: models.list (the harnesses turned on in Settings, each with its 
 The CLI returns {ok,result,requestId}. Retry an uncertain mutation with the same --request-id and identical input.
 "#;
 
+/// What a session on a remote machine reaches through `monocode-host app`:
+/// its agents and what briefing them needs. The user's other sessions and
+/// Operator stay with local projects.
+pub fn remote_app_action(action: &str) -> bool {
+    action.starts_with("agents.")
+        || matches!(
+            action,
+            "help" | "models.list" | "worktrees.list" | "worktrees.create"
+        )
+}
+
+/// `monocode-host app help` on a remote machine.
+pub const REMOTE_APP_HELP: &str = r#"MonoCode app access on this machine
+Usage: CLI app ACTION --json '{...}' [--request-id ID]
+Pass --input FILE or --input - to read a JSON object instead (easier from PowerShell than --json).
+Actions:
+agents.* — run, brief and supervise agents (run app help agents)
+models.list {} — the harnesses on this machine, each with its models
+worktrees.list {}; worktrees.create {branch,base?,existing?}
+Paths are this machine's paths. The user's other sessions, notes and Operator actions are available only in local projects.
+The CLI returns {ok,result,requestId}. Retry uncertain mutations with the same request ID and identical input. MonoCode on the user's desktop answers these calls while it follows this session, so a call fails when MonoCode is closed.
+"#;
+
 /// Every turn of a thread that is not a lead yet: it can still hand work to
 /// agents when the user asks, and its first `agents.start` makes it their lead.
 pub fn delegation_hint(cli: &str) -> String {

@@ -39,6 +39,7 @@ mod quick_composer;
 mod quick_open;
 mod rail_chats;
 mod rails;
+mod remote_agents;
 mod remote_projects;
 mod remote_sessions;
 mod search;

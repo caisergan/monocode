@@ -190,6 +190,19 @@ export function parseCommand(input: unknown): HostCommand {
       (v.type !== "send" || v.intent !== "build")
     )
       throw new Error("Invalid plan build");
+    if (
+      v.context !== undefined &&
+      (v.type !== "send" ||
+        typeof v.context !== "string" ||
+        v.context.length > 64_000 ||
+        v.context.includes("\0"))
+    )
+      throw new Error("Invalid turn context");
+    if (
+      v.appAccess !== undefined &&
+      (v.type !== "send" || typeof v.appAccess !== "boolean")
+    )
+      throw new Error("Invalid app access");
     return {
       type: v.type,
       commandId,
@@ -206,6 +219,10 @@ export function parseCommand(input: unknown): HostCommand {
         ? { planBlockId: text(v.planBlockId, "plan block ID") }
         : {}),
       ...(handoff ? { handoff } : {}),
+      ...(v.type === "send" && typeof v.context === "string" && v.context.trim()
+        ? { context: v.context }
+        : {}),
+      ...(v.type === "send" && v.appAccess === true ? { appAccess: true } : {}),
     };
   }
   if (v.type === "removeDraft")
@@ -306,6 +323,12 @@ export function parseCommand(input: unknown): HostCommand {
   throw new Error("Unsupported command");
 }
 
+/** Desktop instructions go to the agent ahead of the user's text. The
+ * transcript keeps only what the user wrote. */
+function withContext(context: string | undefined, text: string): string {
+  return context ? `${context}\n\n${text}` : text;
+}
+
 /** The model a user message was written to, for its transcript label. */
 function turnModel(
   session: Session,
@@ -337,6 +360,7 @@ function providerAttachments(
 
 export class HostEngine {
   private switchingProjects = new Set<string>();
+  private projectQueues = new Map<string, Promise<unknown>>();
   private running = new Map<
     string,
     { runId: string; done: Promise<void>; cancelled: boolean; persistenceFailed: boolean }
@@ -408,6 +432,42 @@ export class HostEngine {
       return await action();
     } finally {
       this.switchingProjects.delete(projectId);
+    }
+  }
+
+  /**
+   * Agents' worktrees are made while their lead's turn runs, so this waits
+   * only for a branch switch, not for idle sessions. Creations in one project
+   * run one at a time.
+   */
+  async withUnswitchedProject<T>(
+    projectId: string,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.projectQueues.get(projectId) ?? Promise.resolve();
+    const next = previous.then(() => {
+      if (this.switchingProjects.has(projectId))
+        throw new Error("A branch switch is in progress; retry after it");
+      return action();
+    });
+    const settled = next.catch(() => undefined);
+    this.projectQueues.set(projectId, settled);
+    void settled.then(() => {
+      if (this.projectQueues.get(projectId) === settled)
+        this.projectQueues.delete(projectId);
+    });
+    return next;
+  }
+
+  /** Whether this session's running turn was granted app access. */
+  appAccess(sessionId: string): boolean {
+    const live = this.live.get(sessionId)?.value;
+    if (live) return live.status === "running" && live.appAccess === true;
+    try {
+      const saved = this.store.session(sessionId);
+      return saved.status === "running" && saved.appAccess === true;
+    } catch {
+      return false;
     }
   }
 
@@ -728,6 +788,8 @@ export class HostEngine {
             ...value,
             status: "running",
             runId,
+            // Each turn carries its own grant; a compaction keeps none.
+            appAccess: command.type === "send" && command.appAccess === true,
             session: {
               ...value.session,
               busy: true,
@@ -781,13 +843,16 @@ export class HostEngine {
               saved,
               command.type === "compact"
                 ? null
-                : handoff
-                  ? wrapHandoffPrompt(
-                      handoff.brief,
-                      handoff.from,
-                      command.text.trim() || CONTINUE_PROMPT,
-                    )
-                  : command.text,
+                : withContext(
+                    command.context,
+                    handoff
+                      ? wrapHandoffPrompt(
+                          handoff.brief,
+                          handoff.from,
+                          command.text.trim() || CONTINUE_PROMPT,
+                        )
+                      : command.text,
+                  ),
               command.type === "send" ? command.intent : undefined,
               attachments,
             );
