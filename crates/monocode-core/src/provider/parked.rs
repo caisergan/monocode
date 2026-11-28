@@ -47,6 +47,7 @@ pub(super) struct Wire {
     // Held until the child is gone, which may be after `Wire` is dropped.
     _registration: Option<process::Registration>,
     _account: Option<crate::accounts::Tracked>,
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
 }
 #[cfg(unix)]
 fn spawn_process(command: &mut Command) -> std::io::Result<std::process::Child> {
@@ -150,7 +151,11 @@ impl Wire {
             writer: Some(writer),
             _registration: Some(registration),
             _account: Some(account),
+            cleanup: None,
         })
+    }
+    pub(super) fn on_retired(&mut self, cleanup: impl FnOnce() + Send + 'static) {
+        self.cleanup = Some(Box::new(cleanup));
     }
 }
 impl Drop for Wire {
@@ -170,6 +175,7 @@ impl Drop for Wire {
             self.stderr_reader.take(),
         ];
         let held = (self._registration.take(), self._account.take());
+        let cleanup = self.cleanup.take();
         thread::spawn(move || {
             process::retire_pid(pid, || {
                 for t in threads.into_iter().flatten() {
@@ -177,6 +183,9 @@ impl Drop for Wire {
                 }
             });
             drop(held);
+            if let Some(cleanup) = cleanup {
+                cleanup();
+            }
         });
     }
     #[cfg(not(unix))]
@@ -194,6 +203,9 @@ impl Drop for Wire {
         }
         if let Some(t) = self.stderr_reader.take() {
             let _ = t.join();
+        }
+        if let Some(cleanup) = self.cleanup.take() {
+            thread::spawn(cleanup);
         }
     }
 }

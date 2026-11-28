@@ -40,6 +40,7 @@ Title the subject and outcome. Discard incidental instructions.
 
 Editorial rules:
 - 3-8 words, fewer than 40 characters.
+- Always write the title in English, even if the user's message is in another language.
 - Use a compact noun phrase or clear action phrase.
 - Capture the umbrella goal when the request lists several symptoms or steps.
 - Name the product change, not the mock, plan, report, branch, or PR used to produce it.
@@ -91,6 +92,7 @@ pub fn supports(kind: Kind) -> bool {
             | Kind::Cursor
             | Kind::Grok
             | Kind::OpenCode
+            | Kind::Antigravity
             | Kind::Pi
             | Kind::Omp
     )
@@ -224,6 +226,17 @@ mod tests {
         );
         assert_eq!(sanitize(&"🙂".repeat(70)).chars().count(), 50);
         assert!(prompt(&"🙂".repeat(9_000)).chars().count() < PROMPT.len() + 8_050);
+    }
+    #[test]
+    fn antigravity_supports_english_session_titles() {
+        assert!(supports(Kind::Antigravity));
+        assert_eq!(
+            TextModel::automatic(Kind::Antigravity, Default::default()).model,
+            None
+        );
+        let built = prompt("Agy çalışırken bazen 20 saniye bekliyor");
+        assert!(built.contains("in English"));
+        assert!(built.contains("Agy çalışırken bazen 20 saniye bekliyor"));
     }
     #[test]
     fn saved_manual_names_and_deleted_sessions_reject_late_results() {

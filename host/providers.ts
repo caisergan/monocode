@@ -25,6 +25,7 @@ import { generateClaudeBranchName } from "../src/integrations/harness/providers/
 import { generateCursorSessionTitle } from "../src/integrations/harness/providers/cursor/cursorTitle";
 import { generateGrokSessionTitle } from "../src/integrations/harness/providers/grok/grokTitle";
 import { generateOpenCodeSessionTitle } from "../src/integrations/harness/providers/opencode/opencodeTitle";
+import { generateAntigravitySessionTitle } from "../src/integrations/harness/providers/antigravity/antigravityTitle";
 import {
   generatePiSessionTitle,
   generateOmpSessionTitle,
@@ -157,6 +158,7 @@ export const hostProviders: Record<RemoteProvider, HostProvider> = {
     bind: antigravity.bindAntigravitySession,
     approve: antigravity.respondAntigravityApproval,
     answer: unsupportedQuestion,
+    generateTitle: generateAntigravitySessionTitle,
   },
   devin: {
     send: devin.sendDevinTurn,

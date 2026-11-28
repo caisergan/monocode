@@ -12,6 +12,12 @@ describe("session title metadata", () => {
     );
   });
 
+  it("asks for an English title even for non-English user prompts", () => {
+    const prompt = buildThreadTitlePrompt("Bu bulguyu inceler misin?");
+    expect(prompt).toContain("in English");
+    expect(prompt).toContain("Bu bulguyu inceler misin?");
+  });
+
   it("accepts a referenced PR number", () => {
     expect(
       parseGeneratedSessionTitle(

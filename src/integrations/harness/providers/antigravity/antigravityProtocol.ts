@@ -259,6 +259,42 @@ export function antigravityModelChoice(
   return option?.choices?.find(antigravityAllowsModel);
 }
 
+/** Fast Gemini choice for background text chores when no explicit model was picked. */
+export function antigravityTextModelChoice(
+  requested: string,
+  option: SessionConfigOption | undefined,
+): string | undefined {
+  if (antigravityAllowsModel(requested)) return requested;
+  const hasToken = (id: string, needle: string) =>
+    id
+      .toLowerCase()
+      .split(/[-_./]+/)
+      .includes(needle);
+  const nonOrchestrator = (id: string) => !hasToken(id, "orchestrator");
+  const allowed = (option?.choices ?? []).filter(antigravityAllowsModel);
+  const fast =
+    allowed.find(
+      (id) => nonOrchestrator(id) && hasToken(id, "flash") && hasToken(id, "lite"),
+    ) ??
+    allowed.find((id) => nonOrchestrator(id) && hasToken(id, "flash")) ??
+    allowed.find(
+      (id) =>
+        nonOrchestrator(id) &&
+        (hasToken(id, "lite") || hasToken(id, "mini") || hasToken(id, "fast")),
+    );
+  if (fast) return fast;
+  const current =
+    typeof option?.currentValue === "string" ? option.currentValue : "";
+  if (antigravityAllowsModel(current) && nonOrchestrator(current)) {
+    return current;
+  }
+  return (
+    allowed.find(nonOrchestrator) ??
+    allowed[0] ??
+    (antigravityAllowsModel(current) ? current : undefined)
+  );
+}
+
 const EFFORT_ORDER = [
   "none",
   "minimal",

@@ -634,14 +634,19 @@ impl Protocol {
             let current = option
                 .and_then(|o| o["currentValue"].as_str())
                 .or_else(|| setup["models"]["currentModelId"].as_str());
-            if selected_model.is_none() && current.is_some_and(|m| !kind.allows_model(m)) {
+            if selected_model.is_none() {
                 let mut choices = Vec::new();
                 if let Some(option) = option {
                     config_choices(&option["options"], &mut choices);
                 }
-                selected_model = choices.into_iter().find(|m| kind.allows_model(m));
-                if selected_model.is_none() {
-                    return Err("Antigravity offered no Gemini model for this session.".into());
+                if settings.text_only {
+                    selected_model = antigravity_text_model(&choices, current);
+                }
+                if selected_model.is_none() && current.is_some_and(|m| !kind.allows_model(m)) {
+                    selected_model = choices.into_iter().find(|m| kind.allows_model(m));
+                    if selected_model.is_none() {
+                        return Err("Antigravity offered no Gemini model for this session.".into());
+                    }
                 }
             }
         }
@@ -1105,6 +1110,7 @@ impl Protocol {
                         .insert(id.clone(), (v["id"].clone(), "acp".into(), permission));
                     let read = matches!(kind, Some("read" | "search"));
                     let planning = self.probe
+                        || self.request.settings.text_only
                         || self.request.settings.plan
                         || self.request.settings.access == AccessMode::ReadOnly;
                     let access = self.request.settings.access;
@@ -1139,7 +1145,10 @@ impl Protocol {
                         self.respond(
                             Control {
                                 id,
-                                decision: if (planning && !read) || self.probe {
+                                decision: if (planning && !read)
+                                    || self.probe
+                                    || self.request.settings.text_only
+                                {
                                     Decision::Deny
                                 } else if self.request.kind == Kind::Fx && !planning {
                                     Decision::Session
@@ -1808,6 +1817,73 @@ fn config_choices(options: &Value, choices: &mut Vec<String>) {
             config_choices(&option["options"], choices);
         }
     }
+}
+/// Prefer a fast, non-orchestrator Gemini model for isolated background text
+/// chores (session titles, worktree branch names) when no model was picked.
+fn antigravity_text_model(choices: &[String], current: Option<&str>) -> Option<String> {
+    let has_token = |model: &str, needle: &str| {
+        model
+            .split(['-', '_', '.', '/'])
+            .any(|part| part.eq_ignore_ascii_case(needle))
+    };
+    let non_orchestrator = |model: &str| !has_token(model, "orchestrator");
+    let allowed: Vec<&String> = choices
+        .iter()
+        .filter(|model| Kind::Antigravity.allows_model(model))
+        .collect();
+    if let Some(model) = allowed
+        .iter()
+        .copied()
+        .find(|model| {
+            non_orchestrator(model) && has_token(model, "flash") && has_token(model, "lite")
+        })
+        .or_else(|| {
+            allowed
+                .iter()
+                .copied()
+                .find(|model| non_orchestrator(model) && has_token(model, "flash"))
+        })
+        .or_else(|| {
+            allowed.iter().copied().find(|model| {
+                non_orchestrator(model)
+                    && (has_token(model, "lite")
+                        || has_token(model, "mini")
+                        || has_token(model, "fast"))
+            })
+        })
+    {
+        return Some(model.clone());
+    }
+    if current.is_some_and(|model| Kind::Antigravity.allows_model(model) && non_orchestrator(model))
+    {
+        return None;
+    }
+    allowed
+        .iter()
+        .copied()
+        .find(|model| non_orchestrator(model))
+        .or_else(|| allowed.first().copied())
+        .cloned()
+}
+pub(super) fn is_uuid(value: &str) -> bool {
+    value.len() == 36 && uuid::Uuid::parse_str(value).is_ok()
+}
+pub(super) fn cleanup_antigravity_session(binary: &Path, cwd: &Path, session_id: &str) {
+    if !is_uuid(session_id) {
+        return;
+    }
+    let mut command = Command::new(binary);
+    crate::scm::shell::apply_gui_env(&mut command);
+    command
+        .args(["conversations", "clean", "--yes", session_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if cwd.is_dir() {
+        command.current_dir(cwd);
+    }
+    process::isolate(&mut command);
+    let _ = command.status();
 }
 const DSH_RESUME_WAIT: Duration = Duration::from_secs(5);
 const DSH_SESSION_HELD: &str = "This chat's DeepSeek Harness session is open in another process (the DeepSeek Harness app or another MonoCode window). Close it there, then send again.";
@@ -3477,6 +3553,112 @@ mod tests {
             p.acp.stage = Stage::Prompt;
             let mut out = Vec::new();
             let events = p.frame(json!({"id":"permission","method":"session/request_permission","params":{"toolCall":{"kind":"execute"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}), &mut out).unwrap();
+            assert!(events.is_empty());
+            assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "no");
+        }
+    }
+    #[test]
+    fn antigravity_text_only_prefers_fast_gemini_model_and_denies_all_permissions() {
+        let model_set = |p: &Protocol| {
+            p.acp
+                .options
+                .iter()
+                .find(|(_, params)| params["configId"] == "model")
+                .map(|(_, params)| params["value"].as_str().unwrap().to_owned())
+        };
+        let setup = |current: &str, options: &[&str]| {
+            json!({
+                "modes": {"availableModes": [{"id":"default"},{"id":"plan"}]},
+                "configOptions": [{
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": current,
+                    "options": options.iter().map(|v| json!({"value": v})).collect::<Vec<_>>()
+                }]
+            })
+        };
+
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.text_only = true;
+        p.request.settings.access = AccessMode::ReadOnly;
+        p.acp_options(&setup(
+            "gemini-4-neon",
+            &[
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-pro-orchestrator-neon",
+                "gemini-3.8-flash",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(model_set(&p).as_deref(), Some("gemini-3.8-flash"));
+        assert_eq!(p.acp.mode, Some("plan"));
+
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.text_only = true;
+        p.acp_options(&setup(
+            "gemini-4-neon",
+            &["gemini-3.8-flash", "gemini-3.8-flash-lite"],
+        ))
+        .unwrap();
+        assert_eq!(model_set(&p).as_deref(), Some("gemini-3.8-flash-lite"));
+
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.text_only = true;
+        p.acp_options(&setup(
+            "gemini-4-carbon",
+            &[
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-pro-orchestrator-neon",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(model_set(&p), None);
+
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.text_only = true;
+        p.acp_options(&setup(
+            "gemini-pro-orchestrator-neon",
+            &["gemini-pro-orchestrator-neon", "gemini-4-neon"],
+        ))
+        .unwrap();
+        assert_eq!(model_set(&p).as_deref(), Some("gemini-4-neon"));
+
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.text_only = true;
+        p.request.model = Some("gemini-4-carbon".into());
+        p.acp_options(&setup(
+            "gemini-4-neon",
+            &["gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"],
+        ))
+        .unwrap();
+        assert_eq!(model_set(&p).as_deref(), Some("gemini-4-carbon"));
+
+        // Even read/search permission requests are denied in text_only mode.
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.text_only = true;
+        p.request.settings.access = AccessMode::ReadOnly;
+        p.acp.stage = Stage::Prompt;
+        for tool_kind in ["read", "search", "execute"] {
+            let mut out = Vec::new();
+            let events = p
+                .frame(
+                    json!({
+                        "id": format!("perm-{tool_kind}"),
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {"kind": tool_kind},
+                            "options": [
+                                {"kind": "allow_once", "optionId": "yes"},
+                                {"kind": "reject_once", "optionId": "no"}
+                            ]
+                        }
+                    }),
+                    &mut out,
+                )
+                .unwrap();
             assert!(events.is_empty());
             assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "no");
         }

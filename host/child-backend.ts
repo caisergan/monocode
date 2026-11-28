@@ -53,6 +53,12 @@ function execArgsAllowed(provider: RemoteProvider, args: string[]): boolean {
       args[0] === "--no-auto-update" &&
       args[1] === "sessions" &&
       args[2] === "delete" &&
+      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(args[3])) ||
+    (provider === "antigravity" &&
+      args.length === 4 &&
+      args[0] === "conversations" &&
+      args[1] === "clean" &&
+      args[2] === "--yes" &&
       /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(args[3]))
   );
 }

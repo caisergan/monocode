@@ -8,6 +8,11 @@ import {
   stopAntigravitySession,
 } from "./antigravity";
 import { refreshAntigravityCatalog } from "./antigravityCatalog";
+import { generateAntigravitySessionTitle } from "./antigravityTitle";
+import {
+  runAntigravityTextPrompt,
+  stopAntigravityTextPrompt,
+} from "./antigravityText";
 import { registerHarness, type HarnessAdapter } from "../../core/registry";
 
 export const antigravityAdapter: HarnessAdapter = {
@@ -22,6 +27,9 @@ export const antigravityAdapter: HarnessAdapter = {
   forgetSession: forgetAntigravitySession,
   bindSession: bindAntigravitySession,
   refreshCatalog: refreshAntigravityCatalog,
+  generateTitle: generateAntigravitySessionTitle,
+  runTextPrompt: runAntigravityTextPrompt,
+  stopTextPrompt: stopAntigravityTextPrompt,
 };
 
 let registered = false;

@@ -1670,6 +1670,13 @@ fn exec_args_allowed(binary_provider: Option<&str>, args: &[String]) -> bool {
             && args[2] == "delete"
             && args[3].len() == 36
             && uuid::Uuid::parse_str(&args[3]).is_ok())
+        || (binary_provider == Some("antigravity")
+            && args.len() == 4
+            && args[0] == "conversations"
+            && args[1] == "clean"
+            && args[2] == "--yes"
+            && args[3].len() == 36
+            && uuid::Uuid::parse_str(&args[3]).is_ok())
 }
 
 /// Must be a path a resolver would hand back, not an arbitrary binary
@@ -4398,6 +4405,28 @@ mod exec_allowlist_tests {
         let mut extra = cleanup;
         extra.push("--all".to_string());
         assert!(!exec_args_allowed(Some("grok"), &extra));
+    }
+
+    #[test]
+    fn allows_antigravity_cleanup_only_for_one_valid_session_id() {
+        let cleanup = args(&[
+            "conversations",
+            "clean",
+            "--yes",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ]);
+        assert!(exec_args_allowed(Some("antigravity"), &cleanup));
+        for provider in [None, Some("cursor"), Some("grok")] {
+            assert!(!exec_args_allowed(provider, &cleanup));
+        }
+        for id in ["", "--all", "../conversations", "invalid"] {
+            let mut rejected = cleanup.clone();
+            rejected[3] = id.to_string();
+            assert!(!exec_args_allowed(Some("antigravity"), &rejected));
+        }
+        let mut extra = cleanup;
+        extra.push("--older-than".to_string());
+        assert!(!exec_args_allowed(Some("antigravity"), &extra));
     }
 
     #[test]

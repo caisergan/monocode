@@ -117,6 +117,7 @@ export {
   generateOmpSessionTitle,
 } from "./providers/pi/piTitle";
 export { generateGrokSessionTitle } from "./providers/grok/grokTitle";
+export { generateAntigravitySessionTitle } from "./providers/antigravity/antigravityTitle";
 export {
   generateCursorCommitMessage,
   generateCursorPrContent,

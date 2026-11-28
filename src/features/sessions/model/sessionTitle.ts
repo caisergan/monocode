@@ -19,6 +19,7 @@ Title the subject and outcome. Discard incidental instructions.
 
 Editorial rules:
 - 3-8 words, fewer than 40 characters.
+- Always write the title in English, even if the user's message is in another language.
 - Use a compact noun phrase or clear action phrase.
 - Capture the umbrella goal when the request lists several symptoms or steps.
 - Name the product change, not the mock, plan, report, branch, or PR used to produce it.

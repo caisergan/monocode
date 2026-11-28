@@ -1419,7 +1419,7 @@ pub fn run_text(mut request: Request, cancel: Arc<AtomicBool>) -> Result<String,
         account: request.settings.account.clone(),
         text_only: true,
         access: AccessMode::ReadOnly,
-        effort: (request.kind == Kind::Codex).then(|| "low".into()),
+        effort: matches!(request.kind, Kind::Codex | Kind::Antigravity).then(|| "low".into()),
         ..Default::default()
     };
     let mut output = String::new();
@@ -1994,6 +1994,14 @@ fn run_operation(
             || (result.is_err() && !cancel.load(Ordering::Relaxed) && protocol.acp_keeps_retry()))
     {
         parked::put(wire, protocol);
+    } else if protocol.request.kind == Kind::Antigravity
+        && protocol.request.settings.text_only
+        && acp::is_uuid(&protocol.acp.session)
+    {
+        let binary = protocol.request.binary.clone();
+        let cwd = protocol.request.cwd.clone();
+        let session = protocol.acp.session.clone();
+        wire.on_retired(move || acp::cleanup_antigravity_session(&binary, &cwd, &session));
     }
     result
 }

@@ -140,6 +140,64 @@ describe("antigravity model rule", () => {
     expect(antigravity.antigravityModelChoice("claude-opus-5-5", { id: "model" })).toBeUndefined();
   });
 
+  it("prefers fast non-orchestrator Gemini models for background text", () => {
+    const option = (currentValue: string, choices: string[]) =>
+      antigravity.readConfigOptions([
+        {
+          id: "model",
+          currentValue,
+          options: choices.map((value) => ({ value })),
+        },
+      ])[0];
+    expect(
+      antigravity.antigravityTextModelChoice(
+        "",
+        option("gemini-4-neon", [
+          "gemini-4-neon",
+          "gemini-pro-orchestrator-neon",
+          "gemini-3.8-flash",
+        ]),
+      ),
+    ).toBe("gemini-3.8-flash");
+    expect(
+      antigravity.antigravityTextModelChoice(
+        "",
+        option("gemini-4-neon", ["gemini-3.8-flash", "gemini-3.8-flash-lite"]),
+      ),
+    ).toBe("gemini-3.8-flash-lite");
+    expect(
+      antigravity.antigravityTextModelChoice(
+        "",
+        option("gemini-4-carbon", [
+          "gemini-4-neon",
+          "gemini-4-carbon",
+          "gemini-pro-orchestrator-neon",
+        ]),
+      ),
+    ).toBe("gemini-4-carbon");
+    expect(
+      antigravity.antigravityTextModelChoice(
+        "",
+        option("gemini-pro-orchestrator-neon", [
+          "gemini-pro-orchestrator-neon",
+          "gemini-4-carbon",
+        ]),
+      ),
+    ).toBe("gemini-4-carbon");
+    expect(
+      antigravity.antigravityTextModelChoice(
+        "gemini-4-carbon",
+        option("gemini-4-neon", ["gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"]),
+      ),
+    ).toBe("gemini-4-carbon");
+    expect(
+      antigravity.antigravityTextModelChoice(
+        "",
+        option("claude-opus-5-5", ["claude-opus-5-5"]),
+      ),
+    ).toBeUndefined();
+  });
+
   it("narrows per-model effort levels from availableModels and strips them on orchestrators", () => {
     const models = antigravity.modelsFromSessionNew({
       models: {
