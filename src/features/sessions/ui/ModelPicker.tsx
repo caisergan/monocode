@@ -264,14 +264,38 @@ function modelProvider(item: AgentModel): { id: string; name: string } {
   return item.provider ?? { id: item.harness, name: HARNESS_TITLE[item.harness] };
 }
 
+function isAntigravityGemini(item: AgentModel): boolean {
+  const id = (item.nativeId ?? item.id).replace(/^antigravity:/, "");
+  return id.startsWith("gemini-");
+}
+
+function antigravitySeparatorIndex(
+  tab: ModelPickerTab,
+  models: AgentModel[],
+): number {
+  if (tab !== "antigravity" || !models.some(isAntigravityGemini)) return -1;
+  return models.findIndex((item) => !isAntigravityGemini(item));
+}
+
 /**
  * Keeps each provider's models contiguous (in first-seen provider order) so
  * keyboard navigation, which walks this list, matches the grouped headings.
+ * On Antigravity, Gemini models come ahead of third-party (Claude / GPT-OSS)
+ * models so one divider always separates the two families.
  */
 function inProviderOrder(
   tab: ModelPickerTab,
   models: AgentModel[],
 ): AgentModel[] {
+  if (tab === "antigravity") {
+    const gemini: AgentModel[] = [];
+    const other: AgentModel[] = [];
+    for (const item of models) {
+      if (isAntigravityGemini(item)) gemini.push(item);
+      else other.push(item);
+    }
+    return [...gemini, ...other];
+  }
   if (!groupsByProvider(tab, models)) return models;
   const groups = new Map<string, AgentModel[]>();
   for (const item of models) {
@@ -1510,6 +1534,7 @@ function ModelFlyout({
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   const activeRef = useRef<HTMLButtonElement>(null);
   const groups = modelGroups(tab, models);
+  const separatorIndex = antigravitySeparatorIndex(tab, models);
 
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: "nearest" });
@@ -1682,83 +1707,90 @@ function ModelFlyout({
                   const provenance =
                     item.provider?.name ?? HARNESS_TITLE[item.harness];
                   return (
-                    <div
-                      key={item.id}
-                      className={`group flex h-8 items-center rounded-lg px-1 ${
-                        disabled
-                          ? "text-content/30"
-                          : highlighted
-                            ? "bg-selection text-content"
-                            : "text-content hover:bg-content/5"
-                      }`}
-                      onMouseEnter={() => onActive(index)}
-                    >
-                      <button
-                        ref={highlighted ? activeRef : undefined}
-                        type="button"
-                        role="option"
-                        aria-selected={selected}
-                        aria-label={`${item.name}, ${provenance}`}
-                        disabled={disabled}
-                        title={
-                          disabled
-                            ? harnessUnavailableHint(item.harness)
-                            : undefined
-                        }
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => onPick(item)}
-                        className="flex min-w-0 flex-1 items-center gap-2 px-1.5 text-left text-[13px] disabled:cursor-not-allowed"
-                      >
-                        <span className="min-w-0 flex-1 truncate">
-                          {item.name}
-                        </span>
-                      </button>
-                      {tab === "favorites" ? (
-                        <span className="max-w-24 shrink-0 truncate text-[10px] text-content/40">
-                          {provenance}
-                        </span>
-                      ) : null}
-                      <button
-                        type="button"
-                        title={
-                          favorited
-                            ? "Remove from favorites"
-                            : "Add to favorites"
-                        }
-                        aria-label={
-                          favorited
-                            ? "Remove from favorites"
-                            : "Add to favorites"
-                        }
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onToggleFavorite(item.id);
-                        }}
-                        className={`grid size-6 shrink-0 place-items-center rounded-md transition-opacity ${
-                          favorited
-                            ? "text-content/60"
-                            : "text-content/35 opacity-0 group-hover:opacity-100 focus:opacity-100"
-                        }`}
-                      >
-                        <Star
-                          className="size-3.5"
-                          strokeWidth={1.75}
-                          fill={favorited ? "currentColor" : "none"}
+                    <Fragment key={item.id}>
+                      {index === separatorIndex ? (
+                        <div
+                          role="separator"
+                          className="mx-2 my-1 h-px bg-stroke"
                         />
-                      </button>
-                      {selected ? (
-                        <span
-                          aria-hidden="true"
-                          className="grid size-6 shrink-0 place-items-center"
-                        >
-                          <Check
-                            className="size-3.5 text-content/55"
-                            strokeWidth={2}
-                          />
-                        </span>
                       ) : null}
-                    </div>
+                      <div
+                        className={`group flex h-8 items-center rounded-lg px-1 ${
+                          disabled
+                            ? "text-content/30"
+                            : highlighted
+                              ? "bg-selection text-content"
+                              : "text-content hover:bg-content/5"
+                        }`}
+                        onMouseEnter={() => onActive(index)}
+                      >
+                        <button
+                          ref={highlighted ? activeRef : undefined}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          aria-label={`${item.name}, ${provenance}`}
+                          disabled={disabled}
+                          title={
+                            disabled
+                              ? harnessUnavailableHint(item.harness)
+                              : undefined
+                          }
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => onPick(item)}
+                          className="flex min-w-0 flex-1 items-center gap-2 px-1.5 text-left text-[13px] disabled:cursor-not-allowed"
+                        >
+                          <span className="min-w-0 flex-1 truncate">
+                            {item.name}
+                          </span>
+                        </button>
+                        {tab === "favorites" ? (
+                          <span className="max-w-24 shrink-0 truncate text-[10px] text-content/40">
+                            {provenance}
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          title={
+                            favorited
+                              ? "Remove from favorites"
+                              : "Add to favorites"
+                          }
+                          aria-label={
+                            favorited
+                              ? "Remove from favorites"
+                              : "Add to favorites"
+                          }
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onToggleFavorite(item.id);
+                          }}
+                          className={`grid size-6 shrink-0 place-items-center rounded-md transition-opacity ${
+                            favorited
+                              ? "text-content/60"
+                              : "text-content/35 opacity-0 group-hover:opacity-100 focus:opacity-100"
+                          }`}
+                        >
+                          <Star
+                            className="size-3.5"
+                            strokeWidth={1.75}
+                            fill={favorited ? "currentColor" : "none"}
+                          />
+                        </button>
+                        {selected ? (
+                          <span
+                            aria-hidden="true"
+                            className="grid size-6 shrink-0 place-items-center"
+                          >
+                            <Check
+                              className="size-3.5 text-content/55"
+                              strokeWidth={2}
+                            />
+                          </span>
+                        ) : null}
+                      </div>
+                    </Fragment>
                   );
                 })}
               </div>

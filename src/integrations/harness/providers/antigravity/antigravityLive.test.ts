@@ -1261,4 +1261,65 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
     });
     expect(events).toContainEqual({ type: "message.completed" });
   });
+
+  it("switches to Claude and GPT-OSS models and respects their updated configOptions", async () => {
+    mock.setupConfigOptions = [
+      { id: "model", category: "model", currentValue: "gemini-4-neon", options: [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+        { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+      ] },
+      { id: "thought_level", category: "thought_level", currentValue: "low", options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Extra" },
+      ] },
+    ];
+    mock.setConfigResult = {
+      configOptions: [
+        { id: "model", category: "model", currentValue: "claude-opus-5-5", options: [
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+          { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+        ] },
+        { id: "thought_level", category: "thought_level", currentValue: "low", options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ] },
+      ],
+    };
+    mock.autoPrompt = true;
+    await provider.send({
+      ...input,
+      model: `${provider.id}:claude-opus-5-5`,
+      modelSettings: { effort: "xhigh" },
+    });
+    const opusCalls = mock.sent.filter((m) => m.method === "session/set_config_option");
+    expect(opusCalls.map((c) => c.params)).toEqual([
+      expect.objectContaining({ configId: "model", value: "claude-opus-5-5" }),
+      expect.objectContaining({ configId: "thought_level", value: "high" }),
+    ]);
+
+    mock.sent.length = 0;
+    mock.setConfigResult = {
+      configOptions: [
+        { id: "model", category: "model", currentValue: "gpt-oss-120b-medium", options: [
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+          { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+        ] },
+      ],
+    };
+    await provider.send({
+      ...input,
+      model: `${provider.id}:gpt-oss-120b-medium`,
+      modelSettings: { effort: "high" },
+    });
+    const ossCalls = mock.sent.filter((m) => m.method === "session/set_config_option");
+    expect(ossCalls.map((c) => c.params)).toEqual([
+      expect.objectContaining({ configId: "model", value: "gpt-oss-120b-medium" }),
+    ]);
+  });
 });

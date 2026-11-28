@@ -239,24 +239,17 @@ export function eventsFromAcpUpdate(params: unknown): HarnessEvent[] {
   return usageFromUpdate(update);
 }
 
-/** Discover models and reasoning controls from standard ACP session config. */
-/**
- * Antigravity's ACP docs offer third-party models only to the editors they
- * name, and MonoCode is not one of them: it keeps to Google's Gemini models.
- */
-export function antigravityAllowsModel(id: string): boolean {
-  return id.startsWith("gemini-");
-}
-
-/** The model to run: the requested one when allowed, else a Gemini choice. */
+/** The model to run: the requested one when set, else the session's current or first choice. */
 export function antigravityModelChoice(
   requested: string,
   option: SessionConfigOption | undefined,
 ): string | undefined {
-  if (antigravityAllowsModel(requested)) return requested;
-  const current = typeof option?.currentValue === "string" ? option.currentValue : "";
-  if (antigravityAllowsModel(current)) return current;
-  return option?.choices?.find(antigravityAllowsModel);
+  const trimmed = requested.trim();
+  if (trimmed) return trimmed;
+  const current =
+    typeof option?.currentValue === "string" ? option.currentValue.trim() : "";
+  if (current) return current;
+  return option?.choices?.[0];
 }
 
 const EFFORT_ORDER = [
@@ -363,7 +356,7 @@ export function modelsFromSessionNew(raw: unknown): AgentModel[] {
   });
   const narrowFromAvailable = choices.length > 0 && availableIds.length > 0;
   const baseIds = new Set(models.map(({ value }) => value));
-  return [...new Map(models.filter(({ value }) => antigravityAllowsModel(value)).map(({ value, label }) => {
+  return [...new Map(models.map(({ value, label }) => {
     let modelSettings = settings;
     if (narrowFromAvailable) {
       const variants: string[] = [];

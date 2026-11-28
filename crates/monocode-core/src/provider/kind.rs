@@ -87,13 +87,6 @@ impl Kind {
             _ => &[],
         }
     }
-    /// Whether MonoCode may run this model on this harness. Antigravity's ACP
-    /// docs offer third-party models only to the editors they name, and
-    /// MonoCode is not one of them, so it keeps to Google's Gemini models
-    /// even when the server lists others.
-    pub fn allows_model(self, id: &str) -> bool {
-        self != Self::Antigravity || id.starts_with("gemini-")
-    }
     /// Harnesses the GPUI app runs that the React app has no adapter for.
     pub fn native_only(self) -> bool {
         matches!(self, Self::Dsh)

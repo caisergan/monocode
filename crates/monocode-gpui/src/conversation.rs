@@ -4911,6 +4911,30 @@ mod menu_tests {
                         tiers: Vec::new(),
                         controls: Vec::new(),
                     },
+                    Model {
+                        alias_target: None,
+                        id: "claude-opus-5-5".into(),
+                        name: "Claude Opus 5.5".into(),
+                        efforts: vec!["low".into(), "medium".into(), "high".into()],
+                        default_effort: Some("high".into()),
+                        fast: false,
+                        thinking: false,
+                        default: false,
+                        tiers: Vec::new(),
+                        controls: Vec::new(),
+                    },
+                    Model {
+                        alias_target: None,
+                        id: "gpt-oss-120b-medium".into(),
+                        name: "GPT-OSS 120B (Medium)".into(),
+                        efforts: Vec::new(),
+                        default_effort: None,
+                        fast: false,
+                        thinking: false,
+                        default: false,
+                        tiers: Vec::new(),
+                        controls: Vec::new(),
+                    },
                 ];
                 c.model = Some("gemini-4-neon".into());
                 c.settings
@@ -4944,13 +4968,21 @@ mod menu_tests {
                         .any(|item| item.id == "effort:high" && item.checked)
                 );
 
-                // Orchestrator has no effort levels, so nothing is shown or reported.
-                c.model = Some("gemini-pro-orchestrator-neon".into());
-                assert_eq!(c.selected_effort(), None);
-                assert_eq!(c.effective_saved_effort(), None);
-                assert_eq!(c.trigger_effort_label(), None);
-                assert!(!c.mobile_model_settings().contains_key("effort"));
-                assert!(c.agent_launch().get("effort").is_none());
+                // Orchestrator and GPT-OSS have no effort levels, so nothing is shown or reported.
+                for id in ["gemini-pro-orchestrator-neon", "gpt-oss-120b-medium"] {
+                    c.model = Some(id.into());
+                    assert_eq!(c.selected_effort(), None);
+                    assert_eq!(c.effective_saved_effort(), None);
+                    assert_eq!(c.trigger_effort_label(), None);
+                    assert!(!c.mobile_model_settings().contains_key("effort"));
+                    assert!(c.agent_launch().get("effort").is_none());
+                }
+
+                // Claude Opus 5.5 on Antigravity snaps remembered Extra High down to High.
+                c.model = Some("claude-opus-5-5".into());
+                assert_eq!(c.selected_effort(), Some("high"));
+                assert_eq!(c.trigger_effort_label().as_deref(), Some("High"));
+                assert_eq!(c.agent_launch()["effort"], "high");
 
                 // Switching back to Neon restores the remembered Extra High level.
                 c.model = Some("gemini-4-neon".into());

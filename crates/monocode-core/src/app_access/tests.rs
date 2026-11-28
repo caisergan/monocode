@@ -633,3 +633,170 @@ fn a_remote_catalog_lists_the_hosts_harnesses_with_host_model_ids() {
     assert_eq!(harnesses[1]["error"], "Please sign in");
     assert_eq!(value["runtimeModes"].as_array().unwrap().len(), 5);
 }
+
+#[test]
+fn antigravity_models_list_and_orchestrator_launch_support_claude_and_gpt_oss() {
+    let agy_model = |id: &str, name: &str, efforts: &[&str], default_effort: Option<&str>| Model {
+        id: id.into(),
+        name: name.into(),
+        alias_target: None,
+        efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
+        default_effort: default_effort.map(str::to_owned),
+        fast: false,
+        thinking: false,
+        default: id == "gemini-4-neon",
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let catalog = vec![
+        agy_model(
+            "gemini-4-neon",
+            "Gemini 4 Neon",
+            &["low", "medium", "high", "xhigh"],
+            Some("high"),
+        ),
+        agy_model(
+            "claude-opus-5-5",
+            "Claude Opus 5.5",
+            &["low", "medium", "high"],
+            Some("high"),
+        ),
+        agy_model(
+            "claude-sonnet-5-5",
+            "Claude Sonnet 5.5",
+            &["low", "medium", "high"],
+            Some("high"),
+        ),
+        agy_model("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)", &[], None),
+    ];
+
+    // Seed the account cache so models_catalog returns the Antigravity entries
+    // directly as models.list does for orchestrators.
+    let profile = crate::accounts::Profile {
+        id: "antigravity-models-list-test".into(),
+        root: None,
+    };
+    crate::catalog::remember_for_tests(Kind::Antigravity, &profile, catalog.clone());
+    let described: Vec<Value> = catalog
+        .iter()
+        .map(|m| model_description(Kind::Antigravity, m))
+        .collect();
+    assert_eq!(described[1]["id"], "claude-opus-5-5");
+    assert_eq!(
+        described[1]["settings"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["low", "medium", "high"]
+    );
+    assert_eq!(described[2]["id"], "claude-sonnet-5-5");
+    assert_eq!(described[3]["id"], "gpt-oss-120b-medium");
+    assert!(described[3]["settings"].as_array().unwrap().is_empty());
+
+    // Orchestrator agents.start (direct=true) validates Antigravity Claude & GPT-OSS models.
+    let lead = Settings {
+        model: Some("gemini-4-neon".into()),
+        effort: Some("xhigh".into()),
+        ..Default::default()
+    };
+    let opus = launch_settings_for(
+        &json!({"prompt":"Implement","harness":"antigravity","model":"claude-opus-5-5","effort":"high"}),
+        "antigravity",
+        lead.clone(),
+        Kind::Antigravity,
+        &catalog,
+        true,
+    )
+    .unwrap();
+    assert_eq!(opus.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(opus.effort.as_deref(), Some("high"));
+    // Unsupported xhigh on Claude Opus is rejected.
+    assert!(launch_settings_for(
+        &json!({"prompt":"Implement","harness":"antigravity","model":"claude-opus-5-5","effort":"xhigh"}),
+        "antigravity",
+        lead.clone(),
+        Kind::Antigravity,
+        &catalog,
+        true,
+    )
+    .is_err());
+    // Changing to Claude Sonnet clears the lead's inherited xhigh effort.
+    let sonnet = launch_settings_for(
+        &json!({"prompt":"Review","harness":"antigravity","model":"claude-sonnet-5-5"}),
+        "antigravity",
+        lead.clone(),
+        Kind::Antigravity,
+        &catalog,
+        true,
+    )
+    .unwrap();
+    assert_eq!(sonnet.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(sonnet.effort, None);
+    // GPT-OSS launches without effort and rejects an explicit effort setting.
+    let gpt_oss = launch_settings_for(
+        &json!({"prompt":"Summarize","harness":"antigravity","model":"gpt-oss-120b-medium"}),
+        "antigravity",
+        lead.clone(),
+        Kind::Antigravity,
+        &catalog,
+        true,
+    )
+    .unwrap();
+    assert_eq!(gpt_oss.model.as_deref(), Some("gpt-oss-120b-medium"));
+    assert_eq!(gpt_oss.effort, None);
+    assert!(launch_settings_for(
+        &json!({"prompt":"Summarize","harness":"antigravity","model":"gpt-oss-120b-medium","effort":"medium"}),
+        "antigravity",
+        lead,
+        Kind::Antigravity,
+        &catalog,
+        true,
+    )
+    .is_err());
+
+    // Remote models.list keeps host-prefixed Claude & GPT-OSS Antigravity models.
+    let remote = crate::catalog::RemoteCatalog {
+        providers: vec![Kind::Antigravity],
+        models: [(
+            Kind::Antigravity,
+            vec![
+                agy_model(
+                    "antigravity:gemini-4-neon",
+                    "Gemini 4 Neon",
+                    &["low", "medium", "high", "xhigh"],
+                    Some("high"),
+                ),
+                agy_model(
+                    "antigravity:claude-opus-5-5",
+                    "Claude Opus 5.5",
+                    &["low", "medium", "high"],
+                    Some("high"),
+                ),
+                agy_model(
+                    "antigravity:gpt-oss-120b-medium",
+                    "GPT-OSS 120B (Medium)",
+                    &[],
+                    None,
+                ),
+            ],
+        )]
+        .into(),
+        errors: Default::default(),
+    };
+    let listed = remote_catalog_json(&remote);
+    let agy_models = listed["harnesses"][0]["models"].as_array().unwrap();
+    assert_eq!(
+        agy_models
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            "antigravity:gemini-4-neon",
+            "antigravity:claude-opus-5-5",
+            "antigravity:gpt-oss-120b-medium",
+        ]
+    );
+    crate::catalog::invalidate(Kind::Antigravity, &profile);
+}
