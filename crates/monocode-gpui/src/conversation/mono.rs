@@ -62,6 +62,26 @@ impl Conversation {
         }
         cx.emit(SessionChanged);
     }
+    /// A remote agent's launch. Its drafts live on the host, which has no
+    /// session for it yet, so the first prompt goes out as the first turn,
+    /// which creates the host session.
+    pub(crate) fn install_remote_app_launch(
+        &mut self,
+        settings: Settings,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.history_ready() {
+            self.defer_history_action(
+                move |this, cx| this.install_remote_app_launch(settings, prompt, cx),
+                cx,
+            );
+            return;
+        }
+        self.install_transfer(settings, None, cx);
+        self.launch_prompt(prompt, cx);
+        cx.emit(SessionChanged);
+    }
     pub(crate) fn save_app_draft(&mut self, prompt: String, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_text(prompt, cx));

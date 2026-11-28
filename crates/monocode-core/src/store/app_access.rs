@@ -51,6 +51,16 @@ impl Store {
                 .map(|s| (s, false))
                 .ok_or("The session created by this request was removed".into());
         }
+        // A remote child is a host-owned session: a desktop binding, which the
+        // first turn creates on the host. It never enters the session table.
+        if project.starts_with("remote://") {
+            let session = self.create(provider, project)?;
+            self.save_setting(
+                &key,
+                &json!({"fingerprint":fingerprint,"sessionId":session.id}).to_string(),
+            )?;
+            return Ok((session, true));
+        }
         if self.shared.is_some() {
             self.save_setting(&key, &json!({"fingerprint":fingerprint}).to_string())?;
             let original = format!(
@@ -164,6 +174,37 @@ mod tests {
             if expected.chars().count() <= 12000 {
                 assert_eq!(report, expected);
             }
+        }
+    }
+
+    /// An agent of a remote lead is a host session too: a desktop binding the
+    /// first turn creates on the host, found again when the call is retried.
+    #[test]
+    fn an_app_launch_in_a_remote_project_reserves_a_remote_binding() {
+        for shared in [false, true] {
+            let store = if shared {
+                Store::open_monocode(Path::new(":memory:")).unwrap()
+            } else {
+                Store::open(Path::new(":memory:")).unwrap()
+            };
+            let project = store
+                .remember_remote_project("env", &json!({"id":"project","cwd":"C:\\host\\repo"}))
+                .unwrap();
+            let (child, fresh) = store
+                .create_app_session(-7, "req", "print", "pi", &project.key)
+                .unwrap();
+            assert!(fresh);
+            assert_eq!(child.cwd, project.key);
+            let binding = store.remote_session(child.id).unwrap().unwrap();
+            assert_eq!(binding.project.project_id, "project");
+            assert!(binding.session_id.is_none());
+            let (again, fresh) = store
+                .create_app_session(-7, "req", "print", "pi", &project.key)
+                .unwrap();
+            assert_eq!((again.id, fresh), (child.id, false));
+            assert!(store
+                .create_app_session(-7, "req", "other", "pi", &project.key)
+                .is_err());
         }
     }
 

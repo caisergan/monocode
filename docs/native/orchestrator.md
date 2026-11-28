@@ -21,7 +21,8 @@ scopes on its own.
   `agents.start` makes it a lead for good, as a sent `/orchestrator` would
   (`Conversation::become_lead`); that result carries a `lead` note
   (`orchestration::BECAME_LEAD`) so the turn knows wake-ups follow. Plan,
-  read-only, remote and Mono turns get no hint.
+  read-only and Mono turns get no hint. Remote turns get it through their
+  host (see Remote projects below).
 - The composer's bottom bar shows Orchestrator (the mode's icon and tint,
   after the checkout and branch) while the mode is selected and for as long as
   the thread is a lead, also one that became a lead by delegating.
@@ -60,6 +61,40 @@ scopes on its own.
 - Agents get no app access of their own, so they cannot start agents:
   `Shell::add` gives an agent's session no app credentials, and app calls from
   a session on any lead's roster are refused.
+
+## Remote projects
+
+A thread in a remote project leads agents the same way; its agents are host
+sessions in the same project on that machine.
+
+- The host runs a loopback relay (`host/app-relay.ts`). Every provider child
+  gets `MONOCODE_APP_ENDPOINT`, `MONOCODE_APP_TOKEN` (an HMAC of the host
+  session ID) and `MONOCODE_APP_SESSION`, and runs
+  `"<node>" "<host bundle>" app ACTION --json JSON` (`environment.describe`
+  names it as `appCli`, with capability `sessions.appAccess`). A call is
+  accepted only while that session's running turn was sent with
+  `appAccess: true`.
+- The desktop sends the same hint or lead instructions as a local turn, as the
+  send's `context`: the host puts it ahead of the agent's prompt and keeps
+  only the user's text in the transcript (`runtime/remote.rs`, `app_context`).
+- While it follows the turn, the desktop polls `app.pending`, hands each call
+  to its own project bridge with the desktop session as the caller
+  (`mono::bridge::relay_remote`), and answers with `app.reply`. A call nobody
+  collects within 20 s fails with "not following this session"; MonoCode has
+  to be open, as for local leads.
+- On a remote caller, `agents.*`, `models.list` (the host's catalog) and
+  `worktrees.list`/`worktrees.create` (host RPCs) work;
+  `sessions.*`, notes and Operator stay local
+  (`orchestration::remote_app_action`). `app help` is answered by the desktop.
+- `agents.start` (`shell/remote_agents.rs`) checks the harness and model
+  against the host's catalog (a bare model name takes its `harness:` prefix),
+  reserves a remote binding (`create_app_session` on a `remote://` project)
+  and makes the agent's worktree with `git.worktreeCreate` and
+  `concurrent: true`, which waits only for a branch switch, not for idle
+  sessions, because the lead's turn is running. Branches are
+  `mc/agent-<name>-<abs(id)>`; `base` may also be a commit. The first prompt
+  goes out as the agent's first turn, which creates its host session.
+  Checkouts in results and in the agent's brief are the host's own paths.
 
 ## Commands
 

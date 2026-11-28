@@ -15,6 +15,8 @@ import { HostEngine } from "./engine";
 import { HostStore } from "./store";
 import { createHostServer } from "./server";
 import { HostChildBackend } from "./child-backend";
+import { AppRelay } from "./app-relay";
+import { appClient } from "./app-client";
 import { configureChildBackend } from "../src/integrations/harness/core/child";
 import type { SendTurnInput } from "../src/integrations/harness/core/types";
 import type { RemoteProvider } from "../src/features/connections/model/protocol";
@@ -32,7 +34,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function setup(providers: RemoteProvider[] = ["codex"]) {
+async function setup(providers: RemoteProvider[] = ["codex"], relay?: AppRelay) {
   const directory = mkdtempSync(join(tmpdir(), "monocode-server-test-"));
   const store = new HostStore(join(directory, "host.db"));
   let turn: SendTurnInput | undefined;
@@ -56,7 +58,7 @@ async function setup(providers: RemoteProvider[] = ["codex"]) {
   // Follow production's canonicalization, including Windows 8.3 paths such
   // as RUNNER~1 in the CI runner's temporary directory.
   const project = await engine.openProject(directory);
-  const server = createHostServer(engine, providers);
+  const server = createHostServer(engine, providers, undefined, { relay });
   try {
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -772,5 +774,105 @@ describe("remote host API", () => {
     expect(
       (await s.call("git.index", { projectId: project.id })).value.result.files,
     ).toEqual([]);
+  });
+});
+
+describe("app access relay over RPC", () => {
+  // Never let git find the repository a hook runs in.
+  const gitEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+  );
+
+  it("describes the relay and hands a running turn's calls to the desktop", async () => {
+    const plain = await setup();
+    const described = (await plain.call("environment.describe")).value.result;
+    expect(described.capabilities).not.toContain("sessions.appAccess");
+    expect(described.appCli).toBeUndefined();
+
+    const relay = new AppRelay();
+    cleanups.push(async () => relay.close());
+    await relay.start();
+    const s = await setup(["codex"], relay);
+    relay.authorize((id) => s.engine.appAccess(id));
+    const describe = (await s.call("environment.describe")).value.result;
+    expect(describe.capabilities).toContain("sessions.appAccess");
+    expect(describe.appCli).toContain("node");
+    const sessionId = (
+      await s.call("commands.dispatch", {
+        type: "create", commandId: "lead", projectId: s.project.id,
+        harness: "codex", model: "codex:test", runtimeMode: "supervised",
+      })
+    ).value.result.sessionId;
+    // Without the grant a turn's agent cannot reach the desktop.
+    const env = relay.environment(sessionId);
+    await expect(appClient(["agents.list"], env)).resolves.toMatchObject({ ok: false });
+    expect(
+      (await s.call("commands.dispatch", {
+        type: "send", commandId: "lead-send", sessionId, text: "Delegate",
+        context: "<monocode_agents>use the CLI</monocode_agents>", appAccess: true,
+      })).status,
+    ).toBe(200);
+    await vi.waitFor(() => expect(s.send).toHaveBeenCalled());
+    expect(s.turn().text).toBe("<monocode_agents>use the CLI</monocode_agents>\n\nDelegate");
+    const call = appClient(["agents.list", "--request-id", "list-1"], env);
+    let requests: any[] = [];
+    await vi.waitFor(async () => {
+      requests = (await s.call("app.pending", { sessionId })).value.result.requests;
+      expect(requests).toHaveLength(1);
+    });
+    expect(requests[0]).toMatchObject({ requestId: "list-1", action: "agents.list" });
+    expect(
+      (await s.call("app.reply", {
+        sessionId, id: requests[0].id, ok: true, result: { agents: [] },
+      })).value.result,
+    ).toEqual({ accepted: true });
+    await expect(call).resolves.toEqual({ ok: true, result: { agents: [] }, requestId: "list-1" });
+    // A desktop's error reaches the agent as one.
+    const failing = appClient(["agents.start", "--json", '{"name":"a","prompt":"x"}'], env);
+    await vi.waitFor(async () => {
+      requests = (await s.call("app.pending", { sessionId })).value.result.requests;
+      expect(requests).toHaveLength(1);
+    });
+    await s.call("app.reply", { sessionId, id: requests[0].id, ok: false, error: "No such harness" });
+    await expect(failing).resolves.toMatchObject({ ok: false, error: "No such harness" });
+    expect((await s.call("app.pending", { sessionId: "missing" })).status).not.toBe(200);
+    s.finish();
+  });
+
+  it("makes an agent's worktree while its lead's turn runs, also from a commit", async () => {
+    const s = await setup();
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: s.project.cwd, env: gitEnv }).toString().trim();
+    git("init", "-q");
+    git("config", "core.autocrlf", "false");
+    git("checkout", "-q", "-b", "main");
+    writeFileSync(join(s.project.cwd, ".gitignore"), "host.db*\n");
+    writeFileSync(join(s.project.cwd, "file.txt"), "initial\n");
+    git("add", ".gitignore", "file.txt");
+    git("-c", "core.hooksPath=/dev/null", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "initial");
+    const commit = git("rev-parse", "HEAD");
+    cleanups.push(async () =>
+      rmSync(join(s.project.cwd, "..", `${s.project.name}-worktrees`), { recursive: true, force: true }),
+    );
+    const sessionId = (
+      await s.call("commands.dispatch", {
+        type: "create", commandId: "running-lead", projectId: s.project.id,
+        harness: "codex", model: "codex:test", runtimeMode: "supervised",
+      })
+    ).value.result.sessionId;
+    await s.call("commands.dispatch", { type: "send", commandId: "busy", sessionId, text: "Work" });
+    await vi.waitFor(() => expect(s.send).toHaveBeenCalled());
+    const idleOnly = await s.call("git.worktreeCreate", {
+      projectId: s.project.id, branch: "mc/agent-a-1", base: "HEAD", existing: false,
+    });
+    expect(idleOnly.status).not.toBe(200);
+    const created = await s.call("git.worktreeCreate", {
+      projectId: s.project.id, branch: "mc/agent-a-1", base: commit.slice(0, 12),
+      existing: false, concurrent: true,
+    });
+    expect(created.status).toBe(200);
+    expect(created.value.result.branch).toBe("mc/agent-a-1");
+    expect(git("-C", created.value.result.path, "rev-parse", "HEAD")).toBe(commit);
+    s.finish();
   });
 });

@@ -18,6 +18,7 @@ import {
   type RemoteProvider,
 } from "../src/features/connections/model/protocol";
 import { providerLaunch, resolveProvider } from "./process";
+import { APP_ENVIRONMENT } from "./app-relay";
 
 const exec = promisify(execFile);
 const ALLOWED_EXEC_ARGS: readonly (readonly string[])[] = [
@@ -107,6 +108,8 @@ export class HostChildBackend implements ChildBackend {
 
   constructor(
     private readonly binaries: Partial<Record<RemoteProvider, string>> = {},
+    /** Variables for a session's children, such as its app access. */
+    private readonly environment: (id: string) => Record<string, string> = () => ({}),
   ) {
     this.events.setMaxListeners(0);
   }
@@ -361,7 +364,7 @@ export class HostChildBackend implements ChildBackend {
         stdio: ["pipe", "pipe", "pipe", "pipe"],
         detached: process.platform !== "win32",
         windowsHide: true,
-        env: { ...process.env, MONOCODE_HOST: "1" },
+        env: this.childEnvironment(id),
       },
     );
     this.children.set(id, child);
@@ -379,6 +382,14 @@ export class HostChildBackend implements ChildBackend {
       child.once("error", reject);
     });
     return child.pid!;
+  }
+
+  /** The host's own app access, if it was started from an app session, is
+   * never handed on: a child reaches the desktop only for its own session. */
+  private childEnvironment(id: string): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env, MONOCODE_HOST: "1" };
+    for (const key of APP_ENVIRONMENT) delete env[key];
+    return { ...env, ...this.environment(id) };
   }
 
   private lines(

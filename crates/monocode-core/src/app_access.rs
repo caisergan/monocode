@@ -181,13 +181,33 @@ pub fn models_catalog(profiles: Vec<(Kind, crate::accounts::Profile)>) -> Result
         .into_iter()
         .map(|j| j.join().map_err(|_| "Model discovery failed".to_owned()))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"harnesses":harnesses,"runtimeModes":[
+    Ok(json!({"harnesses":harnesses,"runtimeModes":runtime_modes()}))
+}
+
+/// models.list for a remote project: the harnesses installed on its machine
+/// and the models its host reports, with host model IDs.
+pub fn remote_models_catalog(cwd: &str) -> Result<Value, String> {
+    Ok(remote_catalog_json(&crate::catalog::remote_catalog(cwd)?))
+}
+fn remote_catalog_json(catalog: &crate::catalog::RemoteCatalog) -> Value {
+    let harnesses: Vec<Value> = catalog
+        .providers
+        .iter()
+        .map(|kind| {
+            let models = catalog.models.get(kind).map(Vec::as_slice).unwrap_or(&[]);
+            json!({"id":kind.id(),"available":true,"models":models.iter().map(|m|model_description(*kind,m)).collect::<Vec<_>>(),"error":catalog.errors.get(kind)})
+        })
+        .collect();
+    json!({"harnesses":harnesses,"runtimeModes":runtime_modes()})
+}
+fn runtime_modes() -> Value {
+    json!([
         {"id":"read-only","label":"Read-only","description":"Inspect without changing files"},
         {"id":"supervised","label":"Supervised","description":"Ask before changes requiring approval"},
         {"id":"auto-accept-edits","label":"Auto-accept edits","description":"Allow file edits with approval for other actions"},
         {"id":"auto","label":"Auto","description":"Review approvals automatically"},
         {"id":"full-access","label":"Full access","description":"Allow actions with full access"}
-    ]}))
+    ])
 }
 
 /// Account choice is supplied by the caller; transports and credentials are never

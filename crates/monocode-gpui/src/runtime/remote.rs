@@ -470,6 +470,99 @@ fn reply(question: &Question, answers: Vec<Vec<String>>) -> Value {
     }
     json!({"kind":"answered","answers":selected,"custom":custom})
 }
+/// Threads that may reach the app from their remote turn: leads, and threads
+/// that may still delegate. Agents and read-only turns may not.
+fn remote_app_access(settings: &Settings) -> bool {
+    (settings.orchestrator_enabled && settings.mono.is_none() && !settings.master)
+        || super::may_delegate(settings)
+}
+/// The app instructions this turn's agent reads ahead of the prompt, as a
+/// local turn gets them, naming the host's own CLI. None when the host cannot
+/// relay app calls, for native slash commands, and for threads without access.
+fn app_context(
+    settings: &Settings,
+    prompt: &str,
+    descriptor: &Value,
+) -> Result<Option<String>, String> {
+    let cli = descriptor["appCli"].as_str().filter(|_| {
+        descriptor["capabilities"].as_array().is_some_and(|all| {
+            all.iter()
+                .any(|c| c == monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY)
+        })
+    });
+    let Some(cli) = cli else {
+        if settings.orchestrator {
+            return Err(
+                "Update MonoCode Host in Connections settings to use Orchestrator on this machine."
+                    .into(),
+            );
+        }
+        return Ok(None);
+    };
+    if prompt.trim_start().starts_with('/') || !remote_app_access(settings) {
+        return Ok(None);
+    }
+    Ok(Some(if settings.orchestrator_enabled {
+        monocode_core::orchestration::lead_context(cli, settings.orchestrator)
+    } else {
+        monocode_core::orchestration::delegation_hint(cli)
+    }))
+}
+/// Hand one call an agent made through its host to the app, as the app's own
+/// bridge does for a local turn, and send the answer back. The caller is the
+/// desktop session that follows the turn, so the app checks it like one of
+/// its own calls.
+fn relay_app_call(
+    client: &Arc<monocode_core::remote::Connections>,
+    machine: &str,
+    host_session: &str,
+    session: i64,
+    request: &Value,
+) {
+    let Some(call_id) = request["id"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let (client, machine, host_session) =
+        (client.clone(), machine.to_owned(), host_session.to_owned());
+    let (request_id, action, input) = (
+        request["requestId"].as_str().unwrap_or_default().to_owned(),
+        request["action"].as_str().unwrap_or_default().to_owned(),
+        request["input"].clone(),
+    );
+    std::thread::spawn(move || {
+        let answer = if request_id.is_empty() || action.is_empty() || !input.is_object() {
+            Err("Invalid app request".to_owned())
+        } else {
+            let (reply, result) = std::sync::mpsc::channel();
+            monocode_core::mono::bridge::relay_remote(monocode_core::mono::bridge::Call {
+                session,
+                request_id,
+                action,
+                input,
+                reply,
+            })
+            .and_then(|()| {
+                result
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap_or_else(|_| {
+                        Err("App request timed out; retry using the same request ID".into())
+                    })
+            })
+        };
+        let mut params = json!({"sessionId": host_session, "id": call_id});
+        match answer {
+            Ok(result) => {
+                params["ok"] = json!(true);
+                params["result"] = result;
+            }
+            Err(error) => {
+                params["ok"] = json!(false);
+                params["error"] = json!(error);
+            }
+        }
+        let _ = client.request(&machine, "app.reply", params);
+    });
+}
 pub(crate) fn run(
     summary: Session,
     prompt: String,
@@ -521,6 +614,9 @@ pub(crate) fn run_with_client(
         let attaching = action["type"] == "attach";
         let retrying = action["type"] == "retry";
         let mut handed_off = false;
+        // Whether this turn's agent may call the app through its host. A
+        // re-observed turn keeps the grant its send carried.
+        let mut relay = remote_app_access(&settings);
         if !attaching
             && let Some(recovery) = binding
                 .rejected
@@ -537,10 +633,8 @@ pub(crate) fn run_with_client(
             if !binding.outbox.is_empty() {
                 return Err("A remote command needs confirmation. Choose Retry before sending another message.".into());
             }
-            if settings.operator || settings.orchestrator {
-                return Err(
-                    "Operator and orchestration are not available on remote projects".into(),
-                );
+            if settings.operator {
+                return Err("Operator is not available on remote projects".into());
             }
             if settings
                 .model
@@ -566,6 +660,17 @@ pub(crate) fn run_with_client(
                     }
                 }
             }
+            // An unreachable host fails below as before, after the command
+            // is journaled for Retry; it only costs this turn its app access.
+            let described = client.request(&machine.id, "environment.describe", json!({}));
+            let context = match &described {
+                Ok(descriptor) => app_context(&settings, &prompt, descriptor)?,
+                Err(_) => None,
+            };
+            let describe = || match &described {
+                Ok(descriptor) => Ok(descriptor.clone()),
+                Err(_) => client.request(&machine.id, "environment.describe", json!({})),
+            };
             if binding.session_id.is_none() {
                 let mut create = command("create", None);
                 create["projectId"] = json!(binding.project.project_id);
@@ -613,6 +718,12 @@ pub(crate) fn run_with_client(
                 if settings.plan {
                     send["intent"] = json!("plan");
                 }
+                // The agent reads the app instructions; the transcript keeps
+                // only what the user wrote, as in local turns.
+                if let Some(context) = context.as_ref().filter(|_| operation == "send") {
+                    send["context"] = json!(context);
+                    send["appAccess"] = json!(true);
+                }
                 // A continued chat's recap goes out with its first message.
                 // Hosts without sessions.handoff would drop it and send only
                 // the typed text.
@@ -622,8 +733,7 @@ pub(crate) fn run_with_client(
                     .filter(|_| operation == "send")
                     .and_then(|handoff| Some((handoff, handoff.continued.as_ref()?)))
                 {
-                    let descriptor =
-                        client.request(&machine.id, "environment.describe", json!({}))?;
+                    let descriptor = describe()?;
                     if !descriptor["capabilities"]
                         .as_array()
                         .is_some_and(|all| all.iter().any(|c| c == "sessions.handoff"))
@@ -652,17 +762,20 @@ pub(crate) fn run_with_client(
             } else if operation == "removeDraft" {
                 send["draftBlockId"] = action["draftBlockId"].clone();
             }
+            relay = send["appAccess"] == true;
             binding.outbox.push(send);
             binding.rejected = None;
             binding.summary.has_messages = true;
             binding.summary.updated_at = monocode_core::time::now_ms();
             journal(&store, &binding)?;
-            let descriptor = client.request(&machine.id, "environment.describe", json!({}))?;
-            if !descriptor["providers"].as_array().is_some_and(|providers| {
-                providers
-                    .iter()
-                    .any(|provider| provider.as_str() == Some(&summary.provider))
-            }) {
+            if !describe()?["providers"]
+                .as_array()
+                .is_some_and(|providers| {
+                    providers
+                        .iter()
+                        .any(|provider| provider.as_str() == Some(&summary.provider))
+                })
+            {
                 return Err(format!(
                     "{} is not installed on this machine",
                     summary.provider
@@ -698,6 +811,7 @@ pub(crate) fn run_with_client(
         let mut steered = Vec::<String>::new();
         let mut steer_errors = Vec::<(String, String)>::new();
         let mut steering = Vec::<(String, Value)>::new();
+        let mut relay_failures = 0;
         loop {
             // Cancel is explicit Stop. Dropping the desktop receiver simply
             // ends observation, leaving the host process and run untouched.
@@ -774,6 +888,21 @@ pub(crate) fn run_with_client(
             last_revision = revision;
             if !running {
                 break;
+            }
+            if relay {
+                match client.request(&machine.id, "app.pending", json!({"sessionId": id})) {
+                    Ok(pending) => {
+                        relay_failures = 0;
+                        for request in pending["requests"].as_array().into_iter().flatten() {
+                            relay_app_call(&client, &machine.id, &id, summary.id, request);
+                        }
+                    }
+                    // Hosts before the relay do not know the method.
+                    Err(_) => {
+                        relay_failures += 1;
+                        relay = relay_failures < 3;
+                    }
+                }
             }
             if cancel.load(Ordering::Relaxed) && stopping_run.is_none() {
                 let run_id = snapshot["runId"]

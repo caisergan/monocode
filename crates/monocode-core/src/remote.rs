@@ -6,6 +6,7 @@ mod host_tools;
 pub mod protocol;
 mod ssh;
 pub mod ssh_askpass;
+pub mod worktrees;
 
 use ssh::{Job, Tunnel, Tunnels};
 pub use ssh::{JobView, Prompt, SshTarget};
@@ -462,6 +463,9 @@ fn supported_remote_method(method: &str) -> bool {
             | "sessions.sync"
             | "sessions.syncChunk"
             | "commands.dispatch"
+            // An agent's `monocode-host app` calls, relayed to this desktop.
+            | "app.pending"
+            | "app.reply"
             | "attachments.upload"
             | "attachments.read"
             | "devices.revokeSelf"
@@ -1029,6 +1033,8 @@ mod tests {
             "phones.invite",
             "phones.inviteStatus",
             "phones.serve",
+            "app.pending",
+            "app.reply",
         ] {
             assert!(supported_remote_method(method), "{method}");
         }

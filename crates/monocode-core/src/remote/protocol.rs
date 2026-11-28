@@ -4,6 +4,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 pub const HOST_PROTOCOL_VERSION: u64 = 1;
+/// The host relays a turn's `monocode-host app` calls (`app.pending`,
+/// `app.reply`) and describes its `appCli`. Older hosts drop a send's
+/// `context` and `appAccess`.
+pub const HOST_APP_ACCESS_CAPABILITY: &str = "sessions.appAccess";
 
 pub fn supported_providers() -> &'static [&'static str] {
     &[

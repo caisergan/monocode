@@ -1065,3 +1065,75 @@ describe("headless session ownership", () => {
     ).toThrow();
   });
 });
+
+describe("desktop app access", () => {
+  it("sends the desktop's context to the agent only and grants the running turn", async () => {
+    const { engine, store, turns, id } = setup();
+    expect(engine.appAccess(id)).toBe(false);
+    engine.command({
+      type: "send",
+      commandId: "lead-turn",
+      sessionId: id,
+      text: "Start two agents",
+      context: "<monocode_agents>\nUse the CLI\n</monocode_agents>",
+      appAccess: true,
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    expect(turns[0].input.text).toBe(
+      "<monocode_agents>\nUse the CLI\n</monocode_agents>\n\nStart two agents",
+    );
+    const user = store.session(id).session.blocks.find((block) => block.role === "user");
+    expect(user?.text).toBe("Start two agents");
+    expect(engine.appAccess(id)).toBe(true);
+    turns[0].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(engine.appAccess(id)).toBe(false);
+    // A turn sent without the grant has none.
+    engine.command({ type: "send", commandId: "plain", sessionId: id, text: "Next" });
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    expect(turns[1].input.text).toBe("Next");
+    expect(engine.appAccess(id)).toBe(false);
+    turns[1].finish();
+  });
+
+  it("accepts context and app access only on a send", () => {
+    expect(
+      parseCommand({ type: "send", commandId: "c", sessionId: "s", text: "Hi", context: "x", appAccess: true }),
+    ).toMatchObject({ context: "x", appAccess: true });
+    expect(() =>
+      parseCommand({ type: "draft", commandId: "c", sessionId: "s", text: "Hi", context: "x" }),
+    ).toThrow("Invalid turn context");
+    expect(() =>
+      parseCommand({ type: "send", commandId: "c", sessionId: "s", text: "Hi", appAccess: "yes" }),
+    ).toThrow("Invalid app access");
+    expect(() =>
+      parseCommand({ type: "send", commandId: "c", sessionId: "s", text: "Hi", context: "a".repeat(64_001) }),
+    ).toThrow("Invalid turn context");
+  });
+
+  it("makes agents' worktrees while a turn runs, one at a time", async () => {
+    const { engine, project, turns, id } = setup();
+    engine.command({ type: "send", commandId: "busy", sessionId: id, text: "Work" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await expect(engine.withIdleProject(project.id, async () => 1)).rejects.toThrow(
+      "Wait for running host sessions",
+    );
+    const order: string[] = [];
+    let release!: () => void;
+    const first = engine.withUnswitchedProject(project.id, async () => {
+      order.push("first");
+      await new Promise<void>((resolve) => (release = resolve));
+      order.push("first done");
+    });
+    const second = engine.withUnswitchedProject(project.id, async () => {
+      order.push("second");
+      return 2;
+    });
+    await vi.waitFor(() => expect(order).toEqual(["first"]));
+    release();
+    await expect(second).resolves.toBe(2);
+    await first;
+    expect(order).toEqual(["first", "first done", "second"]);
+    turns[0].finish();
+  });
+});

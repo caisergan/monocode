@@ -60,6 +60,8 @@ export type HostSession = {
   pinned?: boolean;
   /** Temporary branch created by the composer for automatic first-turn naming. */
   autoWorktreeBranch?: string;
+  /** The latest turn may reach the desktop app through `monocode-host app`. */
+  appAccess?: boolean;
   /** Host-only: the revision at which each block last changed. */
   blockRevisions?: Record<string, number>;
 };
@@ -97,6 +99,10 @@ export type RemoteHandoff = {
 };
 /** Hosts without it drop `handoff` from a send, so it must be checked first. */
 export const HOST_HANDOFF_CAPABILITY = "sessions.handoff";
+/** The host relays a turn's `monocode-host app` calls to the desktop, which
+ * polls `app.pending` and answers with `app.reply`. Hosts without it drop
+ * `appAccess` and `context` from a send. */
+export const HOST_APP_ACCESS_CAPABILITY = "sessions.appAccess";
 
 export type RemoteAttachment = {
   id: string;
@@ -191,6 +197,9 @@ export type HostCommand =
       draftBlockId?: string;
       planBlockId?: string;
       handoff?: RemoteHandoff;
+      /** Instructions for the agent only, ahead of the text; not shown. */
+      context?: string;
+      appAccess?: boolean;
     }
   | {
       type: "draft";

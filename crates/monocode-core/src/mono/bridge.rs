@@ -64,6 +64,28 @@ pub struct Server {
     endpoint: String,
     secret: Arc<String>,
     stop: Arc<AtomicBool>,
+    calls: async_channel::Sender<Call>,
+}
+/// Where calls from agents on remote machines go: the desktop's own project
+/// bridge, which checks them like local calls. Their caller is the desktop
+/// session that follows the remote turn.
+static REMOTE_RELAY: std::sync::Mutex<Option<async_channel::Sender<Call>>> =
+    std::sync::Mutex::new(None);
+/// Route calls relayed from remote hosts into this server's handler.
+pub fn set_remote_relay(server: &Server) {
+    *REMOTE_RELAY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(server.calls.clone());
+}
+/// Hand a call relayed from a remote host to the app. Blocks while the app's
+/// queue is full; fails when the app has no project bridge.
+pub fn relay_remote(call: Call) -> Result<(), String> {
+    let sender = REMOTE_RELAY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .ok_or("MonoCode app access is not available")?;
+    sender.send_blocking(call).map_err(|_| "App closed".into())
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -83,6 +105,7 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = async_channel::bounded(32);
+        let calls = tx.clone();
         let owner = stop.clone();
         let key = secret.clone();
         std::thread::spawn(move || {
@@ -112,6 +135,7 @@ impl Server {
                 endpoint,
                 secret,
                 stop,
+                calls,
             },
             rx,
         ))
