@@ -466,7 +466,7 @@ impl Protocol {
         if self.activity(&v, &mut activity_events) {
             return Ok(activity_events);
         }
-        if let Some(events) = self.steer_response(&v) {
+        if let Some(events) = self.steer_response(&v)? {
             return Ok(events);
         }
         let mut started_turn = None;

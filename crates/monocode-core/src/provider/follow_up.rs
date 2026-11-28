@@ -14,6 +14,7 @@ impl Kind {
                 | Self::Pi
                 | Self::Omp
                 | Self::Hermes
+                | Self::Antigravity
                 | Self::OpenCode
         )
     }
@@ -109,7 +110,7 @@ impl Protocol {
                 self.text_key = None;
                 return Ok(vec![Event::FollowUp(message)]);
             }
-            Kind::Hermes | Kind::OpenCode => {
+            Kind::Hermes | Kind::Antigravity | Kind::OpenCode => {
                 let mut content = request.acp_content()?;
                 if request.kind == Kind::Hermes {
                     super::acp::hermes_steer(&mut content);
@@ -124,8 +125,10 @@ impl Protocol {
         self.steering.insert(wire, (message, Instant::now()));
         Ok(Vec::new())
     }
-    pub(super) fn steer_response(&mut self, value: &Value) -> Option<Vec<Event>> {
-        let wire = value["id"].as_str()?;
+    pub(super) fn steer_response(&mut self, value: &Value) -> Result<Option<Vec<Event>>, String> {
+        let Some(wire) = value["id"].as_str() else {
+            return Ok(None);
+        };
         let error = value.get("error").filter(|error| !error.is_null());
         let response = if self.request.kind.is_pi() {
             value["type"] == "response"
@@ -133,27 +136,29 @@ impl Protocol {
             value.get("result").is_some() || error.is_some()
         };
         if !response {
-            return None;
+            return Ok(None);
         }
-        if let Some(events) = self.hermes_trailed(wire, value) {
-            return Some(events);
+        if let Some(events) = self.acp_trailed(wire, value)? {
+            return Ok(Some(events));
         }
         // A timed-out request can answer later. It must never be interpreted as
         // a fatal error for the unrelated turn still running.
         if wire.starts_with("native-steer-") && !self.steering.contains_key(wire) {
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        let (message, _) = self.steering.remove(wire)?;
-        // Hermes answers a message it ran as a prompt of its own when that
+        let Some((message, _)) = self.steering.remove(wire) else {
+            return Ok(None);
+        };
+        // Hermes and Antigravity answer a steered `session/prompt` when that
         // prompt ends: one that Stop cancelled was never delivered.
-        let cancelled = self.request.kind == Kind::Hermes
+        let cancelled = matches!(self.request.kind, Kind::Hermes | Kind::Antigravity)
             && error.is_none()
             && value["result"]["stopReason"] == "cancelled";
         if cancelled {
-            return Some(vec![Event::FollowUpFailed {
+            return Ok(Some(vec![Event::FollowUpFailed {
                 id: message.id,
                 error: "Stopped before this message ran".into(),
-            }]);
+            }]));
         }
         if error.is_some() || (self.request.kind.is_pi() && value["success"] != true) {
             let error = error
@@ -162,13 +167,13 @@ impl Protocol {
                 .or_else(|| value["error"]["message"].as_str())
                 .or_else(|| value["error"].as_str())
                 .unwrap_or("The provider could not accept this follow-up");
-            Some(vec![Event::FollowUpFailed {
+            Ok(Some(vec![Event::FollowUpFailed {
                 id: message.id,
                 error: error.into(),
-            }])
+            }]))
         } else {
             self.text_key = None;
-            Some(vec![Event::FollowUp(message)])
+            Ok(Some(vec![Event::FollowUp(message)]))
         }
     }
     pub(super) fn expire_steering(&mut self) -> Vec<Event> {
@@ -176,10 +181,9 @@ impl Protocol {
         // JSON-RPC steer request deliberately waits without a response timer.
         let timeout = match self.request.kind {
             Kind::Pi | Kind::Omp => Duration::from_secs(15),
-            // Hermes has no arm: a steer it could not hand to the running
-            // turn runs as a prompt of its own and is answered when that
-            // ends. Failing it sooner asks the user to send again what
-            // Hermes is about to run.
+            // Hermes and Antigravity have no arm: a steered `session/prompt`
+            // is answered only when that prompt ends. Failing it sooner asks
+            // the user to send again what the provider is already running.
             Kind::OpenCode => Duration::from_secs(30),
             _ => return Vec::new(),
         };
@@ -363,5 +367,106 @@ for line in sys.stdin:
         .unwrap();
         assert!(delivered);
         assert_eq!(output, "BeforeAfter");
+    }
+
+    #[test]
+    fn antigravity_steers_with_plain_session_prompt_and_handles_pending_failures() {
+        assert!(Kind::Antigravity.can_steer());
+        let mut p = protocol(Kind::Antigravity);
+        p.request.provider_id = None;
+        let mut out = Vec::new();
+        let last = |out: &mut Vec<u8>| -> Value {
+            let text = String::from_utf8(std::mem::take(out)).unwrap();
+            serde_json::from_str(text.lines().last().unwrap()).unwrap()
+        };
+        p.acp_start(&mut out).unwrap();
+        let init = last(&mut out);
+        p.frame(json!({"id":init["id"],"result":{}}), &mut out)
+            .unwrap();
+        let new = last(&mut out);
+        p.frame(
+            json!({"id":new["id"],"result":{"sessionId":"agy-s","models":{"currentModelId":"gemini-4-neon"}}}),
+            &mut out,
+        )
+        .unwrap();
+        let prompt = loop {
+            let req = last(&mut out);
+            if req["method"] == "session/prompt" {
+                break req;
+            }
+            p.frame(json!({"id":req["id"],"result":{}}), &mut out)
+                .unwrap();
+        };
+        assert!(p.ready());
+
+        // Plain ACP prompt content — no Hermes `/steer ` prefix.
+        let m1 = Message {
+            id: "agy-1".into(),
+            text: "focus on tests".into(),
+            ..Default::default()
+        };
+        assert!(p.steer(m1, &mut out).unwrap().is_empty());
+        let steer1 = last(&mut out);
+        assert_eq!(steer1["method"], "session/prompt");
+        assert_eq!(steer1["params"]["sessionId"], "agy-s");
+        assert_eq!(steer1["params"]["prompt"][0]["text"], "focus on tests");
+
+        // No short ack expiry for Antigravity (like Hermes).
+        if let Some(old) = Instant::now().checked_sub(Duration::from_secs(120)) {
+            for (_, at) in p.steering.values_mut() {
+                *at = old;
+            }
+        }
+        assert!(p.expire_steering().is_empty());
+
+        // Pending steer rejected with RPC error -> FollowUpFailed without ending the turn.
+        let events = p
+            .frame(
+                json!({"id":steer1["id"],"error":{"code":-32603,"message":"Internal error","data":{"details":"rate limited"}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![Event::FollowUpFailed {
+                id: "agy-1".into(),
+                error: "rate limited".into(),
+            }]
+        );
+        assert!(!p.done);
+
+        // Pending steer cancelled before original settles -> FollowUpFailed, not FollowUp.
+        let m2 = Message {
+            id: "agy-2".into(),
+            text: "cancelled steer".into(),
+            ..Default::default()
+        };
+        assert!(p.steer(m2, &mut out).unwrap().is_empty());
+        let steer2 = last(&mut out);
+        let events = p
+            .frame(
+                json!({"id":steer2["id"],"result":{"stopReason":"cancelled"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![Event::FollowUpFailed {
+                id: "agy-2".into(),
+                error: "Stopped before this message ran".into(),
+            }]
+        );
+        assert!(!p.done);
+
+        // Original prompt still finishes the turn cleanly.
+        assert_eq!(
+            p.frame(
+                json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap(),
+            vec![Event::Done]
+        );
+        assert!(p.done);
     }
 }
