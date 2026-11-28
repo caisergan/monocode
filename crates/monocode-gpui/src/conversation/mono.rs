@@ -237,7 +237,7 @@ impl Conversation {
         if self.busy {
             if self.mono_ui.sending.is_some()
                 || !self.follow_ups.ready
-                || !Kind::from_id(&self.summary.provider).can_steer()
+                || !self.turn_takes_steer()
                 || self
                     .questions
                     .iter()
@@ -1523,5 +1523,47 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn mono_dispatch_gates_busy_steer_by_turn_takes_steer(cx: &mut TestAppContext) {
+        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let session = store.create("grok", "/project").unwrap();
+        let chat = cx.new(|cx| Conversation::new(session, Arc::new(Mutex::new(store)), cx));
+        let (send, receive) = std::sync::mpsc::channel();
+        let message = Message {
+            id: "m1".into(),
+            text: "adjust".into(),
+            sent_at: Some(42),
+            internal: false,
+            error: None,
+            attachments: Vec::new(),
+        };
+        chat.update(cx, |chat, cx| {
+            chat.loaded = true;
+            chat.busy = true;
+            chat.follow_ups.ready = true;
+            chat.controls = Some(send);
+            assert!(!chat.turn_takes_steer());
+            assert!(!chat.mono_dispatch(&message, cx));
+            assert!(receive.try_recv().is_err());
+
+            chat.summary.provider = "codex".into();
+            chat.summary.cwd = "remote://remote-test/project".into();
+            assert!(!chat.turn_takes_steer());
+            assert!(!chat.mono_dispatch(&message, cx));
+            assert!(receive.try_recv().is_err());
+
+            chat.remote_state
+                .capabilities
+                .insert("sessions.steer".into());
+            chat.remote_state.steer_providers.insert("codex".into());
+            assert!(chat.turn_takes_steer());
+            assert!(chat.mono_dispatch(&message, cx));
+            assert!(matches!(
+                receive.try_recv().unwrap().decision,
+                Decision::Steer(_)
+            ));
+        });
     }
 }

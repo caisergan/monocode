@@ -92,6 +92,72 @@ fn a_running_remote_turn_takes_messages_by_steer_or_queue(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn remote_turn_takes_steer_and_driven_message_follow_host_steer_providers(cx: &mut TestAppContext) {
+    let view = conversation(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.summary.has_messages = true;
+            view.busy = true;
+            view.follow_ups.state.paused = true;
+
+            // Remote codex requires both sessions.steer and codex in steer_providers.
+            assert!(!view.turn_takes_steer());
+            assert_eq!(
+                view.driven_message("without capability".into(), true, None, None, cx),
+                Ok(agents::Delivery::Queued)
+            );
+            assert!(!view.follow_ups.state.messages.last().unwrap().steer);
+
+            view.remote_state.steer_providers.insert("codex".into());
+            assert!(
+                !view.turn_takes_steer(),
+                "steer_providers without sessions.steer capability must not steer"
+            );
+
+            view.remote_state
+                .capabilities
+                .insert("sessions.steer".into());
+            assert!(view.turn_takes_steer());
+            assert_eq!(
+                view.driven_message("with capability and provider".into(), true, None, None, cx),
+                Ok(agents::Delivery::Steer)
+            );
+            assert!(view.follow_ups.state.messages.last().unwrap().steer);
+
+            // An Antigravity remote chat connected to a host without antigravity in steer_providers queues.
+            view.summary.provider = "antigravity".into();
+            assert!(!view.turn_takes_steer());
+            assert_eq!(
+                view.driven_message("older host".into(), true, None, None, cx),
+                Ok(agents::Delivery::Queued)
+            );
+            assert!(!view.follow_ups.state.messages.last().unwrap().steer);
+
+            view.remote_state
+                .steer_providers
+                .insert("antigravity".into());
+            assert!(view.turn_takes_steer());
+            assert_eq!(
+                view.driven_message("updated host".into(), true, None, None, cx),
+                Ok(agents::Delivery::Steer)
+            );
+            assert!(view.follow_ups.state.messages.last().unwrap().steer);
+
+            // Busy remote draft_action routes to remote_draft_action and never marks a local steer.
+            view.follow_ups.state.draft = Some(monocode_core::follow_up::Message {
+                id: "remote-draft".into(),
+                text: "Draft text".into(),
+                ..Default::default()
+            });
+            let before = view.follow_ups.state.messages.len();
+            view.draft_action(true, cx);
+            assert_eq!(view.follow_ups.state.messages.len(), before);
+            assert!(view.follow_ups.state.draft.is_some());
+        })
+    });
+}
+
+#[gpui::test]
 fn remote_capability_and_command_guards_keep_composer_and_attachments(cx: &mut TestAppContext) {
     let view = conversation(cx);
     cx.update(|cx| {

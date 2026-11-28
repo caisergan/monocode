@@ -270,7 +270,7 @@ impl Conversation {
             message.steer = cx
                 .try_global::<crate::settings::Preferences>()
                 .is_none_or(|prefs| prefs.follow_up == "steer")
-                && Kind::from_id(&self.summary.provider).can_steer();
+                && self.turn_takes_steer();
             if !self.busy {
                 self.follow_ups.requested = Some(message.id.clone());
             }
@@ -644,10 +644,11 @@ impl Conversation {
                                         }
                                     })))
                             })
-                            .when(message.send_at.is_none() && Kind::from_id(&self.summary.provider).can_steer(), |d| d.child(queue_button("queue-steer", "Steer queued message", "queue-steer").w_auto().px_2().gap(px(6.)).opacity(if sending { 0.4 } else { 1. }).child("Steer").on_click(cx.listener(move |this, _, _, cx| {
+                            .when(message.send_at.is_none() && self.turn_takes_steer(), |d| d.child(queue_button("queue-steer", "Steer queued message", "queue-steer").w_auto().px_2().gap(px(6.)).opacity(if sending { 0.4 } else { 1. }).child("Steer").on_click(cx.listener(move |this, _, _, cx| {
+                                let can_steer = this.turn_takes_steer();
                                 if !sending && let Some(message) = this.follow_ups.state.messages.iter_mut().find(|m| m.id == steer) {
-                                    if !message.can_steer() && this.busy { return; }
-                                    message.steer = true;
+                                    if (!message.can_steer() || !can_steer) && this.busy { return; }
+                                    message.steer = can_steer;
                                     message.error = None;
                                     this.follow_ups.requested = Some(steer.clone());
                                     this.save_follow_ups(cx);
@@ -678,6 +679,7 @@ fn queue_button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .role(Role::Button)
         .aria_label(label)
         .size(px(24.))
@@ -1311,6 +1313,234 @@ mod tests {
                     [std::path::PathBuf::from("/tmp/new-file.txt")]
                 );
                 assert!(view.follow_ups.state.draft.is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn draft_action_gates_steer_by_turn_takes_steer(cx: &mut TestAppContext) {
+        for (provider, expected_steer) in [("codex", true), ("grok", false)] {
+            let window = conversation(cx);
+            cx.update(|cx| {
+                cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                    prefs.follow_up = "steer".into()
+                })
+            });
+            window
+                .update(cx, |view, _, cx| {
+                    view.summary.provider = provider.into();
+                    view.input
+                        .update(cx, |i, cx| i.set_text("/draft send later".into(), cx));
+                    view.send(cx);
+                    view.busy = true;
+                    view.follow_ups.state.paused = true;
+                    assert_eq!(view.turn_takes_steer(), expected_steer);
+                    view.draft_action(true, cx);
+                    assert_eq!(view.follow_ups.state.messages.len(), 1);
+                    assert_eq!(view.follow_ups.state.messages[0].steer, expected_steer);
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn message_queue_steer_button_and_enqueue_follow_remote_steer_providers(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        cx.update(|cx| {
+            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                prefs.follow_up = "steer".into()
+            });
+            cx.set_reduce_motion(true);
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.cwd = "remote://remote-test/home/me/project".into();
+                view.summary.has_messages = true;
+                view.remote_state.online = true;
+                view.busy = true;
+                view.follow_ups.state.paused = true;
+                assert!(
+                    !view.turn_takes_steer(),
+                    "remote codex must not steer without host capability and steerProviders"
+                );
+                view.input
+                    .update(cx, |i, cx| i.set_text("queued remote follow-up".into(), cx));
+                assert_eq!(
+                    view.follow_up_action(false, cx),
+                    Some(("Queue", "queue-list"))
+                );
+                view.send(cx);
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
+                assert!(!view.follow_ups.state.messages[0].steer);
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert!(
+            visual.debug_bounds("queue-edit").is_some(),
+            "queued message row must be rendered"
+        );
+        assert!(
+            visual.debug_bounds("queue-steer").is_none(),
+            "Steer button must stay hidden when host lacks sessions.steer"
+        );
+
+        // Capability alone without this provider in steer_providers still hides Steer.
+        window
+            .update(visual, |view, _, cx| {
+                view.remote_state
+                    .capabilities
+                    .insert("sessions.steer".into());
+                view.remote_state.steer_providers.insert("claude".into());
+                assert!(!view.turn_takes_steer());
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(
+            visual.debug_bounds("queue-steer").is_none(),
+            "Steer button must stay hidden when codex is absent from steer_providers"
+        );
+
+        // Adding codex to steer_providers reveals Steer and lets it mark the queued message.
+        window
+            .update(visual, |view, _, cx| {
+                view.remote_state.steer_providers.insert("codex".into());
+                assert!(view.turn_takes_steer());
+                assert_eq!(
+                    view.follow_up_action(false, cx),
+                    Some(("Steer", "queue-steer"))
+                );
+                cx.notify();
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let steer_bounds = visual
+            .debug_bounds("queue-steer")
+            .expect("Steer button must appear when host steers codex");
+        visual.simulate_click(steer_bounds.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                let message = &view.follow_ups.state.messages[0];
+                assert!(message.steer);
+                assert_eq!(
+                    view.follow_ups.requested.as_deref(),
+                    Some(message.id.as_str())
+                );
+            })
+            .unwrap();
+
+        // Remote Antigravity and a locally non-steerable provider (grok) follow host steer_providers.
+        for provider in ["antigravity", "grok"] {
+            window
+                .update(visual, |view, _, cx| {
+                    view.summary.provider = provider.into();
+                    assert!(!view.turn_takes_steer());
+                    cx.notify();
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            assert!(
+                visual.debug_bounds("queue-steer").is_none(),
+                "Steer button must stay hidden for remote {provider} when unlisted"
+            );
+
+            window
+                .update(visual, |view, _, cx| {
+                    view.remote_state.steer_providers.insert(provider.into());
+                    assert!(view.turn_takes_steer());
+                    cx.notify();
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            assert!(
+                visual.debug_bounds("queue-steer").is_some(),
+                "Steer button must show for remote {provider} when host lists it"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn driven_message_returns_steer_or_queued_from_turn_takes_steer(cx: &mut TestAppContext) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.busy = true;
+                view.follow_ups.state.paused = true;
+
+                // Local steerable provider (codex): steer=true steers, steer=false queues.
+                assert!(view.turn_takes_steer());
+                assert_eq!(
+                    view.driven_message("steer local".into(), true, None, None, cx),
+                    Ok(agents::Delivery::Steer)
+                );
+                assert!(view.follow_ups.state.messages.last().unwrap().steer);
+                assert_eq!(
+                    view.driven_message("queue local".into(), false, None, None, cx),
+                    Ok(agents::Delivery::Queued)
+                );
+                assert!(!view.follow_ups.state.messages.last().unwrap().steer);
+
+                // Local non-steerable provider (grok): always queues.
+                view.summary.provider = "grok".into();
+                assert!(!view.turn_takes_steer());
+                assert_eq!(
+                    view.driven_message("local grok".into(), true, None, None, cx),
+                    Ok(agents::Delivery::Queued)
+                );
+                assert!(!view.follow_ups.state.messages.last().unwrap().steer);
+
+                // Remote codex: queues unless host advertises sessions.steer + codex.
+                view.summary.provider = "codex".into();
+                view.summary.cwd = "remote://remote-test/home/me/project".into();
+                assert!(!view.turn_takes_steer());
+                assert_eq!(
+                    view.driven_message("remote no cap".into(), true, None, None, cx),
+                    Ok(agents::Delivery::Queued)
+                );
+                assert!(!view.follow_ups.state.messages.last().unwrap().steer);
+
+                view.remote_state
+                    .capabilities
+                    .insert("sessions.steer".into());
+                assert!(!view.turn_takes_steer());
+                assert_eq!(
+                    view.driven_message("remote unlisted".into(), true, None, None, cx),
+                    Ok(agents::Delivery::Queued)
+                );
+                assert!(!view.follow_ups.state.messages.last().unwrap().steer);
+
+                view.remote_state.steer_providers.insert("codex".into());
+                assert!(view.turn_takes_steer());
+                assert_eq!(
+                    view.driven_message("remote codex steer".into(), true, None, None, cx),
+                    Ok(agents::Delivery::Steer)
+                );
+                assert!(view.follow_ups.state.messages.last().unwrap().steer);
+
+                // Remote antigravity follows steer_providers rather than local Kind::can_steer().
+                view.summary.provider = "antigravity".into();
+                assert!(!view.turn_takes_steer());
+                assert_eq!(
+                    view.driven_message("remote antigravity queued".into(), true, None, None, cx),
+                    Ok(agents::Delivery::Queued)
+                );
+                assert!(!view.follow_ups.state.messages.last().unwrap().steer);
+
+                view.remote_state
+                    .steer_providers
+                    .insert("antigravity".into());
+                assert!(view.turn_takes_steer());
+                assert_eq!(
+                    view.driven_message("remote antigravity steer".into(), true, None, None, cx),
+                    Ok(agents::Delivery::Steer)
+                );
+                assert!(view.follow_ups.state.messages.last().unwrap().steer);
             })
             .unwrap();
     }
