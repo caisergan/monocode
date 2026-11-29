@@ -143,7 +143,7 @@ impl Section {
                 "transcript composer prompt message diff review layout format save editor"
             }
             Section::Providers => {
-                "account sign in login model harness claude codex gemini cli default hooks"
+                "account sign in login model harness claude codex gemini antigravity cli default hooks compact"
             }
             Section::Mcp => {
                 "tools servers connections oauth authenticate login claude codex cursor opencode"
@@ -548,6 +548,12 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "entrypoint sdk-cli label usage limit 5-hour window rate experimental",
     ),
     (
+        "antigravity-auto-compact",
+        Section::Providers,
+        "Antigravity auto-compact threshold",
+        "antigravity agy auto compact compaction threshold context window override token",
+    ),
+    (
         "idle-agents",
         Section::Providers,
         "Keep idle agents ready",
@@ -702,5 +708,18 @@ mod tests {
                 .iter()
                 .any(|r| r.section == Section::Archive && r.setting.is_none())
         );
+    }
+
+    #[test]
+    fn antigravity_auto_compact_setting_is_searchable() {
+        for query in ["antigravity", "auto-compact", "agy", "compaction"] {
+            let results = search(query, "");
+            assert!(
+                results.iter().any(|r| {
+                    r.section == Section::Providers && r.setting == Some("antigravity-auto-compact")
+                }),
+                "query {query:?} did not match antigravity-auto-compact: {results:?}"
+            );
+        }
     }
 }

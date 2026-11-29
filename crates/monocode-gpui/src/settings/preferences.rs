@@ -98,6 +98,8 @@ pub(crate) struct Preferences {
     pub claude_hooks: bool,
     /// Experimental: report Monocode instead of `sdk-cli` as Claude's entrypoint.
     pub claude_entrypoint: bool,
+    /// Optional `AGY_CLI_AUTO_COMPACT_OVERRIDE` value for Antigravity (`agy`).
+    pub antigravity_auto_compact: Option<String>,
     pub binary_paths: HashMap<String, String>,
     pub disabled_skill_paths: Vec<String>,
     pub skill_source_paths: Vec<String>,
@@ -195,6 +197,7 @@ impl Default for Preferences {
             idle_agents: 3,
             claude_hooks: true,
             claude_entrypoint: false,
+            antigravity_auto_compact: None,
             binary_paths: HashMap::new(),
             disabled_skill_paths: Vec::new(),
             skill_source_paths: Vec::new(),
@@ -352,5 +355,15 @@ mod decoration_tests {
         assert!(!restored.wayland_window_decorations);
         restored.restore_appearance();
         assert!(restored.wayland_window_decorations);
+    }
+
+    #[test]
+    fn antigravity_auto_compact_defaults_to_none_and_persists() {
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.antigravity_auto_compact, None);
+        prefs.antigravity_auto_compact = Some("85%".into());
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.antigravity_auto_compact.as_deref(), Some("85%"));
     }
 }

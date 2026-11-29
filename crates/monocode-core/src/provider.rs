@@ -37,6 +37,29 @@ pub fn configure_idle_agents(limit: usize) {
     parked::configure(limit);
     opencode::configure(limit);
 }
+static ANTIGRAVITY_AUTO_COMPACT: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+/// Optional `AGY_CLI_AUTO_COMPACT_OVERRIDE` value for spawned Antigravity ACP
+/// processes (for example `"80%"`, `"85%"`, `"90%"`, `"800K"`). `None` or blank
+/// keeps Antigravity's server default.
+pub fn set_antigravity_auto_compact(threshold: Option<String>) {
+    let normalized = threshold
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    *ANTIGRAVITY_AUTO_COMPACT
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = normalized;
+}
+pub fn antigravity_auto_compact() -> Option<String> {
+    ANTIGRAVITY_AUTO_COMPACT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+#[cfg(test)]
+pub(super) fn lock_antigravity_auto_compact_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 pub fn keep_idle_agents(ids: Vec<i64>) {
     parked::keep(ids);
 }

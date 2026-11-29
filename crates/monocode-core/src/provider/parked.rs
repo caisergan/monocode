@@ -319,7 +319,10 @@ pub(super) fn key(request: &Request) -> String {
             .as_ref()
             .map(|mono| (&mono.root, &mono.mono.id)),
         request.settings.disable_claude_hooks,
-        crate::accounts::claude_entrypoint()
+        crate::accounts::claude_entrypoint(),
+        (request.kind == Kind::Antigravity)
+            .then(super::antigravity_auto_compact)
+            .flatten()
     ])
     .to_string()
 }
@@ -623,6 +626,45 @@ mod tests {
         request.settings.mono.as_mut().unwrap().mono.id = "first-mono".into();
         request.settings.mono.as_mut().unwrap().root = PathBuf::from("/isolated/monos");
         assert_ne!(first, key(&request));
+    }
+
+    #[test]
+    fn parked_keys_separate_antigravity_auto_compact_overrides() {
+        let _guard = super::lock_antigravity_auto_compact_test();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::set_antigravity_auto_compact(None);
+            }
+        }
+        let _reset = Reset;
+
+        let agy = Request {
+            kind: Kind::Antigravity,
+            binary: PathBuf::from("agy"),
+            cwd: PathBuf::from("/project"),
+            prompt: "hello".into(),
+            provider_id: Some("saved-thread".into()),
+            model: None,
+            settings: Settings::default(),
+        };
+        let codex = Request {
+            kind: Kind::Codex,
+            binary: PathBuf::from("codex"),
+            ..agy.clone()
+        };
+
+        super::set_antigravity_auto_compact(None);
+        let agy_default = key(&agy);
+        let codex_default = key(&codex);
+
+        super::set_antigravity_auto_compact(Some("85%".into()));
+        let agy_85 = key(&agy);
+        assert_ne!(agy_default, agy_85);
+        assert_eq!(codex_default, key(&codex));
+
+        super::set_antigravity_auto_compact(Some("95%".into()));
+        assert_ne!(agy_85, key(&agy));
     }
 
     #[test]
