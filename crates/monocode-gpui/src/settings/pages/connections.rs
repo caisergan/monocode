@@ -12,12 +12,12 @@ use gpui::{
     AnyElement, Context, Div, Focusable, FontWeight, Role, SharedString, Task, Window, div,
     prelude::*, px, rgb,
 };
-use monocode_core::remote::{Connections, JobView, Machine};
+use monocode_core::remote::{CachedHealth, Connections, JobView, Machine, MachineHealth};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const TARGET: &str = "SSH target";
@@ -26,6 +26,56 @@ const PORT: &str = "SSH port";
 const URL: &str = "Host URL";
 const TOKEN: &str = "Host token";
 const ANSWER: &str = "SSH password or passphrase";
+/// Minimum age before an already-online machine is re-probed on page open.
+const OPEN_ONLINE_RECHECK: Duration = Duration::from_secs(3);
+
+/// Runs blocking SSH/HTTP/git checks on a dedicated OS thread so stalled hosts
+/// never starve GPUI's background executor pool or block each other.
+#[cfg(not(test))]
+fn run_blocking<T: Send + 'static>(
+    _executor: gpui::BackgroundExecutor,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl std::future::Future<Output = Option<T>> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(work());
+    });
+    async move { rx.recv().await.ok() }
+}
+
+/// GPUI's deterministic test scheduler rejects foreground wakeups from outside
+/// OS threads; poll via the scheduler's own timer under tests.
+#[cfg(test)]
+fn run_blocking<T: Send + 'static>(
+    executor: gpui::BackgroundExecutor,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl std::future::Future<Output = Option<T>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    async move {
+        loop {
+            match rx.try_recv() {
+                Ok(value) => return Some(value),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    executor.timer(Duration::from_millis(5)).await;
+                }
+            }
+        }
+    }
+}
+
+fn should_probe_machine(health: Option<&MachineHealth>, on_open: bool, now: Instant) -> bool {
+    let Some(health) = health else {
+        return true;
+    };
+    if on_open && matches!(health.status, CachedHealth::Online(_)) {
+        return now.saturating_duration_since(health.checked_at) >= OPEN_ONLINE_RECHECK;
+    }
+    health.due_for_probe(now)
+}
 
 #[derive(Default)]
 pub(in crate::settings) struct ConnectionsState {
@@ -35,6 +85,11 @@ pub(in crate::settings) struct ConnectionsState {
     initialized: bool,
     loaded: bool,
     pub(super) machines: Vec<Machine>,
+    /// Last successful `environment.describe` payload per machine ID so health
+    /// labels update immediately when `source_head` resolves without re-probing.
+    descriptors: HashMap<String, Value>,
+    /// Cached tip of `host_source::BRANCH` for SSH "Update Host" checks.
+    source_head: Option<String>,
     status: HashMap<String, String>,
     needs_update: HashSet<String>,
     busy: bool,
@@ -49,7 +104,10 @@ pub(in crate::settings) struct ConnectionsState {
     generation: u64,
     poll: Option<Task<()>>,
     timer: Option<Task<()>>,
-    refresh: Option<Task<()>>,
+    list_task: Option<Task<()>>,
+    head_task: Option<Task<()>>,
+    /// In-flight per-machine health probe tasks, keyed by machine ID.
+    probes: HashMap<String, Task<()>>,
     progress: AnchorSlot,
     reveal_prompt: bool,
     /// Machines whose host pairs phones for use without this desktop.
@@ -238,14 +296,15 @@ impl SettingsView {
             return;
         }
         self.initialize_connection_fields(cx);
-        self.refresh_connections(cx);
+        self.seed_connections_from_cache();
+        self.refresh_connections(true, cx);
         self.connections.timer = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(10))
                     .await;
                 if this
-                    .update(cx, |this, cx| this.refresh_connections(cx))
+                    .update(cx, |this, cx| this.refresh_connections(false, cx))
                     .is_err()
                 {
                     break;
@@ -254,12 +313,121 @@ impl SettingsView {
         }));
     }
 
+    fn cancel_connection_refreshes(&mut self) {
+        self.connections.list_task = None;
+        self.connections.head_task = None;
+        self.connections.probes.clear();
+    }
+
+    fn apply_machine_descriptor(&mut self, machine: &Machine, host: Value) {
+        let head = self
+            .connections
+            .source_head
+            .as_deref()
+            .filter(|_| machine.ssh.is_some());
+        let phones = host["capabilities"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c == "phones.direct"));
+        match describe_health(&machine.environment_id, &host, head) {
+            Ok(health) => {
+                self.connections
+                    .descriptors
+                    .insert(machine.id.clone(), host);
+                if phones {
+                    self.connections.phones.insert(machine.id.clone());
+                } else {
+                    self.connections.phones.remove(&machine.id);
+                }
+                self.connections
+                    .status
+                    .insert(machine.id.clone(), health.label);
+                if health.needs_update {
+                    self.connections.needs_update.insert(machine.id.clone());
+                } else {
+                    self.connections.needs_update.remove(&machine.id);
+                }
+            }
+            Err(_) => self.mark_machine_offline(&machine.id),
+        }
+    }
+
+    fn mark_machine_offline(&mut self, id: &str) {
+        self.connections.descriptors.remove(id);
+        self.connections.phones.remove(id);
+        self.connections.needs_update.remove(id);
+        self.connections
+            .status
+            .insert(id.to_owned(), "Offline · reconnect to check access".into());
+    }
+
+    fn recompute_ssh_health(&mut self) {
+        let machines = self.connections.machines.clone();
+        for machine in &machines {
+            if machine.ssh.is_some()
+                && let Some(host) = self.connections.descriptors.get(&machine.id).cloned()
+            {
+                self.apply_machine_descriptor(machine, host);
+            }
+        }
+    }
+
+    fn prune_stale_machines(&mut self) {
+        let active: HashSet<&str> = self
+            .connections
+            .machines
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        self.connections
+            .descriptors
+            .retain(|id, _| active.contains(id.as_str()));
+        self.connections
+            .status
+            .retain(|id, _| active.contains(id.as_str()));
+        self.connections
+            .phones
+            .retain(|id| active.contains(id.as_str()));
+        self.connections
+            .needs_update
+            .retain(|id| active.contains(id.as_str()));
+        self.connections
+            .probes
+            .retain(|id, _| active.contains(id.as_str()));
+    }
+
+    fn seed_connections_from_cache(&mut self) {
+        let Some(remote) = self.ctx.remote.clone() else {
+            return;
+        };
+        let snapshot = remote.cached_snapshot();
+        self.connections.source_head = monocode_core::remote::host_source::peek_latest_commit();
+        self.connections.loaded = snapshot.loaded;
+        self.connections.machines = snapshot.machines;
+        self.connections.descriptors.clear();
+        self.connections.status.clear();
+        self.connections.phones.clear();
+        self.connections.needs_update.clear();
+        let machines = self.connections.machines.clone();
+        for machine in &machines {
+            if let Some(health) = snapshot.health.get(&machine.id) {
+                match &health.status {
+                    CachedHealth::Online(host) => {
+                        self.apply_machine_descriptor(machine, host.clone());
+                    }
+                    CachedHealth::Offline => {
+                        self.mark_machine_offline(&machine.id);
+                    }
+                }
+            }
+        }
+    }
+
     pub(in crate::settings) fn leave_connections(&mut self, cx: &mut Context<Self>) {
         self.connections.generation += 1;
         self.connections.phone = None;
         self.connections.poll = None;
         self.connections.timer = None;
-        self.connections.refresh = None;
+        self.cancel_connection_refreshes();
         self.connections.lease = None;
         self.connections.job = None;
         self.connections.busy = false;
@@ -328,90 +496,143 @@ impl SettingsView {
         });
     }
 
-    fn refresh_connections(&mut self, cx: &mut Context<Self>) {
-        if self.section != Section::Connections
-            || self.connections.busy
-            || self.connections.refresh.is_some()
-        {
+    fn refresh_connections(&mut self, on_open: bool, cx: &mut Context<Self>) {
+        if self.section != Section::Connections || self.connections.busy {
             return;
         }
         let Some(remote) = self.ctx.remote.clone() else {
             return;
         };
+        if self.connections.loaded {
+            self.refresh_source_head(cx);
+            self.probe_machines(on_open, cx);
+        }
+        if self.connections.list_task.is_some() {
+            return;
+        }
         let generation = self.connections.generation;
-        let work = cx.background_executor().spawn(async move {
-            let machines = remote.list()?;
-            // "Update Host" builds the host from this branch's tip on this computer.
-            let head = machines
-                .iter()
-                .any(|machine| machine.ssh.is_some())
-                .then(monocode_core::remote::host_source::latest_commit_cached)
-                .flatten();
-            let providers: Vec<_> = monocode_core::provider::Kind::ALL
-                .into_iter()
-                .map(|p| p.id())
-                .collect();
-            let statuses = machines
-                .iter()
-                .map(|machine| {
-                    let health = remote
-                        .request(
-                            &machine.id,
-                            "environment.describe",
-                            json!({"supportedProviders": providers}),
-                        )
-                        .and_then(|host| {
-                            let head = head.as_deref().filter(|_| machine.ssh.is_some());
-                            let phones = host["capabilities"]
-                                .as_array()
-                                .is_some_and(|all| all.iter().any(|c| c == "phones.direct"));
-                            describe_health(&machine.environment_id, &host, head)
-                                .map(|health| (health, phones))
-                        });
-                    (machine.id.clone(), health)
-                })
-                .collect::<Vec<_>>();
-            Ok::<_, String>((machines, statuses))
-        });
-        self.connections.refresh = Some(cx.spawn(async move |this, cx| {
+        let work = cx.background_executor().spawn(async move { remote.list() });
+        self.connections.list_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.connections.generation {
                     return;
                 }
-                this.connections.refresh = None;
+                this.connections.list_task = None;
                 this.connections.loaded = true;
                 match result {
-                    Ok((machines, statuses)) => {
+                    Ok(machines) => {
                         this.connections.machines = machines;
-                        for (id, health) in statuses {
-                            match health {
-                                Ok((health, phones)) => {
-                                    if phones {
-                                        this.connections.phones.insert(id.clone());
-                                    } else {
-                                        this.connections.phones.remove(&id);
-                                    }
-                                    this.connections.status.insert(id.clone(), health.label);
-                                    if health.needs_update {
-                                        this.connections.needs_update.insert(id);
-                                    } else {
-                                        this.connections.needs_update.remove(&id);
-                                    }
-                                }
-                                Err(_) => {
-                                    this.connections
-                                        .status
-                                        .insert(id, "Offline · reconnect to check access".into());
-                                }
-                            }
-                        }
+                        this.prune_stale_machines();
+                        this.refresh_source_head(cx);
+                        this.probe_machines(on_open, cx);
                     }
                     Err(error) => this.connections.error = error,
                 }
                 cx.notify();
             });
         }));
+    }
+
+    fn refresh_source_head(&mut self, cx: &mut Context<Self>) {
+        if self.section != Section::Connections
+            || self.connections.busy
+            || !self.connections.machines.iter().any(|m| m.ssh.is_some())
+        {
+            return;
+        }
+        // "Update Host" builds the host from this branch's tip on this computer.
+        if monocode_core::remote::host_source::latest_commit_is_fresh() {
+            let head = monocode_core::remote::host_source::peek_latest_commit();
+            if self.connections.source_head != head {
+                self.connections.source_head = head;
+                self.recompute_ssh_health();
+                cx.notify();
+            }
+            return;
+        }
+        if self.connections.head_task.is_some() {
+            return;
+        }
+        let generation = self.connections.generation;
+        let work = run_blocking(
+            cx.background_executor().clone(),
+            monocode_core::remote::host_source::latest_commit_cached,
+        );
+        self.connections.head_task = Some(cx.spawn(async move |this, cx| {
+            let Some(head) = work.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.connections.generation {
+                    return;
+                }
+                this.connections.head_task = None;
+                if this.connections.source_head != head {
+                    this.connections.source_head = head;
+                    this.recompute_ssh_health();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn probe_machines(&mut self, on_open: bool, cx: &mut Context<Self>) {
+        if self.section != Section::Connections || self.connections.busy {
+            return;
+        }
+        let Some(remote) = self.ctx.remote.clone() else {
+            return;
+        };
+        let cached_health = remote.cached_health();
+        let now = Instant::now();
+        let generation = self.connections.generation;
+        let providers: Vec<&'static str> = monocode_core::provider::Kind::ALL
+            .into_iter()
+            .map(|p| p.id())
+            .collect();
+        for machine in self.connections.machines.clone() {
+            if self.connections.probes.contains_key(&machine.id) {
+                continue;
+            }
+            if !should_probe_machine(cached_health.get(&machine.id), on_open, now) {
+                continue;
+            }
+            let id = machine.id.clone();
+            let probe_id = id.clone();
+            let task_id = id.clone();
+            let probe_remote = remote.clone();
+            let probe_providers = providers.clone();
+            let work = run_blocking(cx.background_executor().clone(), move || {
+                probe_remote.probe_health(&probe_id, &probe_providers)
+            });
+            let task = cx.spawn(async move |this, cx| {
+                let Some(result) = work.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if generation != this.connections.generation {
+                        return;
+                    }
+                    this.connections.probes.remove(&task_id);
+                    let Some(machine) = this
+                        .connections
+                        .machines
+                        .iter()
+                        .find(|m| m.id == task_id)
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    match result {
+                        Ok(host) => this.apply_machine_descriptor(&machine, host),
+                        Err(_) => this.mark_machine_offline(&task_id),
+                    }
+                    cx.notify();
+                });
+            });
+            self.connections.probes.insert(id, task);
+        }
     }
 
     fn begin_connection(&mut self, machine: Option<String>, upgrade: bool, cx: &mut Context<Self>) {
@@ -444,7 +665,7 @@ impl SettingsView {
         self.connections.job = None;
         self.connections.updating = machine.clone().filter(|_| upgrade);
         self.connections.generation += 1;
-        self.connections.refresh = None;
+        self.cancel_connection_refreshes();
         let generation = self.connections.generation;
         let begin_remote = remote.clone();
         let work = cx.background_executor().spawn(async move {
@@ -526,12 +747,13 @@ impl SettingsView {
                                     } else {
                                         format!("{} is connected. To work on it, click + next to Projects in the project rail and choose Open folder on a machine.", machine.name)
                                     };
-                                    this.connections.status.insert(machine.id.clone(), "Connected".into());
+                                    this.seed_connections_from_cache();
+                                    this.connections.status.entry(machine.id.clone()).or_insert_with(|| "Connected".into());
                                     for key in [TARGET, NAME, PORT] { this.clear_connection_field(key, cx); }
                                 }
                             }
                             this.connections.job = Some(job);
-                            if done { this.refresh_connections(cx); }
+                            if done { this.refresh_connections(false, cx); }
                             cx.notify();
                             !done
                         }
@@ -649,7 +871,7 @@ impl SettingsView {
         self.connections.error.clear();
         self.connections.notice.clear();
         self.connections.generation += 1;
-        self.connections.refresh = None;
+        self.cancel_connection_refreshes();
         let generation = self.connections.generation;
         let work = cx
             .background_executor()
@@ -665,7 +887,8 @@ impl SettingsView {
                     Ok(machine) => {
                         this.clear_connection_field(TOKEN, cx);
                         this.connections.notice = format!("{} is connected.", machine.name);
-                        this.refresh_connections(cx);
+                        this.seed_connections_from_cache();
+                        this.refresh_connections(true, cx);
                     }
                     Err(error) => this.connections.error = error,
                 }
@@ -687,7 +910,7 @@ impl SettingsView {
         self.connections.notice.clear();
         self.connections.revoking = true;
         self.connections.generation += 1;
-        self.connections.refresh = None;
+        self.cancel_connection_refreshes();
         let generation = self.connections.generation;
         let work = cx
             .background_executor()
@@ -701,12 +924,13 @@ impl SettingsView {
                     Ok(machine) => {
                         this.connections.removing = None;
                         this.connections.machines.retain(|m| m.id != machine.id);
+                        this.prune_stale_machines();
                         this.connections.notice = if revoke {
                             format!("{} was removed and this desktop's access was revoked. The host and its sessions keep running.", machine.name)
                         } else {
                             format!("{} was removed from this desktop. The host and its sessions keep running, and it still accepts this desktop's credential.", machine.name)
                         };
-                        this.refresh_connections(cx);
+                        this.refresh_connections(false, cx);
                     }
                     Err(error) => this.connections.error = error,
                 }
@@ -1134,5 +1358,318 @@ mod tests {
         for value in ["0", "65536", "-1", "22.5", "ssh"] {
             assert!(parse_port(value).is_err());
         }
+    }
+
+    #[test]
+    fn should_probe_machine_respects_open_recheck_and_offline_backoff() {
+        let now = Instant::now();
+        assert!(should_probe_machine(None, true, now));
+        assert!(should_probe_machine(None, false, now));
+
+        let fresh_online = MachineHealth {
+            status: CachedHealth::Online(json!({})),
+            checked_at: now,
+            failures: 0,
+        };
+        assert!(!should_probe_machine(
+            Some(&fresh_online),
+            true,
+            now + Duration::from_secs(2)
+        ));
+        assert!(should_probe_machine(
+            Some(&fresh_online),
+            true,
+            now + Duration::from_secs(3)
+        ));
+        assert!(!should_probe_machine(
+            Some(&fresh_online),
+            false,
+            now + Duration::from_secs(5)
+        ));
+        assert!(should_probe_machine(
+            Some(&fresh_online),
+            false,
+            now + Duration::from_secs(8)
+        ));
+
+        let fresh_offline = MachineHealth {
+            status: CachedHealth::Offline,
+            checked_at: now,
+            failures: 1,
+        };
+        assert!(!should_probe_machine(
+            Some(&fresh_offline),
+            true,
+            now + Duration::from_secs(10)
+        ));
+        assert!(should_probe_machine(
+            Some(&fresh_offline),
+            true,
+            now + Duration::from_secs(15)
+        ));
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+    }
+
+    fn write_http_json(stream: &mut std::net::TcpStream, value: &Value) {
+        let body = value.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    }
+
+    fn wait_for(
+        cx: &mut gpui::TestAppContext,
+        mut done: impl FnMut(&mut gpui::TestAppContext) -> bool,
+    ) {
+        for _ in 0..500 {
+            cx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("condition not reached");
+    }
+
+    #[gpui::test]
+    fn saved_machines_render_immediately_from_cache_and_probe_independently(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::settings::{Preferences, SettingsContext};
+        use std::sync::mpsc;
+
+        // First machine stalls on a gate (simulating an unreachable/slow host).
+        let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+        let (slow_hit_tx, slow_hit_rx) = mpsc::channel();
+        let (slow_release_tx, slow_release_rx) = mpsc::channel::<()>();
+        let slow_server = std::thread::spawn(move || {
+            let (mut stream, _) = slow_listener.accept().unwrap();
+            read_http_request(&mut stream);
+            let _ = slow_hit_tx.send(());
+            let _ = slow_release_rx.recv();
+            // Drop stream without replying so the probe fails cleanly.
+        });
+
+        // Second machine answers immediately with phones.direct capability.
+        let fast_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_url = format!("http://{}", fast_listener.local_addr().unwrap());
+        let fast_server = std::thread::spawn(move || {
+            let (mut stream, _) = fast_listener.accept().unwrap();
+            read_http_request(&mut stream);
+            write_http_json(
+                &mut stream,
+                &json!({
+                    "result": {
+                        "protocolVersion": 1,
+                        "environmentId": "env-fast",
+                        "name": "Google Remote Server",
+                        "providers": ["codex"],
+                        "capabilities": ["workspace.run", "git.worktreeCreate", "phones.direct"]
+                    }
+                }),
+            );
+        });
+
+        let directory = std::env::temp_dir().join(format!(
+            "monocode-connections-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("remote-machines.json"),
+            serde_json::to_vec(&json!([
+                {
+                    "id": "slow-host",
+                    "name": "DESKTOP-QGNBJ96",
+                    "endpoint": slow_url,
+                    "environmentId": "env-slow",
+                    "token": "a".repeat(43)
+                },
+                {
+                    "id": "fast-host",
+                    "name": "Google Remote Server",
+                    "endpoint": fast_url,
+                    "environmentId": "env-fast",
+                    "token": "b".repeat(43)
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let remote = Arc::new(Connections::new(&directory));
+        let open_settings = |cx: &mut gpui::TestAppContext, remote: Arc<Connections>| {
+            cx.update(|cx| {
+                cx.new(|cx| {
+                    let mut view = SettingsView::new(
+                        Section::Connections,
+                        Preferences::default(),
+                        SettingsContext {
+                            remote: Some(remote),
+                            ..SettingsContext::default()
+                        },
+                        cx,
+                    );
+                    view.discovery_task = None;
+                    view.discovery_loading = false;
+                    view
+                })
+            })
+        };
+
+        // Frame 1: both saved machines are already visible from cache before any probe completes.
+        let view = open_settings(cx, remote.clone());
+        view.read_with(cx, |view, _| {
+            assert!(view.connections.loaded);
+            assert_eq!(view.connections.machines.len(), 2);
+            assert_eq!(view.connections.machines[0].id, "slow-host");
+            assert_eq!(view.connections.machines[1].id, "fast-host");
+        });
+
+        // Fast host updates while slow host is still blocked on its probe.
+        slow_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_for(cx, |cx| {
+            view.read_with(cx, |view, _| {
+                view.connections.status.get("fast-host").map(String::as_str) == Some("Connected")
+            })
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.connections.phones.contains("fast-host"));
+            assert!(
+                !view.connections.status.contains_key("slow-host"),
+                "slow host should still be probing while fast host is already connected"
+            );
+        });
+
+        // Release slow host so it fails; its row independently transitions to Offline.
+        let _ = slow_release_tx.send(());
+        wait_for(cx, |cx| {
+            view.read_with(cx, |view, _| {
+                view.connections.status.get("slow-host").map(String::as_str)
+                    == Some("Offline · reconnect to check access")
+            })
+        });
+        slow_server.join().unwrap();
+        fast_server.join().unwrap();
+
+        // Reopening Settings with the same Connections immediately shows cached statuses on frame 1
+        // without waiting for any new network probes.
+        let reopened = open_settings(cx, remote);
+        reopened.read_with(cx, |view, _| {
+            assert!(view.connections.loaded);
+            assert_eq!(view.connections.machines.len(), 2);
+            assert_eq!(
+                view.connections.status.get("fast-host").map(String::as_str),
+                Some("Connected")
+            );
+            assert!(view.connections.phones.contains("fast-host"));
+            assert_eq!(
+                view.connections.status.get("slow-host").map(String::as_str),
+                Some("Offline · reconnect to check access")
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[gpui::test]
+    fn offline_transition_clears_stale_badges_and_source_head_updates_ssh_health(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::settings::{Preferences, SettingsContext};
+        use monocode_core::remote::SshTarget;
+
+        let view = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut view = SettingsView::new(
+                    Section::Connections,
+                    Preferences::default(),
+                    SettingsContext::default(),
+                    cx,
+                );
+                view.discovery_task = None;
+                view.discovery_loading = false;
+                view
+            })
+        });
+        let machine = Machine {
+            id: "ssh-host".into(),
+            name: "Google Remote Server".into(),
+            endpoint: "ssh://gcp-vm".into(),
+            environment_id: "env-ssh".into(),
+            ssh: Some(SshTarget {
+                target: "gcp-vm".into(),
+                port: None,
+                remote_port: 3774,
+            }),
+        };
+        let descriptor = json!({
+            "environmentId": "env-ssh",
+            "providers": ["codex"],
+            "capabilities": ["workspace.run", "git.worktreeCreate", "phones.direct"],
+            "build": { "commit": "0000000" }
+        });
+
+        view.update(cx, |view, _| {
+            view.connections.machines = vec![machine.clone()];
+            view.apply_machine_descriptor(&machine, descriptor);
+            assert_eq!(
+                view.connections.status.get("ssh-host").map(String::as_str),
+                Some("Connected")
+            );
+            assert!(view.connections.phones.contains("ssh-host"));
+            assert!(!view.connections.needs_update.contains("ssh-host"));
+
+            // Once source_head resolves, health recomputes without re-probing the host.
+            view.connections.source_head = Some("a6a465f800000000000000000000000000000000".into());
+            view.recompute_ssh_health();
+            assert_eq!(
+                view.connections.status.get("ssh-host").map(String::as_str),
+                Some("Connected · host update available (dev a6a465f)")
+            );
+            assert!(view.connections.needs_update.contains("ssh-host"));
+            assert!(view.connections.phones.contains("ssh-host"));
+
+            // Going offline clears both Pair phone and Update Host flags.
+            view.mark_machine_offline("ssh-host");
+            assert_eq!(
+                view.connections.status.get("ssh-host").map(String::as_str),
+                Some("Offline · reconnect to check access")
+            );
+            assert!(!view.connections.phones.contains("ssh-host"));
+            assert!(!view.connections.needs_update.contains("ssh-host"));
+        });
     }
 }

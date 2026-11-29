@@ -14,13 +14,74 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// Last observed reachability of a saved remote machine.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CachedHealth {
+    /// Machine answered `environment.describe` with this descriptor payload.
+    Online(Value),
+    /// Machine failed its latest probe (unreachable, timed out, or identity mismatch).
+    Offline,
+}
+
+/// Cached health probe state for one saved machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineHealth {
+    pub status: CachedHealth,
+    pub checked_at: Instant,
+    /// Consecutive failed probes since the last success.
+    pub failures: u32,
+}
+
+impl MachineHealth {
+    /// How long to wait before automatically re-probing this machine.
+    /// Online hosts refresh on each 10s settings tick (with a small RTT margin);
+    /// offline hosts back off up to 30s so Settings does not continuously spawn
+    /// failing SSH tunnels.
+    pub fn probe_interval(&self) -> Duration {
+        match self.status {
+            CachedHealth::Online(_) => Duration::from_secs(8),
+            CachedHealth::Offline => {
+                if self.failures <= 1 {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(30)
+                }
+            }
+        }
+    }
+
+    pub fn due_for_probe(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.checked_at) >= self.probe_interval()
+    }
+}
+
+/// Snapshot of saved machines and their last-known health for instant UI rendering.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CachedSnapshot {
+    pub machines: Vec<Machine>,
+    pub loaded: bool,
+    pub health: HashMap<String, MachineHealth>,
+}
+
+#[derive(Default)]
+struct ConnectionCache {
+    machines: Option<Vec<Machine>>,
+    health: HashMap<String, MachineHealth>,
+}
+
+/// Avoids double-counting consecutive failures when overlapping callers hit the
+/// same cached tunnel error within a short window.
+const OFFLINE_FAILURE_DEDUP_WINDOW: Duration = Duration::from_secs(1);
+
 pub struct Connections {
     data_dir: PathBuf,
     store: Mutex<()>,
+    cache: Mutex<ConnectionCache>,
     tunnels: Tunnels,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
 }
@@ -31,9 +92,105 @@ impl Connections {
         Self {
             data_dir: data_dir.as_ref().to_owned(),
             store: Mutex::new(()),
+            cache: Mutex::new(ConnectionCache::default()),
             tunnels: Tunnels::default(),
             jobs: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, ConnectionCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn update_cached_machines(&self, machines: Vec<Machine>) {
+        let mut cache = self.lock_cache();
+        cache
+            .health
+            .retain(|id, _| machines.iter().any(|machine| &machine.id == id));
+        cache.machines = Some(machines);
+    }
+
+    fn record_online(&self, machine_id: &str, descriptor: Value) {
+        let mut cache = self.lock_cache();
+        if cache
+            .machines
+            .as_ref()
+            .is_some_and(|all| !all.iter().any(|m| m.id == machine_id))
+        {
+            return;
+        }
+        cache.health.insert(
+            machine_id.to_owned(),
+            MachineHealth {
+                status: CachedHealth::Online(descriptor),
+                checked_at: Instant::now(),
+                failures: 0,
+            },
+        );
+    }
+
+    fn record_offline(&self, machine_id: &str) {
+        let mut cache = self.lock_cache();
+        if cache
+            .machines
+            .as_ref()
+            .is_some_and(|all| !all.iter().any(|m| m.id == machine_id))
+        {
+            return;
+        }
+        let now = Instant::now();
+        let failures = match cache.health.get(machine_id) {
+            Some(prev) if matches!(prev.status, CachedHealth::Offline) => {
+                if now.saturating_duration_since(prev.checked_at) < OFFLINE_FAILURE_DEDUP_WINDOW {
+                    prev.failures.max(1)
+                } else {
+                    prev.failures.saturating_add(1)
+                }
+            }
+            _ => 1,
+        };
+        cache.health.insert(
+            machine_id.to_owned(),
+            MachineHealth {
+                status: CachedHealth::Offline,
+                checked_at: now,
+                failures,
+            },
+        );
+    }
+
+    /// Returns the cached machine list and last-known health immediately.
+    /// On the first call before any store read, seeds from local `remote-machines.json`
+    /// without making any network calls.
+    pub fn cached_snapshot(&self) -> CachedSnapshot {
+        {
+            let cache = self.lock_cache();
+            if let Some(machines) = &cache.machines {
+                return CachedSnapshot {
+                    machines: machines.clone(),
+                    loaded: true,
+                    health: cache.health.clone(),
+                };
+            }
+        }
+        match self.list() {
+            Ok(machines) => {
+                let cache = self.lock_cache();
+                CachedSnapshot {
+                    machines,
+                    loaded: true,
+                    health: cache.health.clone(),
+                }
+            }
+            Err(_) => CachedSnapshot::default(),
+        }
+    }
+
+    /// Returns the last-known per-machine health map without disk or network I/O.
+    pub fn cached_health(&self) -> HashMap<String, MachineHealth> {
+        self.lock_cache().health.clone()
     }
 
     fn store_path(&self) -> PathBuf {
@@ -232,6 +389,10 @@ fn write(path: &Path, machines: &[StoredMachine]) -> Result<(), String> {
 /// Hosts split large session syncs into pieces below this cap
 /// (`host/sync-transfer.ts`), so it bounds memory without limiting transcripts.
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// `environment.describe` is an in-memory metadata response on the host; keep
+/// its timeout bounded so a half-open tunnel does not stall health probes for 30s.
+const DESCRIBE_RPC_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn rpc(
     endpoint: &str,
@@ -240,10 +401,26 @@ fn rpc(
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
+    let timeout = if method == "environment.describe" {
+        DESCRIBE_RPC_TIMEOUT
+    } else {
+        DEFAULT_RPC_TIMEOUT
+    };
+    rpc_with_timeout(endpoint, token, environment_id, method, params, timeout)
+}
+
+fn rpc_with_timeout(
+    endpoint: &str,
+    token: &str,
+    environment_id: Option<&str>,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout_connect(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(timeout)
         .build();
     let payload = json!({ "version": 1, "environmentId": environment_id, "method": method, "params": params });
     let response = agent
@@ -304,14 +481,18 @@ fn connection_refused(error: &ureq::Transport) -> bool {
 
 impl Connections {
     pub fn list(&self) -> Result<Vec<Machine>, String> {
-        let _guard = self
-            .store
-            .lock()
-            .map_err(|_| "Connection store is locked")?;
-        Ok(read(&self.store_path())?
-            .iter()
-            .map(StoredMachine::public)
-            .collect())
+        let machines: Vec<Machine> = {
+            let _guard = self
+                .store
+                .lock()
+                .map_err(|_| "Connection store is locked")?;
+            read(&self.store_path())?
+                .iter()
+                .map(StoredMachine::public)
+                .collect()
+        };
+        self.update_cached_machines(machines.clone());
+        Ok(machines)
     }
 
     pub fn connect(&self, name: String, url: String, token: String) -> Result<Machine, String> {
@@ -349,41 +530,67 @@ impl Connections {
         } else {
             name.trim().chars().take(100).collect()
         };
-        let _guard = self
-            .store
-            .lock()
-            .map_err(|_| "Connection store is locked")?;
-        let path = self.store_path();
-        let mut machines = read(&path)?;
-        let existing = machines.iter().find(|m| m.environment_id == environment_id);
-        let id = existing
-            .map(|m| m.id.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let machine = StoredMachine {
-            id: id.clone(),
-            name,
-            endpoint,
-            environment_id,
-            token,
-            ssh: existing.and_then(|m| m.ssh.clone()),
+        let (machine, public_machines) = {
+            let _guard = self
+                .store
+                .lock()
+                .map_err(|_| "Connection store is locked")?;
+            let path = self.store_path();
+            let mut machines = read(&path)?;
+            let existing = machines.iter().find(|m| m.environment_id == environment_id);
+            let id = existing
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let machine = StoredMachine {
+                id: id.clone(),
+                name,
+                endpoint,
+                environment_id,
+                token,
+                ssh: existing.and_then(|m| m.ssh.clone()),
+            };
+            machines.retain(|m| m.id != id);
+            machines.push(machine.clone());
+            write(&path, &machines)?;
+            let public_machines = machines.iter().map(StoredMachine::public).collect();
+            (machine.public(), public_machines)
         };
-        machines.retain(|m| m.id != id);
-        machines.push(machine.clone());
-        write(&path, &machines)?;
-        Ok(machine.public())
+        self.update_cached_machines(public_machines);
+        if descriptor
+            .get("providers")
+            .and_then(Value::as_array)
+            .is_some()
+        {
+            self.record_online(&machine.id, descriptor);
+        }
+        Ok(machine)
     }
 
     pub fn disconnect(&self, machine_id: &str) -> Result<(), String> {
-        let _guard = self
-            .store
-            .lock()
-            .map_err(|_| "Connection store is locked")?;
-        let path = self.store_path();
-        let mut machines = read(&path)?;
-        machines.retain(|m| m.id != machine_id);
-        write(&path, &machines)?;
+        let public_machines = {
+            let _guard = self
+                .store
+                .lock()
+                .map_err(|_| "Connection store is locked")?;
+            let path = self.store_path();
+            let mut machines = read(&path)?;
+            machines.retain(|m| m.id != machine_id);
+            write(&path, &machines)?;
+            machines.iter().map(StoredMachine::public).collect()
+        };
+        self.update_cached_machines(public_machines);
         self.tunnels.remove(machine_id);
         Ok(())
+    }
+
+    /// Probes one machine's health via `environment.describe` and updates the
+    /// in-memory health cache.
+    pub fn probe_health(&self, machine_id: &str, providers: &[&str]) -> Result<Value, String> {
+        self.request(
+            machine_id,
+            "environment.describe",
+            json!({ "supportedProviders": providers }),
+        )
     }
 
     pub fn request(
@@ -413,39 +620,53 @@ impl Connections {
                 .find(|m| m.id == machine_id)
                 .ok_or("Machine is no longer connected")?
         };
-        let tunnel_lease = if let Some(target) = &machine.ssh {
-            Some(self.tunnels.endpoint(&machine.id, target)?)
-        } else {
-            None
-        };
-        let endpoint = tunnel_lease
-            .as_ref()
-            .map(|lease| lease.endpoint.as_str())
-            .unwrap_or(&machine.endpoint);
-        let response = rpc(
-            endpoint,
-            &machine.token,
-            Some(&machine.environment_id),
-            method,
-            params,
-        );
-        if response
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.starts_with("Machine is unreachable"))
-        {
-            if let Some(lease) = &tunnel_lease {
-                self.tunnels.invalidate(&machine.id, lease);
+        let outcome = (|| -> Result<Value, String> {
+            let tunnel_lease = if let Some(target) = &machine.ssh {
+                Some(self.tunnels.endpoint(&machine.id, target)?)
+            } else {
+                None
+            };
+            let endpoint = tunnel_lease
+                .as_ref()
+                .map(|lease| lease.endpoint.as_str())
+                .unwrap_or(&machine.endpoint);
+            let response = rpc(
+                endpoint,
+                &machine.token,
+                Some(&machine.environment_id),
+                method,
+                params,
+            );
+            if response
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.starts_with("Machine is unreachable"))
+            {
+                if let Some(lease) = &tunnel_lease {
+                    self.tunnels.invalidate(&machine.id, lease);
+                }
+            }
+            let result = response?;
+            if method == "environment.describe"
+                && result.get("environmentId").and_then(Value::as_str)
+                    != Some(machine.environment_id.as_str())
+            {
+                return Err(
+                    "Host identity changed. Add this machine again before continuing.".into(),
+                );
+            }
+            Ok(result)
+        })();
+        if method == "environment.describe" {
+            match &outcome {
+                Ok(result) if result.get("providers").and_then(Value::as_array).is_some() => {
+                    self.record_online(&machine.id, result.clone());
+                }
+                Ok(_) => {}
+                Err(_) => self.record_offline(&machine.id),
             }
         }
-        let result = response?;
-        if method == "environment.describe"
-            && result.get("environmentId").and_then(Value::as_str)
-                != Some(machine.environment_id.as_str())
-        {
-            return Err("Host identity changed. Add this machine again before continuing.".into());
-        }
-        Ok(result)
+        outcome
     }
 }
 
@@ -562,7 +783,7 @@ impl Connections {
         }
         let state = self.clone();
         std::thread::spawn(move || {
-            let prepared = (|| -> Result<(StoredMachine, Tunnel), String> {
+            let prepared = (|| -> Result<(StoredMachine, Tunnel, Value), String> {
                 let askpass = job.askpass()?;
                 let mut target = target;
                 let mut machine = if let Some(mut existing) = existing {
@@ -687,27 +908,39 @@ impl Connections {
                         .take(100)
                         .collect();
                 }
-                Ok((machine, tunnel))
+                Ok((machine, tunnel, descriptor))
             })();
             job.complete(|| {
-                let (mut machine, tunnel) = prepared?;
-                let _guard = state
-                    .store
-                    .lock()
-                    .map_err(|_| "Connection store is locked")?;
-                let path = state.store_path();
-                let mut machines = read(&path)?;
-                if let Some(old) = machines
-                    .iter()
-                    .find(|m| m.environment_id == machine.environment_id)
-                {
-                    machine.id = old.id.clone();
-                }
-                machines.retain(|m| m.id != machine.id);
-                machines.push(machine.clone());
-                write(&path, &machines)?;
+                let (mut machine, tunnel, descriptor) = prepared?;
+                let (public_machine, public_machines) = {
+                    let _guard = state
+                        .store
+                        .lock()
+                        .map_err(|_| "Connection store is locked")?;
+                    let path = state.store_path();
+                    let mut machines = read(&path)?;
+                    if let Some(old) = machines
+                        .iter()
+                        .find(|m| m.environment_id == machine.environment_id)
+                    {
+                        machine.id = old.id.clone();
+                    }
+                    machines.retain(|m| m.id != machine.id);
+                    machines.push(machine.clone());
+                    write(&path, &machines)?;
+                    let public_machines = machines.iter().map(StoredMachine::public).collect();
+                    (machine.public(), public_machines)
+                };
                 state.tunnels.insert(machine.id.clone(), tunnel);
-                Ok(machine.public())
+                state.update_cached_machines(public_machines);
+                if descriptor
+                    .get("providers")
+                    .and_then(Value::as_array)
+                    .is_some()
+                {
+                    state.record_online(&public_machine.id, descriptor);
+                }
+                Ok(public_machine)
             });
         });
         Ok(id)
@@ -1072,5 +1305,101 @@ mod tests {
         let value = serde_json::to_string(&stored.public()).unwrap();
         assert!(!value.contains("secret"));
         assert!(!value.contains("token"));
+    }
+
+    #[test]
+    fn cached_snapshot_seeds_from_store_tracks_health_and_prunes_on_disconnect() {
+        let descriptor = json!({
+            "protocolVersion": 1,
+            "environmentId": "env-a",
+            "name": "Alpha",
+            "providers": ["codex"],
+            "capabilities": ["workspace.run", "git.worktreeCreate", "phones.direct"],
+        });
+        let (url, _, server) = host_fixture(vec![
+            json!({ "result": descriptor }),
+            json!({ "result": descriptor }),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let connections = Connections::new(dir.path());
+        let token = "a".repeat(43);
+
+        // Connecting populates both the cached machine list and online health immediately.
+        let machine = connections.connect("".into(), url, token).unwrap();
+        let snapshot = connections.cached_snapshot();
+        assert!(snapshot.loaded);
+        assert_eq!(snapshot.machines, vec![machine.clone()]);
+        assert_eq!(
+            snapshot.health.get(&machine.id).map(|h| &h.status),
+            Some(&CachedHealth::Online(descriptor.clone()))
+        );
+        assert_eq!(
+            snapshot.health[&machine.id].probe_interval(),
+            Duration::from_secs(8)
+        );
+
+        // A fresh Connections instance seeds saved machines from disk on first cached_snapshot().
+        let cold = Connections::new(dir.path());
+        let seeded = cold.cached_snapshot();
+        assert!(seeded.loaded);
+        assert_eq!(seeded.machines, vec![machine.clone()]);
+        assert!(seeded.health.is_empty());
+
+        // Probing updates the in-memory health cache with the fresh descriptor.
+        let probed = cold.probe_health(&machine.id, &["codex"]).unwrap();
+        assert_eq!(probed, descriptor);
+        server.join().unwrap();
+        let after_online = cold.cached_snapshot();
+        assert_eq!(
+            after_online.health.get(&machine.id).map(|h| &h.status),
+            Some(&CachedHealth::Online(descriptor))
+        );
+        assert_eq!(after_online.health[&machine.id].failures, 0);
+
+        // Once the server is gone, probing records Offline with backoff.
+        assert!(cold.probe_health(&machine.id, &["codex"]).is_err());
+        let after_offline = cold.cached_snapshot();
+        let health = &after_offline.health[&machine.id];
+        assert_eq!(health.status, CachedHealth::Offline);
+        assert_eq!(health.failures, 1);
+        assert_eq!(health.probe_interval(), Duration::from_secs(15));
+
+        // Disconnecting removes the machine and prunes its cached health.
+        cold.disconnect(&machine.id).unwrap();
+        let after_disconnect = cold.cached_snapshot();
+        assert!(after_disconnect.loaded);
+        assert!(after_disconnect.machines.is_empty());
+        assert!(after_disconnect.health.is_empty());
+    }
+
+    #[test]
+    fn machine_health_backoff_caps_at_thirty_seconds() {
+        let now = Instant::now();
+        let online = MachineHealth {
+            status: CachedHealth::Online(json!({})),
+            checked_at: now,
+            failures: 0,
+        };
+        assert_eq!(online.probe_interval(), Duration::from_secs(8));
+        assert!(!online.due_for_probe(now + Duration::from_secs(7)));
+        assert!(online.due_for_probe(now + Duration::from_secs(8)));
+
+        let first_offline = MachineHealth {
+            status: CachedHealth::Offline,
+            checked_at: now,
+            failures: 1,
+        };
+        assert_eq!(first_offline.probe_interval(), Duration::from_secs(15));
+        assert!(!first_offline.due_for_probe(now + Duration::from_secs(14)));
+        assert!(first_offline.due_for_probe(now + Duration::from_secs(15)));
+
+        let repeated_offline = MachineHealth {
+            status: CachedHealth::Offline,
+            checked_at: now,
+            failures: 5,
+        };
+        assert_eq!(repeated_offline.probe_interval(), Duration::from_secs(30));
+        assert!(!repeated_offline.due_for_probe(now + Duration::from_secs(29)));
+        assert!(repeated_offline.due_for_probe(now + Duration::from_secs(30)));
     }
 }
