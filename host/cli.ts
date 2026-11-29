@@ -17,7 +17,7 @@ import {
   configureChildBackend,
   acquireHarnessBridge,
 } from "../src/integrations/harness/core/child";
-import { HostChildBackend } from "./child-backend";
+import { ensureAppCliLauncher, HostChildBackend } from "./child-backend";
 import { AppRelay } from "./app-relay";
 import { appClient } from "./app-client";
 import { HostStore } from "./store";
@@ -196,7 +196,7 @@ Connect another computer using an SSH forward to the loopback port.`);
   }
   const store = new HostStore(join(directory, "host.db"));
   if (command === "pair") {
-    const device = store.issueDevice(option("name", "Desktop"));
+    const device = store.issueDevice(option("name", "Desktop"), "desktop");
     console.log(
       JSON.stringify(
         { ...device, environmentId: store.environmentId },
@@ -235,7 +235,7 @@ Connect another computer using an SSH forward to the loopback port.`);
   if (command === "devices") {
     console.log(
       JSON.stringify(
-        store.db.prepare("SELECT id, name FROM devices").all(),
+        store.db.prepare("SELECT id, name, kind FROM devices").all(),
         null,
         2,
       ),
@@ -258,7 +258,16 @@ Connect another computer using an SSH forward to the loopback port.`);
   }
   const releaseOwner = await acquireHostOwner(directory);
   const relay = new AppRelay();
-  const backend = new HostChildBackend({}, (id) => relay.environment(id));
+  const appLauncherDir = await ensureAppCliLauncher(
+    join(directory, "bin"),
+    process.execPath,
+    fileURLToPath(import.meta.url),
+  ).catch(() => undefined);
+  const backend = new HostChildBackend(
+    {},
+    (id) => relay.environment(id),
+    appLauncherDir,
+  );
   let cleanup = () => {
     rmSync(statePath, { force: true });
     store.close();
@@ -319,14 +328,19 @@ Connect another computer using an SSH forward to the loopback port.`);
           response.writeHead(400).end();
         }
       });
-    }, { port, relay });
+    }, {
+      port,
+      relay,
+      ...(appLauncherDir ? { appCli: "monocode-host" } : {}),
+    });
     stop = async () => {
       if (stopping) return;
       stopping = true;
       server.close();
       server.closeAllConnections();
-      await engine.close();
+      // Close relay before engine so in-flight CLI calls unblock immediately.
       relay.close();
+      await engine.close();
       await backend.close();
       release();
       cleanup();

@@ -3,6 +3,29 @@
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+/// Extra live conversation metadata synced over watches alongside transcript turns.
+#[derive(Clone, Debug)]
+pub struct WatchMeta {
+    pub approval: Value,
+    pub orchestration: Value,
+    pub agent_of: Value,
+    pub agent_requests: Value,
+    pub can_steer: bool,
+    pub mode: String,
+}
+impl Default for WatchMeta {
+    fn default() -> Self {
+        Self {
+            approval: Value::Null,
+            orchestration: Value::Null,
+            agent_of: Value::Null,
+            agent_requests: json!([]),
+            can_steer: false,
+            mode: "default".into(),
+        }
+    }
+}
+
 /// What the phone last received for a watch, to send only what changed since.
 #[derive(Clone, Debug, Default)]
 pub struct Baseline {
@@ -11,6 +34,12 @@ pub struct Baseline {
     usage_limit: Value,
     /// The pending question as last sent, as JSON; "null" for none.
     question: String,
+    approval: String,
+    orchestration: String,
+    agent_of: String,
+    agent_requests: String,
+    can_steer: bool,
+    mode: String,
     order: Vec<String>,
     turns: HashMap<String, String>,
 }
@@ -71,7 +100,33 @@ pub fn update(
     incremental: bool,
     usage_limit: &Value,
 ) -> Option<(Value, Baseline)> {
+    update_with_meta(
+        baseline,
+        busy,
+        older,
+        question,
+        turns,
+        incremental,
+        usage_limit,
+        &WatchMeta::default(),
+    )
+}
+
+pub fn update_with_meta(
+    baseline: Option<&Baseline>,
+    busy: bool,
+    older: bool,
+    question: &Value,
+    turns: &[Value],
+    incremental: bool,
+    usage_limit: &Value,
+    meta: &WatchMeta,
+) -> Option<(Value, Baseline)> {
     let asked = question.to_string();
+    let approval = meta.approval.to_string();
+    let orchestration = meta.orchestration.to_string();
+    let agent_of = meta.agent_of.to_string();
+    let agent_requests = meta.agent_requests.to_string();
     let order: Vec<String> = turns
         .iter()
         .map(|turn| turn["id"].as_str().unwrap_or_default().to_string())
@@ -91,6 +146,12 @@ pub fn update(
             && baseline.older == older
             && baseline.usage_limit == *usage_limit
             && baseline.question == asked
+            && baseline.approval == approval
+            && baseline.orchestration == orchestration
+            && baseline.agent_of == agent_of
+            && baseline.agent_requests == agent_requests
+            && baseline.can_steer == meta.can_steer
+            && baseline.mode == meta.mode
             && changed.is_empty()
             && baseline.order == order
         {
@@ -126,6 +187,28 @@ pub fn update(
     if baseline.is_none_or(|b| b.question != asked) {
         frame.insert("question".into(), question.clone());
     }
+    if baseline.is_none_or(|b| b.approval != approval) {
+        frame.insert("approval".into(), meta.approval.clone());
+    }
+    if (!meta.orchestration.is_null() && baseline.is_none())
+        || baseline.is_some_and(|b| b.orchestration != orchestration)
+    {
+        frame.insert("orchestration".into(), meta.orchestration.clone());
+    }
+    if (!meta.agent_of.is_null() && baseline.is_none())
+        || baseline.is_some_and(|b| b.agent_of != agent_of)
+    {
+        frame.insert("agentOf".into(), meta.agent_of.clone());
+    }
+    if baseline.is_none_or(|b| b.agent_requests != agent_requests) {
+        frame.insert("agentRequests".into(), meta.agent_requests.clone());
+    }
+    if baseline.is_none_or(|b| b.can_steer != meta.can_steer) {
+        frame.insert("canSteer".into(), json!(meta.can_steer));
+    }
+    if baseline.is_none_or(|b| b.mode != meta.mode) {
+        frame.insert("mode".into(), json!(meta.mode));
+    }
     frame.insert("turns".into(), Value::Array(replaced));
     if !patches.is_empty() {
         frame.insert("patches".into(), Value::Array(patches));
@@ -137,6 +220,12 @@ pub fn update(
             older,
             usage_limit: usage_limit.clone(),
             question: asked,
+            approval,
+            orchestration,
+            agent_of,
+            agent_requests,
+            can_steer: meta.can_steer,
+            mode: meta.mode.clone(),
             order,
             turns: serialized,
         },
@@ -352,5 +441,63 @@ mod tests {
         )
         .unwrap();
         assert!(cleared["usageLimit"].is_null());
+    }
+
+    #[test]
+    fn watch_meta_diffs_approvals_orchestration_agent_requests_mode_and_can_steer() {
+        let meta = WatchMeta {
+            approval: json!({"requestId": 42, "title": "Run tests", "canRemember": true}),
+            orchestration: json!({"enabled": true, "live": true, "driver": "desktop", "agents": [], "runningCount": 1, "blockedCount": 0, "failedCount": 0}),
+            agent_of: Value::Null,
+            agent_requests: json!([{"sessionId": "a1", "name": "api", "title": "api", "kind": "approval"}]),
+            can_steer: true,
+            mode: "orchestrator".into(),
+        };
+        let (first, baseline) = update_with_meta(
+            None,
+            true,
+            false,
+            &Value::Null,
+            &[],
+            true,
+            &Value::Null,
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(first["approval"]["requestId"], 42);
+        assert_eq!(first["orchestration"]["enabled"], true);
+        assert_eq!(first["agentRequests"].as_array().unwrap().len(), 1);
+        assert_eq!(first["canSteer"], true);
+        assert_eq!(first["mode"], "orchestrator");
+        assert!(update_with_meta(
+            Some(&baseline),
+            true,
+            false,
+            &Value::Null,
+            &[],
+            true,
+            &Value::Null,
+            &meta,
+        )
+        .is_none());
+
+        let mut next_meta = meta.clone();
+        next_meta.approval = Value::Null;
+        next_meta.agent_requests = json!([]);
+        let (delta, _) = update_with_meta(
+            Some(&baseline),
+            true,
+            false,
+            &Value::Null,
+            &[],
+            true,
+            &Value::Null,
+            &next_meta,
+        )
+        .unwrap();
+        assert!(delta["approval"].is_null());
+        assert_eq!(delta["agentRequests"], json!([]));
+        assert!(delta.get("orchestration").is_none());
+        assert!(delta.get("mode").is_none());
     }
 }

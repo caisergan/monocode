@@ -160,6 +160,18 @@ impl State {
             State::Failed | State::UsageLimited => "failed",
         }
     }
+    /// Seed a live Watch from a persisted SummaryTask status on startup recovery.
+    pub fn from_summary_status(status: &str) -> State {
+        match status {
+            "queued" => State::Starting,
+            "running" => State::Working,
+            "blocked" => State::Blocked,
+            "completed" => State::Idle,
+            "stopped" => State::Stopped,
+            "failed" => State::Failed,
+            _ => State::Idle,
+        }
+    }
 }
 
 /// An approval or question an agent is waiting on.
@@ -851,6 +863,44 @@ agents.close {name}
 States: starting, working, blocked (needsInput), idle, stopped, failed (error), usageLimited.
 Wake-ups: when an agent finishes a turn, stops, fails, hits a usage limit or needs input, MonoCode sends you an [Orchestration update] turn once you are idle. You do not need to wait or poll.
 Also available: models.list (the harnesses turned on in Settings, each with its models), worktrees.list, worktrees.create (a worktree beside the repository, for example for your integration branch), sessions.* for the user's other sessions (run app help).
+The CLI returns {ok,result,requestId}. Retry an uncertain mutation with the same --request-id and identical input.
+"#;
+
+/// `app help agents` on a remote machine: omits local-only `sessions.*` and
+/// reflects host-side paths and catalogs.
+pub const REMOTE_HELP: &str = r#"MonoCode agents (remote machine)
+Usage: CLI app ACTION --json '{...}' [--request-id ID]
+Pass --input FILE or --input - to read a JSON object instead (easier from PowerShell than --json).
+Every agent is a separate MonoCode chat session on this machine that the user can open and talk to. Names: a lowercase letter, then up to 31 lowercase letters, digits, '-' or '_'.
+Any remote thread can start agents when the user asks it to delegate; its first agents.start makes it their lead, as if it were sent with Orchestrator selected. An agent cannot start agents of its own.
+Each agent sees only its prompt, none of your conversation: say what to do, what to read, which files it owns, how to test, and how to report. A worktree agent starts from your HEAD (or base), so commit what it needs first, or use workspace "shared". When it reports, review its commit and bring it into your checkout (git cherry-pick) if the user wants it.
+
+agents.start {name, prompt, title?, harness?, model?, effort?, modelSettings?, runtimeMode?, workspace?, base?, checkout?, reveal?}
+  Start an agent on prompt on this machine. workspace "worktree" (default) gives it its own git worktree, in the <repo>-worktrees folder beside the repository, on branch mc/agent-<name>-<sessionId> from base (a branch or commit; default: your checkout's HEAD); "shared" runs it in your checkout; checkout reuses an existing worktree path (worktrees.list). The result names its checkout (this machine's path) and branch. harness is claude, codex, ….
+  model: an alias or ID from models.list (an alias's resolvesTo names the model it runs today), or for claude and codex any model ID their CLI takes, such as claude-haiku-4-5 or claude-opus-4-6[1m]. effort: claude takes low, medium, high, xhigh, max, ultrathink or ultracode; codex takes none, minimal, low, medium, high or xhigh. Without effort, a model from models.list (an alias, or the ID its resolvesTo names) runs at the default it shows there, and any other model at its CLI's default. modelSettings takes other values from models.list.
+  runtimeMode: read-only, supervised (asks before changes), auto-accept-edits, auto or full-access. The agent inherits your model with its effort and your access policy unless you set them. It opens as a tab beside yours without taking the user's focus; reveal selects that tab.
+agents.list {}
+  Every agent: name, sessionId, state, since, checkout, branch, harness, model, resolvedModel (once an alias resolved to another ID), effort, runtimeMode, needsInput (its pending requests), error, queuedMessages or heldMessages. A field without a value is left out. Also closedAgents, how many are closed, and closedAgentNames, the closed agents agents.read can still read.
+agents.read {name, view?, maxChars?, before?, limit?}
+  view "activity": what it is doing in its latest turn (prompt, tool steps, latest text, last tool output). "last": its final message and the files it edited. "history": earlier exchanges (before/limit page back). "auto" (default): activity while working or blocked, otherwise last. A closed agent stays readable: state is "closed", outcome says how its work ended, and an open agent with the same name wins, then the newest closed one.
+agents.prompt {name, prompt, mode?}
+  Idle, stopped or failed agent: starts its next turn. Working agent: mode "steer" (default when the provider supports it) adds the message to the running turn; "queue" runs it after the turn. Blocked agents refuse; decide the request first.
+agents.wait {names?, until?, timeoutSeconds?}
+  Returns the agents' unreported events (finished, stopped, failed, usageLimited, blocked), waiting up to timeoutSeconds (default 30, max 45) for the first one. until filters by resulting state: idle, blocked, stopped, failed, usageLimited. Returned events are not sent again as a wake-up. matched:false means it timed out.
+agents.approve {name, requestId?, decision}
+  decision allow (this request only), session or deny. session also allows, for the rest of the agent's session, what the request's sessionAllows lists. needsInput (in agents.list and agents.read) lists each request's full detail and the decisions it takes. requestId defaults to its only pending approval. The user can decide a request too, in the agent's chat; it is then no longer pending.
+agents.answer {name, requestId?, answers | skip:true}
+  answers: one array of chosen option labels or free text per question item.
+agents.stop {name}
+  Stop its running turn and hold its queued messages.
+agents.open {name}
+  Select its tab for the user on desktop, for example when you ask them to look at it.
+agents.close {name}
+  Stop it and archive its session. agents.read can still read it; the other actions cannot reach it. Its worktree and branch stay; remove them with git when merged.
+
+States: starting, working, blocked (needsInput), idle, stopped, failed (error), usageLimited.
+Wake-ups: when an agent finishes a turn, stops, fails, hits a usage limit or needs input, MonoCode sends you an [Orchestration update] turn once you are idle. You do not need to wait or poll.
+Also available on this machine: models.list (the harnesses on this machine, each with its models), worktrees.list, worktrees.create (a worktree beside the repository, for example for your integration branch). The user's other sessions, notes and Operator actions are local-only.
 The CLI returns {ok,result,requestId}. Retry an uncertain mutation with the same --request-id and identical input.
 "#;
 

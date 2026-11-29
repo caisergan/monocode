@@ -439,6 +439,15 @@ impl Shell {
             .iter()
             .all(|id| self.session_metadata(*id, cx).summary.archived);
         let mut items = Vec::new();
+        if !multiple
+            && self
+                .orchestration_summaries
+                .get(&id)
+                .is_some_and(|summary| summary.live)
+        {
+            items.push(MenuAction::new("orchestration:stop-all", "Stop lead & agents").into());
+            items.push(MenuItem::Separator);
+        }
         if self.reminders.iter().any(|r| ids.contains(&r.session_id)) {
             items.push(MenuAction::new("reminder:cancel", "Cancel reminder").into());
             items.push(MenuItem::Separator);
@@ -616,6 +625,7 @@ impl Shell {
         let summary = self.session_metadata(id, cx).summary.clone();
         let ids = self.session_menu_ids(id, cx);
         match action {
+            "orchestration:stop-all" => self.stop_all_orchestration(id, cx),
             "continue-in-new" => self.continue_in_new_session(id, cx),
             "copy-harness-session-id" | "copy-monocode-session-id" => {
                 let text = if action == "copy-harness-session-id" {

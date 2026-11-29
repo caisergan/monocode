@@ -24,8 +24,31 @@ import {
 } from "@/features/connection/ConnectionProvider";
 import { selectedWorkspace } from "@/features/connection/selection";
 import type { ModelCatalog, ModelChoice } from "@/features/models/types";
+import {
+  collectAgentSessions,
+  filterTopLevelSessions,
+  resolveSession,
+} from "@/features/sessions/agents";
 import { toWire, type Attachment } from "@/features/sessions/attachments";
-import type { ApprovalPrompt, DisplayedQuestionPrompt, Message, UsageLimitState, Mono, MonoSubsessions, Project, QuestionPrompt, QuestionReply, SessionSummary, Turn, TurnItem } from "./types";
+import type {
+  AgentParentRef,
+  AgentRequest,
+  ApprovalDecision,
+  ApprovalPrompt,
+  DisplayedQuestionPrompt,
+  Message,
+  UsageLimitState,
+  Mono,
+  MonoSubsessions,
+  OrchestrationInfo,
+  Project,
+  QuestionPrompt,
+  QuestionReply,
+  SessionMode,
+  SessionSummary,
+  Turn,
+  TurnItem,
+} from "./types";
 import { applyFrames, type WatchFrame } from "./watchUpdates";
 /**
  * The workspace: what the desktop has and what can be done with it. Changes
@@ -34,7 +57,11 @@ import { applyFrames, type WatchFrame } from "./watchUpdates";
  */
 /** A new session's model and permissions, and where it works if not the
  *  project's checkout: a new worktree off HEAD, or an existing one. */
-type StartChoice = Partial<ModelChoice> & { workspaceMode?: "worktree"; worktreePath?: string };
+type StartChoice = Partial<ModelChoice> & {
+  workspaceMode?: "worktree";
+  worktreePath?: string;
+  mode?: SessionMode;
+};
 
 export type MonoChange = {
   name?: string;
@@ -54,7 +81,12 @@ const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringi
 type Workspace = {
   projects: Project[];
   monos: Mono[];
+  /** Top-level sessions only (child agents are exposed separately in `agentSessions`). */
   sessions: SessionSummary[];
+  /** Child agent sessions spawned by orchestrator leads, filtered by project selection. */
+  agentSessions: SessionSummary[];
+  /** Resolves metadata for either a regular session or a child agent by ID. */
+  findSession: (id: string | undefined) => SessionSummary | undefined;
   watch: (id: string | null) => void;
   startSession: (
     projectId: string,
@@ -62,8 +94,21 @@ type Workspace = {
     choice?: StartChoice,
     attachments?: Attachment[],
   ) => Promise<string>;
-  sendMessage: (conversationId: string, text: string, attachments?: Attachment[]) => Promise<void>;
-  stop: (conversationId: string) => Promise<void>;
+  sendMessage: (
+    conversationId: string,
+    text: string,
+    attachments?: Attachment[],
+    options?: { mode?: SessionMode },
+  ) => Promise<void>;
+  stop: (conversationId: string, scope?: "turn" | "all") => Promise<void>;
+  /** Cancels an orchestrator lead and all of its running child agents. */
+  stopLeadAndAgents: (conversationId: string) => Promise<void>;
+  /** Stops a single running child agent owned by `conversationId`. */
+  stopAgent: (conversationId: string, name: string) => Promise<void>;
+  /** Closes/archives a child agent from the active roster of `conversationId`. */
+  closeAgent: (conversationId: string, name: string) => Promise<void>;
+  /** Enables or disables orchestration on a lead conversation. */
+  enableOrchestrator: (conversationId: string, enabled: boolean) => Promise<void>;
   recoverUsage: (conversationId: string, state: UsageLimitState, automatic?: boolean) => Promise<void>;
   /** Answers, or skips, the question an agent waits on, as the desktop's card does. */
   answerQuestion: (
@@ -73,8 +118,12 @@ type Workspace = {
   ) => Promise<void>;
   /** Stops a timed question skipping itself while it is being answered, as on desktop. */
   keepQuestionOpen: (conversationId: string, requestId: number) => Promise<void>;
-  /** Allows or denies what a machine's agent waits on; its card goes at once. */
-  approve: (conversationId: string, requestId: number, decision: "allow" | "deny") => Promise<void>;
+  /** Allows, denies, or remembers what an agent waits on; its card goes at once. */
+  approve: (
+    conversationId: string,
+    requestId: number,
+    decision: ApprovalDecision,
+  ) => Promise<void>;
   /** A page of a project's sessions, newest first, beyond the recent ones the poll carries. */
   listSessions: (
     projectId: string,
@@ -128,8 +177,22 @@ type Status = {
   usageLimits: Record<string, UsageLimitState>;
   /** What each conversation's agent waits on the user to allow. */
   approvals: Record<string, ApprovalPrompt>;
+  /** Orchestration lead status & agent roster for watched conversations. */
+  orchestrations: Record<string, OrchestrationInfo>;
+  /** Parent lead reference for watched child agent conversations. */
+  agentParents: Record<string, AgentParentRef>;
+  /** Pending approval/question prompts from blocked child agents. */
+  agentRequests: Record<string, AgentRequest[]>;
+  /** Whether a busy conversation accepts immediate mid-turn steering. */
+  canSteer: Record<string, boolean>;
+  /** Active composer/session mode reported by the backend. */
+  modes: Record<string, SessionMode>;
 };
-export type SessionPage = { sessions: SessionSummary[]; hasMore: boolean };
+export type SessionPage = {
+  sessions: SessionSummary[];
+  agentSessions?: SessionSummary[];
+  hasMore: boolean;
+};
 /** Narrows a page to sessions active since a time, and without some providers.
  *  An older desktop ignores them. */
 export type SessionListFilters = { since: number; hiddenHarnesses: string[] };
@@ -156,11 +219,17 @@ export type NativeTranscriptStatus = {
   /** Absent from a native build that predates questions. */
   question?: QuestionPrompt | null;
   usageLimit?: UsageLimitState | null;
-  /** A machine's pending approval; absent from native builds before machines. */
+  /** Pending approval; absent from older native builds. */
   approval?: ApprovalPrompt | null;
   /** Persistent across coalesced snapshots; absent from older native builds. */
   questionGeneration?: number;
+  orchestration?: OrchestrationInfo | null;
+  agentOf?: AgentParentRef | null;
+  agentRequests?: AgentRequest[] | null;
+  canSteer?: boolean | null;
+  mode?: SessionMode | null;
 };
+const EMPTY_AGENT_REQUESTS: AgentRequest[] = [];
 const WorkspaceContext = createContext<Workspace | null>(null);
 const LiveContext = createContext<Live | null>(null);
 const StatusContext = createContext<Status | null>(null);
@@ -221,8 +290,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
   const usagePending = useRef(new Set<string>());
   const [approvals, setApprovals] = useState<Record<string, ApprovalPrompt>>({});
+  const [orchestrations, setOrchestrations] = useState<Record<string, OrchestrationInfo>>({});
+  const [agentParents, setAgentParents] = useState<Record<string, AgentParentRef>>({});
+  const [agentRequests, setAgentRequests] = useState<Record<string, AgentRequest[]>>({});
+  const [canSteer, setCanSteer] = useState<Record<string, boolean>>({});
+  const [modes, setModes] = useState<Record<string, SessionMode>>({});
   // The request each conversation allowed or denied here last: a frame sent
-  // before the machine took the answer must not bring its card back.
+  // before the backend took the answer must not bring its card back.
   const decided = useRef(new Map<string, number>());
   const showApproval = useCallback((id: string, approval: ApprovalPrompt | null | undefined) => {
     if (approval === undefined) return;
@@ -234,6 +308,65 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           ? previous
           : withValue(previous, id, shown)
         : withoutKey(previous, id),
+    );
+  }, []);
+  const showOrchestration = useCallback(
+    (id: string, orchestration: OrchestrationInfo | null | undefined) => {
+      if (orchestration === undefined) return;
+      setOrchestrations((previous) =>
+        orchestration
+          ? JSON.stringify(previous[id]) === JSON.stringify(orchestration)
+            ? previous
+            : withValue(previous, id, orchestration)
+          : withoutKey(previous, id),
+      );
+    },
+    [],
+  );
+  const showAgentOf = useCallback(
+    (id: string, agentOf: AgentParentRef | null | undefined) => {
+      if (agentOf === undefined) return;
+      setAgentParents((previous) =>
+        agentOf
+          ? JSON.stringify(previous[id]) === JSON.stringify(agentOf)
+            ? previous
+            : withValue(previous, id, agentOf)
+          : withoutKey(previous, id),
+      );
+    },
+    [],
+  );
+  const showAgentRequests = useCallback(
+    (id: string, requests: AgentRequest[] | null | undefined) => {
+      if (requests === undefined) return;
+      const filtered = (requests ?? []).filter(
+        (request) =>
+          !(
+            request.kind === "approval" &&
+            request.approval &&
+            decided.current.get(request.sessionId) === request.approval.requestId
+          ),
+      );
+      setAgentRequests((previous) =>
+        filtered.length > 0
+          ? JSON.stringify(previous[id]) === JSON.stringify(filtered)
+            ? previous
+            : withValue(previous, id, filtered)
+          : withoutKey(previous, id),
+      );
+    },
+    [],
+  );
+  const showCanSteer = useCallback((id: string, value: boolean | null | undefined) => {
+    if (value === undefined) return;
+    setCanSteer((previous) =>
+      value === null ? withoutKey(previous, id) : withValue(previous, id, value),
+    );
+  }, []);
+  const showMode = useCallback((id: string, value: SessionMode | null | undefined) => {
+    if (value === undefined) return;
+    setModes((previous) =>
+      value === null ? withoutKey(previous, id) : withValue(previous, id, value),
     );
   }, []);
   const [questions, setQuestions] = useState<Record<string, DisplayedQuestionPrompt>>({});
@@ -313,6 +446,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       showQuestion(id, result.question);
       showUsageLimit(id, result.usageLimit);
       showApproval(id, result.approval ?? null);
+      showOrchestration(id, result.orchestration ?? null);
+      showAgentOf(id, result.agentOf ?? null);
+      showAgentRequests(id, result.agentRequests ?? null);
+      showCanSteer(id, result.canSteer);
+      showMode(id, result.mode);
       // A read carries the whole conversation.
       setWindowOlder((previous) => withValue(previous, id, false));
       setErrors((previous) => withoutKey(previous, id));
@@ -321,7 +459,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (current.current.pairing === paired && !startupCatalogError(starting.current, id, message))
         setErrors((previous) => withValue(previous, id, message));
     }
-  }, [showQuestion, showUsageLimit, showApproval]);
+  }, [
+    showQuestion,
+    showUsageLimit,
+    showApproval,
+    showOrchestration,
+    showAgentOf,
+    showAgentRequests,
+    showCanSteer,
+    showMode,
+  ]);
   // The open conversation streams from the desktop: one watch, whose frames
   // land as the desktop sends them. A desktop that cannot watch, or a dropped
   // link, falls back to reading once a second until a watch opens again.
@@ -361,6 +508,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (applied.busy !== undefined) setBusy((previous) => withValue(previous, id, applied.busy!));
       if (applied.usageLimit !== undefined) showUsageLimit(id, applied.usageLimit);
       showApproval(id, applied.approval);
+      showOrchestration(id, applied.orchestration);
+      showAgentOf(id, applied.agentOf);
+      showAgentRequests(id, applied.agentRequests);
+      showCanSteer(id, applied.canSteer);
+      showMode(id, applied.mode);
       for (const question of applied.questions) showQuestion(id, question);
       if (applied.older !== undefined)
         setWindowOlder((previous) => withValue(previous, id, applied.older!));
@@ -436,7 +588,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       save();
       if (watchId !== null) void closeWatch(watchId);
     };
-  }, [watching, desktop, read, showQuestion, showUsageLimit, showApproval]);
+  }, [
+    watching,
+    desktop,
+    read,
+    showQuestion,
+    showUsageLimit,
+    showApproval,
+    showOrchestration,
+    showAgentOf,
+    showAgentRequests,
+    showCanSteer,
+    showMode,
+  ]);
   const mutationIds = useRef(new Map<string, string>());
   const { command, refresh } = connection;
   const mutate = useCallback(async <T,>(method: string, params: object): Promise<T> => {
@@ -491,48 +655,57 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
   // The message shows at once, as its own turn, until the desktop's transcript
   // has one more user message than when it was sent.
-  const sendMessage = useCallback(async (conversationId: string, text: string, attachments: Attachment[] = []) => {
-    const at = Date.now();
-    const id = `pending:${at}`;
-    const userCount = hasNativeTranscript
-      ? (nativeUserCounts.current[conversationId] ?? 0)
-      : countUserItems(turnsRef.current[conversationId]);
-    setPending((previous) => ({
-      ...previous,
-      [conversationId]: {
-        turn: {
-          id,
-          items: [
-            userItem(id, text, at, attachments),
-            // A Mono's chat shows it thinking at once, as the desktop's turn
-            // will, so taking that turn over moves nothing on screen.
-            ...(conversationId.startsWith("mono:")
-              ? [{ type: "header" as const, id: `${id}:header`, live: true, label: "Thinking…", entries: [] }]
-              : []),
-          ],
+  const sendMessage = useCallback(
+    async (
+      conversationId: string,
+      text: string,
+      attachments: Attachment[] = [],
+      options?: { mode?: SessionMode },
+    ) => {
+      const at = Date.now();
+      const id = `pending:${at}`;
+      const userCount = hasNativeTranscript
+        ? (nativeUserCounts.current[conversationId] ?? 0)
+        : countUserItems(turnsRef.current[conversationId]);
+      setPending((previous) => ({
+        ...previous,
+        [conversationId]: {
+          turn: {
+            id,
+            items: [
+              userItem(id, text, at, attachments),
+              // A Mono's chat shows it thinking at once, as the desktop's turn
+              // will, so taking that turn over moves nothing on screen.
+              ...(conversationId.startsWith("mono:")
+                ? [{ type: "header" as const, id: `${id}:header`, live: true, label: "Thinking…", entries: [] }]
+                : []),
+            ],
+          },
+          userCount,
+          ...(hasNativeTranscript && nativeLastUsers.current[conversationId]
+            ? { afterUserId: nativeLastUsers.current[conversationId]! } : {}),
         },
-        userCount,
-        ...(hasNativeTranscript && nativeLastUsers.current[conversationId]
-          ? { afterUserId: nativeLastUsers.current[conversationId]! } : {}),
-      },
-    }));
-    try {
-      await mutate("conversation.send", {
-        conversationId,
-        text,
-        ...(attachments.length ? { attachments: toWire(attachments) } : {}),
-      });
-    } catch (reason) {
-      setPending((previous) => withoutKey(previous, conversationId));
-      throw reason;
-    }
-    if (hasNativeTranscript) return; // The native watch retires the local echo.
-    await read(conversationId);
-    // The read has the message; the watch may have brought it already.
-    setPending((previous) =>
-      previous[conversationId]?.turn.id === id ? withoutKey(previous, conversationId) : previous,
-    );
-  }, [mutate, read]);
+      }));
+      try {
+        await mutate("conversation.send", {
+          conversationId,
+          text,
+          ...(attachments.length ? { attachments: toWire(attachments) } : {}),
+          ...(options?.mode ? { mode: options.mode } : {}),
+        });
+      } catch (reason) {
+        setPending((previous) => withoutKey(previous, conversationId));
+        throw reason;
+      }
+      if (hasNativeTranscript) return; // The native watch retires the local echo.
+      await read(conversationId);
+      // The read has the message; the watch may have brought it already.
+      setPending((previous) =>
+        previous[conversationId]?.turn.id === id ? withoutKey(previous, conversationId) : previous,
+      );
+    },
+    [mutate, read],
+  );
   // Pages in the turns before the earliest one here.
   const loadingOlder = useRef(new Set<string>());
   const loadOlder = useCallback(
@@ -577,11 +750,43 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [mutate],
   );
   const stop = useCallback(
-    async (conversationId: string) => {
-      await mutate("session.cancel", { conversationId });
+    async (conversationId: string, scope?: "turn" | "all") => {
+      await mutate("session.cancel", {
+        conversationId,
+        ...(scope ? { scope } : {}),
+      });
       if (!hasNativeTranscript) await read(conversationId);
+      if (scope === "all") void refresh();
     },
-    [mutate, read],
+    [mutate, read, refresh],
+  );
+  const stopLeadAndAgents = useCallback(
+    (conversationId: string) => stop(conversationId, "all"),
+    [stop],
+  );
+  const stopAgent = useCallback(
+    async (conversationId: string, name: string) => {
+      await mutate("agents.stop", { conversationId, name });
+      if (!hasNativeTranscript) void read(conversationId);
+      void refresh();
+    },
+    [mutate, read, refresh],
+  );
+  const closeAgent = useCallback(
+    async (conversationId: string, name: string) => {
+      await mutate("agents.close", { conversationId, name });
+      if (!hasNativeTranscript) void read(conversationId);
+      void refresh();
+    },
+    [mutate, read, refresh],
+  );
+  const enableOrchestrator = useCallback(
+    async (conversationId: string, enabled: boolean) => {
+      await mutate("orchestration.enable", { conversationId, enabled });
+      if (!hasNativeTranscript) void read(conversationId);
+      void refresh();
+    },
+    [mutate, read, refresh],
   );
   const recoverUsage = useCallback(async (conversationId: string, state: UsageLimitState, automatic?: boolean) => {
     if (usagePending.current.has(conversationId)) return;
@@ -614,7 +819,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [mutate],
   );
   const approve = useCallback(
-    async (conversationId: string, requestId: number, decision: "allow" | "deny") => {
+    async (
+      conversationId: string,
+      requestId: number,
+      decision: ApprovalDecision,
+    ) => {
       await mutate("session.approve", { conversationId, requestId, decision });
       decided.current.set(conversationId, requestId);
       setApprovals((previous) =>
@@ -622,8 +831,26 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           ? withoutKey(previous, conversationId)
           : previous,
       );
+      setAgentRequests((previous) => {
+        let changed = false;
+        const next: Record<string, AgentRequest[]> = {};
+        for (const [leadId, requests] of Object.entries(previous)) {
+          const kept = requests.filter(
+            (request) =>
+              !(
+                request.sessionId === conversationId &&
+                request.kind === "approval" &&
+                request.approval?.requestId === requestId
+              ),
+          );
+          if (kept.length !== requests.length) changed = true;
+          if (kept.length > 0) next[leadId] = kept;
+        }
+        return changed ? next : previous;
+      });
+      void refresh();
     },
-    [mutate],
+    [mutate, refresh],
   );
   const keepQuestionOpen = useCallback(
     async (conversationId: string, requestId: number) => {
@@ -714,8 +941,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // The sessions the workspace already lists, read as a session is opened.
   const listedRef = useRef<ReadonlySet<string>>(new Set());
   useLayoutEffect(() => {
+    const selected = selectedWorkspace(catalog, selection);
     listedRef.current = new Set([
-      ...selectedWorkspace(catalog, selection).sessions.map((session) => session.id),
+      ...selected.sessions.map((session) => session.id),
+      ...(selected.agentSessions ?? []).map((session) => session.id),
       ...Object.keys(remembered),
     ]);
   }, [catalog, selection, remembered]);
@@ -737,6 +966,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     showQuestion(id, status.question, status.questionGeneration);
     showUsageLimit(id, status.usageLimit);
     showApproval(id, status.approval);
+    showOrchestration(id, status.orchestration);
+    showAgentOf(id, status.agentOf);
+    showAgentRequests(id, status.agentRequests);
+    showCanSteer(id, status.canSteer);
+    showMode(id, status.mode);
     if (status.userCount > 0) starting.current.delete(id);
     if (!status.pendingId) {
       setPending((previous) => {
@@ -747,16 +981,39 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return confirmed ? withoutKey(previous, id) : previous;
       });
     }
-  }, [showQuestion, showUsageLimit, showApproval]);
+  }, [
+    showQuestion,
+    showUsageLimit,
+    showApproval,
+    showOrchestration,
+    showAgentOf,
+    showAgentRequests,
+    showCanSteer,
+    showMode,
+  ]);
   const workspace = useMemo<Workspace>(() => {
     const selected = selectedWorkspace(catalog, selection);
-    const known = new Set(selected.sessions.map((session) => session.id));
+    const known = new Set([
+      ...selected.sessions.map((session) => session.id),
+      ...(selected.agentSessions ?? []).map((session) => session.id),
+    ]);
     const edited = (session: SessionSummary) =>
       deleted.has(session.id)
         ? null
         : renamed[session.id]?.from === session.title
           ? { ...session, title: renamed[session.id].title }
           : session;
+    const extraRemembered = Object.values(remembered).filter(
+      (session) => !known.has(session.id),
+    );
+    const combinedSessions = [...selected.sessions, ...extraRemembered];
+    const topLevelSessions = filterTopLevelSessions(combinedSessions).flatMap(
+      (session) => edited(session) ?? [],
+    );
+    const allAgents = collectAgentSessions(
+      combinedSessions,
+      selected.agentSessions,
+    ).flatMap((session) => edited(session) ?? []);
     return {
       projects: selected.projects,
       allProjects: catalog.projects,
@@ -768,14 +1025,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           if (sameValue(mono[field], edit.from)) Object.assign(shown, { [field]: edit.value });
         return shown;
       }),
-      sessions: [
-        ...selected.sessions,
-        ...Object.values(remembered).filter((session) => !known.has(session.id)),
-      ].flatMap((session) => edited(session) ?? []),
+      sessions: topLevelSessions,
+      agentSessions: allAgents,
+      findSession: (id: string | undefined) =>
+        resolveSession(id, topLevelSessions, allAgents),
       watch,
       startSession,
       sendMessage,
       stop,
+      stopLeadAndAgents,
+      stopAgent,
+      closeAgent,
+      enableOrchestrator,
       answerQuestion,
       keepQuestionOpen,
       approve,
@@ -803,6 +1064,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     startSession,
     sendMessage,
     stop,
+    stopLeadAndAgents,
+    stopAgent,
+    closeAgent,
+    enableOrchestrator,
     answerQuestion,
     keepQuestionOpen,
     approve,
@@ -822,8 +1087,30 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [messages, turns, pending, history, windowOlder],
   );
   const status = useMemo<Status>(
-    () => ({ busy, errors, questions, usageLimits, approvals }),
-    [busy, errors, questions, usageLimits, approvals],
+    () => ({
+      busy,
+      errors,
+      questions,
+      usageLimits,
+      approvals,
+      orchestrations,
+      agentParents,
+      agentRequests,
+      canSteer,
+      modes,
+    }),
+    [
+      busy,
+      errors,
+      questions,
+      usageLimits,
+      approvals,
+      orchestrations,
+      agentParents,
+      agentRequests,
+      canSteer,
+      modes,
+    ],
   );
   return (
     <WorkspaceContext value={workspace}>
@@ -866,6 +1153,11 @@ export function useConversation(id: string | null, watching = true) {
     question: id ? (status.questions[id] ?? null) : null,
     usageLimit: id ? (status.usageLimits[id] ?? null) : null,
     approval: id ? (status.approvals[id] ?? null) : null,
+    orchestration: id ? (status.orchestrations[id] ?? null) : null,
+    agentOf: id ? (status.agentParents[id] ?? null) : null,
+    agentRequests: id ? (status.agentRequests[id] ?? EMPTY_AGENT_REQUESTS) : EMPTY_AGENT_REQUESTS,
+    canSteer: id ? status.canSteer[id] : undefined,
+    mode: id ? status.modes[id] : undefined,
   };
 }
 /** A conversation's turns as they stream in. Re-renders with every frame. */

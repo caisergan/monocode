@@ -113,6 +113,8 @@ export const TranscriptTurn = memo(function TranscriptTurn({
           case "notice":
             return item.error ? (
               <ErrorNotice key={item.id} item={item} onPress={() => onError(item)} />
+            ) : item.kind === "orchestration-update" ? (
+              <OrchestrationUpdateNotice key={item.id} item={item} />
             ) : (
               <Text key={item.id} style={styles.notice}>
                 {item.text}
@@ -124,6 +126,57 @@ export const TranscriptTurn = memo(function TranscriptTurn({
     </View>
   );
 });
+
+function OrchestrationUpdateNotice({
+  item,
+}: {
+  item: Extract<TurnItem, { type: "notice" }>;
+}) {
+  const colors = useColors();
+  const styles = useStyles();
+  const [open, setOpen] = useState(false);
+  const expandable = !!item.detail?.trim();
+
+  return (
+    <View style={styles.orchNotice}>
+      <Pressable
+        disabled={!expandable}
+        onPress={() => {
+          void Haptics.selectionAsync();
+          setOpen((was) => !was);
+        }}
+        accessibilityRole={expandable ? "button" : undefined}
+        accessibilityState={expandable ? { expanded: open } : undefined}
+        accessibilityLabel={`Update from agents: ${item.text}`}
+        style={({ pressed }) => [styles.orchNoticeHeader, pressed && styles.pressed]}
+      >
+        <Icon name="layers" size={15} color={colors.accent} />
+        <View style={styles.orchNoticeText}>
+          <Text style={styles.orchNoticeKicker}>Update from agents</Text>
+          <Text style={styles.orchNoticeSummary} numberOfLines={open ? undefined : 2}>
+            {item.text}
+          </Text>
+        </View>
+        {expandable ? (
+          <Icon
+            name={open ? "chevronDown" : "chevronRight"}
+            size={15}
+            color={colors.faint}
+          />
+        ) : null}
+      </Pressable>
+      {expandable ? (
+        <Collapsible open={open}>
+          <View style={styles.orchNoticeBody}>
+            <Text style={styles.orchNoticeDetail} selectable>
+              {item.detail}
+            </Text>
+          </View>
+        </Collapsible>
+      ) : null}
+    </View>
+  );
+}
 
 function ErrorNotice({ item, onPress }: { item: SessionErrorNotice; onPress: () => void }) {
   const colors = useColors();
@@ -773,6 +826,49 @@ const useStyles = themedStyles((colors) => ({
     color: withAlpha(colors.content, 0.5),
     fontSize: 14,
     lineHeight: 20,
+  },
+  orchNotice: {
+    marginHorizontal: GUTTER,
+    marginVertical: 8,
+    borderRadius: 14,
+    borderCurve: "continuous",
+    backgroundColor: withAlpha(colors.content, 0.04),
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+    overflow: "hidden",
+  },
+  orchNoticeHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+  },
+  orchNoticeText: {
+    flex: 1,
+    gap: 2,
+  },
+  orchNoticeKicker: {
+    color: colors.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    lineHeight: 16,
+  },
+  orchNoticeSummary: {
+    color: colors.content,
+    fontSize: 14,
+    lineHeight: 19,
+  },
+  orchNoticeBody: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.stroke,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  orchNoticeDetail: {
+    color: colors.muted,
+    fontSize: 13.5,
+    lineHeight: 19,
   },
   errorNotice: {
     flexDirection: "row",

@@ -17,9 +17,13 @@ pub(crate) fn checkout_branch(cwd: &str, branches: &mut HashMap<String, String>)
     if let Some(branch) = branches.get(&key) {
         return branch.clone();
     }
-    let branch = head_branch(std::path::Path::new(cwd))
-        .or_else(|| crate::git_cache::get(cwd).and_then(|state| state.current))
-        .unwrap_or_default();
+    let branch = if cwd.starts_with("remote://") {
+        crate::git_cache::get(cwd).and_then(|state| state.current)
+    } else {
+        head_branch(std::path::Path::new(cwd))
+            .or_else(|| crate::git_cache::get(cwd).and_then(|state| state.current))
+    }
+    .unwrap_or_default();
     branches.insert(key, branch.clone());
     branch
 }
@@ -143,6 +147,26 @@ pub(crate) fn session(
         value["waiting"] = json!(waiting);
     }
     value
+}
+
+/// Apply remote busy/waiting state from host summaries when a remote chat view
+/// is not open (or not yet loaded) on desktop, keeping `live` false for closed chats.
+pub(crate) fn apply_remote_mark(
+    value: &mut Value,
+    live: Option<&LiveSession>,
+    remote_mark: Option<(bool, bool)>,
+) {
+    let Some((running, waiting)) = remote_mark else {
+        return;
+    };
+    if live.is_none_or(|live| !live.loaded) {
+        if running {
+            value["busy"] = json!(true);
+        }
+        if waiting && value.get("waiting").is_none() {
+            value["waiting"] = json!("approval");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -289,5 +313,33 @@ mod tests {
             "a moving alias must not invent a concrete version"
         );
         assert_eq!(value["branch"], "main");
+    }
+
+    #[test]
+    fn remote_marks_publish_busy_and_waiting_for_closed_sessions_without_marking_live() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut summary = store.create("codex", "/project").unwrap();
+        summary.cwd = "remote://env/work/app".into();
+        let mut card = session(&summary, "r1", "p1", &Default::default(), None, "main");
+        apply_remote_mark(&mut card, None, Some((true, true)));
+        assert_eq!(card["busy"], true);
+        assert_eq!(card["waiting"], "approval");
+        assert_eq!(card["live"], false);
+
+        // Loaded live sessions remain authoritative over stale remote_marks.
+        let live = LiveSession {
+            loaded: true,
+            metadata: Default::default(),
+            busy: false,
+            waiting: None,
+        };
+        let mut live_card = session(&summary, "r1", "p1", &Default::default(), Some(&live), "main");
+        apply_remote_mark(&mut live_card, Some(&live), Some((true, true)));
+        assert_eq!(live_card["busy"], false);
+        assert!(live_card.get("waiting").is_none());
+
+        // Remote checkout_branch never probes local filesystem.
+        let mut branches = HashMap::new();
+        assert_eq!(checkout_branch("remote://env/work/app", &mut branches), "");
     }
 }

@@ -1,3 +1,4 @@
+import { router } from "expo-router";
 import {
   memo,
   useCallback,
@@ -18,6 +19,7 @@ import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { GradualBlur } from "@/ui/GradualBlur";
 import { themedStyles, useColors } from "@/ui/theme";
 
+import { sameOrchestration } from "./agents";
 import { SessionCard } from "./SessionCard";
 import {
   filterSessions,
@@ -51,7 +53,7 @@ export function SessionsPage({
 }) {
   const colors = useColors();
   const styles = useStyles();
-  const { sessions, edited, rememberSession } = useWorkspace();
+  const { sessions, agentSessions, edited, rememberSession } = useWorkspace();
   const { pageTop, dockBottom } = useSessionLayout();
   // Room for the search bar where the composer rests, and the blur under it.
   const bottom = dockBottom + SEARCH_BAR + 16;
@@ -59,17 +61,25 @@ export function SessionsPage({
   const [filter, setFilter] = useState<SessionFilter>(NO_FILTER);
   const needle = query.trim().toLowerCase();
   const recent = sessions.filter((session) => session.projectId === projectId);
-  const pages = useSessionPages(projectId, needle, active);
-  const listed = visibleSessions(pages, recent, needle, edited).filter((session) =>
-    inWorktree(session, worktree),
+  const projectAgents = agentSessions.filter(
+    (session) => session.projectId === projectId,
   );
+  const pages = useSessionPages(projectId, needle, active);
+  const listed = visibleSessions(
+    pages,
+    recent,
+    needle,
+    edited,
+    projectAgents,
+  ).filter((session) => inWorktree(session, worktree));
   const visible = filterSessions(listed, filter);
   const scope = JSON.stringify([projectId, needle, filter, worktree?.path, !!pages]);
   const arrivals = useArrivals(visible, scope, active);
   // The agents to filter by: those in the list, in the order first seen.
   const harnesses = [...new Set<Harness>(listed.map((session) => session.harness))];
   if (filter.harness && !harnesses.includes(filter.harness)) harnesses.push(filter.harness);
-  const narrowed = !!needle || filter !== NO_FILTER || !!worktree;
+  const narrowed =
+    !!needle || filter.status !== "all" || !!filter.harness || !!worktree;
 
   const actions = useSessionActions(() => {});
   const { closeOpenRow } = actions;
@@ -89,6 +99,13 @@ export function SessionsPage({
       open: (session) => {
         latest.current.rememberSession(session);
         latest.current.onOpen(session);
+      },
+      openAgents: (session) => {
+        latest.current.rememberSession(session);
+        router.push({
+          pathname: "/agents",
+          params: { projectId: session.projectId, sessionId: session.id },
+        });
       },
       showActions: (session) => latest.current.actions.showActions(session),
       rename: (session) => latest.current.actions.rename(session),
@@ -186,6 +203,7 @@ function Divider() {
 
 type RowHandlers = {
   open: (session: SessionSummary) => void;
+  openAgents: (session: SessionSummary) => void;
   showActions: (session: SessionSummary) => void;
   rename: (session: SessionSummary) => void;
   remove: (session: SessionSummary) => void;
@@ -194,17 +212,22 @@ type RowHandlers = {
 
 /** What a row shows of its session: a fresh list read hands over new objects
  *  for unchanged sessions, which shouldn't re-render their rows. */
-function sameRow(a: SessionSummary, b: SessionSummary) {
+export function sameRow(a: SessionSummary, b: SessionSummary) {
   return (
     a === b ||
     (a.id === b.id &&
       a.title === b.title &&
       a.busy === b.busy &&
+      a.waiting === b.waiting &&
       a.updatedAt === b.updatedAt &&
       a.branch === b.branch &&
       a.model === b.model &&
       a.modelName === b.modelName &&
-      a.harness === b.harness)
+      a.harness === b.harness &&
+      sameOrchestration(a.orchestration, b.orchestration) &&
+      a.agentOf?.sessionId === b.agentOf?.sessionId &&
+      a.agentOf?.name === b.agentOf?.name &&
+      a.agentOf?.title === b.agentOf?.title)
   );
 }
 
@@ -225,6 +248,11 @@ const SessionRow = memo(function SessionRow({
       session={session}
       detailed
       onPress={() => handlers.open(session)}
+      onOpenAgents={
+        session.orchestration
+          ? () => handlers.openAgents(session)
+          : undefined
+      }
       onLongPress={() => handlers.showActions(session)}
       onRename={() => handlers.rename(session)}
       onDelete={() => handlers.remove(session)}

@@ -11,6 +11,7 @@ impl Shell {
         let project_key = self.workspace.project.clone();
         let store = self.store.clone();
         let client = self.remote.clone();
+        let checked_envs = self.remote_checked_envs.clone();
         let work = cx.background_executor().spawn(async move {
             let project = locked(&store)?
                 .remote_projects()?
@@ -20,6 +21,20 @@ impl Shell {
                     "Remote project identity is missing. Open this folder on its machine again.",
                 )?;
             let machine = client.machine_for_environment(&project.environment_id)?;
+            let host_orchestration = if !checked_envs.contains(&project.environment_id) {
+                client
+                    .request(&machine.id, "environment.describe", json!({}))
+                    .ok()
+                    .map(|descriptor| {
+                        descriptor["capabilities"].as_array().is_some_and(|all| {
+                            all.iter().any(|c| {
+                                c == monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY
+                            })
+                        })
+                    })
+            } else {
+                None
+            };
             let response = client.request(
                 &machine.id,
                 "sessions.list",
@@ -43,6 +58,9 @@ impl Shell {
                     state.running,
                     state.needs_input,
                     value["draft"] == true,
+                    state.session_id,
+                    state.agent_of,
+                    state.orchestration,
                 ));
             }
             let retained: HashSet<i64> = store
@@ -51,14 +69,28 @@ impl Shell {
                 .filter(|s| s.cwd == project.key)
                 .map(|s| s.id)
                 .collect();
-            Ok::<_, String>((project.key, summaries, retained))
+            Ok::<_, String>((
+                project.key,
+                project.environment_id,
+                host_orchestration,
+                summaries,
+                retained,
+            ))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.remote_refreshing = false;
                 match result {
-                    Ok((project, summaries, retained)) => {
+                    Ok((project, env_id, host_orchestration, summaries, retained)) => {
+                        if let Some(enabled) = host_orchestration {
+                            this.remote_checked_envs.insert(env_id.clone());
+                            if enabled {
+                                this.remote_host_orchestration_envs.insert(env_id.clone());
+                            } else {
+                                this.remote_host_orchestration_envs.remove(&env_id);
+                            }
+                        }
                         let removed: Vec<_> = this
                             .order
                             .iter()
@@ -71,6 +103,7 @@ impl Shell {
                             .collect();
                         for id in removed {
                             this.remote_marks.remove(&id);
+                            this.remote_host_ids.retain(|_, desktop_id| *desktop_id != id);
                             this.order.retain(|existing| *existing != id);
                             if let Some(view) = this.sessions.get(&id) {
                                 view.update(cx, |view, cx| {
@@ -87,9 +120,17 @@ impl Shell {
                                 this.sessions.remove(&id);
                             }
                         }
-                        for (summary, running, waiting, draft) in summaries {
+                        let mut mirrored_leads = Vec::new();
+                        let mut mirrored_agents = Vec::new();
+                        for (summary, running, waiting, draft, host_id, agent_of, orchestration) in
+                            summaries
+                        {
                             let id = summary.id;
                             this.remote_marks.insert(id, (running, waiting));
+                            if let Some(host_id) = host_id {
+                                this.remote_host_ids
+                                    .insert((env_id.clone(), host_id), id);
+                            }
                             if draft {
                                 this.draft_sessions.insert(id);
                             } else {
@@ -100,6 +141,12 @@ impl Shell {
                             }
                             if let Some(view) = this.sessions.get(&id) {
                                 view.update(cx, |view, cx| {
+                                    if let Some(orch) = orchestration.as_ref() {
+                                        view.remote_state.orchestration = Some(orch.clone());
+                                        if orch["enabled"] == true {
+                                            view.settings.orchestrator_enabled = true;
+                                        }
+                                    }
                                     if !view.busy {
                                         view.summary = summary.clone();
                                         cx.notify();
@@ -111,7 +158,24 @@ impl Shell {
                                     }
                                 });
                             }
+                            if let Some(orch) = orchestration {
+                                if orch["driver"].as_str() == Some("host") {
+                                    this.remote_host_orchestration_envs.insert(env_id.clone());
+                                }
+                                mirrored_leads.push((id, orch));
+                            }
+                            if let Some(parent) = agent_of {
+                                mirrored_agents.push((id, summary.clone(), running, waiting, parent));
+                            }
                             this.session_summaries.insert(id, summary);
+                        }
+                        for (lead_id, orch) in mirrored_leads {
+                            this.mirror_host_orchestration(lead_id, &orch, cx);
+                        }
+                        for (agent_id, summary, running, waiting, parent) in mirrored_agents {
+                            this.mirror_host_agent_link(
+                                &env_id, agent_id, &summary, running, waiting, &parent, cx,
+                            );
                         }
                         if this.workspace.project == project {
                             this.refresh_sidebar_structure(cx);

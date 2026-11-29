@@ -33,6 +33,16 @@ pub struct RemoteUpload {
     pub size: u64,
 }
 
+/// Host parent reference linking a child agent session to its orchestrator lead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentOf {
+    pub session_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteSession {
     pub summary: Session,
@@ -53,6 +63,13 @@ pub struct RemoteSession {
     pub running: bool,
     #[serde(default)]
     pub needs_input: bool,
+    /// When this remote session is a child agent of a lead session on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_of: Option<RemoteAgentOf>,
+    /// Host-published orchestration info (present on hosts advertising
+    /// `sessions.orchestration`), mirrored into Desktop sidebar and tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration: Option<Value>,
 }
 impl RemoteSession {
     pub fn machine(&self, client: &Connections) -> Result<Machine, String> {
@@ -63,6 +80,62 @@ impl RemoteSession {
             .ok_or_else(|| {
                 "Machine is no longer connected. Reconnect in Settings → Connections.".into()
             })
+    }
+    /// Run a host RPC for this remote session without holding any `Store` lock.
+    pub fn host_request(&self, method: &str, params: Value) -> Result<Value, String> {
+        let client = crate::remote::default_connections()?;
+        let machine = self.machine(&client)?;
+        client.request(&machine.id, method, params)
+    }
+    /// Fetch the latest full host snapshot without holding any `Store` lock.
+    pub fn fetch_snapshot(&self, session_id: &str) -> Result<Value, String> {
+        let client = crate::remote::default_connections()?;
+        let machine = self.machine(&client)?;
+        client.load_session(&machine.id, session_id, None)
+    }
+    /// Apply a `sessions.update` patch on the host without holding any `Store` lock.
+    pub fn patch_on_host(&self, patch: Value) -> Result<(), String> {
+        let Some(session_id) = &self.session_id else {
+            return Ok(());
+        };
+        let mut params = patch;
+        params["sessionId"] = json!(session_id);
+        params["projectId"] = json!(self.project.project_id);
+        self.host_request("sessions.update", params)?;
+        Ok(())
+    }
+    /// Dispatch a host `cancel` command for an unattached running remote session
+    /// without holding any `Store` lock. When `run_id` is omitted, fetches the
+    /// current snapshot first and cancels its `runId` if still running.
+    pub fn cancel_on_host(&self, run_id: Option<&str>) -> Result<bool, String> {
+        let Some(session_id) = &self.session_id else {
+            return Ok(false);
+        };
+        let resolved_run_id = match run_id.filter(|id| !id.is_empty()) {
+            Some(id) => Some(id.to_owned()),
+            None => {
+                let snapshot = self.fetch_snapshot(session_id)?;
+                if snapshot["status"] == "running" {
+                    snapshot["runId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(run_id) = resolved_run_id else {
+            return Ok(false);
+        };
+        let command = json!({
+            "type": "cancel",
+            "commandId": uuid::Uuid::new_v4().to_string(),
+            "sessionId": session_id,
+            "runId": run_id,
+        });
+        self.host_request("commands.dispatch", json!({ "command": command }))?;
+        Ok(true)
     }
 }
 /// A host session's links: every one under `linkedWorkItems`, newest first,
@@ -168,7 +241,7 @@ impl Store {
             })
             .unwrap_or_else(|| Ok(BTreeMap::new()))
     }
-    fn remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
+    pub fn remote_sessions(&self) -> Result<BTreeMap<i64, RemoteSession>, String> {
         let hidden = self.hidden_legacy_remote_sessions()?;
         let mut sessions = self.legacy_remote_sessions()?;
         sessions.retain(|id, _| !hidden.contains(id));
@@ -306,6 +379,8 @@ impl Store {
             configuration: None,
             running: false,
             needs_input: false,
+            agent_of: None,
+            orchestration: None,
         })?;
         Ok(summary)
     }
@@ -413,6 +488,32 @@ impl Store {
         if let Some(settings) = settings_to_save {
             self.save_agent_settings(id, &settings)?;
         }
+        let agent_of = value
+            .get("agentOf")
+            .or_else(|| host.get("agentOf"))
+            .map(|entry| {
+                if entry.is_null() {
+                    None
+                } else {
+                    serde_json::from_value::<RemoteAgentOf>(entry.clone()).ok()
+                }
+            })
+            .unwrap_or_else(|| prior.as_ref().and_then(|r| r.agent_of.clone()));
+        let orchestration = value
+            .get("orchestration")
+            .or_else(|| host.get("orchestration"))
+            .map(|entry| if entry.is_null() { None } else { Some(entry.clone()) })
+            .unwrap_or_else(|| prior.as_ref().and_then(|r| r.orchestration.clone()));
+        let host_orch_enabled = orchestration
+            .as_ref()
+            .is_some_and(|o| o["enabled"] == true);
+        if host_orch_enabled {
+            let mut settings = self.agent_settings(id)?.unwrap_or_default();
+            if !settings.orchestrator_enabled {
+                settings.orchestrator_enabled = true;
+                self.save_agent_settings(id, &settings)?;
+            }
+        }
         let remote = RemoteSession {
             summary: summary.clone(),
             project: project.clone(),
@@ -424,8 +525,11 @@ impl Store {
                 .unwrap_or_default(),
             rejected: prior.as_ref().and_then(|remote| remote.rejected.clone()),
             configuration,
-            running: value["status"] == "running",
+            running: value["status"] == "running" || host["busy"] == true,
             needs_input: host["needsInput"] == true
+                || value["needsInput"] == true
+                || host["waiting"] == true
+                || value["waiting"] == true
                 || host["pendingQuestion"].is_object()
                 || host["blocks"].as_array().is_some_and(|blocks| {
                     blocks.iter().any(|b| {
@@ -433,6 +537,8 @@ impl Store {
                             && b["approval"].get("decided").is_none_or(Value::is_null)
                     })
                 }),
+            agent_of,
+            orchestration,
         };
         sessions.insert(id, remote);
         self.save_setting(
@@ -441,18 +547,34 @@ impl Store {
         )?;
         Ok(summary)
     }
+    pub fn remote_session_by_host_id(
+        &self,
+        environment_id: &str,
+        host_session_id: &str,
+    ) -> Result<Option<RemoteSession>, String> {
+        Ok(self.remote_sessions()?.into_values().find(|remote| {
+            remote.project.environment_id == environment_id
+                && remote.session_id.as_deref() == Some(host_session_id)
+        }))
+    }
     pub fn project_remote_history(
         snapshot: &Value,
     ) -> Result<(Transcript, HashMap<usize, TurnInfo>), String> {
         let blocks = snapshot["session"]["blocks"]
             .as_array()
             .ok_or("Host transcript is missing")?;
+        let status_interrupted = snapshot["status"] == "interrupted";
+        let last_idx = blocks.len().saturating_sub(1);
         let blocks: Vec<_> = blocks
             .iter()
-            .cloned()
-            .map(|mut block| {
+            .enumerate()
+            .map(|(i, block)| {
+                let mut block = block.clone();
                 if block["role"] == "plan" {
                     block["nativeRemotePlan"] = Value::Bool(true);
+                }
+                if status_interrupted && i == last_idx && block["role"] == "system" {
+                    block["interrupted"] = Value::Bool(true);
                 }
                 block
             })
@@ -464,18 +586,12 @@ impl Store {
             shared::project_turns(&blocks)?,
         ))
     }
-    pub fn patch_remote_session(&self, id: i64, patch: Value) -> Result<(), String> {
+    /// Apply a metadata patch to local remote-session state only (after the
+    /// caller already performed `RemoteSession::patch_on_host` off-lock).
+    pub fn apply_local_remote_patch(&self, id: i64, patch: &Value) -> Result<(), String> {
         let mut remote = self
             .remote_session(id)?
             .ok_or("Remote session no longer exists")?;
-        if let Some(session_id) = &remote.session_id {
-            let client = crate::remote::default_connections()?;
-            let machine = remote.machine(&client)?;
-            let mut params = patch.clone();
-            params["sessionId"] = json!(session_id);
-            params["projectId"] = json!(remote.project.project_id);
-            client.request(&machine.id, "sessions.update", params)?;
-        }
         if let Some(title) = patch["title"].as_str() {
             remote.summary.title = title.into();
         }
@@ -486,9 +602,16 @@ impl Store {
             remote.summary.pinned = pinned;
         }
         if patch.get("linkedWorkItem").is_some() || patch.get("linkedWorkItems").is_some() {
-            remote.summary.work_item = host_work_item(&patch);
+            remote.summary.work_item = host_work_item(patch);
         }
         self.save_remote_session(&remote)
+    }
+    pub fn patch_remote_session(&self, id: i64, patch: Value) -> Result<(), String> {
+        let remote = self
+            .remote_session(id)?
+            .ok_or("Remote session no longer exists")?;
+        remote.patch_on_host(patch.clone())?;
+        self.apply_local_remote_patch(id, &patch)
     }
     pub fn delete_remote_session(&self, id: i64) -> Result<(), String> {
         let remote = self

@@ -60,6 +60,12 @@ pub(crate) struct Update {
     pub(crate) questions: Vec<monocode_core::agent::Question>,
     pub(crate) questions_resolved: Vec<String>,
     pub(crate) handoff: Option<Option<monocode_core::agent::Handoff>>,
+    /// Remote host stream detached after transient poll retries exhausted.
+    pub(crate) detached: bool,
+    /// Desktop-side remote launch/dispatch failure appended as an error row.
+    pub(crate) error_row: Option<String>,
+    /// Live host-published orchestration summary mirrored onto Desktop UI.
+    pub(crate) orchestration: Option<serde_json::Value>,
     pub(crate) status: String,
     pub(crate) finished: bool,
 }
@@ -267,6 +273,9 @@ fn run_turn_using(
                 questions: Vec::new(),
                 questions_resolved: Vec::new(),
                 handoff: None,
+                detached: false,
+                error_row: None,
+                orchestration: None,
                 status: if creating_worktree {
                     "Creating worktree…"
                 } else if settings.pending_provider_switch.is_some() {
@@ -325,6 +334,9 @@ fn run_turn_using(
                     questions: Vec::new(),
                     questions_resolved: Vec::new(),
                     handoff: None,
+                    detached: false,
+                    error_row: None,
+                    orchestration: None,
                     status: "Connecting…".into(),
                     finished: false,
                 },
@@ -376,6 +388,9 @@ fn run_turn_using(
                     questions: Vec::new(),
                     questions_resolved: Vec::new(),
                     handoff: None,
+                    detached: false,
+                    error_row: None,
+                    orchestration: None,
                     status: "Preparing handoff…".into(),
                     finished: false,
                 },
@@ -439,6 +454,9 @@ fn run_turn_using(
                     questions: Vec::new(),
                     questions_resolved: Vec::new(),
                     handoff: Some(Some(prepared)),
+                    detached: false,
+                    error_row: None,
+                    orchestration: None,
                     status: "Connecting…".into(),
                     finished: false,
                 },
@@ -999,6 +1017,9 @@ fn run_turn_using(
                             questions,
                             questions_resolved,
                             handoff,
+                            detached: false,
+                            error_row: None,
+                            orchestration: None,
                             status,
                             finished: false,
                         },
@@ -1210,6 +1231,9 @@ fn run_turn_using(
         questions: Vec::new(),
         questions_resolved: Vec::new(),
         handoff,
+        detached: false,
+        error_row: None,
+        orchestration: None,
         status,
         finished: true,
     });

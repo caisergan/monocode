@@ -16,7 +16,7 @@ import Animated, {
 
 import { PulsingDot, useOffline } from "@/features/connection/ConnectionNotice";
 import { useLinkNoun } from "@/features/connection/ConnectionProvider";
-import type { Harness } from "@/features/workspace/types";
+import type { Harness, SessionMode } from "@/features/workspace/types";
 import { FileTypeIcon } from "@/features/files/FileTypeIcon";
 import { Icon, type IconName } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
@@ -41,9 +41,17 @@ import { COMPOSER_INPUT_ID } from "./SessionScreen";
 
 export const COMPOSER_PLACEHOLDER = "Plan, ask, build…";
 /** Mid-turn the desktop steers with the message or queues it, as its setting says. */
-const BUSY_PLACEHOLDER = "Send a follow-up…";
+export const BUSY_PLACEHOLDER = "Send a follow-up…";
+/** Mid-turn when the backend cannot steer immediately and will queue the message. */
+export const QUEUE_PLACEHOLDER = "Queue a follow-up…";
 /** While the desktop or machine is out of reach. */
 const offlinePlaceholder = (noun: "desktop" | "machine") => `Reconnecting to ${noun}…`;
+
+const NEXT_MODE: Record<SessionMode, SessionMode> = {
+  default: "orchestrator",
+  orchestrator: "plan",
+  plan: "default",
+};
 
 const BUTTON = 36;
 /** Gap between the round buttons and the composer's edge. */
@@ -89,6 +97,11 @@ export function Composer({
   harness,
   onSend,
   busy = false,
+  canSteer,
+  mode,
+  onModeChange,
+  orchestratorActive = false,
+  onOrchestratorPress,
   onStop,
   onModelPress,
   workspace,
@@ -109,6 +122,15 @@ export function Composer({
   harness?: Harness;
   onSend: (text: string, attachments: Attachment[]) => void | Promise<void>;
   busy?: boolean;
+  /** False when mid-turn sends queue instead of steering immediately. */
+  canSteer?: boolean;
+  /** Draft or session composer mode, gated by capabilities.orchestratorModes. */
+  mode?: SessionMode;
+  onModeChange?: (mode: SessionMode) => void;
+  /** True when the current conversation is already an active orchestrator lead. */
+  orchestratorActive?: boolean;
+  /** Opens the lead's Agent Roster when tapping the active Orchestrator pill. */
+  onOrchestratorPress?: () => void;
   onStop?: () => Promise<void>;
   /** Opens the model sheet. */
   onModelPress?: () => void;
@@ -424,7 +446,15 @@ export function Composer({
               ),
             )
           }
-          placeholder={offline ? offlinePlaceholder(noun) : busy ? BUSY_PLACEHOLDER : COMPOSER_PLACEHOLDER}
+          placeholder={
+            offline
+              ? offlinePlaceholder(noun)
+              : busy
+                ? canSteer === false
+                  ? QUEUE_PLACEHOLDER
+                  : BUSY_PLACEHOLDER
+                : COMPOSER_PLACEHOLDER
+          }
           placeholderTextColor={colors.muted}
           multiline
           keyboardAppearance={scheme}
@@ -497,6 +527,81 @@ export function Composer({
           </Text>
           <Icon name="chevronDown" size={14} color={colors.muted} />
         </Pressable>
+        {orchestratorActive ? (
+          onOrchestratorPress ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Orchestrator active, open agents"
+              onPress={onOrchestratorPress}
+              style={({ pressed }) => [
+                styles.modePill,
+                styles.modePillOrchestrator,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Icon name="layers" size={14} color={colors.accent} />
+              <Text style={styles.modeTextOrchestrator} numberOfLines={1}>
+                Orchestrator
+              </Text>
+            </Pressable>
+          ) : (
+            <View
+              accessibilityLabel="Orchestrator active"
+              style={[styles.modePill, styles.modePillOrchestrator]}
+            >
+              <Icon name="layers" size={14} color={colors.accent} />
+              <Text style={styles.modeTextOrchestrator} numberOfLines={1}>
+                Orchestrator
+              </Text>
+            </View>
+          )
+        ) : mode !== undefined && onModeChange ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Composer mode: ${
+              mode === "orchestrator"
+                ? "Orchestrator"
+                : mode === "plan"
+                  ? "Plan"
+                  : "Default"
+            }`}
+            accessibilityHint="Switches between Orchestrator and Plan mode"
+            accessibilityState={{ selected: mode !== "default" }}
+            onPress={() => onModeChange(NEXT_MODE[mode])}
+            style={({ pressed }) => [
+              styles.modePill,
+              mode === "orchestrator" && styles.modePillOrchestrator,
+              mode === "plan" && styles.modePillPlan,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Icon
+              name={mode === "plan" ? "list" : "layers"}
+              size={14}
+              color={
+                mode === "orchestrator"
+                  ? colors.accent
+                  : mode === "plan"
+                    ? colors.caution
+                    : colors.muted
+              }
+            />
+            <Text
+              style={[
+                styles.modeText,
+                mode === "orchestrator" && styles.modeTextOrchestrator,
+                mode === "plan" && styles.modeTextPlan,
+              ]}
+              numberOfLines={1}
+            >
+              {mode === "orchestrator"
+                ? "Orchestrator"
+                : mode === "plan"
+                  ? "Plan"
+                  : "Mode"}
+            </Text>
+          </Pressable>
+        ) : null}
       </Animated.View>
       )}
 
@@ -509,7 +614,7 @@ export function Composer({
           <RoundButton
             icon="send"
             label="Send"
-            hint={offline ? "Available once your desktop reconnects" : undefined}
+            hint={offline ? `Available once your ${noun} reconnects` : undefined}
             onPress={() => void send()}
             primary
             disabled={offline}
@@ -821,6 +926,8 @@ const useStyles = themedStyles((colors) => ({
     left: EDGE + BUTTON + 8,
     right: EDGE + BUTTON + 8,
     flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   // Shaped like the round buttons beside it: their height, tint and full rounding.
   modelPill: {
@@ -832,6 +939,41 @@ const useStyles = themedStyles((colors) => ({
     paddingHorizontal: 12,
     borderRadius: BUTTON / 2,
     backgroundColor: colors.fill,
+  },
+  modePill: {
+    flexShrink: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: BUTTON,
+    paddingHorizontal: 11,
+    borderRadius: BUTTON / 2,
+    backgroundColor: colors.fill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+  },
+  modePillOrchestrator: {
+    backgroundColor: colors.selection,
+    borderColor: colors.accent,
+  },
+  modePillPlan: {
+    backgroundColor: colors.selection,
+    borderColor: colors.caution,
+  },
+  modeText: {
+    color: colors.muted,
+    fontSize: 13.5,
+    fontWeight: "500",
+  },
+  modeTextOrchestrator: {
+    color: colors.accent,
+    fontSize: 13.5,
+    fontWeight: "600",
+  },
+  modeTextPlan: {
+    color: colors.caution,
+    fontSize: 13.5,
+    fontWeight: "600",
   },
   model: {
     flexShrink: 1,

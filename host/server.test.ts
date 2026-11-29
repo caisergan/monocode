@@ -39,18 +39,29 @@ async function setup(providers: RemoteProvider[] = ["codex"], relay?: AppRelay) 
   const directory = mkdtempSync(join(tmpdir(), "monocode-server-test-"));
   const store = new HostStore(join(directory, "host.db"));
   let turn: SendTurnInput | undefined;
-  let finish = () => {};
+  const finishes = new Map<string, () => void>();
+  const finishAll = () => {
+    for (const resolve of [...finishes.values()]) resolve();
+    finishes.clear();
+  };
+  const finishOne = (sessionId: string) => {
+    const resolve = finishes.get(sessionId);
+    if (resolve) {
+      finishes.delete(sessionId);
+      resolve();
+    }
+  };
   const send = vi.fn((input: SendTurnInput) => {
     turn = input;
     return new Promise<void>((resolve) => {
-      finish = resolve;
+      finishes.set(input.sessionId, resolve);
     });
   });
   const engine = new HostEngine(store, {
     codex: {
       send,
-      stop: async () => finish(),
-      cancel: async () => finish(),
+      stop: async (sessionId) => finishOne(sessionId),
+      cancel: async (sessionId) => finishOne(sessionId),
       bind: () => {},
       approve: () => {},
       answer: () => {},
@@ -114,7 +125,7 @@ async function setup(providers: RemoteProvider[] = ["codex"], relay?: AppRelay) 
     second,
     send,
     turn: () => turn!,
-    finish: () => finish(),
+    finish: () => finishAll(),
   };
 }
 
@@ -824,10 +835,11 @@ describe("app access relay over RPC", () => {
     Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
   );
 
-  it("describes the relay and hands a running turn's calls to the desktop", async () => {
+  it("describes the relay, handles orchestration natively, and relays desktop calls with device binding and pendingAppRequests", async () => {
     const plain = await setup();
     const described = (await plain.call("environment.describe")).value.result;
     expect(described.capabilities).not.toContain("sessions.appAccess");
+    expect(described.capabilities).toContain("sessions.orchestration");
     expect(described.appCli).toBeUndefined();
 
     const relay = new AppRelay();
@@ -837,6 +849,7 @@ describe("app access relay over RPC", () => {
     relay.authorize((id) => s.engine.appAccess(id));
     const describe = (await s.call("environment.describe")).value.result;
     expect(describe.capabilities).toContain("sessions.appAccess");
+    expect(describe.capabilities).toContain("sessions.orchestration");
     expect(describe.appCli).toContain("node");
     const sessionId = (
       await s.call("commands.dispatch", {
@@ -844,7 +857,7 @@ describe("app access relay over RPC", () => {
         harness: "codex", model: "codex:test", runtimeMode: "supervised",
       })
     ).value.result.sessionId;
-    // Without the grant a turn's agent cannot reach the desktop.
+    // Without the grant a turn's agent cannot reach the relay.
     const env = relay.environment(sessionId);
     await expect(appClient(["agents.list"], env)).resolves.toMatchObject({ ok: false });
     expect(
@@ -855,28 +868,167 @@ describe("app access relay over RPC", () => {
     ).toBe(200);
     await vi.waitFor(() => expect(s.send).toHaveBeenCalled());
     expect(s.turn().text).toBe("<monocode_agents>use the CLI</monocode_agents>\n\nDelegate");
-    const call = appClient(["agents.list", "--request-id", "list-1"], env);
-    let requests: any[] = [];
-    await vi.waitFor(async () => {
-      requests = (await s.call("app.pending", { sessionId })).value.result.requests;
-      expect(requests).toHaveLength(1);
+
+    // Native orchestration calls resolve directly on the host without desktop polling!
+    await expect(appClient(["agents.list", "--request-id", "list-1"], env)).resolves.toMatchObject({
+      ok: true,
+      requestId: "list-1",
+      result: { agents: [] },
     });
-    expect(requests[0]).toMatchObject({ requestId: "list-1", action: "agents.list" });
+
+    // B2-8: another desktop cannot steal app.pending or app.reply for first desktop's turn.
+    expect((await s.call("app.pending", { sessionId }, s.second.token)).status).toBe(403);
+    expect(
+      (await s.call("app.reply", { sessionId, id: "any", ok: true, result: {} }, s.second.token))
+        .status,
+    ).toBe(403);
+
+    // Non-native desktop-relayed calls surface via sessions.sync pendingAppRequests (F-14) and app.pending/app.reply.
+    const syncBefore = (await s.call("sessions.sync", { sessionId })).value.result;
+    expect(syncBefore.pendingAppRequests).toBe(0);
+
+    const call = appClient(["desktop.ping", "--request-id", "ping-1"], env);
+    await vi.waitFor(async () => {
+      const synced = (await s.call("sessions.sync", { sessionId, revision: syncBefore.value.revision })).value.result;
+      expect(synced.pendingAppRequests).toBe(1);
+    });
+    const requests = (await s.call("app.pending", { sessionId })).value.result.requests;
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ requestId: "ping-1", action: "desktop.ping" });
+    const syncAfterClaim = (await s.call("sessions.sync", { sessionId, revision: syncBefore.value.revision })).value.result;
+    expect(syncAfterClaim.pendingAppRequests).toBe(0);
+
     expect(
       (await s.call("app.reply", {
-        sessionId, id: requests[0].id, ok: true, result: { agents: [] },
+        sessionId, id: requests[0].id, ok: true, result: { pong: true },
       })).value.result,
     ).toEqual({ accepted: true });
-    await expect(call).resolves.toEqual({ ok: true, result: { agents: [] }, requestId: "list-1" });
+    await expect(call).resolves.toEqual({ ok: true, result: { pong: true }, requestId: "ping-1" });
+
     // A desktop's error reaches the agent as one.
-    const failing = appClient(["agents.start", "--json", '{"name":"a","prompt":"x"}'], env);
+    const failing = appClient(["desktop.fail"], env);
+    let failReqs: any[] = [];
     await vi.waitFor(async () => {
-      requests = (await s.call("app.pending", { sessionId })).value.result.requests;
-      expect(requests).toHaveLength(1);
+      failReqs = (await s.call("app.pending", { sessionId })).value.result.requests;
+      expect(failReqs).toHaveLength(1);
     });
-    await s.call("app.reply", { sessionId, id: requests[0].id, ok: false, error: "No such harness" });
-    await expect(failing).resolves.toMatchObject({ ok: false, error: "No such harness" });
+    await s.call("app.reply", { sessionId, id: failReqs[0].id, ok: false, error: "Denied by desktop" });
+    await expect(failing).resolves.toMatchObject({ ok: false, error: "Denied by desktop" });
     expect((await s.call("app.pending", { sessionId: "missing" })).status).not.toBe(200);
+    s.finish();
+  });
+
+  it("blocks mobile device tokens from /rpc with HTTP 403 and migrates legacy devices safely", async () => {
+    const s = await setup();
+    const mobile = s.store.issueDevice("Ege's iPhone", "mobile");
+    for (const [method, params] of [
+      ["environment.describe", {}],
+      ["app.pending", { sessionId: "any" }],
+      ["app.reply", { sessionId: "any", id: "1", ok: true }],
+      ["files.write", { projectId: s.project.id, path: "pwn.txt", expected: "", content: "x" }],
+      ["git.action", { projectId: s.project.id, action: "stageAll" }],
+    ] as const) {
+      const res = await s.call(method, params, mobile.token);
+      expect(res.status).toBe(403);
+      expect(res.value.error).toContain("Mobile");
+    }
+    // Desktop token still works on /rpc.
+    expect((await s.call("environment.describe", {}, s.first.token)).status).toBe(200);
+
+    // SQLite migration of a legacy devices table lacking the kind column.
+    const legacyDir = mkdtempSync(join(tmpdir(), "monocode-legacy-devices-"));
+    cleanups.push(async () => rmSync(legacyDir, { recursive: true, force: true }));
+    const dbPath = join(legacyDir, "host.db");
+    const firstStore = new HostStore(dbPath);
+    const desk = firstStore.issueDevice("Old Desktop");
+    const phone = firstStore.issueDevice("Old Phone");
+    firstStore.setPhonePush(phone.id, "ExponentPushToken[old]", []);
+    // Simulate pre-migration schema by recreating devices without `kind`.
+    firstStore.db.exec(`
+      PRAGMA foreign_keys=OFF;
+      CREATE TABLE devices_old (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        hash TEXT NOT NULL UNIQUE
+      );
+      INSERT INTO devices_old (id, name, hash)
+        SELECT id, name, hash FROM devices;
+      DROP TABLE devices;
+      ALTER TABLE devices_old RENAME TO devices;
+      PRAGMA foreign_keys=ON;
+    `);
+    firstStore.close();
+
+    const migrated = new HostStore(dbPath);
+    cleanups.push(async () => migrated.close());
+    expect(migrated.device(desk.token)?.kind).toBe("desktop");
+    expect(migrated.device(phone.token)?.kind).toBe("mobile");
+  });
+
+  it("exposes orchestration desktop RPCs and attaches orchestration/agentOf to sessions.list & sessions.sync", async () => {
+    const relay = new AppRelay();
+    cleanups.push(async () => relay.close());
+    await relay.start();
+    const s = await setup(["codex"], relay);
+    relay.authorize((id) => s.engine.appAccess(id));
+
+    const leadId = (
+      await s.call("commands.dispatch", {
+        type: "create", commandId: "lead-rpc", projectId: s.project.id,
+        harness: "codex", model: "codex:test", runtimeMode: "supervised",
+      })
+    ).value.result.sessionId;
+
+    const enabled = await s.call("orchestration.enable", { sessionId: leadId, enabled: true });
+    expect(enabled.status).toBe(200);
+    expect(enabled.value.result).toMatchObject({ enabled: true, live: false, driver: "host", agents: [] });
+
+    // Start a lead turn and spawn a child agent natively through the host relay.
+    await s.call("commands.dispatch", {
+      type: "send", commandId: "lead-go", sessionId: leadId, text: "Coordinate",
+    });
+    await vi.waitFor(() => expect(s.send).toHaveBeenCalledTimes(1));
+    const started = await appClient(
+      [
+        "agents.start",
+        "--json",
+        JSON.stringify({ name: "audit", prompt: "Inspect files", workspace: "shared" }),
+      ],
+      relay.environment(leadId),
+    );
+    expect(started).toMatchObject({ ok: true, result: { name: "audit" } });
+    const agentSessionId = (started as { ok: true; result: { sessionId: string } }).result.sessionId;
+
+    const roster = (await s.call("orchestration.roster", { sessionId: leadId })).value.result;
+    expect(roster.live).toBe(true);
+    expect(roster.agents).toEqual([
+      expect.objectContaining({ name: "audit", sessionId: agentSessionId, status: "running" }),
+    ]);
+
+    const listed = (await s.call("sessions.list", { projectId: s.project.id })).value.result;
+    expect(listed.find((item: any) => item.id === leadId)?.orchestration?.agents).toHaveLength(1);
+    expect(listed.find((item: any) => item.id === agentSessionId)?.agentOf).toMatchObject({
+      sessionId: leadId,
+      name: "audit",
+    });
+
+    const synced = (await s.call("sessions.sync", { sessionId: leadId })).value.result;
+    expect(synced.value.orchestration.agents).toHaveLength(1);
+
+    await s.call("orchestration.stopAgent", { sessionId: leadId, name: "audit" });
+    await vi.waitFor(async () => {
+      const afterStop = (await s.call("orchestration.roster", { sessionId: leadId })).value.result;
+      expect(afterStop.agents[0].status).toBe("stopped");
+    });
+
+    const closed = (await s.call("orchestration.closeAgent", { sessionId: leadId, name: "audit" })).value.result;
+    expect(closed.agents[0].status).toBe("closed");
+
+    await s.call("orchestration.stopAll", { sessionId: leadId });
+    await vi.waitFor(async () => {
+      const afterStopAll = (await s.call("orchestration.roster", { sessionId: leadId })).value.result;
+      expect(afterStopAll.runningCount).toBe(0);
+    });
     s.finish();
   });
 

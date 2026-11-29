@@ -158,4 +158,76 @@ describe("mobile transcript", () => {
       ],
     });
   });
+
+  it("projects internal orchestration wake-up blocks as orchestration-update notices", () => {
+    const body =
+      "[Orchestration update] api finished · docs needs input\n- api finished its turn, 12s.\n  Final message:\n  STATUS: DONE";
+    const turns = mobileTranscript(
+      session([
+        prompt("u1", "Build the feature"),
+        reply("a1", "Started api and docs."),
+        {
+          ...prompt("w1", body, { internal: true }),
+          origin: "orchestration",
+        } as Block,
+        reply("a2", "Reviewing api now."),
+        // Also match legacy internal wake-up blocks identified only by tag prefix.
+        prompt("w2", "[Orchestration update] docs finished\n- docs finished its turn.", {
+          internal: true,
+        }),
+        reply("a3", "All done."),
+        // Unrelated internal blocks stay hidden.
+        prompt("hidden-internal", "Hidden system steering", { internal: true }),
+      ]),
+      { busy: false },
+    );
+    expect(turns).toHaveLength(3);
+    expect(turns[1].items[0]).toEqual({
+      type: "notice",
+      id: "w1",
+      kind: "orchestration-update",
+      text: "api finished · docs needs input",
+      detail: body,
+    });
+    expect(turns[1].items.some((item) => item.type === "user")).toBe(false);
+    expect(turns[2].items[0]).toEqual({
+      type: "notice",
+      id: "w2",
+      kind: "orchestration-update",
+      text: "docs finished",
+      detail: "[Orchestration update] docs finished\n- docs finished its turn.",
+    });
+    expect(JSON.stringify(turns)).not.toContain("Hidden system steering");
+  });
+
+  it("uses device-neutral waiting-for-approval notice copy", () => {
+    const approvalBlock: Block = {
+      id: "app-1",
+      role: "approval",
+      text: "Run npm test",
+      tool: { kind: "shell", title: "Run npm test", status: "pending" },
+      approval: { requestId: 1 },
+    };
+    const [normalTurn] = mobileTranscript(
+      session([prompt("u", "Run tests"), approvalBlock]),
+      { busy: true },
+    );
+    const header = normalTurn.items.find((item) => item.type === "header");
+    expect(header).toMatchObject({
+      type: "header",
+      waiting: "Waiting for approval",
+    });
+    expect(JSON.stringify(normalTurn)).not.toContain("on desktop");
+
+    const [monoTurn] = mobileTranscript(
+      session([prompt("u", "Run tests"), approvalBlock]),
+      { busy: true, mono: { name: "Pip" } },
+    );
+    const monoNotice = monoTurn.items.find((item) => item.type === "notice");
+    expect(monoNotice).toMatchObject({
+      type: "notice",
+      text: expect.stringMatching(/^Waiting for approval: /),
+    });
+    expect(monoNotice?.type === "notice" && monoNotice.text).not.toContain("on desktop");
+  });
 });

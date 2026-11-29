@@ -11,6 +11,8 @@ import { HostStore } from "./store";
 import { createHostServer } from "./server";
 import { phoneUrl, tailnetHost } from "./mobile";
 import { serveRoute } from "./tailscale";
+import { AppRelay } from "./app-relay";
+import { appClient } from "./app-client";
 
 const reach = vi.hoisted(() => ({
   value: { state: "ready", url: "http://box.tailnet.ts.net:3774", secure: false } as unknown,
@@ -45,10 +47,14 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function setup() {
-  const directory = mkdtempSync(join(tmpdir(), "monocode-phone-test-"));
+async function setup(options: { withRelay?: boolean; steerable?: boolean; existingDir?: string } = {}) {
+  const directory = options.existingDir ?? mkdtempSync(join(tmpdir(), "monocode-phone-test-"));
   const store = new HostStore(join(directory, "host.db"));
   const turns: Array<{ input: SendTurnInput; finish: () => void }> = [];
+  const finishFor = (sessionId: string) => {
+    const match = [...turns].reverse().find((t) => t.input.sessionId === sessionId);
+    match?.finish();
+  };
   const provider: HostProvider = {
     send: vi.fn(
       (input) =>
@@ -56,14 +62,21 @@ async function setup() {
           turns.push({ input, finish: resolve });
         }),
     ),
-    cancel: vi.fn(async () => turns.at(-1)?.finish()),
-    stop: vi.fn(async () => turns.at(-1)?.finish()),
+    cancel: vi.fn(async (sessionId: string) => finishFor(sessionId)),
+    stop: vi.fn(async (sessionId: string) => finishFor(sessionId)),
     bind: vi.fn(),
     approve: vi.fn(),
     answer: vi.fn(),
+    ...(options.steerable ? { steer: vi.fn(async () => {}) } : {}),
   };
   const engine = new HostEngine(store, { codex: provider });
   const project = await engine.openProject(directory);
+  let relay: AppRelay | undefined;
+  if (options.withRelay) {
+    relay = new AppRelay();
+    await relay.start();
+    relay.authorize((id) => engine.appAccess(id));
+  }
   // Expo's push service, as the host would reach it.
   const pushes: unknown[][] = [];
   const pushReplies: unknown[] = [];
@@ -79,24 +92,34 @@ async function setup() {
   const server = createHostServer(engine, ["codex"], undefined, {
     port: 3774,
     pushEndpoint: pushUrl,
+    relay,
   });
   const base = await listen(server);
   cleanups.push(async () => {
+    relay?.close();
     await engine.close();
     store.close();
-    rmSync(directory, { recursive: true, force: true });
+    if (!options.existingDir) rmSync(directory, { recursive: true, force: true });
   });
   const desktop = store.issueDevice("Laptop");
   /** The desktop's RPC, over its SSH tunnel. */
-  const rpc = async (method: string, params: unknown = {}) => {
+  const rpc = async (method: string, params: unknown = {}, token = desktop.token) => {
     const response = await fetch(`${base}/rpc`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${desktop.token}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ version: 1, environmentId: store.environmentId, method, params }),
     });
     const body = await response.json();
     if (!response.ok) throw new Error(body.error);
     return body.result;
+  };
+  const rpcRaw = async (method: string, params: unknown = {}, token = desktop.token) => {
+    const response = await fetch(`${base}/rpc`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ version: 1, environmentId: store.environmentId, method, params }),
+    });
+    return { status: response.status, body: await response.json() };
   };
   let next = 0;
   /** The phone, as its native link sends requests. */
@@ -130,7 +153,22 @@ async function setup() {
     };
     return { invite, token, call, enrolled: enrolled.body.result };
   };
-  return { directory, store, engine, project, provider, turns, rpc, phone, pair, pushes, pushReplies };
+  return {
+    directory,
+    store,
+    engine,
+    project,
+    provider,
+    turns,
+    relay,
+    server,
+    rpc,
+    rpcRaw,
+    phone,
+    pair,
+    pushes,
+    pushReplies,
+  };
 }
 
 function decode(link: string) {
@@ -409,5 +447,223 @@ describe("addresses a phone may be sent to", () => {
     ).toMatchObject({ url: `https://${dns}:3774`, existing: false, servePort: 3774 });
     // Without the tailnet's certificates, plain HTTP inside the tailnet.
     expect(serveRoute({}, dns, 3774, false)).toMatchObject({ url: `http://${dns}:3774`, secure: false });
+  });
+});
+
+describe("direct mobile orchestration bridge", () => {
+  it("advertises orchestration capabilities, scopes phone tokens off /rpc, and separates agentSessions without stealing session cap slots", async () => {
+    const { pair, rpcRaw, turns, project, relay, engine } = await setup({ withRelay: true, steerable: true });
+    const { call, token } = await pair();
+
+    // Enrolled mobile tokens are strictly blocked from /rpc.
+    expect((await rpcRaw("environment.describe", {}, token)).status).toBe(403);
+
+    const empty = await call("workspace.list");
+    expect(empty).toMatchObject({
+      push: true,
+      approvals: true,
+      orchestration: true,
+      orchestratorModes: true,
+      agentSessions: [],
+    });
+
+    // Start a lead directly from mobile with mode="orchestrator".
+    const { sessionId: leadId } = await call("session.start", {
+      projectId: project.id,
+      text: "Orchestrate the release",
+      mode: "orchestrator",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    expect(turns[0].input.text).toContain("<monocode_orchestration>");
+    expect(engine.appAccess(leadId)).toBe(true);
+
+    // Spawn a child agent directly on the host.
+    const spawned = await appClient(
+      [
+        "agents.start",
+        "--json",
+        JSON.stringify({ name: "backend", title: "API work", prompt: "Build API", workspace: "shared" }),
+      ],
+      relay!.environment(leadId),
+    );
+    expect(spawned).toMatchObject({ ok: true, result: { name: "backend" } });
+    const childId = (spawned as { ok: true; result: { sessionId: string } }).result.sessionId;
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+
+    // Create 20 extra idle top-level sessions to verify child agents never steal slots from the 20-session cap.
+    for (let i = 0; i < 20; i++) {
+      engine.command({
+        type: "create",
+        commandId: `extra-${i}`,
+        projectId: project.id,
+        harness: "codex",
+        model: "codex:test",
+        runtimeMode: "supervised",
+      });
+    }
+
+    const ws = await call("workspace.list");
+    // 20 recent idle + 1 running lead = 21 top-level, zero child agents in sessions.
+    expect(ws.sessions.some((s: any) => s.id === childId)).toBe(false);
+    expect(ws.sessions.find((s: any) => s.id === leadId)?.orchestration).toMatchObject({
+      enabled: true,
+      live: true,
+      driver: "host",
+      runningCount: 1,
+    });
+    expect(ws.agentSessions).toEqual([
+      expect.objectContaining({
+        id: childId,
+        agentOf: expect.objectContaining({ sessionId: leadId, name: "backend" }),
+      }),
+    ]);
+
+    const page = await call("sessions.list", { projectId: project.id, limit: 10 });
+    expect(page.sessions.some((s: any) => s.id === childId)).toBe(false);
+    expect(page.agentSessions.some((s: any) => s.id === childId)).toBe(true);
+
+    // Watch lead; child blocking on approval wakes the lead watch and populates agentRequests (NOT top-level approval).
+    const { watchId } = await call("conversation.watch", { conversationId: leadId });
+    const initial = await call("watch.next", { watchId, after: 0, wait: 1000 });
+    expect(initial.updates[0]).toMatchObject({
+      canSteer: true,
+      mode: "orchestrator",
+      approval: null,
+      question: null,
+      agentRequests: [],
+    });
+
+    const waitBlocked = call("watch.next", { watchId, after: initial.seq, wait: 5000 });
+    const childTurn = turns.find((t) => t.input.sessionId === childId)!;
+    childTurn.input.onEvent({ type: "approval.requested", requestId: 11, title: "First approval" } as never);
+    childTurn.input.onEvent({ type: "approval.requested", requestId: 12, title: "Second approval" } as never);
+
+    const blockedFrame = await waitBlocked;
+    const latestUpdate = blockedFrame.updates.at(-1);
+    expect(latestUpdate.approval).toBeUndefined();
+    expect(latestUpdate.agentRequests).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sessionId: childId,
+          name: "backend",
+          kind: "approval",
+          approval: expect.objectContaining({ requestId: 11, canRemember: false }),
+        }),
+      ]),
+    );
+
+    const leadRead = await call("conversation.read", { conversationId: leadId });
+    expect(leadRead.approval).toBeNull();
+    expect(leadRead.question).toBeNull();
+    expect(leadRead.agentRequests.length).toBeGreaterThanOrEqual(2);
+    expect(leadRead.mode).toBe("orchestrator");
+    expect(leadRead.canSteer).toBe(true);
+
+    // Child agent is directly readable and can answer a specific (non-latest) requestId with "session".
+    const childRead = await call("conversation.read", { conversationId: childId });
+    expect(childRead.agentOf).toMatchObject({ sessionId: leadId, name: "backend" });
+    await call("session.approve", { conversationId: childId, requestId: 11, decision: "session" });
+    await call("session.approve", { conversationId: childId, requestId: 12, decision: "allow" });
+
+    // Finish lead and child so host delivers a wake-up turn to the lead, projected as orchestration-update notice.
+    turns[0].finish();
+    await vi.waitFor(() => expect(engine.store.session(leadId).status).toBe("idle"));
+    childTurn.input.onEvent({ type: "message.delta", text: "STATUS: DONE\nAPI ready." });
+    childTurn.finish();
+    await vi.waitFor(() => expect(turns.filter((t) => t.input.sessionId === leadId).length).toBeGreaterThanOrEqual(2));
+
+    const afterWake = await call("conversation.read", { conversationId: leadId });
+    const wakeNotices = afterWake.turns
+      .flatMap((t: any) => t.items)
+      .filter((item: any) => item.type === "notice" && item.kind === "orchestration-update");
+    expect(wakeNotices.some((item: any) => item.text.includes("backend needs input"))).toBe(true);
+    const finishedNotice = wakeNotices.find((item: any) => item.text.includes("backend finished"));
+    expect(finishedNotice).toBeTruthy();
+    expect(finishedNotice.detail).toContain("[Orchestration update]");
+
+    // Mobile orchestration controls: agents.stop, agents.close, orchestration.enable, session.cancel(all).
+    const stoppedRes = await call("agents.stop", { conversationId: leadId, name: "backend" });
+    expect(stoppedRes.orchestration.agents[0].name).toBe("backend");
+    const closedRes = await call("agents.close", { conversationId: leadId, name: "backend" });
+    expect(closedRes.orchestration.agents[0].status).toBe("closed");
+    const disabledRes = await call("orchestration.enable", { conversationId: leadId, enabled: false });
+    expect(disabledRes.orchestration.enabled).toBe(false);
+    await call("session.cancel", { conversationId: leadId, scope: "all" });
+    await vi.waitFor(() => expect(engine.store.session(leadId).status).not.toBe("running"));
+
+    // session.archive with agents="keep" leaves children alone; default stops live agents.
+    await call("session.archive", { conversationId: leadId, agents: "keep" });
+    expect(engine.store.session(leadId).archived).toBe(true);
+  });
+
+  it("persists push ownership across host restarts and sends child-agent blocked pushes with leadId", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "monocode-phone-restart-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    // First host lifecycle: pair phone, register push, start orchestrator lead + child agent, finish lead turn.
+    const first = await setup({ withRelay: true, existingDir: dir });
+    const paired = await first.pair();
+    await paired.call("device.push", { token: "ExponentPushToken[survive]", disabled: [] });
+    const { sessionId: leadId } = await paired.call("session.start", {
+      projectId: first.project.id,
+      text: "Lead task",
+      mode: "orchestrator",
+    });
+    await vi.waitFor(() => expect(first.turns).toHaveLength(1));
+    const spawned = await appClient(
+      [
+        "agents.start",
+        "--json",
+        JSON.stringify({ name: "worker", prompt: "Do background work", workspace: "shared" }),
+      ],
+      first.relay!.environment(leadId),
+    );
+    const childId = (spawned as { ok: true; result: { sessionId: string } }).result.sessionId;
+    await vi.waitFor(() => expect(first.turns).toHaveLength(2));
+
+    // Finish lead while worker is still running: phone ownership MUST persist in SQLite!
+    first.turns[0].finish();
+    await vi.waitFor(() => expect(first.store.session(leadId).status).toBe("idle"));
+    expect(first.store.isPhoneOwned(leadId)).toBe(true);
+
+    // Shut down first host cleanly (simulating host restart).
+    first.relay?.close();
+    await first.engine.close();
+    await new Promise<void>((resolve) => {
+      first.server.closeAllConnections();
+      first.server.close(() => resolve());
+    });
+    first.store.close();
+
+    // Second host lifecycle on the same SQLite DB: phone token and push ownership survive!
+    const second = await setup({ withRelay: true, existingDir: dir });
+    expect(second.store.isPhoneOwned(leadId)).toBe(true);
+
+    // Send a new turn to the child agent and block it on approval; phone must get push with leadId!
+    const resumed = await second.phone(
+      "conversation.send",
+      { conversationId: childId, text: "Continue work" },
+      paired.token,
+    );
+    expect(resumed.body.ok).toBe(true);
+    await vi.waitFor(() => expect(second.turns).toHaveLength(1));
+    second.turns[0].input.onEvent({
+      type: "approval.requested",
+      requestId: 55,
+      title: "Run migration",
+    } as never);
+    await vi.waitFor(() => expect(second.pushes).toHaveLength(1));
+    expect(second.pushes[0]).toEqual([
+      expect.objectContaining({
+        to: "ExponentPushToken[survive]",
+        body: "Needs your approval",
+        data: {
+          projectId: second.project.id,
+          sessionId: childId,
+          leadId,
+        },
+      }),
+    ]);
+    second.turns[0].finish();
   });
 });

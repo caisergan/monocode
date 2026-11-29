@@ -65,36 +65,102 @@ scopes on its own.
 ## Remote projects
 
 A thread in a remote project leads agents the same way; its agents are host
-sessions in the same project on that machine.
+sessions in the same project on that machine. Two host modes are supported:
+
+### Autonomous host orchestration (`sessions.orchestration`)
+
+When a remote host advertises capability `sessions.orchestration` in
+`environment.describe`, the host itself owns multi-agent execution:
+
+- `agents.*`, roster persistence (`host.db`), and automatic wake-ups run on the
+  host, so orchestration keeps running even when the desktop is closed or the
+  SSH tunnel drops.
+- Desktop GPUI suppresses duplicate desktop-side wake-ups for leads on a
+  `sessions.orchestration` host and sends `mode: "orchestrator"` rather than
+  desktop-constructed `context` instructions.
+- `sessions.list`, `sessions.sync`, and host orchestration replies carry
+  `orchestration` and `agentOf` metadata, which Desktop GPUI mirrors into the
+  sidebar rail (`orchestration::Summary`), `remote_marks`, and attached agent
+  tabs so remote leads behave identically to local leads.
+- Desktop UI actions route directly to host RPCs: toggling Orchestrator calls
+  `orchestration.enable`, stopping an agent calls `orchestration.stopAgent`,
+  closing an agent calls `orchestration.closeAgent`, and stopping a lead and its
+  agents calls `orchestration.stopAll`.
+- Desktop still polls `app.pending` when `sessions.sync` reports
+  `pendingAppRequests > 0` so desktop-local UI actions such as `agents.open`
+  continue to work.
+
+### Legacy host relay (`sessions.appAccess`)
+
+Older hosts that advertise `sessions.appAccess` without `sessions.orchestration`
+continue to use the desktop-driven relay:
 
 - The host runs a loopback relay (`host/app-relay.ts`). Every provider child
   gets `MONOCODE_APP_ENDPOINT`, `MONOCODE_APP_TOKEN` (an HMAC of the host
   session ID) and `MONOCODE_APP_SESSION`, and runs
   `"<node>" "<host bundle>" app ACTION --json JSON` (`environment.describe`
-  names it as `appCli`, with capability `sessions.appAccess`). A call is
-  accepted only while that session's running turn was sent with
-  `appAccess: true`.
+  names it as `appCli`). A call is accepted only while that session's running
+  turn was sent with `appAccess: true` (never for background `text_only` jobs).
 - The desktop sends the same hint or lead instructions as a local turn, as the
   send's `context`: the host puts it ahead of the agent's prompt and keeps
   only the user's text in the transcript (`runtime/remote.rs`, `app_context`).
-- While it follows the turn, the desktop polls `app.pending`, hands each call
-  to its own project bridge with the desktop session as the caller
-  (`mono::bridge::relay_remote`), and answers with `app.reply`. A call nobody
-  collects within 20 s fails with "not following this session"; MonoCode has
-  to be open, as for local leads.
+  Retrying a send after a disconnect refreshes `environment.describe` once and
+  recomputes `context` and `appAccess`.
+- While following the turn, the desktop checks the `pendingAppRequests` hint on
+  `sessions.sync` before polling `app.pending` (only disabling polling on an
+  explicit unsupported-method error, not transient tunnel blips), routes each
+  call to the owning window's bridge via `app_bridge_id`
+  (`mono::bridge::relay_remote`), and answers with `app.reply`.
+- Wake-up turns and steers propagate `internal: true` and
+  `origin: "orchestration"` so host transcripts project them as `mono-system`
+  rows and enforce `MAX_WAKEUPS`. Remote `create` carries `title` and `agentOf`
+  so the host skips auto-naming child agents.
 - On a remote caller, `agents.*`, `models.list` (the host's catalog) and
-  `worktrees.list`/`worktrees.create` (host RPCs) work;
-  `sessions.*`, notes and Operator stay local
-  (`orchestration::remote_app_action`). `app help` is answered by the desktop.
-- `agents.start` (`shell/remote_agents.rs`) checks the harness and model
-  against the host's catalog (a bare model name takes its `harness:` prefix),
-  reserves a remote binding (`create_app_session` on a `remote://` project)
-  and makes the agent's worktree with `git.worktreeCreate` and
-  `concurrent: true`, which waits only for a branch switch, not for idle
-  sessions, because the lead's turn is running. Branches are
-  `mc/agent-<name>-<abs(id)>`; `base` may also be a commit. The first prompt
-  goes out as the agent's first turn, which creates its host session.
-  Checkouts in results and in the agent's brief are the host's own paths.
+  `worktrees.list`/`worktrees.create` (host RPCs) work; `sessions.*`, notes and
+  Operator stay local (`orchestration::remote_app_action`). `app help agents`
+  returns remote-specific help (`orchestration::REMOTE_HELP`).
+- `agents.start` (`shell/remote_agents.rs`) uses the cached remote catalog (with
+  a live fetch fallback on cache miss), matches requested models against both
+  host-prefixed and stripped IDs while preserving the host-prefixed format,
+  reserves a remote binding, clears its `operator-app-launch:*` receipt on
+  checkout rollback (`Store::release_app_session`), and makes the agent's
+  worktree with `git.worktreeCreate` and `concurrent: true`. Unattached
+  `agents.stop` and `agents.close` dispatch host cancel using the snapshot's
+  `runId`, and `agents.close` archives on the host before marking closed
+  locally.
+
+## Mobile control
+
+Paired phones control local and `remote://` orchestrations through the unified
+mobile wire contract (`mobile/host.rs`, `shell/mobile_host.rs`):
+
+- Capabilities advertise `approvals: true`, `orchestration: true`, and
+  `orchestratorModes: true`.
+- Child agents stay out of top-level `sessions` (so older mobile apps stay
+  uncluttered) and are published in `agentSessions` with `agentOf: { sessionId,
+  name, title? }`. Lead summaries carry `orchestration` (`enabled`, `live`,
+  `driver: "host" | "desktop" | "offline"`, `agents`, `runningCount`,
+  `blockedCount`, `failedCount`) with all session IDs mapped to mobile wire IDs.
+- `conversation.read` and watch updates include `approval` (with `canRemember`),
+  `question`, `orchestration`, `agentOf`, `agentRequests` (all pending approvals
+  and questions of open child agents, kept out of the lead's top-level
+  `approval` and `question`), `canSteer`, and `mode` (`"default" | "plan" |
+  "orchestrator"`).
+- Phones can decide approvals with `session.approve` (`allow`, `deny`, or
+  `session`, loading unopened agent chats on demand before deciding), manage
+  agents with `agents.stop`, `agents.close`, and `orchestration.enable`, select
+  `mode` on `session.start` and `conversation.send` (including queued
+  follow-ups), stop a lead and all running agents with
+  `session.cancel { scope: "all" }`, and stop or keep open agents on
+  `session.archive` / `session.delete` (`agents: "stop" | "keep"`, defaulting to
+  `"stop"`).
+- Mobile transcripts render `mono-system` `[Orchestration update]` rows as
+  expandable `orchestration-update` notices and strip `<monocode_assignment>`
+  wrappers.
+- Push notification ownership stays active on a phone-started lead while it has
+  live agents so wake-up turns still notify the phone, and blocked child-agent
+  approvals or questions push `agentInput` notices with
+  `{ projectId, sessionId, leadId }`.
 
 ## Commands
 
@@ -134,12 +200,23 @@ hearing about its turn, so that update is not sent again. A lead gets at most
 it to say that updates are paused, and later updates wait until the user
 writes to it.
 
-## Limits
+## Restart recovery & limits
 
-- Wake-ups, waits and agent states are kept in memory. After a restart the rail
-  keeps its agents (the roster is the saved `orchestration::Summary`); agents
-  that were running read as stopped, since no turn survives a restart, and
-  events from before the restart are gone.
+- **Local restarts:** Local CLI turns do not survive quitting the desktop. After
+  a restart the rail keeps its agents (the roster is the saved
+  `orchestration::Summary`); local agents that were running read as stopped, and
+  in-memory waits/events from before the restart are gone.
+- **Remote restarts & disconnects:** Remote host turns survive desktop restarts
+  and SSH tunnel drops. On startup, Desktop GPUI preserves remote leads' saved
+  rosters, loads open agents and running remote leads, and seeds `Watch` from
+  persisted `SummaryTask` status so turns that finished while the desktop was
+  closed still emit `Finished` on legacy hosts. On `sessions.orchestration`
+  hosts, the host drives wake-ups autonomously while the desktop is offline and
+  re-syncs the roster on reconnect. Transient `load_session` failures retry with
+  backoff and mark the session detached rather than dropping straight to `Idle`
+  and emitting false `Finished` wake-ups. If the remote host itself restarts,
+  interrupted notice blocks project as error rows so they classify as
+  `Stopped`/`Failed` rather than `Finished`.
 - Each `agents.*` call is a shell command in the lead. A Supervised lead asks
   the user before each one, which keeps the user in charge of what the lead
   approves for its agents; unattended runs need Auto or Full access.

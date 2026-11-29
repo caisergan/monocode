@@ -2,6 +2,8 @@ import { useMemo, useSyncExternalStore } from "react";
 
 import type { SessionSummary } from "@/features/workspace/types";
 
+import { filterTopLevelSessions, isSessionLive } from "./agents";
+
 /** How long a session that starts working elsewhere is marked as new. */
 export const ARRIVAL_MS = 12_000;
 /** Finished sessions kept on the shelf, newest first. */
@@ -40,7 +42,7 @@ const arrivalTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const missing = new Map<string, { since: number; timer: ReturnType<typeof setTimeout> }>();
 const listeners = new Set<() => void>();
 
-const isWorking = (session: SessionSummary) => !!session.busy || !!session.waiting;
+const isWorking = (session: SessionSummary) => isSessionLive(session);
 
 function publish(next: Activity) {
   for (const id of missing.keys()) {
@@ -113,7 +115,8 @@ function endArrival(sessionId: string) {
  * set it going), and one that stops goes onto the finished shelf (unless
  * stopped from here, or open on screen). SessionActivity feeds it.
  */
-export function trackSessions(sessions: SessionSummary[], now = Date.now()) {
+export function trackSessions(rawSessions: SessionSummary[], now = Date.now()) {
+  const sessions = filterTopLevelSessions(rawSessions);
   const before = seen;
   seen = new Map(sessions.map((session) => [session.id, session]));
   const byId = seen;

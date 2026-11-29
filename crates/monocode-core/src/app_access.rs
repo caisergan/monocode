@@ -244,11 +244,84 @@ pub fn launch_settings_for(
         && raw
             .as_deref()
             .is_some_and(|m| m.to_ascii_lowercase().ends_with("[1m]"));
-    let requested = raw.and_then(|m| crate::store::native_model(&m, kind.id()));
+    let prefix = format!("{}:", kind.id());
+    let host_prefixed = models.iter().any(|m| m.id.starts_with(&prefix));
+    fn strip_wide(m: &str, strip_1m: bool) -> &str {
+        if strip_1m && m.to_ascii_lowercase().ends_with("[1m]") {
+            m[..m.len() - 4].trim()
+        } else {
+            m.trim()
+        }
+    }
+    let strip_1m = direct && kind == Kind::Claude;
+    let find_model = |value: &str| -> (Option<&Model>, bool) {
+        let clean = strip_wide(value, strip_1m);
+        let stripped = clean.strip_prefix(&prefix).unwrap_or(clean);
+        let native = crate::store::native_model(value, kind.id());
+        if let Some(m) = models.iter().find(|m| {
+            let m_stripped = m.id.strip_prefix(&prefix).unwrap_or(&m.id);
+            m.id == clean
+                || m.id == stripped
+                || m_stripped == clean
+                || m_stripped == stripped
+                || native.as_deref().is_some_and(|n| {
+                    m.id == n
+                        || m_stripped == n
+                        || crate::store::native_model(&m.id, kind.id()).as_deref() == Some(n)
+                })
+        }) {
+            return (Some(m), false);
+        }
+        if direct {
+            if let Some(m) = models.iter().find(|m| {
+                m.alias_target.as_deref().is_some_and(|target| {
+                    let t_stripped = target.strip_prefix(&prefix).unwrap_or(target);
+                    target == clean
+                        || target == stripped
+                        || t_stripped == clean
+                        || t_stripped == stripped
+                        || native
+                            .as_deref()
+                            .is_some_and(|n| target == n || t_stripped == n)
+                })
+            }) {
+                return (Some(m), true);
+            }
+        }
+        (None, false)
+    };
+    let requested = raw.as_deref().and_then(|value| {
+        let clean = strip_wide(value, strip_1m);
+        let stripped = clean.strip_prefix(&prefix).unwrap_or(clean);
+        if stripped.is_empty() || stripped == "default" {
+            return None;
+        }
+        let (matched, via_alias) = find_model(value);
+        if let Some(m) = matched {
+            if via_alias {
+                let concrete = if host_prefixed {
+                    format!("{prefix}{stripped}")
+                } else {
+                    crate::store::native_model(value, kind.id()).unwrap_or_else(|| stripped.into())
+                };
+                Some(concrete)
+            } else {
+                Some(m.id.clone())
+            }
+        } else if host_prefixed {
+            Some(format!("{prefix}{stripped}"))
+        } else {
+            crate::store::native_model(value, kind.id())
+        }
+    });
+    let same_model = |current: Option<&str>, next: Option<&str>| match (current, next) {
+        (Some(a), Some(b)) => {
+            a == b || a.strip_prefix(&prefix).unwrap_or(a) == b.strip_prefix(&prefix).unwrap_or(b)
+        }
+        _ => false,
+    };
     let changing = source_provider != kind.id()
-        || requested
-            .as_ref()
-            .is_some_and(|m| settings.model.as_ref() != Some(m));
+        || (requested.is_some() && !same_model(settings.model.as_deref(), requested.as_deref()));
     if changing {
         settings.model = None;
         settings.effort = None;
@@ -262,21 +335,12 @@ pub fn launch_settings_for(
     }
     // An alias's concrete ID (its resolvesTo in models.list) is that entry
     // too: it gets the entry's defaults and keeps the exact ID it pinned.
-    let listed = settings.model.as_deref().and_then(|id| {
-        models.iter().find(|m| m.id == id).or_else(|| {
-            direct
-                .then(|| {
-                    models
-                        .iter()
-                        .find(|m| m.alias_target.as_deref() == Some(id))
-                })
-                .flatten()
-        })
+    let listed = settings.model.as_deref().and_then(|id| find_model(id).0);
+    let valid_direct_id = settings.model.as_deref().is_some_and(|id| {
+        let bare = id.strip_prefix(&prefix).unwrap_or(id);
+        model_id(bare)
     });
-    if input.get("model").is_some()
-        && listed.is_none()
-        && !(direct && settings.model.as_deref().is_some_and(model_id))
-    {
+    if input.get("model").is_some() && listed.is_none() && !(direct && valid_direct_id) {
         return Err(if direct {
             "model takes an alias or ID from models.list, or a full model ID such as claude-haiku-4-5".into()
         } else {
@@ -326,7 +390,9 @@ pub fn launch_settings_for(
             settings.effort = Some(level);
         }
         if wide {
-            values.insert("context".into(), "1m".into());
+            settings
+                .model_settings
+                .insert("context".into(), "1m".into());
         }
         if unlisted {
             if values.keys().any(|key| key != "context") {

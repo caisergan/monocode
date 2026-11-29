@@ -107,6 +107,10 @@ pub struct Settings {
     pub disable_claude_hooks: bool,
     #[serde(skip)]
     pub environment: std::collections::HashMap<String, String>,
+    /// Owning window's app-bridge server ID, used to route remote app calls
+    /// back to the window that owns this session. Never saved.
+    #[serde(skip)]
+    pub app_bridge_id: Option<u64>,
     #[serde(skip)]
     pub mono: Option<MonoContext>,
     #[serde(skip)]

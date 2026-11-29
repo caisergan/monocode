@@ -15,6 +15,31 @@ import {
   type LinkedWorkItem,
 } from "../src/features/sessions/model/session";
 
+export type DeviceKind = "desktop" | "mobile";
+
+export type OrchestrationLeadRecord = {
+  sessionId: string;
+  enabled: boolean;
+  wakeups: number;
+  fullContextSent: boolean;
+  updatedAt: number;
+};
+
+export type OrchestrationAgentRecord = {
+  leadSessionId: string;
+  name: string;
+  agentSessionId: string;
+  title: string;
+  harness: RemoteProvider;
+  model?: string;
+  status: string;
+  outcome?: "completed" | "failed" | "stopped";
+  checkout?: string;
+  branch?: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
 const CACHED_SESSIONS = 32;
 
 export class HostStore {
@@ -27,6 +52,7 @@ export class HostStore {
   private cache = new Map<string, HostSession>();
   /** Told the ID of each session saved or deleted, once its write commits. */
   private listeners = new Set<(id: string) => void>();
+  private closed = false;
 
   constructor(path: string) {
     this.attachmentDir = join(dirname(path), "attachments");
@@ -38,12 +64,33 @@ export class HostStore {
       CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), snapshot TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, signature TEXT NOT NULL, receipt TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events (session_id TEXT NOT NULL REFERENCES sessions(id), revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id, revision));
-      CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE);
+      CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL DEFAULT 'desktop');
       CREATE TABLE IF NOT EXISTS phone_push (device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, token TEXT NOT NULL, disabled TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS phone_invites (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, paired TEXT);`);
+      CREATE TABLE IF NOT EXISTS phone_invites (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, paired TEXT);
+      CREATE TABLE IF NOT EXISTS orchestration_leads (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 1, wakeups INTEGER NOT NULL DEFAULT 0, full_context_sent INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS orchestration_agents (lead_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, agent_session_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL, model TEXT, status TEXT NOT NULL, outcome TEXT, checkout TEXT, branch TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(lead_session_id, name));
+      CREATE TABLE IF NOT EXISTS orchestration_closed_agents (id INTEGER PRIMARY KEY AUTOINCREMENT, lead_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, agent_session_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL, model TEXT, outcome TEXT, checkout TEXT, branch TEXT, created_at INTEGER NOT NULL, closed_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS orchestration_receipts (lead_session_id TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, response TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(lead_session_id, request_id));
+      CREATE TABLE IF NOT EXISTS phone_owned_sessions (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, device_id TEXT, created_at INTEGER NOT NULL);`);
     const columns = this.db.prepare("PRAGMA table_info(sessions)").all();
     if (!columns.some((column) => column.name === "summary"))
       this.db.exec("ALTER TABLE sessions ADD COLUMN summary TEXT");
+    const deviceColumns = this.db.prepare("PRAGMA table_info(devices)").all();
+    if (!deviceColumns.some((column) => column.name === "kind")) {
+      this.db.exec(
+        "ALTER TABLE devices ADD COLUMN kind TEXT NOT NULL DEFAULT 'desktop'",
+      );
+      this.db.exec(
+        "UPDATE devices SET kind = 'mobile' WHERE id IN (SELECT device_id FROM phone_push)",
+      );
+    }
+    const leadColumns = this.db
+      .prepare("PRAGMA table_info(orchestration_leads)")
+      .all();
+    if (!leadColumns.some((column) => column.name === "full_context_sent"))
+      this.db.exec(
+        "ALTER TABLE orchestration_leads ADD COLUMN full_context_sent INTEGER NOT NULL DEFAULT 0",
+      );
     this.db
       .prepare("INSERT OR IGNORE INTO metadata VALUES ('environmentId', ?)")
       .run(randomUUID());
@@ -317,13 +364,16 @@ export class HostStore {
     };
   }
 
-  issueDevice(name: string): { id: string; token: string } {
+  issueDevice(
+    name: string,
+    kind: DeviceKind = "desktop",
+  ): { id: string; token: string; kind: DeviceKind } {
     const id = randomUUID();
     const token = randomBytes(32).toString("base64url");
     this.db
-      .prepare("INSERT INTO devices VALUES (?, ?, ?)")
-      .run(id, name, this.hash(token));
-    return { id, token };
+      .prepare("INSERT INTO devices (id, name, hash, kind) VALUES (?, ?, ?, ?)")
+      .run(id, name, this.hash(token), kind);
+    return { id, token, kind };
   }
 
   revokeDevice(id: string): boolean {
@@ -357,6 +407,257 @@ export class HostStore {
       .prepare("SELECT id FROM devices WHERE hash=?")
       .get(this.hash(token));
     return row ? String(row.id) : undefined;
+  }
+
+  /** The authenticated device record including its kind (`desktop` | `mobile`). */
+  device(
+    token: string,
+  ): { id: string; name: string; kind: DeviceKind } | undefined {
+    const row = this.db
+      .prepare("SELECT id, name, kind FROM devices WHERE hash=?")
+      .get(this.hash(token));
+    if (!row) return undefined;
+    const kind: DeviceKind =
+      String(row.kind) === "mobile" ? "mobile" : "desktop";
+    return { id: String(row.id), name: String(row.name), kind };
+  }
+
+  // MARK: durable phone ownership
+
+  markPhoneOwned(sessionId: string, deviceId?: string): void {
+    this.db
+      .prepare(
+        "INSERT INTO phone_owned_sessions (session_id, device_id, created_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET device_id=COALESCE(excluded.device_id, phone_owned_sessions.device_id)",
+      )
+      .run(sessionId, deviceId ?? null, Date.now());
+  }
+
+  clearPhoneOwned(sessionId: string): void {
+    this.db
+      .prepare("DELETE FROM phone_owned_sessions WHERE session_id=?")
+      .run(sessionId);
+  }
+
+  isPhoneOwned(sessionId: string): boolean {
+    return !!this.db
+      .prepare("SELECT session_id FROM phone_owned_sessions WHERE session_id=?")
+      .get(sessionId);
+  }
+
+  phoneOwnedSessions(): string[] {
+    return this.db
+      .prepare("SELECT session_id FROM phone_owned_sessions")
+      .all()
+      .map((row) => String(row.session_id));
+  }
+
+  // MARK: orchestration persistence
+
+  orchestrationLead(sessionId: string): OrchestrationLeadRecord | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT session_id, enabled, wakeups, full_context_sent, updated_at FROM orchestration_leads WHERE session_id=?",
+      )
+      .get(sessionId);
+    if (!row) return undefined;
+    return {
+      sessionId: String(row.session_id),
+      enabled: Number(row.enabled) !== 0,
+      wakeups: Number(row.wakeups) || 0,
+      fullContextSent: Number(row.full_context_sent) !== 0,
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
+
+  orchestrationLeads(): OrchestrationLeadRecord[] {
+    return this.db
+      .prepare(
+        "SELECT session_id, enabled, wakeups, full_context_sent, updated_at FROM orchestration_leads",
+      )
+      .all()
+      .map((row) => ({
+        sessionId: String(row.session_id),
+        enabled: Number(row.enabled) !== 0,
+        wakeups: Number(row.wakeups) || 0,
+        fullContextSent: Number(row.full_context_sent) !== 0,
+        updatedAt: Number(row.updated_at) || 0,
+      }));
+  }
+
+  upsertOrchestrationLead(
+    sessionId: string,
+    patch: {
+      enabled?: boolean;
+      wakeups?: number;
+      fullContextSent?: boolean;
+    },
+  ): OrchestrationLeadRecord {
+    const current = this.orchestrationLead(sessionId);
+    const next: OrchestrationLeadRecord = {
+      sessionId,
+      enabled: patch.enabled ?? current?.enabled ?? true,
+      wakeups: patch.wakeups ?? current?.wakeups ?? 0,
+      fullContextSent:
+        patch.fullContextSent ?? current?.fullContextSent ?? false,
+      updatedAt: Date.now(),
+    };
+    this.db
+      .prepare(
+        "INSERT INTO orchestration_leads (session_id, enabled, wakeups, full_context_sent, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET enabled=excluded.enabled, wakeups=excluded.wakeups, full_context_sent=excluded.full_context_sent, updated_at=excluded.updated_at",
+      )
+      .run(
+        next.sessionId,
+        next.enabled ? 1 : 0,
+        next.wakeups,
+        next.fullContextSent ? 1 : 0,
+        next.updatedAt,
+      );
+    return next;
+  }
+
+  orchestrationAgents(leadSessionId?: string): OrchestrationAgentRecord[] {
+    const rows = leadSessionId
+      ? this.db
+          .prepare(
+            "SELECT * FROM orchestration_agents WHERE lead_session_id=? ORDER BY created_at ASC",
+          )
+          .all(leadSessionId)
+      : this.db
+          .prepare("SELECT * FROM orchestration_agents ORDER BY created_at ASC")
+          .all();
+    return rows.map(toAgentRecord);
+  }
+
+  orchestrationAgentBySession(
+    agentSessionId: string,
+  ): OrchestrationAgentRecord | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM orchestration_agents WHERE agent_session_id=? ORDER BY updated_at DESC LIMIT 1",
+      )
+      .get(agentSessionId);
+    return row ? toAgentRecord(row) : undefined;
+  }
+
+  upsertOrchestrationAgent(record: OrchestrationAgentRecord): void {
+    const existing = this.db
+      .prepare(
+        "SELECT * FROM orchestration_agents WHERE lead_session_id=? AND name=?",
+      )
+      .get(record.leadSessionId, record.name);
+    if (
+      existing &&
+      String(existing.status) === "closed" &&
+      String(existing.agent_session_id) !== record.agentSessionId
+    ) {
+      // Preserve closed history when a lead reuses a freed agent name.
+      this.db
+        .prepare(
+          "INSERT INTO orchestration_closed_agents (lead_session_id, name, agent_session_id, title, harness, model, outcome, checkout, branch, created_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          String(existing.lead_session_id),
+          String(existing.name),
+          String(existing.agent_session_id),
+          String(existing.title),
+          String(existing.harness),
+          existing.model == null ? null : String(existing.model),
+          existing.outcome == null ? null : String(existing.outcome),
+          existing.checkout == null ? null : String(existing.checkout),
+          existing.branch == null ? null : String(existing.branch),
+          Number(existing.created_at) || 0,
+          Number(existing.updated_at) || Date.now(),
+        );
+    }
+    this.db
+      .prepare(
+        "INSERT INTO orchestration_agents (lead_session_id, name, agent_session_id, title, harness, model, status, outcome, checkout, branch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(lead_session_id, name) DO UPDATE SET agent_session_id=excluded.agent_session_id, title=excluded.title, harness=excluded.harness, model=excluded.model, status=excluded.status, outcome=excluded.outcome, checkout=excluded.checkout, branch=excluded.branch, created_at=excluded.created_at, updated_at=excluded.updated_at",
+      )
+      .run(
+        record.leadSessionId,
+        record.name,
+        record.agentSessionId,
+        record.title,
+        record.harness,
+        record.model ?? null,
+        record.status,
+        record.outcome ?? null,
+        record.checkout ?? null,
+        record.branch ?? null,
+        record.createdAt,
+        record.updatedAt,
+      );
+  }
+
+  closedOrchestrationAgents(leadSessionId: string): OrchestrationAgentRecord[] {
+    const activeTableClosed = this.db
+      .prepare(
+        "SELECT * FROM orchestration_agents WHERE lead_session_id=? AND status='closed' ORDER BY updated_at DESC",
+      )
+      .all(leadSessionId)
+      .map(toAgentRecord);
+    const archivedClosed = this.db
+      .prepare(
+        "SELECT * FROM orchestration_closed_agents WHERE lead_session_id=? ORDER BY closed_at DESC, id DESC",
+      )
+      .all(leadSessionId)
+      .map(
+        (row): OrchestrationAgentRecord => ({
+          leadSessionId: String(row.lead_session_id),
+          name: String(row.name),
+          agentSessionId: String(row.agent_session_id),
+          title: String(row.title),
+          harness: String(row.harness) as RemoteProvider,
+          model: row.model == null ? undefined : String(row.model),
+          status: "closed",
+          outcome:
+            row.outcome == null
+              ? undefined
+              : (String(row.outcome) as "completed" | "failed" | "stopped"),
+          checkout: row.checkout == null ? undefined : String(row.checkout),
+          branch: row.branch == null ? undefined : String(row.branch),
+          createdAt: Number(row.created_at) || 0,
+          updatedAt: Number(row.closed_at) || 0,
+        }),
+      );
+    return [...activeTableClosed, ...archivedClosed].sort(
+      (a, b) => b.updatedAt - a.updatedAt,
+    );
+  }
+
+  orchestrationReceipt(
+    leadSessionId: string,
+    requestId: string,
+    fingerprint: string,
+  ): unknown | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT fingerprint, response FROM orchestration_receipts WHERE lead_session_id=? AND request_id=?",
+      )
+      .get(leadSessionId, requestId);
+    if (!row) return undefined;
+    if (String(row.fingerprint) !== fingerprint)
+      throw new Error("Request ID was already used with different input");
+    return JSON.parse(String(row.response));
+  }
+
+  recordOrchestrationReceipt(
+    leadSessionId: string,
+    requestId: string,
+    fingerprint: string,
+    response: unknown,
+  ): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO orchestration_receipts (lead_session_id, request_id, fingerprint, response, created_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(
+        leadSessionId,
+        requestId,
+        fingerprint,
+        JSON.stringify(response),
+        Date.now(),
+      );
   }
 
   /** Where a paired phone is notified, and the categories it turned off;
@@ -435,8 +736,30 @@ export class HostStore {
     return createHash("sha256").update(token).digest("hex");
   }
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
+}
+
+function toAgentRecord(row: Record<string, unknown>): OrchestrationAgentRecord {
+  return {
+    leadSessionId: String(row.lead_session_id),
+    name: String(row.name),
+    agentSessionId: String(row.agent_session_id),
+    title: String(row.title),
+    harness: String(row.harness) as RemoteProvider,
+    model: row.model == null ? undefined : String(row.model),
+    status: String(row.status),
+    outcome:
+      row.outcome == null
+        ? undefined
+        : (String(row.outcome) as "completed" | "failed" | "stopped"),
+    checkout: row.checkout == null ? undefined : String(row.checkout),
+    branch: row.branch == null ? undefined : String(row.branch),
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+  };
 }
 
 export function summary(value: HostSession): HostSessionSummary {
@@ -456,6 +779,8 @@ export function summary(value: HostSession): HostSessionSummary {
     createdAt: value.createdAt ?? value.updatedAt,
     archived: value.archived,
     pinned: value.pinned,
+    ...(value.agentOf ? { agentOf: value.agentOf } : {}),
+    ...(value.orchestrator ? { orchestrator: true } : {}),
     linkedWorkItem: value.session.linkedWorkItem,
     linkedWorkItems: value.session.linkedWorkItems,
     needsInput: sessionNeedsInput(value.session),

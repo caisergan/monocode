@@ -3,18 +3,23 @@ use super::*;
 use serde_json::{Value, json};
 
 #[derive(Default)]
-pub(super) struct State {
+pub(crate) struct State {
     pub(super) client: Option<Arc<monocode_core::remote::Connections>>,
     clock: Option<gpui::Task<()>>,
     pub(super) refreshing: bool,
     pub(super) pending: bool,
-    pub(super) online: bool,
-    error: Option<String>,
+    pub(crate) online: bool,
+    /// Set when the remote poll loop detached after transient errors; keeps
+    /// orchestration classification non-finished until reconnect confirms state.
+    pub(crate) detached: bool,
+    pub(super) error: Option<String>,
     rejected: Option<Value>,
     snapshot: Option<Value>,
     pub(super) capabilities: std::collections::HashSet<String>,
     /// Providers whose running turn takes another message (`sessions.steer`).
     pub(super) steer_providers: std::collections::HashSet<String>,
+    /// Latest host-published orchestration summary (`sessions.orchestration`).
+    pub(crate) orchestration: Option<Value>,
 }
 impl State {
     fn legacy_recovery_error(&self) -> Option<&str> {
@@ -25,6 +30,15 @@ impl State {
 impl Conversation {
     pub(crate) fn is_remote(&self) -> bool {
         self.summary.cwd.starts_with("remote://")
+    }
+    /// Whether this remote session runs on a host that owns orchestration
+    /// autonomously (`sessions.orchestration`).
+    pub(crate) fn has_host_orchestration(&self) -> bool {
+        self.is_remote()
+            && self
+                .remote_state
+                .capabilities
+                .contains(monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY)
     }
     /// Whether the running turn takes a message now. A remote one does when its
     /// host lists the provider under `steerProviders`; otherwise the message
@@ -192,6 +206,8 @@ impl Conversation {
                 match result {
                     Ok((remote, settings, snapshot, history, descriptor)) => {
                         this.remote_state.online = true;
+                        this.remote_state.detached = false;
+                        this.remote_state.orchestration = remote.orchestration.clone();
                         this.remote_state.error = remote
                             .rejected
                             .as_ref()
@@ -363,6 +379,10 @@ impl Conversation {
                 .remote_state
                 .capabilities
                 .contains(monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY)
+            && !self
+                .remote_state
+                .capabilities
+                .contains(monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY)
         {
             self.status =
                 "Update MonoCode Host in Connections settings to use Orchestrator on this machine."

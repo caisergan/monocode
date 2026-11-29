@@ -61,41 +61,59 @@ pub struct Call {
     pub reply: mpsc::Sender<Result<Value, String>>,
 }
 pub struct Server {
+    id: u64,
     endpoint: String,
     secret: Arc<String>,
     stop: Arc<AtomicBool>,
     calls: async_channel::Sender<Call>,
 }
-/// Where calls from agents on remote machines go: the desktop's own project
+/// Where calls from agents on remote machines go: the owning window's project
 /// bridge, which checks them like local calls. Their caller is the desktop
 /// session that follows the remote turn.
-static REMOTE_RELAY: std::sync::Mutex<Option<async_channel::Sender<Call>>> =
-    std::sync::Mutex::new(None);
+static NEXT_BRIDGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static REMOTE_RELAYS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<u64, async_channel::Sender<Call>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Route calls relayed from remote hosts into this server's handler.
 pub fn set_remote_relay(server: &Server) {
-    *REMOTE_RELAY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(server.calls.clone());
-}
-/// Hand a call relayed from a remote host to the app. Blocks while the app's
-/// queue is full; fails when the app has no project bridge.
-pub fn relay_remote(call: Call) -> Result<(), String> {
-    let sender = REMOTE_RELAY
+    REMOTE_RELAYS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .ok_or("MonoCode app access is not available")?;
+        .insert(server.id, server.calls.clone());
+}
+/// Hand a call relayed from a remote host to the owning window's app bridge.
+/// Blocks while the app's queue is full; fails when the target bridge is gone.
+pub fn relay_remote(bridge_id: Option<u64>, call: Call) -> Result<(), String> {
+    let sender = {
+        let relays = REMOTE_RELAYS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match bridge_id {
+            Some(id) => relays.get(&id).cloned(),
+            None if relays.len() == 1 => relays.values().next().cloned(),
+            None => None,
+        }
+    }
+    .ok_or("MonoCode app access is not available")?;
     sender.send_blocking(call).map_err(|_| "App closed".into())
 }
 impl Drop for Server {
     fn drop(&mut self) {
+        REMOTE_RELAYS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
         self.stop.store(true, Ordering::Relaxed);
         // Wake the blocking accept so its thread sees the stop flag.
         let _ = TcpStream::connect(&self.endpoint);
     }
 }
 impl Server {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
     pub fn start() -> Result<(Self, async_channel::Receiver<Call>), String> {
+        let id = NEXT_BRIDGE_ID.fetch_add(1, Ordering::Relaxed);
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let endpoint = listener
             .local_addr()
@@ -132,6 +150,7 @@ impl Server {
         });
         Ok((
             Self {
+                id,
                 endpoint,
                 secret,
                 stop,
@@ -770,5 +789,50 @@ mod capability_tests {
         assert_eq!(call.session, 7);
         call.reply.send(Ok(json!({"models":[]}))).unwrap();
         assert_eq!(request.join().unwrap().unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn remote_relays_route_per_window_bridge_id_and_cleanup_on_drop() {
+        let (window_a, rx_a) = Server::start().unwrap();
+        let (window_b, rx_b) = Server::start().unwrap();
+        let id_a = window_a.id();
+        let id_b = window_b.id();
+        assert_ne!(id_a, id_b);
+        set_remote_relay(&window_a);
+        set_remote_relay(&window_b);
+
+        let make_call = |session: i64, action: &str| {
+            let (reply, _rx) = mpsc::channel();
+            Call {
+                session,
+                request_id: format!("req-{session}"),
+                action: action.into(),
+                input: json!({}),
+                reply,
+            }
+        };
+
+        relay_remote(Some(id_a), make_call(-1, "agents.list")).unwrap();
+        relay_remote(Some(id_b), make_call(-2, "models.list")).unwrap();
+
+        let call_a = rx_a.try_recv().unwrap();
+        assert_eq!(call_a.session, -1);
+        assert_eq!(call_a.action, "agents.list");
+        assert!(rx_a.try_recv().is_err());
+
+        let call_b = rx_b.try_recv().unwrap();
+        assert_eq!(call_b.session, -2);
+        assert_eq!(call_b.action, "models.list");
+        assert!(rx_b.try_recv().is_err());
+
+        // Closing Window B removes only Window B's relay; Window A keeps working.
+        drop(window_b);
+        assert!(relay_remote(Some(id_b), make_call(-2, "models.list")).is_err());
+        relay_remote(Some(id_a), make_call(-1, "agents.wait")).unwrap();
+        let second_a = rx_a.try_recv().unwrap();
+        assert_eq!(second_a.action, "agents.wait");
+
+        drop(window_a);
+        assert!(relay_remote(Some(id_a), make_call(-1, "agents.list")).is_err());
     }
 }

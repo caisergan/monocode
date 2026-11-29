@@ -20,22 +20,34 @@ export type AppResponse =
   | { ok: true; result: unknown }
   | { ok: false; error: string };
 
+/** Native host handler for `monocode-host app` calls. Returning `null` falls
+ * through to the desktop relay queue (`app.pending` / `app.reply`). */
+export type AppCallHandler = (call: {
+  sessionId: string;
+  requestId: string;
+  action: string;
+  input: Record<string, unknown>;
+}) => Promise<AppResponse | null>;
+
 type Pending = AppRequest & {
   sessionId: string;
   claimed: boolean;
+  claimedBy?: string;
   /** The desktop collected it: from now on it has ANSWER_MS to reply. */
-  claim: () => void;
+  claim: (deviceId?: string) => void;
   settle: (response: AppResponse) => void;
 };
 
 const MAX_LINE = 1024 * 1024;
-const MAX_CONNECTIONS = 16;
+const MAX_CONNECTIONS = 64;
 const MAX_PENDING_PER_SESSION = 32;
 /** The desktop polls a running turn every second or so. A call nobody
  * collects in this time has no desktop following its session. */
 const UNCLAIMED_MS = 20_000;
 /** As long as the desktop's own app bridge waits for an answer. */
 const ANSWER_MS = 60_000;
+/** How recently a desktop must have polled `app.pending` to count as attached. */
+const ACTIVE_POLLER_MS = 10_000;
 
 const validRequestId = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
@@ -43,16 +55,17 @@ const validAction = (value: unknown): value is string =>
   typeof value === "string" && /^[a-z][A-Za-z0-9_.-]{0,63}$/.test(value);
 
 /**
- * Carries `monocode-host app` calls from a session's agent to the desktop that
- * runs the session, the way the desktop's own loopback bridge serves local
- * sessions. The agent connects to a loopback port with a credential bound to
- * its session; the desktop collects the call while it follows that session's
- * turn and answers it. The desktop checks every call again; the host only
- * proves which session sent it and whether its latest turn was granted access.
+ * Carries `monocode-host app` calls from a session's agent to the host's own
+ * orchestration engine or to the desktop that runs the session. The agent
+ * connects to a loopback port with a credential bound to its session; native
+ * host actions resolve immediately without a desktop, and desktop-relayed
+ * calls are collected by the owning desktop via `app.pending`/`app.reply`.
  */
 export class AppRelay {
   private readonly secret = randomBytes(32);
   private readonly pending = new Map<string, Pending>();
+  private readonly pollers = new Map<string, number>();
+  private handler?: AppCallHandler;
   private server?: Server;
   private endpoint = "";
   private connections = 0;
@@ -65,6 +78,11 @@ export class AppRelay {
   /** Grants are read from the host's sessions, which exist after the relay. */
   authorize(allowed: (sessionId: string) => boolean): void {
     this.allowed = allowed;
+  }
+
+  /** Registers an in-host handler tried before queueing a call for desktop relay. */
+  setHandler(handler?: AppCallHandler): void {
+    this.handler = handler;
   }
 
   get available(): boolean {
@@ -95,6 +113,7 @@ export class AppRelay {
     this.server?.close();
     this.server = undefined;
     this.endpoint = "";
+    this.pollers.clear();
     for (const call of this.pending.values())
       call.settle({ ok: false, error: "MonoCode Host is stopping" });
     this.pending.clear();
@@ -112,12 +131,27 @@ export class AppRelay {
     };
   }
 
+  /** Number of unclaimed desktop-relayed calls waiting for this session. */
+  pendingCount(sessionId: string): number {
+    let count = 0;
+    for (const call of this.pending.values())
+      if (call.sessionId === sessionId && !call.claimed) count += 1;
+    return count;
+  }
+
+  /** Whether a desktop has polled `app.pending` for this session recently. */
+  hasActivePoller(sessionId: string, windowMs = ACTIVE_POLLER_MS): boolean {
+    const last = this.pollers.get(sessionId);
+    return last !== undefined && Date.now() - last <= windowMs;
+  }
+
   /** Calls the desktop has not collected yet; each is handed out once. */
-  take(sessionId: string): AppRequest[] {
+  take(sessionId: string, deviceId?: string): AppRequest[] {
+    this.pollers.set(sessionId, Date.now());
     const taken: AppRequest[] = [];
     for (const call of this.pending.values()) {
       if (call.sessionId !== sessionId || call.claimed) continue;
-      call.claim();
+      call.claim(deviceId);
       taken.push({
         id: call.id,
         requestId: call.requestId,
@@ -129,10 +163,16 @@ export class AppRelay {
   }
 
   /** The desktop's answer to a collected call. False when the call is gone
-   * (its agent gave up or the host restarted). */
-  reply(sessionId: string, id: string, response: AppResponse): boolean {
+   * (its agent gave up, the host restarted, or another device claimed it). */
+  reply(
+    sessionId: string,
+    id: string,
+    response: AppResponse,
+    deviceId?: string,
+  ): boolean {
     const call = this.pending.get(id);
     if (!call || call.sessionId !== sessionId || !call.claimed) return false;
+    if (call.claimedBy && deviceId && call.claimedBy !== deviceId) return false;
     call.settle(response);
     return true;
   }
@@ -161,10 +201,12 @@ export class AppRelay {
       if (handled) return;
       buffer += chunk;
       const end = buffer.indexOf("\n");
-      if (end < 0) {
-        if (buffer.length > MAX_LINE) socket.destroy();
+      if ((end >= 0 ? end : buffer.length) > MAX_LINE) {
+        handled = true;
+        socket.destroy();
         return;
       }
+      if (end < 0) return;
       handled = true;
       socket.setTimeout(0);
       void this.answer(buffer.slice(0, end), socket);
@@ -212,6 +254,26 @@ export class AppRelay {
       });
       return;
     }
+    if (this.handler) {
+      try {
+        const handled = await this.handler({
+          sessionId: session,
+          requestId,
+          action: wire.action as string,
+          input: wire.input as Record<string, unknown>,
+        });
+        if (handled !== null) {
+          write(handled);
+          return;
+        }
+      } catch (error) {
+        write({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return;
+      }
+    }
     if (
       [...this.pending.values()].filter((call) => call.sessionId === session)
         .length >= MAX_PENDING_PER_SESSION
@@ -250,8 +312,9 @@ export class AppRelay {
         action: wire.action as string,
         input: wire.input as Record<string, unknown>,
         claimed: false,
-        claim: () => {
+        claim: (deviceId?: string) => {
           call.claimed = true;
+          call.claimedBy = deviceId;
           clearTimeout(unclaimedTimer);
           answerTimer = setTimeout(
             () =>

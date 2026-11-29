@@ -87,6 +87,36 @@ impl Store {
         Ok((session, true))
     }
 
+    /// Roll back a reserved child session and its launch receipt so the same
+    /// request ID can be retried cleanly after a failed checkout.
+    pub fn release_app_session(&mut self, caller: i64, request: &str, id: i64) -> Result<(), String> {
+        let key = format!(
+            "operator-app-launch:{caller}:{}",
+            crate::mono::files::content_hash(request)
+        );
+        let deleted = self.delete(id);
+        let cleared = self.delete_setting(&key);
+        deleted.and(cleared)
+    }
+
+    pub fn app_conversation_from_blocks(
+        id: i64,
+        title: Option<&str>,
+        blocks: &[Value],
+        input: &Value,
+        busy: bool,
+        has_draft: bool,
+    ) -> Result<Value, String> {
+        let mut page = crate::app_access::conversation_page(blocks, input)?;
+        page["sessionId"] = json!(id);
+        page["busy"] = json!(busy);
+        page["hasDraft"] = json!(has_draft || blocks.iter().any(|b| b["draft"] == true));
+        if let Some(title) = title {
+            page["title"] = json!(title);
+        }
+        Ok(page)
+    }
+
     pub fn app_conversation(
         &self,
         id: i64,
@@ -94,6 +124,26 @@ impl Store {
         busy: bool,
         has_draft: bool,
     ) -> Result<Value, String> {
+        if let Some(remote) = self.remote_session(id)? {
+            let blocks = match &remote.session_id {
+                Some(session_id) => {
+                    let snapshot = remote.fetch_snapshot(session_id)?;
+                    snapshot["session"]["blocks"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            return Self::app_conversation_from_blocks(
+                id,
+                Some(&remote.summary.title),
+                &blocks,
+                input,
+                busy,
+                has_draft,
+            );
+        }
         let blocks = if self.shared.is_some() {
             self.shared_blocks(id)?
         } else {
@@ -109,14 +159,12 @@ impl Store {
             }
             blocks
         };
-        let mut page = crate::app_access::conversation_page(&blocks, input)?;
-        page["sessionId"] = json!(id);
-        page["busy"] = json!(busy);
-        page["hasDraft"] = json!(has_draft || blocks.iter().any(|b| b["draft"] == true));
-        if let Some(session) = self.sessions()?.into_iter().find(|s| s.id == id) {
-            page["title"] = json!(session.title);
-        }
-        Ok(page)
+        let title = self
+            .sessions()?
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|s| s.title);
+        Self::app_conversation_from_blocks(id, title.as_deref(), &blocks, input, busy, has_draft)
     }
 }
 
@@ -202,9 +250,44 @@ mod tests {
                 .create_app_session(-7, "req", "print", "pi", &project.key)
                 .unwrap();
             assert_eq!((again.id, fresh), (child.id, false));
-            assert!(store
-                .create_app_session(-7, "req", "other", "pi", &project.key)
-                .is_err());
+            assert_eq!(
+                store.create_app_session(-7, "req", "other", "pi", &project.key)
+                    .is_err(),
+                true
+            );
+        }
+    }
+
+    #[test]
+    fn remote_app_conversation_handles_unbound_sessions_in_shared_store_and_release_clears_receipt() {
+        for shared in [false, true] {
+            let mut store = if shared {
+                Store::open_monocode(Path::new(":memory:")).unwrap()
+            } else {
+                Store::open(Path::new(":memory:")).unwrap()
+            };
+            let project = store
+                .remember_remote_project("env", &json!({"id":"project","cwd":"/host/repo"}))
+                .unwrap();
+            let (child, fresh) = store
+                .create_app_session(-7, "req-1", "fp-1", "codex", &project.key)
+                .unwrap();
+            assert!(fresh);
+            // F-02: unbound remote session returns empty conversation page even in Store::open_monocode.
+            let page = store
+                .app_conversation(child.id, &json!({}), false, false)
+                .unwrap();
+            assert_eq!(page["sessionId"], child.id);
+            assert_eq!(page["turns"], json!([]));
+
+            // F-09: releasing a failed checkout clears both the session and its receipt so the same requestId can retry.
+            store.release_app_session(-7, "req-1", child.id).unwrap();
+            assert!(store.remote_session(child.id).unwrap().is_none());
+            let (retried, fresh_again) = store
+                .create_app_session(-7, "req-1", "fp-2", "codex", &project.key)
+                .unwrap();
+            assert!(fresh_again);
+            assert_ne!(retried.id, child.id);
         }
     }
 

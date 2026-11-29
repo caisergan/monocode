@@ -88,4 +88,41 @@ describe("watch frames", () => {
     expect(applyFrames([], [{ usageLimit: armed }, { usageLimit: null }])!.usageLimit).toBeNull();
   });
 
+  it("propagates orchestration, agentOf, agentRequests, canSteer, and mode frames", () => {
+    const orchestration = {
+      enabled: true,
+      live: true,
+      driver: "host" as const,
+      agents: [],
+      runningCount: 1,
+      blockedCount: 0,
+      failedCount: 0,
+    };
+    const agentOf = { sessionId: "lead-1", name: "api", title: "Lead" };
+    const agentRequests = [
+      {
+        sessionId: "agent-1",
+        name: "api",
+        title: "API",
+        kind: "approval" as const,
+        approval: { requestId: 3, title: "Run tests", canRemember: true },
+      },
+    ];
+    const applied = applyFrames([], [
+      { orchestration, agentOf, agentRequests, canSteer: false, mode: "orchestrator" },
+    ])!;
+    expect(applied.orchestration).toEqual(orchestration);
+    expect(applied.agentOf).toEqual(agentOf);
+    expect(applied.agentRequests).toEqual(agentRequests);
+    expect(applied.canSteer).toBe(false);
+    expect(applied.mode).toBe("orchestrator");
+
+    // Older backends omitting these fields leave them undefined
+    const plain = applyFrames([], [{ busy: true }])!;
+    expect(plain).not.toHaveProperty("orchestration");
+    expect(plain).not.toHaveProperty("agentRequests");
+    expect(plain).not.toHaveProperty("canSteer");
+    expect(plain).not.toHaveProperty("mode");
+  });
+
 });

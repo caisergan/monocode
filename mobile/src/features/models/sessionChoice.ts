@@ -6,20 +6,21 @@ import {
   useDefaultModel,
   useDefaultRuntimeMode,
 } from "@/features/settings/defaultModel";
-import type { Harness, Project } from "@/features/workspace/types";
+import type { Harness, Project, SessionMode } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 
 import { DEFAULT_ACCESS } from "./access";
 import type { ModelPick, RuntimeMode } from "./types";
 
-/** What the model picker set for a session, or for a new one in a project. */
+/** What the model picker and composer mode chip set for a session, or for a new one in a project. */
 type Picked = {
   model: { pick: ModelPick; name: string } | null;
   access: RuntimeMode | null;
   accounts: Partial<Record<Harness, string>>;
+  mode: SessionMode | null;
 };
 
-const NOTHING: Picked = { model: null, access: null, accounts: {} };
+const NOTHING: Picked = { model: null, access: null, accounts: {}, mode: null };
 
 const choiceScope = (
   desktop: string | undefined,
@@ -60,12 +61,13 @@ export function useSessionChoice(
   project: Project | undefined,
   sessionId: string | undefined,
 ) {
-  const { sessions, configureSession } = useWorkspace();
+  const { sessions, findSession, configureSession } = useWorkspace();
   const desktop = useConnection().pairing?.desktop.fingerprint;
   const defaultModel = useDefaultModel();
   const defaultAccess = useDefaultRuntimeMode();
   const session = sessionId
-    ? sessions.find((entry) => entry.id === sessionId)
+    ? (findSession?.(sessionId) ??
+      sessions.find((entry) => entry.id === sessionId))
     : undefined;
   const scope = choiceScope(desktop, project?.id, sessionId);
   const picked = useSyncExternalStore(
@@ -120,16 +122,23 @@ export function useSessionChoice(
     });
   };
 
+  const pickMode = (mode: SessionMode) => {
+    set(scope, { mode });
+  };
+
   return {
     session,
     chosen,
     access,
     accounts: picked.accounts,
+    /** Draft/session composer mode, or null when untouched. */
+    mode: picked.mode,
     /** A new session's mode: picked or the phone's default, else the desktop's at send time. */
     startAccess: picked.access ?? defaultAccess,
     pickModel,
     pickAccess,
     pickAccount,
+    pickMode,
   };
 }
 

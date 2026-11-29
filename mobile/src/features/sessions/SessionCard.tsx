@@ -15,6 +15,12 @@ import type { SessionSummary } from "@/features/workspace/types";
 import { Icon, type IconName } from "@/ui/Icon";
 import { radii, withAlpha, themedStyles, useColors } from "@/ui/theme";
 
+import {
+  isSessionLive,
+  leadAgentCountLabel,
+  leadBlockedLabel,
+  waitingLabel,
+} from "./agents";
 import { ProviderLogo } from "./ProviderLogo";
 import { TerminalSpinner } from "./TerminalSpinner";
 
@@ -36,6 +42,7 @@ export function SessionCard({
   session,
   active = false,
   onPress,
+  onOpenAgents,
   onLongPress,
   onRename,
   onDelete,
@@ -47,6 +54,8 @@ export function SessionCard({
   session: SessionSummary;
   active?: boolean;
   onPress: () => void;
+  /** Opens the lead's Agent Roster directly when the orchestration pill is tapped. */
+  onOpenAgents?: () => void;
   onLongPress?: () => void;
   onRename?: () => void;
   onDelete?: () => void;
@@ -63,12 +72,18 @@ export function SessionCard({
   const styles = useStyles();
   const swipeable = useRef<SwipeableMethods>(null);
   const opened = useRef(false);
+  const waiting = waitingLabel(session.waiting);
+  const blocked = leadBlockedLabel(session.orchestration);
+  const live = isSessionLive(session);
+  const accessibilityStatus = waiting ?? blocked ?? (live ? "working" : null);
 
   const row = (
     <Pressable
       accessibilityRole="button"
-      accessibilityState={{ selected: active, busy: !!session.busy }}
-      accessibilityLabel={session.busy ? `${session.title}, working` : session.title}
+      accessibilityState={{ selected: active, busy: live }}
+      accessibilityLabel={
+        accessibilityStatus ? `${session.title}, ${accessibilityStatus}` : session.title
+      }
       // A tap on a row with its actions out puts them away instead.
       onPress={() => (opened.current ? swipeable.current?.close() : onPress())}
       onLongPress={onLongPress}
@@ -83,11 +98,13 @@ export function SessionCard({
       ]}
     >
       {detailed ? (
-        <SessionDetails session={session} />
+        <SessionDetails session={session} onOpenAgents={onOpenAgents} />
       ) : (
         <>
           <View style={styles.mark}>
-            {session.busy ? (
+            {waiting || blocked ? (
+              <View style={styles.cautionDot} />
+            ) : live ? (
               <TerminalSpinner style={styles.working} />
             ) : (
               <ProviderLogo harness={session.harness} size={20} color={colors.content} />
@@ -141,17 +158,46 @@ export function SessionCard({
  * branch with the model and its provider's mark on its right. The desktop
  * reveals the model's name on hover; with no hover here it always shows.
  */
-function SessionDetails({ session }: { session: SessionSummary }) {
+function SessionDetails({
+  session,
+  onOpenAgents,
+}: {
+  session: SessionSummary;
+  onOpenAgents?: () => void;
+}) {
   const colors = useColors();
   const styles = useStyles();
   const model = session.modelName || session.model;
+  const waiting = waitingLabel(session.waiting);
+  const live = isSessionLive(session);
+  const agentsLabel = leadAgentCountLabel(session.orchestration);
+  const blockedLabel = leadBlockedLabel(session.orchestration);
+  const parentLabel = session.agentOf
+    ? session.agentOf.title
+      ? `Agent ${session.agentOf.name} · ${session.agentOf.title}`
+      : `Agent ${session.agentOf.name}`
+    : null;
+  const agentsBadge = agentsLabel ? (
+    <View style={styles.orchPill}>
+      <Icon name="layers" size={12} color={colors.muted} />
+      <Text style={styles.orchPillLabel} numberOfLines={1}>
+        {agentsLabel}
+      </Text>
+    </View>
+  ) : null;
+
   return (
     <>
       <View style={styles.line}>
         <Text style={styles.cardTitle} numberOfLines={1}>
           {session.title}
         </Text>
-        {session.busy ? (
+        {waiting ? (
+          <View style={styles.status}>
+            <View style={styles.statusDot} />
+            <Text style={styles.cautionLabel}>{waiting}</Text>
+          </View>
+        ) : live ? (
           <View style={styles.status}>
             <TerminalSpinner style={styles.statusLabel} />
             <Text style={styles.statusLabel}>Working...</Text>
@@ -176,6 +222,50 @@ function SessionDetails({ session }: { session: SessionSummary }) {
           <ProviderLogo harness={session.harness} size={14} color={colors.muted} />
         </View>
       </View>
+      {agentsLabel || blockedLabel || parentLabel ? (
+        <View style={styles.badges}>
+          {agentsBadge && onOpenAgents ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Open agents for ${session.title}, ${agentsLabel}${blockedLabel ? `, ${blockedLabel}` : ""}`}
+              hitSlop={6}
+              onPress={(event) => {
+                event?.stopPropagation?.();
+                onOpenAgents();
+              }}
+              style={({ pressed }) => [styles.badges, pressed && styles.actionPressed]}
+            >
+              {agentsBadge}
+              {blockedLabel ? (
+                <View style={styles.cautionPill}>
+                  <Text style={styles.cautionPillLabel} numberOfLines={1}>
+                    {blockedLabel}
+                  </Text>
+                </View>
+              ) : null}
+            </Pressable>
+          ) : (
+            <>
+              {agentsBadge}
+              {blockedLabel ? (
+                <View style={styles.cautionPill}>
+                  <Text style={styles.cautionPillLabel} numberOfLines={1}>
+                    {blockedLabel}
+                  </Text>
+                </View>
+              ) : null}
+            </>
+          )}
+          {parentLabel ? (
+            <View style={styles.orchPill}>
+              <Icon name="branch" size={12} color={colors.muted} />
+              <Text style={styles.orchPillLabel} numberOfLines={1}>
+                {parentLabel}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
     </>
   );
 }
@@ -318,11 +408,63 @@ const useStyles = themedStyles((colors) => ({
   status: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: 5,
+  },
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: colors.caution,
+  },
+  cautionDot: {
+    width: 9,
+    height: 9,
+    borderRadius: 4.5,
+    backgroundColor: colors.caution,
   },
   statusLabel: {
     color: colors.accent,
     fontSize: 13,
+  },
+  cautionLabel: {
+    color: colors.caution,
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  badges: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  orchPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radii.pill,
+    backgroundColor: colors.fill,
+    maxWidth: "100%",
+  },
+  orchPillLabel: {
+    flexShrink: 1,
+    color: colors.muted,
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  cautionPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radii.pill,
+    backgroundColor: withAlpha(colors.caution, 0.16),
+  },
+  cautionPillLabel: {
+    color: colors.caution,
+    fontSize: 12,
+    fontWeight: "600",
   },
   branch: {
     flex: 1,

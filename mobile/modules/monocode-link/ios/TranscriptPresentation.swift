@@ -530,6 +530,86 @@ final class TranscriptRowModel {
       let size = TranscriptTypography.measure(value, width: available, line: style.line(20))
       add(value, x: base, y: 8, width: available, height: size.height)
       height = size.height + 16
+    case "orchestration-update":
+      let open = action["open"] as? Bool == true
+      let expandable = action["expandable"] as? Bool == true
+      let detail = open ? (action["detail"] as? String ?? "") : ""
+      let cardX: CGFloat = 20
+      let cardWidth = max(1, style.width - 40)
+      let padX: CGFloat = 14
+      let padY: CGFloat = 11
+      let iconSize: CGFloat = 15
+      let iconGap: CGFloat = 10
+      let chevronSize: CGFloat = 15
+      let textX = cardX + padX + iconSize + iconGap
+      let textWidth = max(
+        1,
+        cardWidth - padX * 2 - iconSize - iconGap - (expandable ? iconGap + chevronSize : 0))
+      let kicker = string(
+        "Update from agents", size: 12, line: 16, color: UIColor.transcriptHex(style.muted),
+        bold: true)
+      let kickerLine = style.line(16)
+      let summary = string(plain, size: 14, line: 19, color: contentColor)
+      let summaryLine = style.line(19)
+      let summaryMeasured = TranscriptTypography.measure(summary, width: textWidth, line: summaryLine)
+      let summaryHeight = open ? summaryMeasured.height : min(summaryMeasured.height, summaryLine * 2)
+      let textHeight = kickerLine + 2 + summaryHeight
+      let headerHeight = max(iconSize, textHeight) + padY * 2
+      let headerTop: CGFloat = 8
+      let textTop = headerTop + (headerHeight - textHeight) / 2
+      marks.append(
+        TranscriptMark(
+          rect: CGRect(
+            x: cardX + padX, y: headerTop + (headerHeight - iconSize) / 2,
+            width: iconSize, height: iconSize),
+          image: TranscriptArtwork.shared.image("icon:robot"),
+          tint: UIColor.transcriptHex(style.accent)))
+      add(kicker, x: textX, y: textTop, width: textWidth, height: kickerLine, lines: 1)
+      add(
+        summary, x: textX, y: textTop + kickerLine + 2, width: textWidth, height: summaryHeight,
+        lines: open ? 0 : 2)
+      if expandable {
+        marks.append(
+          TranscriptMark(
+            rect: CGRect(
+              x: cardX + cardWidth - padX - chevronSize,
+              y: headerTop + (headerHeight - chevronSize) / 2,
+              width: chevronSize, height: chevronSize),
+            image: TranscriptArtwork.shared.image(open ? "icon:chevronDown" : "icon:chevronRight"),
+            tint: UIColor.transcriptHex(style.faint)))
+      }
+      var cardHeight = headerHeight
+      if open && !detail.isEmpty {
+        let dividerY = headerTop + headerHeight
+        surfaces.append(
+          TranscriptSurface(
+            rect: CGRect(x: cardX, y: dividerY, width: cardWidth, height: hairline),
+            color: UIColor.transcriptHex(style.stroke), radius: 0))
+        let bodyX = cardX + padX
+        let bodyWidth = max(1, cardWidth - padX * 2)
+        let detailText = string(
+          detail, size: 13.5, line: 19, color: UIColor.transcriptHex(style.muted))
+        let detailSize = TranscriptTypography.measure(
+          detailText, width: bodyWidth, line: style.line(19))
+        add(
+          detailText, x: bodyX, y: dividerY + hairline + 10, width: bodyWidth,
+          height: detailSize.height)
+        cardHeight += hairline + 10 + detailSize.height + 10
+      }
+      let card = CGRect(x: cardX, y: headerTop, width: cardWidth, height: cardHeight)
+      surfaces.insert(
+        TranscriptSurface(
+          rect: card, color: contentColor.withAlphaComponent(0.04), radius: 14,
+          border: UIColor.transcriptHex(style.stroke)),
+        at: 0)
+      if expandable {
+        hits.append(
+          TranscriptHit(
+            rect: CGRect(x: cardX, y: headerTop, width: cardWidth, height: headerHeight),
+            action: ["type": "toggle", "id": id, "open": open],
+            label: "Update from agents: " + plain))
+      }
+      height = card.maxY + 8
     case "error":
       let recovery = plain.range(of: "removed provider account", options: .caseInsensitive) != nil
       let title = recovery ? "Account unavailable" : "Couldn’t continue"

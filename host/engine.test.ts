@@ -1136,4 +1136,137 @@ describe("desktop app access", () => {
     expect(order).toEqual(["first", "first done", "second"]);
     turns[0].finish();
   });
+
+  it("serializes withIdleProject and withUnswitchedProject on one unified project queue (F-11)", async () => {
+    const { engine, project } = setup();
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const unswitched = engine.withUnswitchedProject(project.id, async () => {
+      order.push("unswitched:start");
+      await new Promise<void>((resolve) => (releaseFirst = resolve));
+      order.push("unswitched:end");
+    });
+    const idleAfter = engine.withIdleProject(project.id, async () => {
+      order.push("idle:start");
+      order.push("idle:end");
+    });
+    await vi.waitFor(() => expect(order).toEqual(["unswitched:start"]));
+    releaseFirst();
+    await Promise.all([unswitched, idleAfter]);
+    expect(order).toEqual(["unswitched:start", "unswitched:end", "idle:start", "idle:end"]);
+
+    // And in reverse: an active idle project lock queues a concurrent worktree creation until it finishes.
+    const reverse: string[] = [];
+    let releaseIdle!: () => void;
+    const idleFirst = engine.withIdleProject(project.id, async () => {
+      reverse.push("idle:start");
+      await new Promise<void>((resolve) => (releaseIdle = resolve));
+      reverse.push("idle:end");
+    });
+    const unswitchedAfter = engine.withUnswitchedProject(project.id, async () => {
+      reverse.push("unswitched:start");
+      reverse.push("unswitched:end");
+    });
+    await vi.waitFor(() => expect(reverse).toEqual(["idle:start"]));
+    releaseIdle();
+    await Promise.all([idleFirst, unswitchedAfter]);
+    expect(reverse).toEqual(["idle:start", "idle:end", "unswitched:start", "unswitched:end"]);
+  });
+
+  it("preserves explicit create title, persists internal/origin fields, marks interrupted notices, and blocks child appAccess", async () => {
+    const { engine, store, project, provider, turns, id: leadId } = setup("claude");
+    provider.generateTitle = vi.fn(async () => ({ title: "Should not run", workItem: null }));
+    provider.steer = vi.fn(async () => {});
+
+    // F-08: create with explicit title & agentOf skips placeholderTitle and generateTitle.
+    const child = engine.command({
+      type: "create",
+      commandId: "child-create",
+      projectId: project.id,
+      harness: "claude",
+      model: "claude:test",
+      runtimeMode: "supervised",
+      title: "worker: Fix tests",
+      agentOf: { sessionId: leadId, name: "worker" },
+    });
+    expect(store.session(child.sessionId).session.title).toBe("worker: Fix tests");
+    expect(store.session(child.sessionId).agentOf).toEqual({ sessionId: leadId, name: "worker" });
+    expect(store.summaries(project.id).find((s) => s.id === child.sessionId)?.agentOf).toEqual({
+      sessionId: leadId,
+      name: "worker",
+    });
+
+    // Child agent MUST NEVER get appAccess even if requested.
+    engine.command({
+      type: "send",
+      commandId: "child-send",
+      sessionId: child.sessionId,
+      text: "Run unit tests",
+      appAccess: true,
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    expect(engine.appAccess(child.sessionId)).toBe(false);
+    expect(store.session(child.sessionId).session.title).toBe("worker: Fix tests");
+    expect(provider.generateTitle).not.toHaveBeenCalled();
+
+    // Approval with decision "session" degrades cleanly to "allow".
+    turns[0].input.onEvent({ type: "approval.requested", requestId: 9, title: "Run tests?" });
+    engine.command({
+      type: "approve",
+      commandId: "child-approve",
+      sessionId: child.sessionId,
+      runId: store.session(child.sessionId).runId!,
+      requestId: 9,
+      decision: "session",
+    });
+    expect(provider.approve).toHaveBeenCalledWith(child.sessionId, 9, "allow");
+    turns[0].finish();
+    await vi.waitFor(() => expect(store.session(child.sessionId).status).toBe("idle"));
+
+    // F-07: internal & origin persisted on send and steer blocks.
+    engine.command({
+      type: "send",
+      commandId: "orch-wake-1",
+      sessionId: leadId,
+      text: "[Orchestration update] worker finished",
+      internal: true,
+      origin: "orchestration",
+      appAccess: true,
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    expect(store.session(leadId).session.blocks[0]).toMatchObject({
+      id: "orch-wake-1",
+      role: "user",
+      internal: true,
+      origin: "orchestration",
+    });
+    expect(provider.generateTitle).not.toHaveBeenCalled();
+
+    engine.command({
+      type: "steer",
+      commandId: "orch-steer-1",
+      sessionId: leadId,
+      runId: store.session(leadId).runId!,
+      text: "[Orchestration update] worker blocked",
+      internal: true,
+      origin: "orchestration",
+    });
+    await vi.waitFor(() => expect(provider.steer).toHaveBeenCalledTimes(1));
+    expect(store.session(leadId).session.blocks.at(-1)).toMatchObject({
+      id: "orch-steer-1",
+      role: "user",
+      internal: true,
+      origin: "orchestration",
+    });
+
+    // B2-2: host close/restart interrupts running sessions with interrupted:true notice.
+    await engine.close();
+    const afterClose = store.session(leadId);
+    expect(afterClose.status).toBe("interrupted");
+    expect(afterClose.session.blocks.at(-1)).toMatchObject({
+      role: "system",
+      notice: "interrupt",
+      interrupted: true,
+    });
+  });
 });

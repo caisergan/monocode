@@ -10,16 +10,21 @@ import { useNativeHeaderHeight } from "@/ui/useNativeHeaderHeight";
 // translucent header over its chat, which runs under it, and its own composer,
 // so the whole screen slides in and out with the push (see ProjectScreen).
 export default function SessionRoute() {
-  const { projectId, sessionId } = useLocalSearchParams<{
+  const { projectId, sessionId, leadId } = useLocalSearchParams<{
     projectId: string;
     sessionId: string;
+    leadId?: string;
   }>();
   const project = projectForRoute(useWorkspace().projects, projectId);
   const headerHeight = useNativeHeaderHeight();
   if (!project) return <Redirect href="/" />;
   return (
     <SessionFrame nativeHeaderHeight={headerHeight}>
-      <ProjectScreen project={project} sessionId={sessionId} />
+      <ProjectScreen
+        project={project}
+        sessionId={sessionId}
+        leadId={leadId}
+      />
     </SessionFrame>
   );
 }

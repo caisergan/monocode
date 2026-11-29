@@ -304,6 +304,7 @@ impl Shell {
         }
         let remote = caller.summary.cwd.starts_with("remote://");
         Ok(json!({"help": match call.input["topic"].as_str() {
+            Some("agents") if remote => monocode_core::orchestration::REMOTE_HELP,
             Some("agents") => monocode_core::orchestration::HELP,
             _ if remote => monocode_core::orchestration::REMOTE_APP_HELP,
             _ => monocode_core::mono::bridge::HELP,
@@ -480,7 +481,7 @@ impl Shell {
                     let mut store=locked(&store)?;
                     let (mut summary,fresh)=store.create_app_session(caller,&request,&fingerprint,kind.id(),&project)?;
                     if fresh {
-                        if let Err(error)=app::launch_checkout(&input,&project,summary.id,&mut settings) {let _=store.delete(summary.id);return Err(error);}
+                        if let Err(error)=app::launch_checkout(&input,&project,summary.id,&mut settings) {let _=store.release_app_session(caller,&request,summary.id);return Err(error);}
                         store.title(summary.id,&title)?;summary.title=title;
                         store.configure_agent(summary.id,kind.id(),&settings)?;
                         store.save_started_link(summary.id,caller)?;

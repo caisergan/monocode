@@ -234,6 +234,7 @@ impl Conversation {
         self.attach_account(cx);
         let mut settings = self.settings.clone();
         settings.environment.extend(self.app_environment.clone());
+        settings.app_bridge_id = self.app_bridge_id;
         let request = provider::Request {
             kind,
             binary,

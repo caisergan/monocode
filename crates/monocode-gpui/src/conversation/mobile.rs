@@ -103,15 +103,20 @@ impl Conversation {
         &mut self,
         prompt: String,
         attachments: Vec<std::path::PathBuf>,
+        mode: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if !self.history_ready() {
             self.defer_history_action(
-                move |this, cx| this.mobile_submit(prompt, attachments, cx),
+                move |this, cx| this.mobile_submit(prompt, attachments, mode, cx),
                 cx,
             );
             return;
         }
+        let queue_mode = mode
+            .as_deref()
+            .filter(|m| matches!(*m, "plan" | "orchestrator"))
+            .map(str::to_owned);
         let composer_busy = self.attaching
             || !self.input.read(cx).content.is_empty()
             || !self.attachments.is_empty();
@@ -124,7 +129,7 @@ impl Conversation {
             || (self.unscheduled_follow_ups() && !self.follow_ups.state.paused)
         {
             let composer = std::mem::replace(&mut self.attachments, attachments);
-            self.enqueue_follow_up(prompt, None, cx);
+            self.enqueue_follow_up(prompt, queue_mode, cx);
             self.attachments = composer;
             if !self.busy {
                 self.pump_follow_ups(cx);
@@ -132,6 +137,28 @@ impl Conversation {
             cx.emit(SessionChanged);
             cx.notify();
             return;
+        }
+        if let Some(mode) = mode.as_deref() {
+            match mode {
+                "plan" => {
+                    self.settings.plan = true;
+                    self.settings.operator = false;
+                    self.settings.orchestrator = false;
+                }
+                "orchestrator" => {
+                    self.settings.plan = false;
+                    self.settings.operator = false;
+                    self.settings.orchestrator = true;
+                    self.settings.orchestrator_enabled = true;
+                    self.settings.operator_enabled = true;
+                }
+                "default" => {
+                    self.settings.plan = false;
+                    self.settings.orchestrator = false;
+                }
+                _ => {}
+            }
+            self.save_settings(cx);
         }
         self.attachments = attachments;
         self.input.update(cx, |i, cx| i.set_text(prompt, cx));
@@ -223,12 +250,85 @@ impl Conversation {
             .collect()
     }
 
+    /// The approval the agent waits on, as the phone's `ApprovalPrompt`; null
+    /// for none. Only the first: approvals are decided in order.
+    pub(crate) fn mobile_approval(&self) -> Value {
+        self.approvals
+            .front()
+            .map_or(Value::Null, approval_prompt)
+    }
+
+    /// All pending approvals of this session, for a lead's `agentRequests`.
+    pub(crate) fn mobile_all_approvals(&self) -> Vec<Value> {
+        self.approvals.iter().map(approval_prompt).collect()
+    }
+
+    /// Whether an approval matching `request_id` is currently pending.
+    pub(crate) fn has_mobile_approval(&self, request_id: u64) -> bool {
+        self.approvals
+            .iter()
+            .any(|approval| question_request_id(&approval.id) == request_id)
+    }
+
+    /// Decide a pending approval from the phone (`"allow"`, `"deny"`, or `"session"`).
+    pub(crate) fn mobile_approve(
+        &mut self,
+        request_id: u64,
+        decision: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let decision = match decision {
+            "allow" => Decision::Allow,
+            "deny" => Decision::Deny,
+            "session" => Decision::Session,
+            _ => return Err("Choose Allow, Allow for session, or Deny".into()),
+        };
+        let approval = self
+            .approvals
+            .iter()
+            .find(|approval| question_request_id(&approval.id) == request_id)
+            .cloned()
+            .ok_or("This request was already answered")?;
+        if matches!(decision, Decision::Session) && !approval.can_remember {
+            return Err("This approval cannot be remembered for the session".into());
+        }
+        if !self.decide_notification_request(&approval.id, decision, cx) {
+            return Err("This request was already answered".into());
+        }
+        Ok(())
+    }
+
     /// The question the agent waits on, as the phone's `QuestionPrompt`; null
     /// for none. Only the first: the desktop answers its questions in order.
     pub(crate) fn mobile_question(&self, cx: &gpui::App) -> Value {
         self.questions.front().map_or(Value::Null, |(card, _)| {
             question_prompt(card.read(cx).request())
         })
+    }
+
+    /// All pending questions of this session, for a lead's `agentRequests`.
+    pub(crate) fn mobile_all_questions(&self, cx: &gpui::App) -> Vec<Value> {
+        self.questions
+            .iter()
+            .map(|(card, _)| question_prompt(card.read(cx).request()))
+            .collect()
+    }
+
+    /// Whether a question matching `request_id` is currently waiting.
+    pub(crate) fn has_mobile_question(&self, request_id: u64, cx: &gpui::App) -> bool {
+        self.questions
+            .front()
+            .is_some_and(|(card, _)| question_request_id(card.read(cx).id()) == request_id)
+    }
+
+    /// Active composer/session mode reported on the unified mobile wire contract.
+    pub(crate) fn mobile_mode(&self) -> &'static str {
+        mobile_mode_for(&self.settings)
+    }
+
+    /// Whether a running turn currently accepts steering from the phone.
+    pub(crate) fn mobile_can_steer(&self) -> bool {
+        self.turn_takes_steer()
     }
 
     /// A phone's reply to the question it was shown, or with no reply its ask
@@ -266,6 +366,39 @@ impl Conversation {
             None
         }
     }
+}
+
+/// Active composer/session mode reported on the unified mobile wire contract.
+pub(crate) fn mobile_mode_for(settings: &Settings) -> &'static str {
+    if settings.plan {
+        "plan"
+    } else if settings.orchestrator || settings.orchestrator_enabled {
+        "orchestrator"
+    } else {
+        "default"
+    }
+}
+
+/// The approval as the phone's `ApprovalPrompt`.
+fn approval_prompt(approval: &Approval) -> Value {
+    let title = {
+        let trimmed = approval.title.trim();
+        if trimmed.is_empty() {
+            "Approval required"
+        } else {
+            trimmed
+        }
+    };
+    let mut prompt = json!({
+        "requestId": question_request_id(&approval.id),
+        "title": monocode_core::response::limit(title, 500),
+        "canRemember": approval.can_remember,
+    });
+    let detail = approval.detail.trim();
+    if !detail.is_empty() && detail != title {
+        prompt["detail"] = json!(monocode_core::response::limit(detail, 4_000));
+    }
+    prompt
 }
 
 /// A question's number for the phone, which names questions by number: the
@@ -765,5 +898,75 @@ mod question_tests {
         );
         assert!(question_answers(&request, &json!({"kind":"answered","answers":{}})).is_err());
         assert!(question_answers(&request, &json!({"kind":"maybe"})).is_err());
+    }
+
+    #[gpui::test]
+    fn mobile_approvals_modes_and_queued_mode_submit_match_wire_contract(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store).unwrap().create("codex", "/fixture").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store, cx));
+        cx.run_until_parked();
+        let (tx, rx) = std::sync::mpsc::channel();
+        view.update(cx, |v, cx| {
+            v.loaded = true;
+            v.controls = Some(tx);
+            assert_eq!(v.mobile_mode(), "default");
+            assert!(v.mobile_approval().is_null());
+
+            // Non-rememberable approval rejects "session", accepts "allow".
+            v.approvals.push_back(Approval {
+                id: "appr-1".into(),
+                title: "Run cargo test".into(),
+                detail: "cargo test --workspace".into(),
+                can_remember: false,
+                remembers: Vec::new(),
+            });
+            let prompt = v.mobile_approval();
+            let req_id = prompt["requestId"].as_u64().unwrap();
+            assert_eq!(req_id, question_request_id("appr-1"));
+            assert_eq!(prompt["title"], "Run cargo test");
+            assert_eq!(prompt["detail"], "cargo test --workspace");
+            assert_eq!(prompt["canRemember"], false);
+            assert!(v.mobile_approve(req_id, "session", cx).is_err());
+            v.mobile_approve(req_id, "allow", cx).unwrap();
+            assert!(v.mobile_approval().is_null());
+            let sent = rx.try_recv().unwrap();
+            assert_eq!(sent.id, "appr-1");
+            assert!(matches!(sent.decision, Decision::Allow));
+
+            // Rememberable approval accepts "session".
+            v.approvals.push_back(Approval {
+                id: "appr-2".into(),
+                title: "Edit file".into(),
+                detail: "Edit file".into(),
+                can_remember: true,
+                remembers: vec!["Edit".into()],
+            });
+            let prompt = v.mobile_approval();
+            let req_id = prompt["requestId"].as_u64().unwrap();
+            assert_eq!(prompt["canRemember"], true);
+            assert!(prompt.get("detail").is_none(), "duplicate detail omitted");
+            v.mobile_approve(req_id, "session", cx).unwrap();
+            let sent = rx.try_recv().unwrap();
+            assert!(matches!(sent.decision, Decision::Session));
+
+            // Busy submit preserves requested mode on the queued follow-up message.
+            v.busy = true;
+            v.mobile_submit("Coordinate workers".into(), Vec::new(), Some("orchestrator".into()), cx);
+            let queued = v.follow_ups.state.messages.last().unwrap();
+            assert_eq!(queued.text, "Coordinate workers");
+            assert_eq!(queued.mode.as_deref(), Some("orchestrator"));
+            assert!(!queued.steer);
+
+            v.settings.plan = true;
+            assert_eq!(v.mobile_mode(), "plan");
+            v.settings.plan = false;
+            v.settings.orchestrator_enabled = true;
+            assert_eq!(v.mobile_mode(), "orchestrator");
+        });
     }
 }

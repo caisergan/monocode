@@ -70,6 +70,18 @@ impl Shell {
         self.add_loaded(summary, cx);
         self.sessions.get(&id).cloned()
     }
+    /// Startup recovery: seed orchestration watches from persisted task statuses
+    /// and materialize open agents of leads plus running remote leads so turns
+    /// that finished while the desktop was closed emit `Finished` wake-ups and
+    /// live remote turns re-attach cleanly.
+    pub(super) fn recover_orchestration_sessions(&mut self, cx: &mut Context<Self>) {
+        let to_load = self.seed_startup_orchestration_watches();
+        for id in to_load {
+            if let Some(view) = self.ensure_session(id, cx) {
+                view.update(cx, |v, cx| v.load(cx));
+            }
+        }
+    }
     pub(super) fn trim_session_histories(&mut self, shown: &HashSet<i64>, cx: &mut Context<Self>) {
         const INACTIVE_COUNT: usize = 8;
         const INACTIVE_BYTES: usize = 32 * 1024 * 1024;
@@ -80,7 +92,15 @@ impl Shell {
             .filter_map(|view| {
                 let chat = view.read(cx);
                 let id = chat.summary.id;
-                (!shown.contains(&id) && preview != Some(id) && !chat.busy && chat.history_loaded())
+                let live_agent = self
+                    .agent_of(id)
+                    .is_some_and(|(lead, _)| self.orchestration_summaries.get(&lead).is_some_and(|s| s.live));
+                (!shown.contains(&id)
+                    && preview != Some(id)
+                    && !chat.busy
+                    && !chat.loading
+                    && !live_agent
+                    && chat.history_loaded())
                     .then(|| {
                         (
                             id,

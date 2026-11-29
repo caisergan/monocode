@@ -24,6 +24,9 @@ impl Conversation {
     ) {
         self.app_environment = environment;
     }
+    pub(crate) fn set_app_bridge_id(&mut self, bridge_id: Option<u64>) {
+        self.app_bridge_id = bridge_id;
+    }
     pub(crate) fn enable_mode(&mut self, id: &str, cx: &mut Context<Self>) {
         let enabled = match id {
             "draft" => self.follow_ups.draft_selected,
@@ -95,6 +98,27 @@ impl Conversation {
                 self.settings.orchestrator = !self.settings.orchestrator;
                 self.settings.plan = false;
                 self.settings.operator = false;
+                if self.settings.orchestrator && self.has_host_orchestration() {
+                    self.settings.orchestrator_enabled = true;
+                    let store = self.store.clone();
+                    let id = self.summary.id;
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Ok(Some(remote)) = locked(&store).and_then(|s| s.remote_session(id))
+                                && let Some(session_id) = remote.session_id.clone()
+                            {
+                                let _ = remote.host_request(
+                                    "orchestration.enable",
+                                    serde_json::json!({
+                                        "sessionId": session_id,
+                                        "projectId": remote.project.project_id,
+                                        "enabled": true,
+                                    }),
+                                );
+                            }
+                        })
+                        .detach();
+                }
             }
             _ => return,
         }
@@ -467,6 +491,7 @@ impl Conversation {
             && !self.unscheduled_follow_ups()
             && self.follow_ups.state.draft.is_none()
             && !self.settings.worktree_removed
+            && (!self.is_remote() || (self.remote_state.online && !self.remote_state.pending))
     }
     /// Like `available_for_managed_run`, but a running turn is fine: the update
     /// queues behind it and lands when it ends. The user-interactive blocks
@@ -483,27 +508,44 @@ impl Conversation {
             && self.attachments.is_empty()
             && self.follow_ups.state.draft.is_none()
             && !self.settings.worktree_removed
+            && (!self.is_remote() || (self.remote_state.online && !self.remote_state.pending))
     }
     /// A running turn can take a queued update now: it is busy, nothing
     /// user-interactive blocks it, and no update is already waiting its turn.
     pub(crate) fn wants_queued_update(&self, cx: &gpui::App) -> bool {
         self.busy && self.can_queue_managed_run(cx) && !self.has_pending_coordinator_report()
     }
-    pub(crate) fn send_coordinator_report(&mut self, prompt: String, cx: &mut Context<Self>) {
+    pub(crate) fn send_coordinator_report(
+        &mut self,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.summary.archived
+            || self.settings.worktree_removed
+            || (self.is_remote() && (!self.remote_state.online || self.remote_state.pending))
+        {
+            return false;
+        }
         if !self.history_ready() || self.stopping {
-            self.defer_history_action(move |this, cx| this.send_coordinator_report(prompt, cx), cx);
-            return;
+            self.defer_history_action(
+                move |this, cx| {
+                    let _ = this.send_coordinator_report(prompt, cx);
+                },
+                cx,
+            );
+            return true;
         }
         if self.busy {
             // The lead is mid-turn (polling or working): steer into the running
             // turn when supported and ready, or queue behind it so it lands as
             // its own turn when the turn ends rather than waiting for idle.
             self.enqueue_coordinator_report(prompt, cx);
-            return;
+            return true;
         }
         let internal = self.settings.internal_message;
         self.settings.internal_message = true;
         self.launch_prompt(prompt, cx);
         self.settings.internal_message = internal;
+        true
     }
 }

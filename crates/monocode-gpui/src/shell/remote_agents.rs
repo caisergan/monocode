@@ -54,14 +54,19 @@ pub(super) fn launch_input(input: &Value) -> Value {
 }
 
 /// A model the lead named without its harness prefix is the host's model of
-/// that name, as models.list lists it.
+/// that name, as models.list lists it. Preserves a Claude `[1m]` suffix.
 fn qualify_model(launch: &mut Value, harness: &str, models: &[monocode_core::catalog::Model]) {
     let Some(model) = launch["model"].as_str() else {
         return;
     };
-    let qualified = format!("{harness}:{model}");
-    if !models.iter().any(|m| m.id == model) && models.iter().any(|m| m.id == qualified) {
-        launch["model"] = json!(qualified);
+    let (base, suffix) = if harness == "claude" && model.to_ascii_lowercase().ends_with("[1m]") {
+        (&model[..model.len() - 4], &model[model.len() - 4..])
+    } else {
+        (model, "")
+    };
+    let qualified_base = format!("{harness}:{base}");
+    if !models.iter().any(|m| m.id == base) && models.iter().any(|m| m.id == qualified_base) {
+        launch["model"] = json!(format!("{qualified_base}{suffix}"));
     }
 }
 
@@ -110,7 +115,25 @@ pub(super) fn start(start: RemoteStart) -> Result<Started, String> {
         input,
         settings,
     } = start;
-    let catalog = monocode_core::catalog::remote_catalog(project)?;
+    let catalog = match monocode_core::catalog::cached_remote_catalog(project) {
+        Some(cached)
+            if cached.providers.contains(&kind)
+                && input["model"].as_str().is_none_or(|model| {
+                    let list = cached.models.get(&kind).map(Vec::as_slice).unwrap_or(&[]);
+                    let clean = if kind == Kind::Claude && model.to_ascii_lowercase().ends_with("[1m]") {
+                        &model[..model.len() - 4]
+                    } else {
+                        model
+                    };
+                    let qualified = format!("{harness}:{clean}");
+                    list.iter().any(|m| m.id == clean || m.id == qualified)
+                        || (matches!(kind, Kind::Claude | Kind::Codex) && !list.is_empty())
+                }) =>
+        {
+            cached
+        }
+        _ => monocode_core::catalog::remote_catalog(project)?,
+    };
     if !catalog.providers.contains(&kind) {
         return Err(format!(
             "{} is not installed on this machine; run models.list",
@@ -129,14 +152,50 @@ pub(super) fn start(start: RemoteStart) -> Result<Started, String> {
     settings.revision = 0;
     let prompt = app::prompt(input)?;
     let title = agent_title(name, input, &prompt)?;
-    let (mut summary, fresh, remote) = {
+    let (mut summary, fresh, remote, existing_settings, lead_ref) = {
         let store = locked(store)?;
         let (summary, fresh) =
             store.create_app_session(lead, request, fingerprint, harness, project)?;
-        (summary, fresh, store.remote_project_for(project)?)
+        let existing_settings = (!fresh)
+            .then(|| store.agent_settings(summary.id))
+            .transpose()?
+            .flatten();
+        let lead_ref = store.remote_session(lead)?.and_then(|binding| {
+            Some(monocode_core::store::RemoteAgentOf {
+                session_id: binding.session_id?,
+                name: name.to_owned(),
+                title: Some(binding.summary.title),
+            })
+        });
+        (
+            summary,
+            fresh,
+            store.remote_project_for(project)?,
+            existing_settings,
+            lead_ref,
+        )
     };
     if !fresh {
-        return Ok((summary, settings, false, None, title, None));
+        let persisted = existing_settings.unwrap_or(settings);
+        let branch = persisted.worktree_cwd.as_deref().and_then(|cwd| {
+            let host_cwd = host_path(cwd);
+            let listed = worktrees::list(&remote).ok()?;
+            listed["worktrees"]
+                .as_array()?
+                .iter()
+                .find(|tree| {
+                    tree["path"]
+                        .as_str()
+                        .is_some_and(|tree| same_host_path(tree, &host_cwd))
+                })
+                .and_then(|tree| tree["branch"].as_str().map(str::to_owned))
+        });
+        let title = if summary.title.is_empty() {
+            title
+        } else {
+            summary.title.clone()
+        };
+        return Ok((summary, persisted, false, branch, title, None));
     }
     // The host may take a while; the store stays free meanwhile.
     let mut branch = None;
@@ -180,11 +239,16 @@ pub(super) fn start(start: RemoteStart) -> Result<Started, String> {
     })();
     let mut store = locked(store)?;
     if let Err(error) = checkout {
-        let _ = store.delete(summary.id);
+        let _ = store.release_app_session(lead, request, summary.id);
         return Err(error);
     }
     let checkout = host_path(settings.worktree_cwd.as_deref().unwrap_or(project));
     store.title(summary.id, &title)?;
+    if let Some(mut binding) = store.remote_session(summary.id)? {
+        binding.summary.title = title.clone();
+        binding.agent_of = lead_ref;
+        store.save_remote_session(&binding)?;
+    }
     summary.title = title.clone();
     store.configure_agent(summary.id, harness, &settings)?;
     summary.has_messages = true;
@@ -220,6 +284,106 @@ mod tests {
         let mut launch = json!({"model":"unknown"});
         qualify_model(&mut launch, "pi", &models);
         assert_eq!(launch["model"], "unknown");
+    }
+
+    #[test]
+    fn qualify_model_and_launch_settings_match_pi_antigravity_claude_and_codex_host_catalogs() {
+        let model = |id: &str, efforts: &[&str], default_effort: Option<&str>| {
+            monocode_core::catalog::Model {
+                id: id.into(),
+                name: id.into(),
+                alias_target: None,
+                efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
+                default_effort: default_effort.map(str::to_owned),
+                fast: false,
+                thinking: false,
+                default: false,
+                tiers: vec![],
+                controls: vec![],
+            }
+        };
+        let cases = [
+            (
+                "pi",
+                vec![model("pi:explabs/deepseek", &["medium", "high"], Some("medium"))],
+                "explabs/deepseek",
+                "pi:explabs/deepseek",
+                "pi:explabs/deepseek",
+                None,
+                None,
+            ),
+            (
+                "antigravity",
+                vec![model("antigravity:gemini-4-carbon", &["low", "high"], Some("low"))],
+                "gemini-4-carbon",
+                "antigravity:gemini-4-carbon",
+                "antigravity:gemini-4-carbon",
+                None,
+                None,
+            ),
+            (
+                "claude",
+                vec![model("claude:claude-opus-4-6", &["medium", "high"], Some("high"))],
+                "claude-opus-4-6",
+                "claude:claude-opus-4-6",
+                "claude:claude-opus-4-6",
+                Some("high"),
+                None,
+            ),
+            (
+                "claude",
+                vec![model("claude:claude-opus-4-6", &["medium", "high"], Some("high"))],
+                "claude-opus-4-6[1m]",
+                "claude:claude-opus-4-6[1m]",
+                "claude:claude-opus-4-6",
+                Some("high"),
+                Some("1m"),
+            ),
+            (
+                "codex",
+                vec![model("codex:gpt-5.4", &["medium", "xhigh"], Some("medium"))],
+                "gpt-5.4",
+                "codex:gpt-5.4",
+                "codex:gpt-5.4",
+                Some("medium"),
+                None,
+            ),
+        ];
+        for (
+            harness,
+            models,
+            stripped,
+            qualified,
+            expected_model,
+            expected_effort,
+            expected_context,
+        ) in cases
+        {
+            for requested in [stripped, qualified] {
+                let mut launch = json!({"model": requested});
+                qualify_model(&mut launch, harness, &models);
+                assert_eq!(launch["model"], qualified, "{harness} requested={requested}");
+                let settings = app::launch_settings_for(
+                    &launch,
+                    harness,
+                    monocode_core::agent::Settings::default(),
+                    monocode_core::provider::Kind::from_id(harness),
+                    &models,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(
+                    settings.model.as_deref(),
+                    Some(expected_model),
+                    "launch_settings_for must preserve host-prefixed ID for {harness} requested={requested}"
+                );
+                assert_eq!(settings.effort.as_deref(), expected_effort);
+                assert_eq!(
+                    settings.model_settings.get("context").map(String::as_str),
+                    expected_context
+                );
+            }
+        }
     }
 
     #[test]

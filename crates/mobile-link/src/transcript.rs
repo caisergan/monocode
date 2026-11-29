@@ -400,6 +400,16 @@ pub struct Transcript {
     usage_limit: Value,
     /// What a host's agent waits on the user to allow; desktops send none.
     approval: Value,
+    /// Orchestration state for a lead conversation.
+    orchestration: Value,
+    /// Parent lead reference for a child agent conversation.
+    agent_of: Value,
+    /// Pending approval/question prompts from blocked child agents.
+    agent_requests: Value,
+    /// Whether mid-turn sends steer immediately (false = queued).
+    can_steer: Value,
+    /// Active composer/session mode ("default" | "plan" | "orchestrator").
+    mode: Value,
     question_generation: u64,
     older: bool,
     error: Option<String>,
@@ -422,6 +432,11 @@ impl Transcript {
             question: Value::Null,
             usage_limit: Value::Null,
             approval: Value::Null,
+            orchestration: Value::Null,
+            agent_of: Value::Null,
+            agent_requests: Value::Null,
+            can_steer: Value::Null,
+            mode: Value::Null,
             question_generation: 0,
             older: false,
             error: None,
@@ -455,6 +470,11 @@ impl Transcript {
                 self.set_question(&command["question"]);
                 self.usage_limit = command["usageLimit"].clone();
                 self.approval = command["approval"].clone();
+                self.orchestration = command["orchestration"].clone();
+                self.agent_of = command["agentOf"].clone();
+                self.agent_requests = command["agentRequests"].clone();
+                self.can_steer = command["canSteer"].clone();
+                self.mode = command["mode"].clone();
                 // A read says whether turns precede its window, as a watch does.
                 self.older = command["older"].as_bool().unwrap_or(false);
                 self.error = None;
@@ -521,6 +541,16 @@ impl Transcript {
                             let prefix =
                                 format!("{}/{}", string(&cache.source, "id"), string(item, "id"));
                             if id == prefix || id.starts_with(&format!("{prefix}:")) {
+                                if item["type"] == "notice"
+                                    && item["kind"] == "orchestration-update"
+                                {
+                                    let detail = string(item, "detail");
+                                    if !detail.trim().is_empty() {
+                                        return Ok(json!({
+                                            "text": format!("{}\n\n{}", string(item, "text"), detail)
+                                        }));
+                                    }
+                                }
                                 return Ok(json!({"text":item["text"]}));
                             }
                             for entry in item["entries"].as_array().into_iter().flatten() {
@@ -577,6 +607,21 @@ impl Transcript {
                 }
                 if let Some(approval) = frame.get("approval") {
                     self.approval = approval.clone();
+                }
+                if let Some(orchestration) = frame.get("orchestration") {
+                    self.orchestration = orchestration.clone();
+                }
+                if let Some(agent_of) = frame.get("agentOf") {
+                    self.agent_of = agent_of.clone();
+                }
+                if let Some(agent_requests) = frame.get("agentRequests") {
+                    self.agent_requests = agent_requests.clone();
+                }
+                if let Some(can_steer) = frame.get("canSteer") {
+                    self.can_steer = can_steer.clone();
+                }
+                if let Some(mode) = frame.get("mode") {
+                    self.mode = mode.clone();
                 }
                 if let Some(question) = frame.get("question") {
                     self.set_question(question);
@@ -739,7 +784,8 @@ impl Transcript {
             "status": { "busy":self.busy, "error":self.error, "hasTurns":!turns.is_empty(), "ready":self.ready, "lastUserId":self.last_user_id(),
                 "userCount":self.user_count(), "pendingId":self.pending["turn"]["id"], "notice":latest_error,
                 "question":self.question, "questionGeneration":self.question_generation, "usageLimit":self.usage_limit,
-                "approval":self.approval },
+                "approval":self.approval, "orchestration":self.orchestration, "agentOf":self.agent_of,
+                "agentRequests":self.agent_requests, "canSteer":self.can_steer, "mode":self.mode },
             "older": self.history_older.unwrap_or(self.older),
             "firstTurnId": self.history.first().or(self.turns.first()).map(|t| string(t,"id")),
             "watchFrom": self.turns.first().map(|t| string(t,"id")),
@@ -938,17 +984,32 @@ fn project(
                 }
             }
             "notice" => {
-                let mut row = Row::text(
-                    id,
-                    if item["error"] == true {
-                        "error"
-                    } else {
-                        "notice"
-                    },
-                    string(item, "text"),
-                );
-                row.action = item.clone();
-                rows.push(Arc::new(row));
+                if item["error"] == true {
+                    let mut row = Row::text(id, "error", string(item, "text"));
+                    row.action = item.clone();
+                    rows.push(Arc::new(row));
+                } else if item["kind"] == "orchestration-update" {
+                    let detail = string(item, "detail");
+                    let expandable = !detail.trim().is_empty();
+                    let open = expandable && expanded.get(&id).copied().unwrap_or(false);
+                    let mut row =
+                        Row::text(id.clone(), "orchestration-update", string(item, "text"));
+                    row.action = json!({
+                        "type": "toggle",
+                        "id": id,
+                        "open": open,
+                        "expandable": expandable,
+                        "kind": "orchestration-update",
+                    });
+                    if open {
+                        row.action["detail"] = json!(detail);
+                    }
+                    rows.push(Arc::new(row));
+                } else {
+                    let mut row = Row::text(id, "notice", string(item, "text"));
+                    row.action = item.clone();
+                    rows.push(Arc::new(row));
+                }
             }
             "header" => {
                 let entries = item["entries"].as_array().cloned().unwrap_or_default();
@@ -1652,5 +1713,247 @@ mod tests {
             .update(json!({"type":"selection","id":"1/h/p:0"}))
             .unwrap();
         assert_eq!(detail["text"], "hidden **detail**");
+    }
+
+    #[test]
+    fn orchestration_status_fields_pass_through_reads_frames_and_clears() {
+        let mut transcript = Transcript::new(Vec::new(), false);
+        let initial_orch = json!({
+            "enabled": true,
+            "live": true,
+            "driver": "host",
+            "agents": [{
+                "sessionId": "agent-1",
+                "name": "api",
+                "title": "Build API",
+                "harness": "claude",
+                "status": "running",
+            }],
+            "runningCount": 1,
+            "blockedCount": 0,
+            "failedCount": 0,
+        });
+        let agent_of = json!({
+            "sessionId": "lead-1",
+            "name": "api",
+            "title": "Lead session",
+        });
+        let agent_requests = json!([{
+            "sessionId": "agent-1",
+            "name": "api",
+            "title": "Build API",
+            "kind": "approval",
+            "approval": {
+                "requestId": 11,
+                "title": "Run cargo test",
+                "canRemember": true,
+            },
+        }]);
+        let approval = json!({
+            "requestId": 7,
+            "title": "Run npm run deploy",
+            "canRemember": true,
+        });
+
+        let read = transcript
+            .update(json!({
+                "type": "replace",
+                "turns": [],
+                "busy": true,
+                "approval": approval,
+                "orchestration": initial_orch,
+                "agentOf": agent_of,
+                "agentRequests": agent_requests,
+                "canSteer": false,
+                "mode": "orchestrator",
+            }))
+            .unwrap();
+        assert_eq!(read["status"]["approval"], approval);
+        assert_eq!(read["status"]["approval"]["canRemember"], true);
+        assert_eq!(read["status"]["orchestration"], initial_orch);
+        assert_eq!(read["status"]["agentOf"], agent_of);
+        assert_eq!(read["status"]["agentRequests"], agent_requests);
+        assert_eq!(read["status"]["canSteer"], false);
+        assert_eq!(read["status"]["mode"], "orchestrator");
+
+        // Incremental frames omitting these keys must retain all prior values.
+        let retained = transcript
+            .update(json!({"type": "frames", "frames": [{"busy": true}]}))
+            .unwrap();
+        assert_eq!(retained["status"]["approval"], approval);
+        assert_eq!(retained["status"]["orchestration"], initial_orch);
+        assert_eq!(retained["status"]["agentOf"], agent_of);
+        assert_eq!(retained["status"]["agentRequests"], agent_requests);
+        assert_eq!(retained["status"]["canSteer"], false);
+        assert_eq!(retained["status"]["mode"], "orchestrator");
+
+        // Incremental frames updating keys must publish the new values.
+        let updated_orch = json!({
+            "enabled": true,
+            "live": false,
+            "driver": "desktop",
+            "agents": [],
+            "runningCount": 0,
+            "blockedCount": 0,
+            "failedCount": 0,
+        });
+        let updated_approval = json!({
+            "requestId": 9,
+            "title": "Write file",
+            "canRemember": false,
+        });
+        let updated = transcript
+            .update(json!({
+                "type": "frames",
+                "frames": [{
+                    "approval": updated_approval,
+                    "orchestration": updated_orch,
+                    "agentRequests": [],
+                    "canSteer": true,
+                    "mode": "plan",
+                }],
+            }))
+            .unwrap();
+        assert_eq!(updated["status"]["approval"], updated_approval);
+        assert_eq!(updated["status"]["orchestration"], updated_orch);
+        assert_eq!(updated["status"]["agentOf"], agent_of);
+        assert_eq!(updated["status"]["agentRequests"], json!([]));
+        assert_eq!(updated["status"]["canSteer"], true);
+        assert_eq!(updated["status"]["mode"], "plan");
+
+        // Explicit null clears each key individually.
+        let cleared = transcript
+            .update(json!({
+                "type": "frames",
+                "frames": [{
+                    "approval": null,
+                    "orchestration": null,
+                    "agentOf": null,
+                    "agentRequests": null,
+                    "canSteer": null,
+                    "mode": null,
+                }],
+            }))
+            .unwrap();
+        assert!(cleared["status"]["approval"].is_null());
+        assert!(cleared["status"]["orchestration"].is_null());
+        assert!(cleared["status"]["agentOf"].is_null());
+        assert!(cleared["status"]["agentRequests"].is_null());
+        assert!(cleared["status"]["canSteer"].is_null());
+        assert!(cleared["status"]["mode"].is_null());
+
+        // Older backends omitting these keys on replace leave them null cleanly.
+        let legacy = transcript
+            .update(json!({"type": "replace", "turns": []}))
+            .unwrap();
+        assert!(legacy["status"]["orchestration"].is_null());
+        assert!(legacy["status"]["agentOf"].is_null());
+        assert!(legacy["status"]["agentRequests"].is_null());
+        assert!(legacy["status"]["canSteer"].is_null());
+        assert!(legacy["status"]["mode"].is_null());
+    }
+
+    #[test]
+    fn orchestration_update_notice_toggles_detail_while_plain_and_error_notices_stay_unchanged() {
+        let mut t = Transcript::new(
+            vec![json!({
+                "id": "1",
+                "items": [
+                    {"id": "plain", "type": "notice", "text": "Plain notice"},
+                    {"id": "err", "type": "notice", "text": "Something broke", "error": true},
+                    {
+                        "id": "summary-only",
+                        "type": "notice",
+                        "kind": "orchestration-update",
+                        "text": "worker-1 started",
+                        "detail": "   \n  ",
+                    },
+                    {
+                        "id": "with-detail",
+                        "type": "notice",
+                        "kind": "orchestration-update",
+                        "text": "api finished",
+                        "detail": "All 12 tests passed",
+                    },
+                ],
+            })],
+            true,
+        );
+
+        let initial = t.update(json!({"type": "render"})).unwrap();
+        let rows = initial["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+
+        let plain = rows.iter().find(|r| r["id"] == "1/plain").unwrap();
+        assert_eq!(plain["kind"], "notice");
+        assert_eq!(plain["runs"][0]["text"], "Plain notice");
+        assert_eq!(plain["action"]["type"], "notice");
+
+        let err = rows.iter().find(|r| r["id"] == "1/err").unwrap();
+        assert_eq!(err["kind"], "error");
+        assert_eq!(err["runs"][0]["text"], "Something broke");
+        assert_eq!(err["action"]["error"], true);
+        assert_eq!(initial["status"]["notice"]["id"], "err");
+
+        let summary_only = rows.iter().find(|r| r["id"] == "1/summary-only").unwrap();
+        assert_eq!(summary_only["kind"], "orchestration-update");
+        assert_eq!(summary_only["runs"][0]["text"], "worker-1 started");
+        assert_eq!(summary_only["action"]["type"], "toggle");
+        assert_eq!(summary_only["action"]["expandable"], false);
+        assert_eq!(summary_only["action"]["open"], false);
+        assert!(summary_only["action"].get("detail").is_none());
+
+        let with_detail = rows.iter().find(|r| r["id"] == "1/with-detail").unwrap();
+        assert_eq!(with_detail["kind"], "orchestration-update");
+        assert_eq!(with_detail["runs"][0]["text"], "api finished");
+        assert_eq!(with_detail["action"]["type"], "toggle");
+        assert_eq!(with_detail["action"]["expandable"], true);
+        assert_eq!(with_detail["action"]["open"], false);
+        assert!(with_detail["action"].get("detail").is_none());
+
+        // Toggling a non-expandable orchestration-update keeps it closed without detail.
+        let toggle_non_expandable = t
+            .update(json!({"type": "toggle", "id": "1/summary-only", "open": false}))
+            .unwrap();
+        assert!(toggle_non_expandable["rows"].as_array().unwrap().is_empty());
+
+        // Toggling an expandable orchestration-update opens it and emits detail.
+        let opened = t
+            .update(json!({"type": "toggle", "id": "1/with-detail", "open": false}))
+            .unwrap();
+        let opened_row = opened["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "1/with-detail")
+            .unwrap();
+        assert_eq!(opened_row["action"]["open"], true);
+        assert_eq!(opened_row["action"]["expandable"], true);
+        assert_eq!(opened_row["action"]["detail"], "All 12 tests passed");
+
+        // Selection includes both summary and detail when detail is present.
+        let selected = t
+            .update(json!({"type": "selection", "id": "1/with-detail"}))
+            .unwrap();
+        assert_eq!(selected["text"], "api finished\n\nAll 12 tests passed");
+
+        let selected_summary_only = t
+            .update(json!({"type": "selection", "id": "1/summary-only"}))
+            .unwrap();
+        assert_eq!(selected_summary_only["text"], "worker-1 started");
+
+        // Toggling again collapses the card and omits detail.
+        let closed = t
+            .update(json!({"type": "toggle", "id": "1/with-detail", "open": true}))
+            .unwrap();
+        let closed_row = closed["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "1/with-detail")
+            .unwrap();
+        assert_eq!(closed_row["action"]["open"], false);
+        assert_eq!(closed_row["action"]["expandable"], true);
+        assert!(closed_row["action"].get("detail").is_none());
     }
 }

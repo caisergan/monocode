@@ -7,7 +7,7 @@ mod monos;
 mod notes;
 mod remote;
 mod remote_legacy;
-pub use remote::{RemoteProject, RemoteSession, RemoteUpload};
+pub use remote::{RemoteAgentOf, RemoteProject, RemoteSession, RemoteUpload};
 pub(crate) use shared::handle as desktop_session_handle;
 mod session_metadata;
 pub use session_metadata::{MobileSessionMetadata, SessionSidebarMetadata};
@@ -211,6 +211,16 @@ impl Store {
         }
 
         self.conn.execute("INSERT INTO native_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key,value])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn delete_setting(&self, key: &str) -> Result<(), String> {
+        if self.shared.is_some() {
+            return self.shared_delete_setting(key);
+        }
+
+        self.conn
+            .execute("DELETE FROM native_settings WHERE key=?1", [key])
             .map_err(|e| e.to_string())?;
         Ok(())
     }

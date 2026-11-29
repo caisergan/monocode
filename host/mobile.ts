@@ -42,13 +42,19 @@ import {
   type UserQuestionReply,
 } from "../src/features/sessions/model/userQuestion";
 import type {
+  AgentParentRef,
+  AgentRequest,
+  ApprovalPrompt,
+  HostBlock,
   HostModelCatalog,
   HostSession,
   HostSessionSummary,
+  OrchestrationInfo,
   RemoteAttachment,
   RemoteProvider,
 } from "../src/features/connections/model/protocol";
 import type { HostEngine } from "./engine";
+import type { HostOrchestration } from "./orchestration";
 import { attachmentPath, MAX_REMOTE_ATTACHMENT_BYTES } from "./attachments";
 import {
   createHostWorktree,
@@ -125,12 +131,8 @@ const PREFERRED_PROVIDERS: RemoteProvider[] = [
 const exec = promisify(execFile);
 
 type Params = Record<string, unknown>;
-type PhoneApproval = {
-  requestId: number;
-  title: string;
-  detail?: string;
-  kind?: string;
-};
+type PhoneApproval = ApprovalPrompt;
+type PhoneMode = "default" | "plan" | "orchestrator";
 type PhoneWatch = {
   id: string;
   deviceId: string;
@@ -138,6 +140,11 @@ type PhoneWatch = {
   baseline: WatchBaseline | null;
   /** The approval as last sent, as JSON. */
   approval: string | null;
+  orchestration: string | null;
+  agentOf: string | null;
+  agentRequests: string | null;
+  canSteer: boolean | null;
+  mode: PhoneMode | null;
   tail: number;
   incremental: boolean;
   from: string | null;
@@ -152,11 +159,10 @@ export class PhoneLink {
   private watches = new Map<string, PhoneWatch>();
   private waiters = new Map<string, Set<() => void>>();
   private branches = new Map<string, { at: number; branch: Promise<string> }>();
-  /** Sessions whose current turn a phone started: theirs to be told of. */
-  private phoneTurns = new Set<string>();
   /** How each session stood when last seen, for notifications. */
   private seen = new Map<string, { running: boolean; input?: string }>();
   private stopListening: () => void;
+  private stopOrchestration?: () => void;
   private closed = false;
   private readonly name = hostname();
 
@@ -166,18 +172,31 @@ export class PhoneLink {
     private readonly catalogs: Catalogs,
     private readonly port: number,
     private readonly pushEndpoint = PUSH_ENDPOINT,
+    private readonly orchestration?: HostOrchestration,
   ) {
-    for (const value of engine.store.sessions()) this.seen.set(value.session.id, stance(value));
+    for (const value of engine.store.sessions())
+      this.seen.set(value.session.id, stance(value));
     this.stopListening = engine.store.onSessionChange((id) => {
-      for (const wake of this.waiters.get(id) ?? []) wake();
+      this.wakeWatchers(id);
+      const leadId = this.orchestration?.leadOf(id);
+      if (leadId) this.wakeWatchers(leadId);
       this.notifyChange(id);
     });
+    this.stopOrchestration = orchestration?.onChange((leadId) => {
+      this.wakeWatchers(leadId);
+    });
+  }
+
+  private wakeWatchers(sessionId: string): void {
+    for (const wake of this.waiters.get(sessionId) ?? []) wake();
   }
 
   close(): void {
     this.closed = true;
     this.stopListening();
-    for (const waiters of this.waiters.values()) for (const wake of waiters) wake();
+    this.stopOrchestration?.();
+    for (const waiters of this.waiters.values())
+      for (const wake of waiters) wake();
   }
 
   // MARK: pairing, from a desktop over /rpc
@@ -244,7 +263,7 @@ export class PhoneLink {
     const device = store.transaction(() => {
       if (!store.usePhoneInvite(digest(String(params.code ?? "")), name))
         throw new Error("This code expired or was used. Make a new one on your desktop.");
-      return store.issueDevice(name);
+      return store.issueDevice(name, "mobile");
     });
     return {
       token: device.token,
@@ -286,9 +305,9 @@ export class PhoneLink {
       case "models.list":
         return this.models(params);
       case "session.start":
-        return this.start(params, commandId(id));
+        return this.start(params, commandId(id), deviceId);
       case "conversation.send":
-        return this.send(params, commandId(id));
+        return this.send(params, commandId(id), deviceId);
       case "session.cancel":
         return this.cancel(params, commandId(id));
       case "session.configure":
@@ -300,6 +319,31 @@ export class PhoneLink {
       case "session.keepQuestionOpen":
         // The host has no timed questions of its own to hold open.
         return { sessionId: this.sessionId(params) };
+      case "agents.stop": {
+        if (!this.orchestration) throw new Error("Orchestration is unavailable");
+        const sessionId = this.sessionId(params);
+        const name = typeof params.name === "string" ? params.name : "";
+        const orchestration = this.orchestration.stopAgent(sessionId, name);
+        return { sessionId, orchestration };
+      }
+      case "agents.close": {
+        if (!this.orchestration) throw new Error("Orchestration is unavailable");
+        const sessionId = this.sessionId(params);
+        const name = typeof params.name === "string" ? params.name : "";
+        const { info } = this.orchestration.closeAgent(sessionId, name);
+        return { sessionId, orchestration: info };
+      }
+      case "orchestration.enable": {
+        if (!this.orchestration) throw new Error("Orchestration is unavailable");
+        const sessionId = this.sessionId(params);
+        if (typeof params.enabled !== "boolean")
+          throw new Error("Provide enabled boolean");
+        const orchestration = this.orchestration.setEnabled(
+          sessionId,
+          params.enabled,
+        );
+        return { sessionId, orchestration };
+      }
       case "session.rename": {
         const title = typeof params.title === "string" ? params.title.trim() : "";
         if (!title || title.length > 200) throw new Error("Enter a title under 200 characters");
@@ -309,12 +353,21 @@ export class PhoneLink {
       }
       case "session.archive": {
         const sessionId = this.sessionId(params);
+        const policy = agentShutdownPolicy(params.agents);
+        if (policy !== "keep" && this.orchestration?.hasLiveAgents(sessionId)) {
+          this.orchestration.stopAll(sessionId);
+        }
         this.engine.updateSession(sessionId, { archived: true });
         return { sessionId };
       }
       case "session.delete": {
         const sessionId = this.sessionId(params);
+        const policy = agentShutdownPolicy(params.agents);
+        if (policy !== "keep" && this.orchestration?.hasLiveAgents(sessionId)) {
+          this.orchestration.stopAll(sessionId);
+        }
         this.engine.store.deleteSession(sessionId);
+        this.orchestration?.onSessionDeleted(sessionId);
         return { sessionId };
       }
       case "session.resumeUsage":
@@ -363,26 +416,34 @@ export class PhoneLink {
   private async workspace() {
     const projects = this.engine.store.projects();
     const sessions: ReturnType<PhoneLink["phoneSession"]>[] = [];
+    const agentSessions: ReturnType<PhoneLink["phoneSession"]>[] = [];
     const listed = await Promise.all(
       projects.map(async (project) => {
-        const summaries = this.engine.store
+        const all = this.engine.store
           .summaries(project.id)
           .filter((summary) => !summary.archived && !summary.draft);
-        const recent = summaries.filter(
+        const topLevel = all.filter((summary) => !summary.agentOf);
+        const children = all.filter((summary) => !!summary.agentOf);
+        const recent = topLevel.filter(
           (summary, index) => index < RECENT_SESSIONS || summary.status === "running",
         );
-        const branches = await Promise.all(
-          recent.map((summary) => this.branch(summary.cwd ?? project.cwd)),
-        );
+        const [recentBranches, childBranches, projectBranch] = await Promise.all([
+          Promise.all(recent.map((summary) => this.branch(summary.cwd ?? project.cwd))),
+          Promise.all(children.map((summary) => this.branch(summary.cwd ?? project.cwd))),
+          this.branch(project.cwd),
+        ]);
         recent.forEach((summary, index) =>
-          sessions.push(this.phoneSession(summary, project.cwd, branches[index])),
+          sessions.push(this.phoneSession(summary, project.cwd, recentBranches[index])),
         );
-        return { project, summaries, branch: await this.branch(project.cwd) };
+        children.forEach((summary, index) =>
+          agentSessions.push(this.phoneSession(summary, project.cwd, childBranches[index])),
+        );
+        return { project, all, topLevel, branch: projectBranch };
       }),
     );
     return {
-      projects: listed.map(({ project, summaries, branch }, index) => {
-        const defaults = this.defaults(summaries[0]);
+      projects: listed.map(({ project, all, topLevel, branch }, index) => {
+        const defaults = this.defaults(topLevel[0]);
         return {
           id: project.id,
           path: project.cwd,
@@ -392,7 +453,7 @@ export class PhoneLink {
           color: PROJECT_COLORS[colorIndex(project.cwd, index)],
           additions: 0,
           deletions: 0,
-          busy: summaries.some((summary) => summary.status === "running"),
+          busy: all.some((summary) => summary.status === "running"),
           defaultHarness: defaults.harness,
           defaultModel: defaults.model,
           defaultModelName: resolveModel(defaults.harness, defaults.model).name,
@@ -401,8 +462,11 @@ export class PhoneLink {
       }),
       monos: [],
       sessions: sessions.sort((a, b) => b.updatedAt - a.updatedAt),
+      agentSessions: agentSessions.sort((a, b) => b.updatedAt - a.updatedAt),
       push: true,
       approvals: true,
+      orchestration: true,
+      orchestratorModes: true,
     };
   }
 
@@ -410,6 +474,8 @@ export class PhoneLink {
   private phoneSession(summary: HostSessionSummary, projectCwd: string, branch: string) {
     const running = summary.status === "running";
     const waiting = summary.needsInput ? this.waitingOn(summary.id) : undefined;
+    const orchestration = this.orchestration?.info(summary.id);
+    const agentOf = this.orchestration?.agentParentRef(summary.id) ?? summary.agentOf;
     return {
       id: summary.id,
       projectId: summary.projectId,
@@ -423,6 +489,8 @@ export class PhoneLink {
       updatedAt: summary.updatedAt,
       busy: running,
       ...(waiting ? { waiting } : {}),
+      ...(orchestration ? { orchestration } : {}),
+      ...(agentOf ? { agentOf } : {}),
     };
   }
 
@@ -474,23 +542,51 @@ export class PhoneLink {
     const limit = Math.min(SESSION_PAGE_MAX, Math.max(1, Number(params.limit) || 30));
     const since = Number(params.since) || 0;
     const hidden = Array.isArray(params.hiddenHarnesses) ? params.hiddenHarnesses : [];
-    const matches = this.engine.store
+    const visible = this.engine.store
       .summaries(project.id)
       .filter((summary) => !summary.archived && !summary.draft)
       .filter((summary) => since <= 0 || summary.updatedAt >= since)
-      .filter((summary) => !hidden.includes(summary.harness))
+      .filter((summary) => !hidden.includes(summary.harness));
+    const uniqueCwds = [...new Set(visible.map((summary) => summary.cwd ?? project.cwd))];
+    const branchEntries = await Promise.all(
+      uniqueCwds.map(async (cwd) => [cwd, await this.branch(cwd)] as const),
+    );
+    const branchesByCwd = new Map(branchEntries);
+    const matchesQuery = (summary: HostSessionSummary) => {
+      if (!query) return true;
+      const branch = branchesByCwd.get(summary.cwd ?? project.cwd) ?? summary.branch ?? "";
+      return [summary.title, summary.model ?? "", branch].some((field) =>
+        field.toLowerCase().includes(query),
+      );
+    };
+    const topMatches = visible
+      .filter((summary) => !summary.agentOf)
+      .filter(matchesQuery);
+    const page = topMatches.slice(offset, offset + limit);
+    const pageIds = new Set(page.map((summary) => summary.id));
+    const childMatches = visible
+      .filter((summary) => !!summary.agentOf)
       .filter(
         (summary) =>
-          !query ||
-          [summary.title, summary.model ?? ""].some((field) =>
-            field.toLowerCase().includes(query),
-          ),
+          matchesQuery(summary) ||
+          (summary.agentOf && pageIds.has(summary.agentOf.sessionId)),
       );
-    const page = matches.slice(offset, offset + limit);
-    const branches = await Promise.all(page.map((summary) => this.branch(summary.cwd ?? project.cwd)));
     return {
-      sessions: page.map((summary, index) => this.phoneSession(summary, project.cwd, branches[index])),
-      hasMore: offset + limit < matches.length,
+      sessions: page.map((summary) =>
+        this.phoneSession(
+          summary,
+          project.cwd,
+          branchesByCwd.get(summary.cwd ?? project.cwd) ?? "",
+        ),
+      ),
+      agentSessions: childMatches.map((summary) =>
+        this.phoneSession(
+          summary,
+          project.cwd,
+          branchesByCwd.get(summary.cwd ?? project.cwd) ?? "",
+        ),
+      ),
+      hasMore: offset + limit < topMatches.length,
     };
   }
 
@@ -503,10 +599,33 @@ export class PhoneLink {
     return id;
   }
 
+  private sessionMode(value: HostSession, orch?: OrchestrationInfo): PhoneMode {
+    const lastUser = [...value.session.blocks]
+      .reverse()
+      .find((block) => block.role === "user" && !block.draft && !block.internal);
+    if (orch?.enabled) {
+      if (value.status === "running" && lastUser?.intent === "plan")
+        return "plan";
+      return "orchestrator";
+    }
+    if (lastUser?.intent === "plan") return "plan";
+    if (lastUser?.intent === "orchestrate" || value.orchestrator)
+      return "orchestrator";
+    return "default";
+  }
+
   private conversation(id: string, range?: (turnIds: string[]) => [number, number]) {
     const value = this.engine.store.session(id);
     const busy = value.status === "running";
     const session = value.session;
+    const orchestration: OrchestrationInfo | null =
+      this.orchestration?.info(id) ?? null;
+    const agentOf: AgentParentRef | null =
+      this.orchestration?.agentParentRef(id) ?? value.agentOf ?? null;
+    const agentRequests: AgentRequest[] =
+      this.orchestration?.agentRequests(id) ?? [];
+    const canSteer = this.engine.canSteer(session.harness as RemoteProvider);
+    const mode = this.sessionMode(value, orchestration ?? undefined);
     return {
       id,
       messages: session.blocks
@@ -531,6 +650,11 @@ export class PhoneLink {
       usageLimit: null,
       question: phoneQuestion(session.pendingQuestion),
       approval: pendingApproval(session) ?? null,
+      orchestration,
+      agentOf,
+      agentRequests,
+      canSteer,
+      mode,
     };
   }
 
@@ -563,6 +687,11 @@ export class PhoneLink {
       conversationId,
       baseline: null,
       approval: null,
+      orchestration: null,
+      agentOf: null,
+      agentRequests: null,
+      canSteer: null,
+      mode: null,
       tail: Math.min(MAX_PAGE, Math.max(1, Number(params.tail) || DEFAULT_TAIL)),
       incremental: params.incremental === true,
       from: typeof params.from === "string" ? params.from : null,
@@ -640,11 +769,34 @@ export class PhoneLink {
       watch.incremental,
     );
     const approval = JSON.stringify(conversation.approval);
-    if (!next && approval === watch.approval) return null;
+    const orchestration = JSON.stringify(conversation.orchestration);
+    const agentOf = JSON.stringify(conversation.agentOf);
+    const agentRequests = JSON.stringify(conversation.agentRequests);
+    const metaChanged =
+      approval !== watch.approval ||
+      orchestration !== watch.orchestration ||
+      agentOf !== watch.agentOf ||
+      agentRequests !== watch.agentRequests ||
+      conversation.canSteer !== watch.canSteer ||
+      conversation.mode !== watch.mode;
+    if (!next && !metaChanged) return null;
     if (next) watch.baseline = next.baseline;
     const update: Record<string, unknown> = { ...(next?.update ?? {}) };
     if (approval !== watch.approval) update.approval = conversation.approval;
+    if (orchestration !== watch.orchestration)
+      update.orchestration = conversation.orchestration;
+    if (agentOf !== watch.agentOf) update.agentOf = conversation.agentOf;
+    if (agentRequests !== watch.agentRequests)
+      update.agentRequests = conversation.agentRequests;
+    if (conversation.canSteer !== watch.canSteer)
+      update.canSteer = conversation.canSteer;
+    if (conversation.mode !== watch.mode) update.mode = conversation.mode;
     watch.approval = approval;
+    watch.orchestration = orchestration;
+    watch.agentOf = agentOf;
+    watch.agentRequests = agentRequests;
+    watch.canSteer = conversation.canSteer;
+    watch.mode = conversation.mode;
     return update;
   }
 
@@ -733,10 +885,19 @@ export class PhoneLink {
 
   // MARK: commands
 
-  private async start(params: Params, commandId: string) {
+  private async start(params: Params, commandId: string, deviceId: string) {
     const project = this.engine.store.project(String(params.projectId ?? ""));
     const text = messageText(params);
-    const pick = () => this.choice(params, this.defaults(this.engine.store.summaries(project.id)[0]));
+    const mode = parsePhoneMode(params.mode);
+    const pick = () =>
+      this.choice(
+        params,
+        this.defaults(
+          this.engine.store
+            .summaries(project.id)
+            .find((summary) => !summary.archived && !summary.draft && !summary.agentOf),
+        ),
+      );
     let choice = pick();
     // Some providers (Codex) list their models only once their CLI is asked.
     if (!choice.model) {
@@ -772,23 +933,27 @@ export class PhoneLink {
       model: choice.model,
       modelSettings: choice.modelSettings,
       runtimeMode: choice.runtimeMode,
+      ...(mode === "orchestrator" ? { orchestrator: true } : {}),
     });
+    this.engine.store.markPhoneOwned(created.sessionId, deviceId);
     this.engine.command({
       type: "send",
       commandId: `${commandId}:send`,
       sessionId: created.sessionId,
       text,
       ...(attachments.length ? { attachments } : {}),
+      ...(mode ? { mode } : {}),
+      ...(mode === "plan" ? { intent: "plan" } : {}),
     });
-    this.phoneTurns.add(created.sessionId);
     return { sessionId: created.sessionId };
   }
 
   /** A message from the phone: a new turn, or mid-turn one the agent reads
    *  now when its provider takes one. */
-  private send(params: Params, commandId: string) {
+  private send(params: Params, commandId: string, deviceId: string) {
     const sessionId = this.sessionId(params);
     const text = messageText(params);
+    const mode = parsePhoneMode(params.mode);
     const attachments = this.stage(params.attachments, commandId);
     const value = this.engine.store.session(sessionId);
     // A retry of a message already taken: the turn it started may be running.
@@ -798,17 +963,35 @@ export class PhoneLink {
       throw new Error(
         `${HARNESS_TITLE[value.session.harness]} can't take a message mid-turn. Send it once this turn finishes.`,
       );
+    if (running && mode === "orchestrator" && !value.agentOf) {
+      this.orchestration?.setEnabled(sessionId, true);
+    }
+    this.engine.store.markPhoneOwned(sessionId, deviceId);
     this.engine.command(
       running
         ? { type: "steer", commandId, sessionId, runId: value.runId, text, ...(attachments.length ? { attachments } : {}) }
-        : { type: "send", commandId, sessionId, text, ...(attachments.length ? { attachments } : {}) },
+        : {
+            type: "send",
+            commandId,
+            sessionId,
+            text,
+            ...(attachments.length ? { attachments } : {}),
+            ...(mode ? { mode } : {}),
+            ...(mode === "plan" ? { intent: "plan" } : {}),
+          },
     );
-    this.phoneTurns.add(sessionId);
     return { sessionId };
   }
 
   private cancel(params: Params, commandId: string) {
     const sessionId = this.sessionId(params);
+    const scope = params.scope === undefined ? "turn" : String(params.scope);
+    if (scope !== "turn" && scope !== "all")
+      throw new Error("Invalid cancel scope");
+    if (scope === "all" && this.orchestration) {
+      this.orchestration.stopAll(sessionId);
+      return { sessionId };
+    }
     const value = this.engine.store.session(sessionId);
     if (value.status === "running" && value.runId)
       this.engine.command({ type: "cancel", commandId, sessionId, runId: value.runId });
@@ -844,17 +1027,26 @@ export class PhoneLink {
   private approve(params: Params, commandId: string) {
     const sessionId = this.sessionId(params);
     const value = this.engine.store.session(sessionId);
-    const approval = pendingApproval(value.session);
-    if (!approval || approval.requestId !== params.requestId || !value.runId)
+    const matched = value.session.blocks.find(
+      (entry) =>
+        entry.approval &&
+        !entry.approval.decided &&
+        entry.approval.requestId === params.requestId,
+    );
+    if (!matched?.approval || !value.runId)
       throw new Error("This request was already answered");
-    if (params.decision !== "allow" && params.decision !== "deny")
-      throw new Error("Choose Allow or Deny");
+    if (
+      params.decision !== "allow" &&
+      params.decision !== "deny" &&
+      params.decision !== "session"
+    )
+      throw new Error("Choose Allow, Allow for session, or Deny");
     this.engine.command({
       type: "approve",
       commandId,
       sessionId,
       runId: value.runId,
-      requestId: approval.requestId,
+      requestId: matched.approval.requestId,
       decision: params.decision,
     });
     return { sessionId };
@@ -1088,8 +1280,10 @@ export class PhoneLink {
   // MARK: notifications
 
   /**
-   * Tells paired phones of a session that finished or stopped for them, as
-   * the desktop does: only for a turn a phone started, which its finish ends.
+   * Tells paired phones of a session that finished or needs input, including
+   * blocked child agents of a phone-owned lead. Phone ownership is persisted
+   * in SQLite and retained while a lead still has live child agents so alerts
+   * survive host restarts and wake-up turns.
    */
   private notifyChange(id: string) {
     let value: HostSession;
@@ -1097,22 +1291,46 @@ export class PhoneLink {
       value = this.engine.store.session(id);
     } catch {
       this.seen.delete(id);
-      this.phoneTurns.delete(id);
+      this.engine.store.clearPhoneOwned(id);
       return;
     }
     const before = this.seen.get(id);
     const now = stance(value);
     this.seen.set(id, now);
-    if (!before || !this.phoneTurns.has(id)) return;
-    if (now.input && now.input !== before.input) {
-      this.push("agentInput", value, now.input === "approval" ? "Needs your approval" : "Has a question for you");
-    } else if (before.running && !now.running) {
-      this.phoneTurns.delete(id);
-      if (!now.input) this.push("agentFinished", value, lastReply(value.session) || "Finished");
+    const leadId = this.orchestration?.leadOf(id) ?? value.agentOf?.sessionId;
+    const directOwned = this.engine.store.isPhoneOwned(id);
+    const leadOwned = !!leadId && this.engine.store.isPhoneOwned(leadId);
+
+    if (now.input && now.input !== before?.input && (directOwned || leadOwned)) {
+      this.push(
+        "agentInput",
+        value,
+        now.input === "approval" ? "Needs your approval" : "Has a question for you",
+        leadId,
+      );
+      return;
+    }
+
+    if (!before || !directOwned) return;
+    if (before.running && !now.running) {
+      if (!this.orchestration?.hasLiveAgents(id)) {
+        this.engine.store.clearPhoneOwned(id);
+      }
+      if (!now.input) {
+        const interrupted =
+          value.status === "interrupted" ||
+          (value.session.blocks.at(-1) as HostBlock | undefined)?.interrupted === true;
+        this.push(
+          "agentFinished",
+          value,
+          interrupted ? "Stopped" : lastReply(value.session) || "Finished",
+          leadId,
+        );
+      }
     }
   }
 
-  private push(category: string, value: HostSession, body: string) {
+  private push(category: string, value: HostSession, body: string, leadId?: string) {
     const targets = this.engine.store
       .phonePushTargets()
       .filter((target) => !target.disabled.includes(category));
@@ -1129,7 +1347,11 @@ export class PhoneLink {
       title: sessionDisplayTitle(value.session.title, value.session.harness),
       ...(project ? { subtitle: project.name } : {}),
       body,
-      data: { projectId: value.projectId, sessionId: value.session.id },
+      data: {
+        projectId: value.projectId,
+        sessionId: value.session.id,
+        ...(leadId ? { leadId } : {}),
+      },
       sound: "default",
       priority: "high",
       channelId: "sessions",
@@ -1272,6 +1494,19 @@ async function readBody(request: IncomingMessage): Promise<Params> {
   return value as Params;
 }
 
+function parsePhoneMode(value: unknown): PhoneMode | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (value === "default" || value === "plan" || value === "orchestrator")
+    return value;
+  throw new Error("Invalid mode");
+}
+
+function agentShutdownPolicy(value: unknown): "stop" | "keep" {
+  if (value === undefined || value === null || value === "stop") return "stop";
+  if (value === "keep") return "keep";
+  throw new Error("Invalid agents option");
+}
+
 /** The approval an agent waits on, as the phone's card shows it. */
 export function pendingApproval(session: Session): PhoneApproval | undefined {
   const block = [...session.blocks].reverse().find(
@@ -1285,6 +1520,7 @@ export function pendingApproval(session: Session): PhoneApproval | undefined {
     title: title.slice(0, 500),
     ...(detail && detail !== title ? { detail: detail.slice(0, 4_000) } : {}),
     ...(block.tool?.kind ? { kind: block.tool.kind } : {}),
+    canRemember: false,
   };
 }
 

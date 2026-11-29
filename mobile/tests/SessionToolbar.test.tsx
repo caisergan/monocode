@@ -269,3 +269,47 @@ it("keeps archive/delete confirmations and returns before removing the session",
     vi.clearAllMocks();
   }
 });
+
+it("renders the Agents chip on lead chats with caution state and triggers onOpenAgents", async () => {
+  const onOpenAgents = vi.fn();
+  act(() =>
+    root.render(
+      <SessionToolbar
+        projectId="project"
+        sessionId="lead-1"
+        session={session}
+        changed={0}
+        orchestration={{
+          enabled: true,
+          live: true,
+          agents: [
+            {
+              sessionId: "a1",
+              name: "api",
+              title: "API",
+              harness: "codex",
+              status: "blocked",
+              waiting: "approval",
+            },
+            {
+              sessionId: "a2",
+              name: "ui",
+              title: "UI",
+              harness: "claude",
+              status: "running",
+            },
+          ],
+          runningCount: 1,
+          blockedCount: 1,
+          failedCount: 0,
+        }}
+        onOpenAgents={onOpenAgents}
+        onSettings={settings}
+      />,
+    ),
+  );
+  const agentsButton = button("Agents, 2 agents, 1 needs you");
+  expect(agentsButton).toBeDefined();
+  await act(async () => agentsButton.click());
+  expect(onOpenAgents).toHaveBeenCalledOnce();
+});

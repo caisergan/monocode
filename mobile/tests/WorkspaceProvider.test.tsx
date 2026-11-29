@@ -439,4 +439,95 @@ describe("starting mobile sessions", () => {
     expect(conversation.usageLimit).toBeNull();
   });
 
+  it("exposes orchestration actions, filters child agents from top-level sessions, and clears inline agentRequests on approve", async () => {
+    link.command.mockResolvedValue({ sessionId: "lead-1" });
+    await act(async () => { render("lead-1"); });
+
+    await frame([
+      {
+        order: [],
+        turns: [],
+        canSteer: false,
+        mode: "orchestrator",
+        orchestration: {
+          enabled: true,
+          live: true,
+          driver: "host",
+          agents: [],
+          runningCount: 1,
+          blockedCount: 1,
+          failedCount: 0,
+        },
+        agentRequests: [
+          {
+            sessionId: "agent-api",
+            name: "api",
+            title: "API",
+            kind: "approval",
+            approval: { requestId: 9, title: "Run build", canRemember: true },
+          },
+        ],
+      },
+    ]);
+    expect(conversation.canSteer).toBe(false);
+    expect(conversation.mode).toBe("orchestrator");
+    expect(conversation.orchestration?.driver).toBe("host");
+    expect(conversation.agentRequests).toHaveLength(1);
+
+    await act(async () => {
+      await workspace.approve("agent-api", 9, "session");
+    });
+    expect(link.command).toHaveBeenCalledWith(
+      "session.approve",
+      { conversationId: "agent-api", requestId: 9, decision: "session" },
+      "request-id",
+    );
+    expect(conversation.agentRequests).toEqual([]);
+
+    await act(async () => {
+      await workspace.stopAgent("lead-1", "api");
+      await workspace.closeAgent("lead-1", "api");
+      await workspace.stopLeadAndAgents("lead-1");
+      await workspace.enableOrchestrator("lead-1", true);
+    });
+    expect(link.command).toHaveBeenCalledWith(
+      "agents.stop",
+      { conversationId: "lead-1", name: "api" },
+      "request-id",
+    );
+    expect(link.command).toHaveBeenCalledWith(
+      "agents.close",
+      { conversationId: "lead-1", name: "api" },
+      "request-id",
+    );
+    expect(link.command).toHaveBeenCalledWith(
+      "session.cancel",
+      { conversationId: "lead-1", scope: "all" },
+      "request-id",
+    );
+    expect(link.command).toHaveBeenCalledWith(
+      "orchestration.enable",
+      { conversationId: "lead-1", enabled: true },
+      "request-id",
+    );
+
+    await act(async () => {
+      await workspace.startSession("p1", "Ship it", { mode: "orchestrator" });
+    });
+    expect(link.command).toHaveBeenCalledWith(
+      "session.start",
+      { projectId: "p1", text: "Ship it", mode: "orchestrator" },
+      "request-id",
+    );
+
+    await act(async () => {
+      await workspace.sendMessage("lead-1", "Plan next", [], { mode: "plan" });
+    });
+    expect(link.command).toHaveBeenCalledWith(
+      "conversation.send",
+      { conversationId: "lead-1", text: "Plan next", mode: "plan" },
+      "request-id",
+    );
+  });
+
 });

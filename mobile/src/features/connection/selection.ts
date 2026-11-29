@@ -23,18 +23,21 @@ export function selectedWorkspace<
     projects: { id: string }[];
     monos: { id: string }[];
     sessions: { projectId: string; monoId?: string }[];
+    agentSessions?: { projectId: string; monoId?: string }[];
   },
 >(catalog: T, selection: MobileSelection | null) {
   const projects = new Set(selection?.projectIds ?? []);
   const monos = new Set(MONOS_ENABLED ? (selection?.monoIds ?? []) : []);
+  const matches = (session: { projectId: string; monoId?: string }) =>
+    projects.has(session.projectId) ||
+    (!!session.monoId && monos.has(session.monoId));
   return {
     ...catalog,
     projects: catalog.projects.filter((project) => projects.has(project.id)),
     monos: catalog.monos.filter((mono) => monos.has(mono.id)),
-    sessions: catalog.sessions.filter(
-      (session) =>
-        projects.has(session.projectId) ||
-        (!!session.monoId && monos.has(session.monoId)),
-    ),
+    sessions: catalog.sessions.filter(matches),
+    ...(catalog.agentSessions
+      ? { agentSessions: catalog.agentSessions.filter(matches) }
+      : {}),
   };
 }

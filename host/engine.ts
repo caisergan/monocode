@@ -24,6 +24,7 @@ import {
 import { namedWorktreeBranch } from "../src/features/source-control/model/worktrees";
 import {
   isRemoteProvider,
+  type HostBlock,
   type HostCommand,
   type HostSession,
   type CommandReceipt,
@@ -131,6 +132,27 @@ export function parseCommand(input: unknown): HostCommand {
         !/^mc\/[a-z0-9]{8}$/.test(v.autoWorktreeBranch))
     )
       throw new Error("Invalid automatically created worktree branch");
+    let title: string | undefined;
+    if (v.title !== undefined) {
+      title = text(v.title, "session title", 200).trim();
+    }
+    let agentOf: { sessionId: string; name: string } | undefined;
+    if (v.agentOf !== undefined) {
+      if (
+        !v.agentOf ||
+        typeof v.agentOf !== "object" ||
+        Array.isArray(v.agentOf)
+      )
+        throw new Error("Invalid agent parent reference");
+      const ref = v.agentOf as Record<string, unknown>;
+      const parentId = text(ref.sessionId, "lead session ID");
+      const agentName = text(ref.name, "agent name", 32);
+      if (!/^[a-z][a-z0-9_-]{0,31}$/.test(agentName))
+        throw new Error("Invalid agent name");
+      agentOf = { sessionId: parentId, name: agentName };
+    }
+    if (v.orchestrator !== undefined && typeof v.orchestrator !== "boolean")
+      throw new Error("Invalid orchestrator flag");
     return {
       type: "create",
       commandId,
@@ -147,6 +169,9 @@ export function parseCommand(input: unknown): HostCommand {
         ? { modelSettings: modelSettings(v.modelSettings) }
         : {}),
       runtimeMode: v.runtimeMode as Session["runtimeMode"],
+      ...(title !== undefined ? { title } : {}),
+      ...(agentOf ? { agentOf } : {}),
+      ...(v.orchestrator === true ? { orchestrator: true } : {}),
     };
   }
   const sessionId = text(v.sessionId, "session ID");
@@ -186,6 +211,12 @@ export function parseCommand(input: unknown): HostCommand {
     )
       throw new Error("Invalid turn intent");
     if (
+      v.mode !== undefined &&
+      (v.type !== "send" ||
+        !["default", "plan", "orchestrator"].includes(String(v.mode)))
+    )
+      throw new Error("Invalid turn mode");
+    if (
       v.planBlockId !== undefined &&
       (v.type !== "send" || v.intent !== "build")
     )
@@ -203,6 +234,16 @@ export function parseCommand(input: unknown): HostCommand {
       (v.type !== "send" || typeof v.appAccess !== "boolean")
     )
       throw new Error("Invalid app access");
+    if (
+      v.internal !== undefined &&
+      (v.type !== "send" || typeof v.internal !== "boolean")
+    )
+      throw new Error("Invalid internal flag");
+    if (
+      v.origin !== undefined &&
+      (v.type !== "send" || v.origin !== "orchestration")
+    )
+      throw new Error("Invalid turn origin");
     return {
       type: v.type,
       commandId,
@@ -211,6 +252,9 @@ export function parseCommand(input: unknown): HostCommand {
       ...(attachments.length ? { attachments } : {}),
       ...(v.type === "send" && v.intent
         ? { intent: v.intent as "default" | "plan" | "build" }
+        : {}),
+      ...(v.type === "send" && v.mode
+        ? { mode: v.mode as "default" | "plan" | "orchestrator" }
         : {}),
       ...(v.type === "send" && v.draftBlockId !== undefined
         ? { draftBlockId: text(v.draftBlockId, "draft block ID") }
@@ -222,7 +266,13 @@ export function parseCommand(input: unknown): HostCommand {
       ...(v.type === "send" && typeof v.context === "string" && v.context.trim()
         ? { context: v.context }
         : {}),
-      ...(v.type === "send" && v.appAccess === true ? { appAccess: true } : {}),
+      ...(v.type === "send" && v.appAccess !== undefined
+        ? { appAccess: v.appAccess }
+        : {}),
+      ...(v.type === "send" && v.internal === true ? { internal: true } : {}),
+      ...(v.type === "send" && v.origin === "orchestration"
+        ? { origin: "orchestration" as const }
+        : {}),
     };
   }
   if (v.type === "removeDraft")
@@ -244,6 +294,10 @@ export function parseCommand(input: unknown): HostCommand {
       (!v.text.trim() && attachments.length === 0)
     )
       throw new Error("Invalid prompt");
+    if (v.internal !== undefined && typeof v.internal !== "boolean")
+      throw new Error("Invalid internal flag");
+    if (v.origin !== undefined && v.origin !== "orchestration")
+      throw new Error("Invalid turn origin");
     return {
       type: "steer",
       commandId,
@@ -251,12 +305,21 @@ export function parseCommand(input: unknown): HostCommand {
       runId,
       text: v.text,
       ...(attachments.length ? { attachments } : {}),
+      ...(v.internal === true ? { internal: true } : {}),
+      ...(v.origin === "orchestration"
+        ? { origin: "orchestration" as const }
+        : {}),
     };
   }
   if (!Number.isSafeInteger(v.requestId) || Number(v.requestId) < 0)
     throw new Error("Invalid request ID");
   const requestId = Number(v.requestId);
-  if (v.type === "approve" && (v.decision === "allow" || v.decision === "deny"))
+  if (
+    v.type === "approve" &&
+    (v.decision === "allow" ||
+      v.decision === "deny" ||
+      v.decision === "session")
+  )
     return {
       type: "approve",
       commandId,
@@ -358,9 +421,26 @@ function providerAttachments(
   );
 }
 
+export type HostEngineHooks = {
+  onCreate?: (
+    saved: HostSession,
+    command: Extract<HostCommand, { type: "create" }>,
+  ) => void;
+  prepareSend?: (
+    session: HostSession,
+    command: Extract<HostCommand, { type: "send" }>,
+  ) => {
+    context?: string;
+    appAccess?: boolean;
+    intent?: "default" | "plan" | "build";
+  };
+  onUserMessage?: (sessionId: string) => void;
+};
+
 export class HostEngine {
   private switchingProjects = new Set<string>();
   private projectQueues = new Map<string, Promise<unknown>>();
+  private hooks?: HostEngineHooks;
   private running = new Map<
     string,
     { runId: string; done: Promise<void>; cancelled: boolean; persistenceFailed: boolean }
@@ -391,6 +471,7 @@ export class HostEngine {
             "interrupted",
             "Host restarted. This turn was interrupted; inspect its work before continuing.",
             value.updatedAt,
+            "interrupt",
           ),
           { type: "interrupted" },
         );
@@ -404,6 +485,10 @@ export class HostEngine {
     }
   }
 
+  setHooks(hooks?: HostEngineHooks): void {
+    this.hooks = hooks;
+  }
+
   async openProject(path: string) {
     if (!isAbsolute(path) || path.includes("\0"))
       throw new Error("Choose an absolute directory path on the host");
@@ -413,43 +498,17 @@ export class HostEngine {
     return this.store.addProject(cwd, basename(cwd));
   }
 
-  async withIdleProject<T>(
-    projectId: string,
-    action: () => Promise<T>,
-  ): Promise<T> {
-    if (this.switchingProjects.has(projectId))
-      throw new Error("A branch switch is already in progress");
-    if (
-      this.store
-        .summaries(projectId)
-        .some((session) => session.status === "running")
-    )
-      throw new Error(
-        "Wait for running host sessions before switching branches",
-      );
-    this.switchingProjects.add(projectId);
-    try {
-      return await action();
-    } finally {
-      this.switchingProjects.delete(projectId);
-    }
-  }
-
   /**
-   * Agents' worktrees are made while their lead's turn runs, so this waits
-   * only for a branch switch, not for idle sessions. Creations in one project
-   * run one at a time.
+   * Unified per-project lock queue shared by `withIdleProject` and
+   * `withUnswitchedProject`, so concurrent worktree creations and branch
+   * switches strictly serialize without racing.
    */
-  async withUnswitchedProject<T>(
+  private enqueueProject<T>(
     projectId: string,
-    action: () => Promise<T>,
+    task: () => Promise<T>,
   ): Promise<T> {
-    const previous = this.projectQueues.get(projectId) ?? Promise.resolve();
-    const next = previous.then(() => {
-      if (this.switchingProjects.has(projectId))
-        throw new Error("A branch switch is in progress; retry after it");
-      return action();
-    });
+    const previous = this.projectQueues.get(projectId);
+    const next = previous ? previous.then(task) : task();
     const settled = next.catch(() => undefined);
     this.projectQueues.set(projectId, settled);
     void settled.then(() => {
@@ -459,15 +518,83 @@ export class HostEngine {
     return next;
   }
 
+  async withIdleProject<T>(
+    projectId: string,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    if (this.switchingProjects.has(projectId))
+      throw new Error("A branch switch is already in progress");
+    return this.enqueueProject(projectId, async () => {
+      if (this.switchingProjects.has(projectId))
+        throw new Error("A branch switch is already in progress");
+      if (
+        this.store
+          .summaries(projectId)
+          .some((session) => session.status === "running")
+      )
+        throw new Error(
+          "Wait for running host sessions before switching branches",
+        );
+      this.switchingProjects.add(projectId);
+      try {
+        return await action();
+      } finally {
+        this.switchingProjects.delete(projectId);
+      }
+    });
+  }
+
+  /**
+   * Agents' worktrees are made while their lead's turn runs, so this waits
+   * only for a branch switch or other queued project lock, not for idle
+   * sessions. Operations in one project run one at a time.
+   */
+  async withUnswitchedProject<T>(
+    projectId: string,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    return this.enqueueProject(projectId, async () => {
+      if (this.switchingProjects.has(projectId))
+        throw new Error("A branch switch is in progress; retry after it");
+      return action();
+    });
+  }
+
   /** Whether this session's running turn was granted app access. */
   appAccess(sessionId: string): boolean {
     const live = this.live.get(sessionId)?.value;
-    if (live) return live.status === "running" && live.appAccess === true;
+    if (live)
+      return (
+        live.status === "running" &&
+        live.appAccess === true &&
+        !live.agentOf
+      );
     try {
       const saved = this.store.session(sessionId);
-      return saved.status === "running" && saved.appAccess === true;
+      return (
+        saved.status === "running" &&
+        saved.appAccess === true &&
+        !saved.agentOf
+      );
     } catch {
       return false;
+    }
+  }
+
+  /** Desktop device ID bound to this session's running turn's app access, if any. */
+  appAccessDeviceId(sessionId: string): string | undefined {
+    const live = this.live.get(sessionId)?.value;
+    if (live)
+      return live.status === "running" && live.appAccess === true
+        ? live.appAccessDeviceId
+        : undefined;
+    try {
+      const saved = this.store.session(sessionId);
+      return saved.status === "running" && saved.appAccess === true
+        ? saved.appAccessDeviceId
+        : undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -624,7 +751,7 @@ export class HostEngine {
     this.retryTimers.set(id, timer);
   }
 
-  command(raw: unknown): CommandReceipt {
+  command(raw: unknown, options?: { deviceId?: string }): CommandReceipt {
     if (this.closing) throw new Error("Host is stopping");
     const command = parseCommand(raw);
     const signature = createHash("sha256")
@@ -647,6 +774,18 @@ export class HostEngine {
         value = {
           projectId: project.id,
           autoWorktreeBranch: command.autoWorktreeBranch,
+          ...(command.title ? { explicitTitle: true } : {}),
+          ...(command.agentOf
+            ? {
+                agentOf: {
+                  sessionId: command.agentOf.sessionId,
+                  name: command.agentOf.name,
+                },
+              }
+            : {}),
+          ...(command.orchestrator && !command.agentOf
+            ? { orchestrator: true }
+            : {}),
           revision: 0,
           status: "idle",
           createdAt: now,
@@ -658,7 +797,7 @@ export class HostEngine {
             model: command.model,
             runtimeMode: command.runtimeMode,
             modelSettings: command.modelSettings ?? {},
-            title: "New remote session",
+            title: command.title ?? "New remote session",
             ...(command.autoWorktreeBranch
               ? { branch: command.autoWorktreeBranch, worktreeCwd: cwd }
               : {}),
@@ -772,28 +911,91 @@ export class HostEngine {
                 resolveAttachments(this.store, command.attachments ?? []))
               : [];
           const runId = randomUUID();
+          const isInternal =
+            command.type === "send" &&
+            (command.internal === true || command.origin === "orchestration");
+          if (command.type === "send" && !isInternal) {
+            this.hooks?.onUserMessage?.(value.session.id);
+          }
+          const prepared =
+            command.type === "send"
+              ? this.hooks?.prepareSend?.(value, command)
+              : undefined;
+          const effectiveContext =
+            command.type === "send"
+              ? (command.context ?? prepared?.context)
+              : undefined;
+          const effectiveAppAccess =
+            command.type === "send" &&
+            !value.agentOf &&
+            (command.appAccess ?? prepared?.appAccess ?? false) === true;
+          const effectiveIntent =
+            command.type === "send"
+              ? (prepared?.intent ??
+                command.intent ??
+                (command.mode === "plan" ? "plan" : undefined))
+              : undefined;
           const firstTurn =
             command.type === "send" &&
+            !isInternal &&
             !value.session.blocks.some((block) => !block.draft);
           const handoff =
             command.type === "send" ? command.handoff : undefined;
           const placeholderTitle =
-            value.session.title === "New remote session" ||
-            canReplaceSessionTitle(
-              value.session.title,
-              value.session.harness,
-              HARNESS_LABEL[value.session.harness],
-            );
+            !isInternal &&
+            !value.explicitTitle &&
+            (value.session.title === "New remote session" ||
+              canReplaceSessionTitle(
+                value.session.title,
+                value.session.harness,
+                HARNESS_LABEL[value.session.harness],
+              ));
+          const userBlock: HostBlock = {
+            id: command.commandId,
+            role: "user",
+            text: command.type === "compact" ? "/compact" : command.text,
+            ...(attachments.length ? { attachments } : {}),
+            ...(handoff
+              ? {
+                  secondOpinion: handoffTurnCard({
+                    ...handoff,
+                    to: value.session.harness,
+                  }),
+                }
+              : {}),
+            ...(isInternal ? { internal: true } : {}),
+            ...(command.type === "send" && command.origin
+              ? { origin: command.origin }
+              : {}),
+            ...(command.type === "send" &&
+            (effectiveIntent === "plan" || command.mode === "plan")
+              ? { intent: "plan" as const }
+              : command.type === "send" && command.mode === "orchestrator"
+                ? { intent: "orchestrate" as const }
+                : {}),
+            startedAt: Date.now(),
+            turnModel: turnModel(value.session),
+          };
           value = {
             ...value,
             status: "running",
             runId,
-            // Each turn carries its own grant; a compaction keeps none.
-            appAccess: command.type === "send" && command.appAccess === true,
+            // Each turn carries its own grant; child agents and compactions keep none.
+            appAccess: effectiveAppAccess,
+            appAccessDeviceId:
+              effectiveAppAccess && options?.deviceId
+                ? options.deviceId
+                : undefined,
+            ...(command.type === "send" &&
+            command.mode === "orchestrator" &&
+            !value.agentOf
+              ? { orchestrator: true }
+              : {}),
             session: {
               ...value.session,
               busy: true,
               pendingQuestion: undefined,
+              usageLimit: undefined,
               title:
                 firstTurn && placeholderTitle
                   ? handoff
@@ -819,22 +1021,7 @@ export class HostEngine {
                         }
                       : block,
                   ),
-                {
-                  id: command.commandId,
-                  role: "user",
-                  text: command.type === "compact" ? "/compact" : command.text,
-                  ...(attachments.length ? { attachments } : {}),
-                  ...(handoff
-                    ? {
-                        secondOpinion: handoffTurnCard({
-                          ...handoff,
-                          to: value.session.harness,
-                        }),
-                      }
-                    : {}),
-                  startedAt: Date.now(),
-                  turnModel: turnModel(value.session),
-                },
+                userBlock,
               ],
             },
           };
@@ -844,7 +1031,7 @@ export class HostEngine {
               command.type === "compact"
                 ? null
                 : withContext(
-                    command.context,
+                    effectiveContext,
                     handoff
                       ? wrapHandoffPrompt(
                           handoff.brief,
@@ -853,7 +1040,7 @@ export class HostEngine {
                         )
                       : command.text,
                   ),
-              command.type === "send" ? command.intent : undefined,
+              effectiveIntent,
               attachments,
             );
             if (firstTurn && command.type === "send") {
@@ -884,25 +1071,30 @@ export class HostEngine {
               throw new Error(
                 `${HARNESS_LABEL[value.session.harness]} cannot take a message mid-turn`,
               );
+            const isInternal =
+              command.internal === true || command.origin === "orchestration";
+            if (!isInternal) {
+              this.hooks?.onUserMessage?.(value.session.id);
+            }
             const attachments = resolveAttachments(
               this.store,
               command.attachments ?? [],
             );
+            const steerBlock: HostBlock = {
+              id: command.commandId,
+              role: "user",
+              text: command.text,
+              ...(attachments.length ? { attachments } : {}),
+              ...(isInternal ? { internal: true } : {}),
+              ...(command.origin ? { origin: command.origin } : {}),
+              sentAt: Date.now(),
+              turnModel: turnModel(value.session),
+            };
             value = {
               ...value,
               session: {
                 ...value.session,
-                blocks: [
-                  ...value.session.blocks,
-                  {
-                    id: command.commandId,
-                    role: "user",
-                    text: command.text,
-                    ...(attachments.length ? { attachments } : {}),
-                    sentAt: Date.now(),
-                    turnModel: turnModel(value.session),
-                  },
-                ],
+                blocks: [...value.session.blocks, steerBlock],
               },
             };
             const { id, cwd, model, modelSettings } = value.session;
@@ -935,19 +1127,22 @@ export class HostEngine {
                 !block.approval.decided,
             );
             if (!pending) throw new Error("Approval is already resolved");
+            // Host providers take allow/deny; session degrades cleanly to allow.
+            const providerDecision =
+              command.decision === "deny" ? "deny" : "allow";
             value = {
               ...value,
               session: applyHarnessEvent(value.session, {
                 type: "approval.resolved",
                 requestId: command.requestId,
-                decision: command.decision,
+                decision: providerDecision,
               }),
             };
             effect = () =>
               provider.approve(
                 command.sessionId,
                 command.requestId,
-                command.decision,
+                providerDecision,
               );
           } else {
             if (value.session.pendingQuestion?.requestId !== command.requestId)
@@ -974,6 +1169,7 @@ export class HostEngine {
         },
         { type: "command", command },
       );
+      if (command.type === "create") this.hooks?.onCreate?.(saved, command);
       const result = {
         commandId: command.commandId,
         sessionId: saved.session.id,
@@ -1103,12 +1299,16 @@ export class HostEngine {
               : active.cancelled
               ? "Stopped by you."
               : error;
+          const status =
+            this.closing || active.persistenceFailed ? "interrupted" : "idle";
+          const noticeKind: "interrupt" | "error" | undefined =
+            status === "interrupted" || active.cancelled
+              ? "interrupt"
+              : error
+                ? "error"
+                : undefined;
           this.save(
-            this.settled(
-              latest,
-              this.closing || active.persistenceFailed ? "interrupted" : "idle",
-              message,
-            ),
+            this.settled(latest, status, message, Date.now(), noticeKind),
             { type: "settled", error, cancelled: active.cancelled },
           );
         }
@@ -1152,6 +1352,7 @@ export class HostEngine {
     status: "idle" | "interrupted",
     message?: string,
     endedAt = Date.now(),
+    noticeKind?: "interrupt" | "error",
   ): HostSession {
     const stopped = stopStreaming(value.session, endedAt);
     const session = {
@@ -1171,14 +1372,28 @@ export class HostEngine {
           : block,
       ),
     };
-    if (message)
-      session.blocks.push({
+    if (message) {
+      const noticeBlock: HostBlock = {
         id: randomUUID(),
         role: "system",
         text: message,
         streaming: false,
-      });
-    return { ...value, status, session };
+        ...(noticeKind
+          ? { notice: noticeKind }
+          : status === "interrupted"
+            ? { notice: "interrupt" as const }
+            : {}),
+        ...(status === "interrupted" ? { interrupted: true } : {}),
+      };
+      session.blocks.push(noticeBlock);
+    }
+    return {
+      ...value,
+      status,
+      appAccess: false,
+      appAccessDeviceId: undefined,
+      session,
+    };
   }
 
   async close(): Promise<void> {

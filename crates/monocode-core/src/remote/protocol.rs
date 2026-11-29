@@ -8,6 +8,10 @@ pub const HOST_PROTOCOL_VERSION: u64 = 1;
 /// `app.reply`) and describes its `appCli`. Older hosts drop a send's
 /// `context` and `appAccess`.
 pub const HOST_APP_ACCESS_CAPABILITY: &str = "sessions.appAccess";
+/// The host owns orchestration execution (`agents.*`, wake-ups, roster in
+/// host.db) and exposes `orchestration.*` RPCs so desktop mirrors and controls
+/// it without running duplicate wake-ups.
+pub const HOST_ORCHESTRATION_CAPABILITY: &str = "sessions.orchestration";
 
 pub fn supported_providers() -> &'static [&'static str] {
     &[
@@ -85,11 +89,15 @@ const MAX_SESSION_SYNC_CHUNKS: usize = 4096;
 /// a snapshot when a revision or block is missing.
 pub fn apply_session_sync(known: Option<&Value>, sync: &Value) -> Result<Value, String> {
     match sync.get("kind").and_then(Value::as_str) {
-        Some("snapshot") => sync
-            .get("value")
-            .filter(|value| value.is_object())
-            .cloned()
-            .ok_or_else(|| "Invalid session snapshot".into()),
+        Some("snapshot") => {
+            let mut out = sync
+                .get("value")
+                .filter(|value| value.is_object())
+                .cloned()
+                .ok_or_else(|| "Invalid session snapshot".to_string())?;
+            copy_sync_hints(&mut out, sync, false);
+            Ok(out)
+        }
         Some("unchanged" | "delta") => {
             let known = known.ok_or("Session sync base does not match")?;
             let delta = sync["kind"] == "delta";
@@ -100,7 +108,9 @@ pub fn apply_session_sync(known: Option<&Value>, sync: &Value) -> Result<Value, 
                 return Err("Session sync base does not match".into());
             }
             if !delta {
-                return Ok(known.clone());
+                let mut out = known.clone();
+                copy_sync_hints(&mut out, sync, true);
+                return Ok(out);
             }
             let previous = known
                 .pointer("/session/blocks")
@@ -136,9 +146,26 @@ pub fn apply_session_sync(known: Option<&Value>, sync: &Value) -> Result<Value, 
                 .and_then(Value::as_object_mut)
                 .ok_or("Session sync is missing its session")?
                 .insert("blocks".into(), Value::Array(ordered));
+            copy_sync_hints(&mut next, sync, false);
             Ok(next)
         }
         _ => Err("Invalid session sync response".into()),
+    }
+}
+
+/// Preserve top-level sync envelope hints (`pendingAppRequests`, `orchestration`)
+/// onto the materialized snapshot, including `kind: "unchanged"` frames.
+fn copy_sync_hints(out: &mut Value, sync: &Value, clear_missing_pending: bool) {
+    let Some(obj) = out.as_object_mut() else {
+        return;
+    };
+    if let Some(pending) = sync.get("pendingAppRequests") {
+        obj.insert("pendingAppRequests".into(), pending.clone());
+    } else if clear_missing_pending {
+        obj.remove("pendingAppRequests");
+    }
+    if let Some(orchestration) = sync.get("orchestration") {
+        obj.insert("orchestration".into(), orchestration.clone());
     }
 }
 
@@ -355,5 +382,41 @@ mod tests {
         );
         assert!(!codex.contains_key("effort"));
         assert!(!codex.contains_key("thought_level"));
+    }
+
+    #[test]
+    fn session_sync_preserves_pending_app_requests_hint_across_unchanged_and_deltas() {
+        let base = apply_session_sync(
+            None,
+            &json!({
+                "kind": "snapshot",
+                "pendingAppRequests": 0,
+                "value": known()
+            }),
+        )
+        .unwrap();
+        assert_eq!(base["pendingAppRequests"], 0);
+
+        let with_pending = apply_session_sync(
+            Some(&base),
+            &json!({
+                "kind": "unchanged",
+                "revision": 4,
+                "pendingAppRequests": 2
+            }),
+        )
+        .unwrap();
+        assert_eq!(with_pending["pendingAppRequests"], 2);
+
+        // Older host omits pendingAppRequests on unchanged -> hint is absent (fallback to polling).
+        let legacy = apply_session_sync(
+            Some(&with_pending),
+            &json!({
+                "kind": "unchanged",
+                "revision": 4
+            }),
+        )
+        .unwrap();
+        assert!(legacy.get("pendingAppRequests").is_none());
     }
 }
