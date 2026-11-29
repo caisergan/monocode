@@ -727,9 +727,9 @@ async function applyModelSelection(
     nativeModelId(input.model),
     live.configOptions.find((option) => option.id === modelConfigId),
   );
-  if (!base) throw new Error("Antigravity offered no Gemini model for this session.");
-
-  await setConfigOption(live, modelConfigId, base);
+  if (base) {
+    await setConfigOption(live, modelConfigId, base);
+  }
 
   // Order canonical `effort` ahead of legacy aliases and apply each target
   // configId at most once so stale aliases cannot overwrite explicit effort or

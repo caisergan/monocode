@@ -1088,6 +1088,82 @@ mod model_label_tests {
         assert_eq!(place(visual, true), wide);
         assert_eq!(place(visual, false), Widening::REST);
     }
+
+    #[gpui::test]
+    fn antigravity_separates_gemini_from_claude_and_gpt_oss_models(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut prefs = crate::settings::Preferences::default();
+            // Even when a Claude model is a recent pick, Gemini models stay
+            // grouped above the divider and Claude/GPT-OSS stay below it.
+            prefs.recent_models.push(crate::settings::ModelChoice {
+                provider: "antigravity".into(),
+                model: Some("claude-sonnet-5-5".into()),
+            });
+            cx.set_global(prefs);
+        });
+        let (window, _, _events) = rendered_picker(
+            cx,
+            Kind::Antigravity,
+            "/work",
+            &[
+                "gemini-4-neon",
+                "gemini-3.8-flash",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "gpt-oss-120b-medium",
+            ],
+        );
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        window
+            .update(visual, |list, _, cx| {
+                assert_eq!(
+                    ids(list, cx),
+                    [
+                        "default",
+                        "gemini-4-neon",
+                        "gemini-3.8-flash",
+                        "claude-sonnet-5-5",
+                        "claude-opus-5-5",
+                        "gpt-oss-120b-medium",
+                    ]
+                );
+                let entries = list.entries(cx);
+                assert_eq!(antigravity_separator_before(list.tab, &entries), Some(3));
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("model-group-separator").is_some());
+
+        // Narrowing search to only Claude hides the separator.
+        window
+            .update(visual, |list, _, cx| search(list, "claude", cx))
+            .unwrap();
+        visual.refresh().unwrap();
+        window
+            .update(visual, |list, _, cx| {
+                assert_eq!(ids(list, cx), ["claude-sonnet-5-5", "claude-opus-5-5"]);
+                assert_eq!(
+                    antigravity_separator_before(list.tab, &list.entries(cx)),
+                    None
+                );
+            })
+            .unwrap();
+        assert!(visual.debug_bounds("model-group-separator").is_none());
+
+        // Narrowing search to only Gemini hides the separator too.
+        window
+            .update(visual, |list, _, cx| search(list, "gemini", cx))
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("model-group-separator").is_none());
+
+        // Clearing search restores the divider.
+        window
+            .update(visual, |list, _, cx| search(list, "", cx))
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("model-group-separator").is_some());
+    }
 }
 
 fn search_field<T: 'static>(
@@ -1912,6 +1988,16 @@ impl ModelList {
                 enabled,
             });
         }
+        // Keep Antigravity's Gemini models ahead of third-party (Claude / GPT-OSS)
+        // models so one clean divider always separates the two families, even
+        // when a recent pick floats within its own group.
+        if kind == Kind::Antigravity {
+            let (mut default_and_gemini, other): (Vec<_>, Vec<_>) = entries
+                .into_iter()
+                .partition(|entry| entry.id.as_deref().is_none_or(antigravity_is_gemini));
+            default_and_gemini.extend(other);
+            entries = default_and_gemini;
+        }
         entries
     }
     /// A saved choice as this picker offers it, and whether it can be picked.
@@ -1988,11 +2074,17 @@ impl ModelList {
         cx.notify();
     }
     fn step(&mut self, direction: isize, cx: &mut Context<Self>) {
-        let count = self.entries(cx).len();
+        let entries = self.entries(cx);
+        let count = entries.len();
         if count > 0 {
             self.highlighted =
                 (self.highlighted as isize + direction).clamp(0, count as isize - 1) as usize;
-            self.list_scroll.scroll_to_item(self.highlighted);
+            let scroll_ix = self.highlighted
+                + usize::from(
+                    antigravity_separator_before(self.tab, &entries)
+                        .is_some_and(|sep| self.highlighted >= sep),
+                );
+            self.list_scroll.scroll_to_item(scroll_ix);
             cx.notify();
         }
     }
@@ -2175,6 +2267,44 @@ fn row_note(note: SharedString) -> impl IntoElement {
         .text_color(content(0.45))
         .child(note)
 }
+fn antigravity_is_gemini(id: &str) -> bool {
+    let native = id.strip_prefix("antigravity:").unwrap_or(id);
+    native.starts_with("gemini-")
+}
+
+/// Entry index before which the Antigravity model list draws a separator
+/// between Gemini models and third-party (Claude / GPT-OSS) models.
+fn antigravity_separator_before(tab: ModelTab, entries: &[ModelEntry]) -> Option<usize> {
+    if tab != ModelTab::Harness(Kind::Antigravity) {
+        return None;
+    }
+    if !entries
+        .iter()
+        .any(|entry| entry.id.as_deref().is_some_and(antigravity_is_gemini))
+    {
+        return None;
+    }
+    entries.iter().position(|entry| {
+        entry
+            .id
+            .as_deref()
+            .is_some_and(|id| !antigravity_is_gemini(id))
+    })
+}
+
+fn model_group_separator(id: &'static str) -> AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .role(Role::Splitter)
+        .flex_shrink_0()
+        .my_1()
+        .mx_2()
+        .h(px(1.))
+        .bg(content(0.07))
+        .into_any_element()
+}
+
 impl Render for ModelList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.quick {
@@ -2202,15 +2332,19 @@ impl Render for ModelList {
             _ if entries.is_empty() => Some("No matching models"),
             _ => None,
         };
-        let rows: Vec<AnyElement> = entries
-            .into_iter()
-            .enumerate()
-            .map(|(ix, entry)| {
-                let highlighted = self.highlighted == ix && entry.enabled;
-                let current = self.is_current(&entry);
-                let starred = self.favorite(entry.kind, entry.id.as_deref(), cx);
-                let (star_kind, star_id) = (entry.kind, entry.id.clone());
-                let row_group: SharedString = format!("model-row-{ix}").into();
+        let separator_before = antigravity_separator_before(self.tab, &entries);
+        let mut rows: Vec<AnyElement> =
+            Vec::with_capacity(entries.len() + usize::from(separator_before.is_some()));
+        for (ix, entry) in entries.into_iter().enumerate() {
+            if separator_before == Some(ix) {
+                rows.push(model_group_separator("model-group-separator"));
+            }
+            let highlighted = self.highlighted == ix && entry.enabled;
+            let current = self.is_current(&entry);
+            let starred = self.favorite(entry.kind, entry.id.as_deref(), cx);
+            let (star_kind, star_id) = (entry.kind, entry.id.clone());
+            let row_group: SharedString = format!("model-row-{ix}").into();
+            rows.push(
                 div()
                     .id(("model-row", ix))
                     .group(row_group.clone())
@@ -2298,9 +2432,9 @@ impl Render for ModelList {
                                 .child(icon("check-2", 14.).text_color(content(0.55))),
                         )
                     })
-                    .into_any()
-            })
-            .collect();
+                    .into_any(),
+            );
+        }
         div()
             .id("model-flyout")
             .role(Role::Dialog)
@@ -2482,14 +2616,18 @@ impl ModelList {
             }
         });
         let favorites = kind.is_none();
-        let rows: Vec<AnyElement> = entries
-            .into_iter()
-            .enumerate()
-            .map(|(ix, entry)| {
-                let highlighted = self.highlighted == ix;
-                let current = self.is_current(&entry);
-                let starred = self.favorite(entry.kind, entry.id.as_deref(), cx);
-                let (star_kind, star_id) = (entry.kind, entry.id.clone());
+        let separator_before = antigravity_separator_before(self.tab, &entries);
+        let mut rows: Vec<AnyElement> =
+            Vec::with_capacity(entries.len() + usize::from(separator_before.is_some()));
+        for (ix, entry) in entries.into_iter().enumerate() {
+            if separator_before == Some(ix) {
+                rows.push(model_group_separator("quick-model-group-separator"));
+            }
+            let highlighted = self.highlighted == ix;
+            let current = self.is_current(&entry);
+            let starred = self.favorite(entry.kind, entry.id.as_deref(), cx);
+            let (star_kind, star_id) = (entry.kind, entry.id.clone());
+            rows.push(
                 div()
                     .id(("quick-model", ix))
                     .group("quick-model-row")
@@ -2558,9 +2696,9 @@ impl ModelList {
                                 this.toggle_favorite(star_kind, star_id.clone(), cx)
                             })),
                     )
-                    .into_any_element()
-            })
-            .collect();
+                    .into_any_element(),
+            );
+        }
         let tabs: Vec<ModelTab> = std::iter::once(ModelTab::Favorites)
             .chain(
                 Kind::ALL

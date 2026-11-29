@@ -335,8 +335,9 @@ fn cache() -> &'static Mutex<CatalogCache> {
 /// Only a refresh, a CLI update or a sign-in replaces one.
 static SAVED: OnceLock<std::path::PathBuf> = OnceLock::new();
 /// Bump when a catalog parser change requires refreshing previously saved
-/// provider entries (currently Antigravity's per-model effort levels).
-const SAVED_CATALOG_VERSION: u32 = 1;
+/// provider entries (v1: Antigravity per-model effort levels; v2: include
+/// non-Gemini Antigravity models such as Claude and GPT-OSS).
+const SAVED_CATALOG_VERSION: u32 = 2;
 #[derive(Serialize, Deserialize, Default)]
 struct SavedCatalogs {
     #[serde(default)]
@@ -512,14 +513,7 @@ pub fn cached_models_for(kind: Kind, account: &crate::accounts::Profile) -> Opti
         .entries
         .iter()
         .find(|(k, profile, _)| *k == kind && profile == account)
-        .map(|(_, _, models)| {
-            // A catalog saved before the model rule still lists the others.
-            models
-                .iter()
-                .filter(|m| kind.allows_model(&m.id))
-                .cloned()
-                .collect()
-        })
+        .map(|(_, _, models)| models.clone())
 }
 /// Seed an account's cached catalog, as a finished catalog query would.
 #[cfg(test)]
@@ -576,7 +570,6 @@ pub fn refresh_models_for(
         if kind == Kind::Antigravity {
             narrow_antigravity_efforts(&mut models, &value);
         }
-        models.retain(|m| kind.allows_model(&m.id));
         if kind == Kind::Hermes {
             hermes::narrow(&mut models);
         }
@@ -1389,7 +1382,14 @@ mod tests {
                     {"modelId":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)"},
                     {"modelId":"gemini-3.8-flash-high","name":"Gemini 3.8 Flash (High)"},
                     {"modelId":"gemini-3.8-flash-medium","name":"Gemini 3.8 Flash (Medium)"},
-                    {"modelId":"gemini-3.8-flash-low","name":"Gemini 3.8 Flash (Low)"}
+                    {"modelId":"gemini-3.8-flash-low","name":"Gemini 3.8 Flash (Low)"},
+                    {"modelId":"claude-opus-5-5-low","name":"Claude Opus 5.5 (Low)"},
+                    {"modelId":"claude-opus-5-5-medium","name":"Claude Opus 5.5 (Medium)"},
+                    {"modelId":"claude-opus-5-5-high","name":"Claude Opus 5.5 (High)"},
+                    {"modelId":"claude-sonnet-5-5-low","name":"Claude Sonnet 5.5 (Low)"},
+                    {"modelId":"claude-sonnet-5-5-medium","name":"Claude Sonnet 5.5 (Medium)"},
+                    {"modelId":"claude-sonnet-5-5-high","name":"Claude Sonnet 5.5 (High)"},
+                    {"modelId":"gpt-oss-120b-medium","name":"GPT-OSS 120B (Medium)"}
                 ]
             },
             "configOptions": [
@@ -1397,7 +1397,10 @@ mod tests {
                     {"value":"gemini-4-neon","name":"Gemini 4 Neon"},
                     {"value":"gemini-4-carbon","name":"Gemini 4 Carbon"},
                     {"value":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)"},
-                    {"value":"gemini-3.8-flash","name":"Gemini 3.8 Flash"}
+                    {"value":"gemini-3.8-flash","name":"Gemini 3.8 Flash"},
+                    {"value":"claude-opus-5-5","name":"Claude Opus 5.5"},
+                    {"value":"claude-sonnet-5-5","name":"Claude Sonnet 5.5"},
+                    {"value":"gpt-oss-120b-medium","name":"GPT-OSS 120B (Medium)"}
                 ]},
                 {"id":"thought_level","category":"thought_level","type":"select","currentValue":"xhigh","options":[
                     {"value":"low","name":"Low"},
@@ -1417,6 +1420,15 @@ mod tests {
         assert_eq!(rows[2].default_effort, None);
         assert_eq!(rows[3].efforts, vec!["low", "medium", "high"]);
         assert_eq!(rows[3].default_effort.as_deref(), Some("high"));
+        assert_eq!(rows[4].id, "claude-opus-5-5");
+        assert_eq!(rows[4].efforts, vec!["low", "medium", "high"]);
+        assert_eq!(rows[4].default_effort.as_deref(), Some("high"));
+        assert_eq!(rows[5].id, "claude-sonnet-5-5");
+        assert_eq!(rows[5].efforts, vec!["low", "medium", "high"]);
+        assert_eq!(rows[5].default_effort.as_deref(), Some("high"));
+        assert_eq!(rows[6].id, "gpt-oss-120b-medium");
+        assert!(rows[6].efforts.is_empty());
+        assert_eq!(rows[6].default_effort, None);
 
         // Even when session/new opens on an effort-less Orchestrator (so
         // configOptions omits thought_level), Neon and Carbon still get their levels.
@@ -1498,7 +1510,7 @@ mod tests {
     #[test]
     fn saved_catalog_migration_drops_legacy_antigravity_entries_only() {
         let legacy = SavedCatalogs {
-            version: 0,
+            version: SAVED_CATALOG_VERSION - 1,
             local: vec![
                 SavedLocal {
                     provider: "antigravity".into(),

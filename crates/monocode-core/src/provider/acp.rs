@@ -622,7 +622,7 @@ impl Protocol {
         {
             self.acp.mode = Some(mode);
         }
-        let mut selected_model = self.request.model.as_ref().map(|model| {
+        let selected_model = self.request.model.as_ref().map(|model| {
             if kind == Kind::Devin {
                 let (model, spent) = super::devin::model_value(setup, model, settings);
                 self.acp.spent_effort = spent;
@@ -631,28 +631,6 @@ impl Protocol {
                 model.clone()
             }
         });
-        if kind == Kind::Antigravity {
-            if let Some(model) = selected_model.take_if(|model| !kind.allows_model(model)) {
-                self.acp.notices.push(Event::Status(format!(
-                    "Antigravity offers MonoCode only its Gemini models, so \"{model}\" is not used here."
-                )));
-            }
-            // The session may open on a model picked elsewhere, such as in agy.
-            let option = model_config_option(setup);
-            let current = option
-                .and_then(|o| o["currentValue"].as_str())
-                .or_else(|| setup["models"]["currentModelId"].as_str());
-            if selected_model.is_none() && current.is_some_and(|m| !kind.allows_model(m)) {
-                let mut choices = Vec::new();
-                if let Some(option) = option {
-                    config_choices(&option["options"], &mut choices);
-                }
-                selected_model = choices.into_iter().find(|m| kind.allows_model(m));
-                if selected_model.is_none() {
-                    return Err("Antigravity offered no Gemini model for this session.".into());
-                }
-            }
-        }
         if let Some(model) = selected_model
             .as_ref()
             .filter(|model| {
@@ -3354,10 +3332,10 @@ mod tests {
         assert_eq!(set.unwrap().1["value"], "xhigh");
     }
     #[test]
-    fn antigravity_runs_only_gemini_models() {
+    fn antigravity_runs_gemini_claude_and_gpt_oss_models() {
         let setup = |current: &str| {
             json!({"configOptions":[{"id":"model","category":"model","type":"select","currentValue":current,
-                "options":[{"value":"claude-opus-5-5"},{"value":"gemini-4-neon"},{"value":"gpt-oss-120b-medium"}]}]})
+                "options":[{"value":"gemini-4-neon"},{"value":"claude-opus-5-5"},{"value":"claude-sonnet-5-5"},{"value":"gpt-oss-120b-medium"}]}]})
         };
         let model_set = |p: &Protocol| {
             p.acp
@@ -3366,27 +3344,139 @@ mod tests {
                 .find(|(_, params)| params["configId"] == "model")
                 .map(|(_, params)| params["value"].as_str().unwrap().to_owned())
         };
-        // A requested third-party model is refused with a notice.
+        // Claude and GPT-OSS models run as requested without notices.
+        for requested in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "gpt-oss-120b-medium",
+            "gemini-4-neon",
+        ] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.model = Some(requested.into());
+            p.acp_options(&setup("gemini-4-neon")).unwrap();
+            assert_eq!(model_set(&p).as_deref(), Some(requested));
+            assert!(p.acp.notices.is_empty());
+        }
+        // A session already on Claude or GPT-OSS stays there when no override is asked.
+        for current in ["claude-opus-5-5", "gpt-oss-120b-medium"] {
+            let mut p = protocol(Kind::Antigravity);
+            p.acp_options(&setup(current)).unwrap();
+            assert_eq!(model_set(&p), None);
+            assert!(p.acp.notices.is_empty());
+        }
+
+        // Switching to Claude Opus clamps xhigh -> high; switching to GPT-OSS
+        // omits thought_level and keeps the `-medium` model id intact.
         let mut p = protocol(Kind::Antigravity);
         p.request.model = Some("claude-opus-5-5".into());
-        p.acp_options(&setup("gemini-4-neon")).unwrap();
-        assert_eq!(model_set(&p), None);
-        assert!(
-            p.acp
-                .notices
-                .iter()
-                .any(|e| matches!(e, Event::Status(s) if s.contains("only its Gemini models")))
+        p.request.settings.effort = Some("xhigh".into());
+        p.request.settings.access = AccessMode::FullAccess;
+        let mut out = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        p.frame(
+            json!({
+                "id": new["id"],
+                "result": {
+                    "sessionId": "s",
+                    "models": {"currentModelId": "gemini-4-neon-high"},
+                    "modes": {"currentModeId": "default", "availableModes": [{"id":"default"},{"id":"auto"}]},
+                    "configOptions": [
+                        {"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon",
+                            "options":[{"value":"gemini-4-neon"},{"value":"claude-opus-5-5"},{"value":"gpt-oss-120b-medium"}]},
+                        {"id":"thought_level","category":"thought_level","type":"select","currentValue":"high",
+                            "options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]}
+                    ]
+                }
+            }),
+            &mut out,
+        )
+        .unwrap();
+        let set_model = last(&mut out);
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "claude-opus-5-5");
+        p.frame(
+            json!({
+                "id": set_model["id"],
+                "result": {
+                    "configOptions": [
+                        {"id":"model","category":"model","type":"select","currentValue":"claude-opus-5-5",
+                            "options":[{"value":"gemini-4-neon"},{"value":"claude-opus-5-5"},{"value":"gpt-oss-120b-medium"}]},
+                        {"id":"thought_level","category":"thought_level","type":"select","currentValue":"low",
+                            "options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}
+                    ]
+                }
+            }),
+            &mut out,
+        )
+        .unwrap();
+        let set_effort = last(&mut out);
+        assert_eq!(set_effort["params"]["configId"], "thought_level");
+        assert_eq!(set_effort["params"]["value"], "high");
+        p.frame(json!({"id": set_effort["id"], "result": {}}), &mut out)
+            .unwrap();
+        let set_mode = last(&mut out);
+        let events = p
+            .frame(json!({"id": set_mode["id"], "result": {}}), &mut out)
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Model(m) if m == "claude-opus-5-5")));
+
+        let mut p = protocol(Kind::Antigravity);
+        p.request.model = Some("gpt-oss-120b-medium".into());
+        p.request.settings.effort = Some("high".into());
+        p.request.settings.access = AccessMode::FullAccess;
+        let mut out = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        p.frame(
+            json!({
+                "id": new["id"],
+                "result": {
+                    "sessionId": "s",
+                    "models": {"currentModelId": "gemini-4-neon-high"},
+                    "modes": {"currentModeId": "default", "availableModes": [{"id":"default"},{"id":"auto"}]},
+                    "configOptions": [
+                        {"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon",
+                            "options":[{"value":"gemini-4-neon"},{"value":"gpt-oss-120b-medium"}]},
+                        {"id":"thought_level","category":"thought_level","type":"select","currentValue":"high",
+                            "options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}
+                    ]
+                }
+            }),
+            &mut out,
+        )
+        .unwrap();
+        let set_model = last(&mut out);
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "gpt-oss-120b-medium");
+        p.frame(
+            json!({
+                "id": set_model["id"],
+                "result": {
+                    "configOptions": [
+                        {"id":"model","category":"model","type":"select","currentValue":"gpt-oss-120b-medium",
+                            "options":[{"value":"gemini-4-neon"},{"value":"gpt-oss-120b-medium"}]}
+                    ]
+                }
+            }),
+            &mut out,
+        )
+        .unwrap();
+        // No thought_level is sent for GPT-OSS; next request is session/set_mode.
+        let set_mode = last(&mut out);
+        assert_eq!(set_mode["method"], "session/set_mode");
+        let events = p
+            .frame(json!({"id": set_mode["id"], "result": {}}), &mut out)
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Model(m) if m == "gpt-oss-120b-medium")));
+        assert_eq!(
+            p.acp_normalize_model("gpt-oss-120b-medium"),
+            "gpt-oss-120b-medium"
         );
-        // A session opening on a third-party model is moved to Gemini.
-        let mut p = protocol(Kind::Antigravity);
-        p.acp_options(&setup("claude-opus-5-5")).unwrap();
-        assert_eq!(model_set(&p).as_deref(), Some("gemini-4-neon"));
-        // A Gemini model runs as asked.
-        let mut p = protocol(Kind::Antigravity);
-        p.request.model = Some("gemini-4-neon".into());
-        p.acp_options(&setup("claude-opus-5-5")).unwrap();
-        assert_eq!(model_set(&p).as_deref(), Some("gemini-4-neon"));
-        assert!(Kind::Claude.allows_model("claude-opus-5-5"));
     }
     #[test]
     fn antigravity_reports_configured_catalog_model_not_legacy_suffixed_id() {

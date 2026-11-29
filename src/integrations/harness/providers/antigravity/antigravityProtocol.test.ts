@@ -121,26 +121,34 @@ describe.each(providers)("$id ACP protocol", ({ id, protocol, mode, blocks, mode
   });
 });
 
-describe("antigravity model rule", () => {
-  it("keeps third-party models out of the catalog and the turn", () => {
+describe("antigravity model selection", () => {
+  it("keeps Gemini, Claude, and GPT-OSS models in the catalog and the turn", () => {
     const models = antigravity.modelsFromSessionNew({
       configOptions: [{ id: "model", category: "model", currentValue: "claude-opus-5-5", options: [
         { value: "gemini-4-neon", name: "Gemini 4 Neon" },
         { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
-        { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B" },
+        { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+        { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
       ] }],
     });
-    expect(models.map((model) => model.nativeId)).toEqual(["gemini-4-neon"]);
+    expect(models.map((model) => model.nativeId)).toEqual([
+      "gemini-4-neon",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "gpt-oss-120b-medium",
+    ]);
     const option = antigravity.readConfigOptions([{ id: "model", currentValue: "claude-opus-5-5",
-      options: [{ value: "claude-opus-5-5" }, { value: "gemini-4-carbon" }] }])[0];
+      options: [{ value: "claude-opus-5-5" }, { value: "gemini-4-carbon" }, { value: "gpt-oss-120b-medium" }] }])[0];
     expect(antigravity.antigravityModelChoice("gemini-4-neon", option)).toBe("gemini-4-neon");
-    expect(antigravity.antigravityModelChoice("claude-opus-5-5", option)).toBe("gemini-4-carbon");
+    expect(antigravity.antigravityModelChoice("claude-opus-5-5", option)).toBe("claude-opus-5-5");
+    expect(antigravity.antigravityModelChoice("gpt-oss-120b-medium", option)).toBe("gpt-oss-120b-medium");
+    expect(antigravity.antigravityModelChoice("", option)).toBe("claude-opus-5-5");
     expect(antigravity.antigravityModelChoice("", { id: "model", currentValue: "gemini-4-argon" }))
       .toBe("gemini-4-argon");
-    expect(antigravity.antigravityModelChoice("claude-opus-5-5", { id: "model" })).toBeUndefined();
+    expect(antigravity.antigravityModelChoice("", { id: "model" })).toBeUndefined();
   });
 
-  it("narrows per-model effort levels from availableModels and strips them on orchestrators", () => {
+  it("narrows per-model effort levels from availableModels for Gemini, Claude, GPT-OSS and orchestrators", () => {
     const models = antigravity.modelsFromSessionNew({
       models: {
         currentModelId: "gemini-4-neon-high",
@@ -153,6 +161,13 @@ describe("antigravity model rule", () => {
           { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
           { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
           { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+          { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+          { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+          { modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+          { modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
+          { modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+          { modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
         ],
       },
       configOptions: [
@@ -164,6 +179,9 @@ describe("antigravity model rule", () => {
             { value: "gemini-4-neon", name: "Gemini 4 Neon" },
             { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
             { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+            { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+            { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+            { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
           ],
         },
         {
@@ -183,6 +201,9 @@ describe("antigravity model rule", () => {
       "gemini-4-neon",
       "gemini-4-carbon",
       "gemini-pro-orchestrator-neon",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "gpt-oss-120b-medium",
     ]);
     expect(models[0].settings?.[0]).toEqual({
       id: "effort",
@@ -208,6 +229,29 @@ describe("antigravity model rule", () => {
       ],
     });
     expect(models[2].settings).toBeUndefined();
+    expect(models[3].settings?.[0]).toEqual({
+      id: "effort",
+      label: "Effort",
+      kind: "select",
+      value: "high",
+      options: [
+        { value: "low", label: "Low" },
+        { value: "medium", label: "Medium" },
+        { value: "high", label: "High" },
+      ],
+    });
+    expect(models[4].settings?.[0]).toEqual({
+      id: "effort",
+      label: "Effort",
+      kind: "select",
+      value: "high",
+      options: [
+        { value: "low", label: "Low" },
+        { value: "medium", label: "Medium" },
+        { value: "high", label: "High" },
+      ],
+    });
+    expect(models[5].settings).toBeUndefined();
     expect(antigravity.nearestAntigravityEffort("xhigh", ["low", "medium", "high"])).toBe("high");
     expect(antigravity.nearestAntigravityEffort("max", ["low", "medium", "high", "xhigh"])).toBe("xhigh");
 

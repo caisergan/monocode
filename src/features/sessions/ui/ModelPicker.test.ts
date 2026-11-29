@@ -1365,4 +1365,82 @@ describe("model picker", () => {
       container.querySelector('[role="menu"][aria-label="Model and settings"]'),
     ).toBeNull();
   });
+
+  it("separates Antigravity Gemini models from Claude and GPT-OSS models", () => {
+    setHarnessModels("antigravity", [
+      {
+        id: "antigravity:gemini-4-neon",
+        harness: "antigravity",
+        name: "Gemini 4 Neon",
+        nativeId: "gemini-4-neon",
+      },
+      {
+        id: "antigravity:claude-opus-5-5",
+        harness: "antigravity",
+        name: "Claude Opus 5.5",
+        nativeId: "claude-opus-5-5",
+      },
+      {
+        id: "antigravity:gemini-3.8-flash",
+        harness: "antigravity",
+        name: "Gemini 3.8 Flash",
+        nativeId: "gemini-3.8-flash",
+      },
+      {
+        id: "antigravity:gpt-oss-120b-medium",
+        harness: "antigravity",
+        name: "GPT-OSS 120B (Medium)",
+        nativeId: "gpt-oss-120b-medium",
+      },
+    ]);
+
+    act(() =>
+      root.render(
+        createElement(ModelPicker, {
+          harness: "antigravity",
+          model: "antigravity:gemini-4-neon",
+          values: {},
+          onChange: () => undefined,
+          onSettingsChange: () => undefined,
+        }),
+      ),
+    );
+
+    const trigger = container.querySelector<HTMLButtonElement>("button")!;
+    act(() => trigger.click());
+    const modelRow = [
+      ...container.querySelectorAll<HTMLButtonElement>("button"),
+    ].find((button) => button.textContent?.startsWith("Model"))!;
+    hover(modelRow);
+
+    const listbox = container.querySelector<HTMLElement>('[role="listbox"]')!;
+    const options = [...listbox.querySelectorAll('[role="option"]')].map(
+      (option) => option.textContent,
+    );
+    expect(options).toEqual([
+      "Gemini 4 Neon",
+      "Gemini 3.8 Flash",
+      "Claude Opus 5.5",
+      "GPT-OSS 120B (Medium)",
+    ]);
+    const separators = listbox.querySelectorAll('[role="separator"]');
+    expect(separators).toHaveLength(1);
+    // Separator sits directly between Gemini 3.8 Flash and Claude Opus 5.5.
+    const nextOption = separators[0].nextElementSibling?.querySelector('[role="option"]');
+    expect(nextOption?.textContent).toBe("Claude Opus 5.5");
+
+    // Searching only Claude hides the separator.
+    const searchInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Search models"]',
+    )!;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      setter?.call(searchInput, "claude");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(listbox.querySelectorAll('[role="separator"]')).toHaveLength(0);
+  });
 });
