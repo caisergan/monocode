@@ -448,17 +448,19 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
     }
   });
 
-  it("recycles a prompt that outlives the hard timeout and resumes once", async () => {
+  it("recycles on a control timeout and resumes once", async () => {
+    mock.silent.add("session/set_mode");
     vi.useFakeTimers();
     try {
       const turn = provider.send(input);
       await flush();
       const outcome = turn.then(() => "resolved").catch((e: Error) => e.message);
-      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      await vi.advanceTimersByTimeAsync(16_000);
       await expect(outcome).resolves.toMatch(/timed out/);
     } finally {
       vi.useRealTimers();
     }
+    mock.silent.delete("session/set_mode");
     mock.autoPrompt = true;
     mock.sent.length = 0;
     await provider.send({ ...input, text: "retry" });
@@ -466,6 +468,52 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
     const methods = mock.sent.map((m) => m.method);
     expect(methods.filter((m) => m === "session/resume")).toHaveLength(1);
     expect(methods).not.toContain("session/new");
+  });
+
+  it("keeps long-running prompts and mid-turn steered prompts alive past 31 minutes", async () => {
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const turn = provider.send(input).finally(() => {
+        settled = true;
+      });
+      await flush();
+      expect(promptCalls()).toHaveLength(1);
+      const firstId = promptCalls()[0].id!;
+
+      // Past 31 minutes, the non-fatal stall notice fires on silence, but the
+      // active session/prompt is never killed by a wall-clock timeout.
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      expect(settled).toBe(false);
+      expect(events.some((e) => e.type === "status" && /quiet/i.test(e.text))).toBe(true);
+      expect(events.some((e) => e.type === "session.error")).toBe(false);
+
+      // A mid-turn steered session/prompt also stays alive past 31 minutes.
+      const steer = provider.steer({
+        sessionId: "thread",
+        cwd: "/repo",
+        model: `${provider.id}:gemini-m1`,
+        text: "continue with tests",
+      });
+      await flush();
+      expect(promptCalls()).toHaveLength(2);
+      const secondId = promptCalls()[1].id!;
+      respondPrompt(firstId, { stopReason: "end_turn" });
+      await steer;
+      await flush();
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      expect(settled).toBe(false);
+      expect(events.some((e) => e.type === "session.error")).toBe(false);
+
+      respondPrompt(secondId, { stopReason: "end_turn" });
+      await turn;
+      expect(settled).toBe(true);
+      expect(events).toContainEqual({ type: "message.completed" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("ignores a retired process emitting after the transport was recycled", async () => {

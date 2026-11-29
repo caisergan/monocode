@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub mod changes;
 mod presentation;
 pub mod subagent_transcript;
+pub mod swarm;
 pub mod tasks;
 pub use presentation::{
     app_activity, app_cli_action, app_tool, visual_tool, CommandStep, ToolPresentation, VisualStep,

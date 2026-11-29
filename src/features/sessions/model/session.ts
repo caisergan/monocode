@@ -617,6 +617,8 @@ export type Session = {
   sendingQueuedMessageId?: string;
   /** Last turn hit a provider usage limit; cleared by the next send. In-memory only. */
   usageLimit?: UsageLimit;
+  /** Live or settled Antigravity `/swarm` state for this session. */
+  swarm?: import("./swarm").SwarmState;
   /**
    * Lives only in memory: never saved, never listed with the project's chats.
    * A Mono's habit runs are, and disappear when the run ends.

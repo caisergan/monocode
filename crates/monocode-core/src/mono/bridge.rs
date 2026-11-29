@@ -356,12 +356,33 @@ pub fn master_mcp_server(environment: &HashMap<String, String>) -> Option<Value>
     Some(json!({"type":"stdio","command":executable,"args":["app-mcp","master"]}))
 }
 
-/// ACP's stdio server shape, which names the server and passes its env.
-pub fn acp_server(
-    mono: Option<&crate::agent::MonoContext>,
-    environment: &HashMap<String, String>,
-) -> Option<Value> {
-    let mut server = mcp_server(mono, environment)?;
+/// Which action set `monocode-gpui app-mcp` advertises on its `app` tool.
+/// The running app still authorizes every call against the calling session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpMode {
+    Mono,
+    Master,
+    Thread,
+}
+
+const THREAD_TOOL_DESCRIPTION: &str = "Run a MonoCode app action for this project thread: delegate and manage agents (agents.start, agents.list, agents.read, agents.prompt, agents.wait, agents.approve, agents.answer, agents.stop, agents.open, agents.close), inspect models and worktrees (models.list, worktrees.list, worktrees.create), and—when Operator or Orchestrator is enabled—manage project sessions, folders and notes (sessions.*, folders.*, notes.*). Call action \"help\" with input {\"topic\":\"agents\"} for the full agents reference, or input {} for all project actions. Pass the action name and its JSON input. Retry an uncertain mutation with the same requestId and identical input.";
+
+/// Whether a non-Mono, non-Master local project thread should receive the
+/// `monocode_app` stdio MCP server. Ordinary read-only and plan turns skip it
+/// unless the thread is already an Operator or Orchestrator lead.
+pub fn thread_app_access(settings: &crate::agent::Settings) -> bool {
+    settings.mono.is_none()
+        && !settings.master
+        && !settings.text_only
+        && configured(&settings.environment)
+        && (settings.orchestrator_enabled
+            || settings.orchestrator
+            || settings.operator_enabled
+            || settings.operator
+            || (!settings.plan && settings.access != crate::agent::AccessMode::ReadOnly))
+}
+
+fn acp_stdio_server(mut server: Value, environment: &HashMap<String, String>) -> Option<Value> {
     server.as_object_mut()?.remove("type");
     server["name"] = MCP_SERVER.into();
     server["env"] = ENV_KEYS
@@ -370,6 +391,32 @@ pub fn acp_server(
         .collect::<Vec<_>>()
         .into();
     Some(server)
+}
+
+/// ACP's stdio server shape, which names the server and passes its env.
+pub fn acp_server(
+    mono: Option<&crate::agent::MonoContext>,
+    environment: &HashMap<String, String>,
+) -> Option<Value> {
+    acp_stdio_server(mcp_server(mono, environment)?, environment)
+}
+
+/// ACP's stdio server shape for either a Mono or an eligible project thread.
+pub fn acp_server_for(settings: &crate::agent::Settings) -> Option<Value> {
+    if settings.text_only {
+        return None;
+    }
+    if settings.mono.is_some() {
+        return acp_server(settings.mono.as_ref(), &settings.environment);
+    }
+    if !thread_app_access(settings) {
+        return None;
+    }
+    let executable = std::env::current_exe().ok()?;
+    acp_stdio_server(
+        json!({"type":"stdio","command":executable,"args":["app-mcp","thread"]}),
+        &settings.environment,
+    )
 }
 
 pub fn configure_codex(
@@ -395,20 +442,31 @@ pub fn configure_codex(
 }
 
 pub fn tool_definitions() -> Vec<Value> {
-    tool_definitions_for(false)
+    tool_definitions_for_mode(McpMode::Mono)
 }
 /// The one `app` tool, described for a Mono or, with `master`, for Master.
 pub fn tool_definitions_for(master: bool) -> Vec<Value> {
-    let (description, example) = if master {
-        (
+    tool_definitions_for_mode(if master {
+        McpMode::Master
+    } else {
+        McpMode::Mono
+    })
+}
+/// The one `app` tool, described for a Mono, Master or project thread.
+pub fn tool_definitions_for_mode(mode: McpMode) -> Vec<Value> {
+    let (description, example) = match mode {
+        McpMode::Master => (
             format!("Run a MonoCode Master action: read sessions across the user's projects, propose plans, and drive the sessions of a plan the user started. Pass the action name and its JSON input. Retry an uncertain change with the same requestId and identical input.\n\n{}", crate::master::HELP),
             "For example master.sessions or master.plan",
-        )
-    } else {
-        (
+        ),
+        McpMode::Mono => (
             format!("Run a MonoCode app action: sessions, worktrees, folders, notes, artifacts, soul, memory, habits and chat cards. Pass the action name and its JSON input. Retry an uncertain mutation with the same requestId and identical input.\n\n{HELP}"),
             "For example memory.add or sessions.start",
-        )
+        ),
+        McpMode::Thread => (
+            THREAD_TOOL_DESCRIPTION.to_owned(),
+            "For example agents.start, agents.list or models.list",
+        ),
     };
     vec![json!({
         "name": "app",
@@ -427,7 +485,14 @@ pub fn tool_definitions_for(master: bool) -> Vec<Value> {
     })]
 }
 
-fn mcp_response(request: Value, master: bool) -> Option<Value> {
+fn normalize_mcp_call(action: &str, input: Value) -> (String, Value) {
+    match action.trim() {
+        "help agents" | "agents.help" => ("help".to_owned(), json!({"topic": "agents"})),
+        trimmed => (trimmed.to_owned(), input),
+    }
+}
+
+fn mcp_response(request: Value, mode: McpMode) -> Option<Value> {
     let id = request.get("id")?.clone();
     let result = match request["method"].as_str().unwrap_or("") {
         "initialize" => Ok(json!({
@@ -436,7 +501,7 @@ fn mcp_response(request: Value, master: bool) -> Option<Value> {
             "serverInfo": {"name": MCP_SERVER, "version": env!("CARGO_PKG_VERSION")}
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tool_definitions_for(master)})),
+        "tools/list" => Ok(json!({"tools": tool_definitions_for_mode(mode)})),
         "tools/call" => {
             let arguments = &request["params"]["arguments"];
             let result = if request["params"]["name"].as_str() != Some("app") {
@@ -446,11 +511,12 @@ fn mcp_response(request: Value, master: bool) -> Option<Value> {
                     Value::Null => json!({}),
                     input => input.clone(),
                 };
+                let (action, input) = normalize_mcp_call(action, input);
                 let request_id = arguments["requestId"]
                     .as_str()
                     .filter(|id| !id.is_empty())
                     .map_or_else(super::new_id, str::to_owned);
-                call(action.to_owned(), input, request_id)
+                call(action, input, request_id)
             } else {
                 Err("action is required".to_string())
             };
@@ -471,9 +537,9 @@ fn mcp_response(request: Value, master: bool) -> Option<Value> {
 }
 
 /// Runs before GUI initialization. stdout carries MCP JSON-RPC frames only.
-/// `master` describes Master's actions; the app still checks every call
-/// against the calling session.
-pub fn mcp_stdio(master: bool) -> Result<(), String> {
+/// `mode` chooses which actions the tool describes; the app still checks every
+/// call against the calling session.
+pub fn mcp_stdio(mode: McpMode) -> Result<(), String> {
     const MAX_FRAME: usize = 4 * 1024 * 1024;
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
@@ -490,7 +556,7 @@ pub fn mcp_stdio(master: bool) -> Result<(), String> {
             return Err("Oversized or incomplete MCP frame".into());
         }
         let response = match serde_json::from_str(&line) {
-            Ok(request) => mcp_response(request, master),
+            Ok(request) => mcp_response(request, mode),
             Err(_) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
@@ -556,18 +622,29 @@ mod capability_tests {
         assert_eq!(acp["name"], MCP_SERVER);
         assert_eq!(acp["env"].as_array().unwrap().len(), 3);
 
-        let list =
-            mcp_response(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), false).unwrap();
+        let list = mcp_response(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            McpMode::Mono,
+        )
+        .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "app");
-        let unknown = mcp_response(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"other","arguments":{}}}), false).unwrap();
+        let unknown = mcp_response(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"other","arguments":{}}}),
+            McpMode::Mono,
+        )
+        .unwrap();
         assert_eq!(unknown["result"]["isError"], true);
-        let missing = mcp_response(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"app","arguments":{}}}), false).unwrap();
+        let missing = mcp_response(
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"app","arguments":{}}}),
+            McpMode::Mono,
+        )
+        .unwrap();
         assert_eq!(missing["result"]["isError"], true);
         assert!(mcp_response(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            false
+            McpMode::Mono
         )
         .is_none());
     }
@@ -577,25 +654,115 @@ mod capability_tests {
         assert!(master_mcp_server(&HashMap::new()).is_none());
         let entry = master_mcp_server(&server.environment(7)).unwrap();
         assert_eq!(entry["args"], json!(["app-mcp", "master"]));
-        let list = |master| {
-            mcp_response(
-                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-                master,
-            )
-            .unwrap()["result"]["tools"]
+        let list = |mode| {
+            mcp_response(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), mode).unwrap()
+                ["result"]["tools"]
                 .clone()
         };
-        let tools = list(true);
+        let tools = list(McpMode::Master);
         assert_eq!(tools.as_array().unwrap().len(), 1);
         // The same name keeps Claude's mcp__monocode_app allowlist entry.
         assert_eq!(tools[0]["name"], "app");
         let description = tools[0]["description"].as_str().unwrap();
         assert!(description.contains("master.plan"));
         assert!(!description.contains("memory.add"));
-        assert!(!list(false)[0]["description"]
+        assert!(!list(McpMode::Mono)[0]["description"]
             .as_str()
             .unwrap()
             .contains("master.plan"));
+    }
+    #[test]
+    fn thread_acp_server_covers_orchestrators_and_delegating_threads_only() {
+        let (server, _rx) = Server::start().unwrap();
+        let env = server.environment(7);
+        let ordinary = crate::agent::Settings {
+            environment: env.clone(),
+            ..Default::default()
+        };
+        let acp = acp_server_for(&ordinary).unwrap();
+        assert_eq!(acp["name"], MCP_SERVER);
+        assert_eq!(acp["args"], json!(["app-mcp", "thread"]));
+        assert_eq!(acp["env"].as_array().unwrap().len(), 3);
+
+        // Worker agents carry no app credentials and never get the MCP server.
+        assert!(acp_server_for(&crate::agent::Settings::default()).is_none());
+        // Ordinary read-only and plan turns do not offer delegation.
+        let plan = crate::agent::Settings {
+            plan: true,
+            ..ordinary.clone()
+        };
+        assert!(acp_server_for(&plan).is_none());
+        let read_only = crate::agent::Settings {
+            access: crate::agent::AccessMode::ReadOnly,
+            ..ordinary.clone()
+        };
+        assert!(acp_server_for(&read_only).is_none());
+        // Leads and Operators keep read-only app access in plan/read-only turns.
+        let lead_plan = crate::agent::Settings {
+            orchestrator_enabled: true,
+            ..plan
+        };
+        assert_eq!(
+            acp_server_for(&lead_plan).unwrap()["args"],
+            json!(["app-mcp", "thread"])
+        );
+        let op_read_only = crate::agent::Settings {
+            operator_enabled: true,
+            ..read_only
+        };
+        assert_eq!(
+            acp_server_for(&op_read_only).unwrap()["args"],
+            json!(["app-mcp", "thread"])
+        );
+        // text_only and Master never get the thread MCP server.
+        assert!(acp_server_for(&crate::agent::Settings {
+            text_only: true,
+            ..ordinary.clone()
+        })
+        .is_none());
+        assert!(acp_server_for(&crate::agent::Settings {
+            master: true,
+            ..ordinary.clone()
+        })
+        .is_none());
+        // Monos keep their Mono-mode MCP server args.
+        let mono = crate::agent::Settings {
+            mono: Some(crate::agent::MonoContext {
+                mono: Default::default(),
+                root: "/monos".into(),
+                executable: "/bin/monocode-gpui".into(),
+            }),
+            ..ordinary
+        };
+        let mono_acp = acp_server_for(&mono).unwrap();
+        assert_eq!(mono_acp["args"], json!(["app-mcp"]));
+        assert_eq!(mono_acp["command"], "/bin/monocode-gpui");
+
+        let tools = mcp_response(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            McpMode::Thread,
+        )
+        .unwrap()["result"]["tools"]
+            .clone();
+        assert_eq!(tools.as_array().unwrap().len(), 1);
+        assert_eq!(tools[0]["name"], "app");
+        let description = tools[0]["description"].as_str().unwrap();
+        assert!(description.contains("agents.start"));
+        assert!(!description.contains("soul.update"));
+        assert!(!description.contains("master.plan"));
+
+        assert_eq!(
+            normalize_mcp_call("help agents", json!({})),
+            ("help".into(), json!({"topic": "agents"}))
+        );
+        assert_eq!(
+            normalize_mcp_call("agents.help", json!({})),
+            ("help".into(), json!({"topic": "agents"}))
+        );
+        assert_eq!(
+            normalize_mcp_call("agents.list", json!({})),
+            ("agents.list".into(), json!({}))
+        );
     }
     #[test]
     fn capability_is_bound_to_its_session_and_only_authenticated_calls_reach_the_app() {

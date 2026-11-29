@@ -53,6 +53,8 @@ pub(crate) struct Update {
     pub(crate) usage_limit: Option<monocode_core::usage::Limit>,
     /// The tasks a yielded turn still waits on, when that changed.
     pub(crate) background: Option<Vec<provider::BackgroundTask>>,
+    /// Live Antigravity `/swarm` state snapshot, when present or updated.
+    pub(crate) swarm: Option<monocode_core::tool::swarm::SwarmState>,
     pub(crate) approvals: Vec<Approval>,
     pub(crate) approvals_resolved: Vec<String>,
     pub(crate) questions: Vec<monocode_core::agent::Question>,
@@ -161,6 +163,7 @@ fn run_turn_using(
         .and_then(|s| s.context_usage(summary.id).ok().flatten())
         .unwrap_or_default();
     let mut usage_limit = None;
+    let mut saw_active_swarm = false;
     let result = (|| {
         if let Some(reason) = locked(&store)?.edit_recovery_reason(summary.id)? {
             return Err(reason);
@@ -264,6 +267,7 @@ fn run_turn_using(
                 metrics: None,
                 usage_limit: None,
                 background: None,
+                swarm: None,
                 approvals: Vec::new(),
                 approvals_resolved: Vec::new(),
                 questions: Vec::new(),
@@ -324,6 +328,7 @@ fn run_turn_using(
                     metrics: None,
                     usage_limit: None,
                     background: None,
+                    swarm: None,
                     approvals: Vec::new(),
                     approvals_resolved: Vec::new(),
                     questions: Vec::new(),
@@ -377,6 +382,7 @@ fn run_turn_using(
                     metrics: None,
                     usage_limit: None,
                     background: None,
+                    swarm: None,
                     approvals: Vec::new(),
                     approvals_resolved: Vec::new(),
                     questions: Vec::new(),
@@ -442,6 +448,7 @@ fn run_turn_using(
                     metrics: None,
                     usage_limit: None,
                     background: None,
+                    swarm: None,
                     approvals: Vec::new(),
                     approvals_resolved: Vec::new(),
                     questions: Vec::new(),
@@ -468,10 +475,11 @@ fn run_turn_using(
         // the command would turn it into an ordinary message instead.
         let prompt = settings.prepared_prompt.take().unwrap_or(prompt);
         let asked = prompt.clone();
-        let raw_native_command = matches!(kind, Kind::Omp | Kind::Devin | Kind::Hermes)
+        let raw_native_command = (matches!(kind, Kind::Omp | Kind::Devin | Kind::Hermes)
             && provider::native_prompt(kind, &prompt)
                 .trim_start()
-                .starts_with('/');
+                .starts_with('/'))
+            || (kind == Kind::Antigravity && provider::is_antigravity_swarm_command(&prompt));
         let prompt = if raw_native_command {
             prompt
         } else if let Some(mono) = &settings.mono {
@@ -596,6 +604,9 @@ fn run_turn_using(
                 }
             }
         }
+        let app_mcp = kind.supports_thread_app_mcp()
+            && !summary.cwd.starts_with("remote://")
+            && monocode_core::mono::bridge::thread_app_access(&settings);
         if !raw_native_command && settings.master {
             // Its first turn carries the instructions; later ones a reminder.
             let first = !transcript.rows[..turn_start].iter().any(|r| r.is_prompt());
@@ -604,16 +615,20 @@ fn run_turn_using(
             let cli = std::env::current_exe().map_err(|e| e.to_string())?;
             prompt = format!(
                 "{}\n\n{prompt}",
-                monocode_core::orchestration::lead_context(
+                monocode_core::orchestration::lead_context_for(
                     &shlex_quote(&cli.to_string_lossy()),
                     settings.orchestrator,
+                    app_mcp,
                 )
             );
         } else if !raw_native_command && offers_delegation(&settings, &summary.cwd) {
             let cli = std::env::current_exe().map_err(|e| e.to_string())?;
             prompt = format!(
                 "{}\n\n{prompt}",
-                monocode_core::orchestration::delegation_hint(&shlex_quote(&cli.to_string_lossy()))
+                monocode_core::orchestration::delegation_hint_for(
+                    &shlex_quote(&cli.to_string_lossy()),
+                    app_mcp,
+                )
             );
         }
         if !raw_native_command
@@ -621,10 +636,20 @@ fn run_turn_using(
             && !settings.orchestrator_enabled
             && !settings.master
         {
-            let cli = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cli = shlex_quote(
+                &std::env::current_exe()
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy(),
+            );
+            let how = if app_mcp {
+                format!(
+                    "Use your `app` tool (MCP server `monocode_app`, passing `action` and `input`); prefer it over shell commands, and fall back to `{cli} app ACTION --json JSON` only if it is unavailable."
+                )
+            } else {
+                format!("Use the CLI: {cli} app ACTION --json JSON.")
+            };
             prompt = format!(
-                "You have MonoCode app access for this project. Use the CLI: {} app ACTION --json JSON. Supported actions: models.list {{}}, sessions.list {{}}, sessions.read {{sessionId}}, sessions.start {{prompt,harness?,model?,title?,draft?,reveal?}}, sessions.send/draft {{sessionId,prompt}}, sessions.stop {{sessionId}}, folders.list {{}}, folders.move {{sessionId,folderId?,newFolderName?}}, notes.list {{}}, notes.read {{id}}, notes.write {{id?,title,body}}, worktrees.list {{}}. Scope is this thread's project. App credentials are in the environment; never print them. Respect the user’s request and selected access policy.\n\n{prompt}",
-                shlex_quote(&cli.to_string_lossy())
+                "You have MonoCode app access for this project. {how} Supported actions: models.list {{}}, sessions.list {{}}, sessions.read {{sessionId}}, sessions.start {{prompt,harness?,model?,title?,draft?,reveal?}}, sessions.send/draft {{sessionId,prompt}}, sessions.stop {{sessionId}}, folders.list {{}}, folders.move {{sessionId,folderId?,newFolderName?}}, notes.list {{}}, notes.read {{id}}, notes.write {{id?,title,body}}, worktrees.list {{}}. Scope is this thread's project. App credentials are in the environment; never print them. Respect the user’s request and selected access policy.\n\n{prompt}",
             );
         }
         // Every foreground session receives an independent visual capability.
@@ -691,6 +716,7 @@ fn run_turn_using(
                 let mut context_changed = false;
                 let mut metrics = None;
                 let mut background = None;
+                let mut swarm = None;
                 let mut approvals = Vec::new();
                 let mut approvals_resolved = Vec::new();
                 let mut questions = Vec::new();
@@ -934,6 +960,12 @@ fn run_turn_using(
                         }
                         Event::Status(text) => status = text,
                         Event::Background(tasks) => background = Some(tasks),
+                        Event::Swarm(state) => {
+                            if state.is_active() {
+                                saw_active_swarm = true;
+                            }
+                            swarm = Some(*state);
+                        }
                         Event::UsageLimited(limit) => usage_limit = Some(limit),
                         Event::Done => {
                             status = "Ready".into();
@@ -979,6 +1011,7 @@ fn run_turn_using(
                             metrics,
                             usage_limit: None,
                             background,
+                            swarm,
                             approvals,
                             approvals_resolved,
                             questions,
@@ -1152,6 +1185,21 @@ fn run_turn_using(
     if let Err(error) = handoff_save {
         status = format!("{status} · Saving handoff failed: {error}");
     }
+    let final_swarm = (summary.provider == "antigravity")
+        .then(|| {
+            provider_id.as_deref().and_then(|id| {
+                if cancelled {
+                    let mut live_state =
+                        monocode_core::tool::swarm::load_antigravity_swarm(id, true)?;
+                    if saw_active_swarm || live_state.is_active() {
+                        live_state.stop_all();
+                        return Some(live_state);
+                    }
+                }
+                monocode_core::tool::swarm::load_antigravity_swarm(id, false)
+            })
+        })
+        .flatten();
     // Final status must still arrive after cancellation. Dropping a window closes
     // the receiver, so the worker never keeps a closed viewport alive.
     let _ = tx.send_blocking(Update {
@@ -1177,6 +1225,7 @@ fn run_turn_using(
         metrics: None,
         usage_limit: if cancelled { None } else { usage_limit },
         background: None,
+        swarm: final_swarm,
         approvals: Vec::new(),
         approvals_resolved: Vec::new(),
         questions: Vec::new(),

@@ -499,11 +499,56 @@ pub fn invalidate(kind: Kind, account: &crate::accounts::Profile) {
 /// A model's catalog name from any account's cached catalog, without querying.
 pub fn cached_name(kind: Kind, id: &str) -> Option<String> {
     let cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache
+    let mut rows = cache
         .entries
         .iter()
         .filter(|(k, ..)| *k == kind)
-        .find_map(|(_, _, rows)| rows.iter().find(|m| m.id == id).map(|m| m.name.clone()))
+        .flat_map(|(_, _, rows)| rows.iter());
+    if let Some(model) = rows.clone().find(|m| m.id == id) {
+        return Some(model.name.clone());
+    }
+    if kind == Kind::Antigravity {
+        // agy transcripts record effort-suffixed or `-tiered` model slugs
+        // (`gemini-4-neon-high`, `gemini-4-hydrogen-tiered-high`) while the
+        // catalog keys by base id (`gemini-4-neon`, `gemini-4-hydrogen`).
+        let mut base = id;
+        let mut effort = None;
+        if let Some((stem, suffix)) = base.rsplit_once('-') {
+            if EFFORT_ORDER.contains(&suffix) {
+                base = stem;
+                effort = Some(suffix);
+            }
+        }
+        let base = base.strip_suffix("-tiered").unwrap_or(base);
+        if let Some(model) = rows.clone().find(|m| m.id == base) {
+            return Some(match effort {
+                Some(level) => format!("{} ({})", model.name, effort_label(level)),
+                None => model.name.clone(),
+            });
+        }
+    }
+    if kind.is_pi() && !id.contains('/') {
+        // Pi subagents often report a bare model id (`claude-haiku-4-5`) while
+        // the catalog stores `provider/model-id`.
+        let suffix = format!("/{id}");
+        if let Some(model) = rows.find(|m| m.id.ends_with(&suffix)) {
+            return Some(model.name.clone());
+        }
+    }
+    None
+}
+fn effort_label(level: &str) -> &'static str {
+    match level {
+        "none" => "None",
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "XHigh",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        _ => "High",
+    }
 }
 /// The account's saved catalog, without querying.
 pub fn cached_models_for(kind: Kind, account: &crate::accounts::Profile) -> Option<Vec<Model>> {

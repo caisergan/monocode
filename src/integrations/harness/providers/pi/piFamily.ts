@@ -631,7 +631,9 @@ async function runTurn(
           }),
           id: promptId,
         },
-        flavor.id === "omp" ? COMPACT_TIMEOUT_MS : 15_000,
+        // OMP keeps its prompt RPC open for the full turn; Pi only acknowledges
+        // prompt submission before streaming turn events.
+        flavor.id === "omp" ? 0 : 15_000,
       ),
       turnPromise.then(() => null),
     ]);

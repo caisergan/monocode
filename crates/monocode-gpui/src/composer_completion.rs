@@ -51,6 +51,7 @@ impl Choice {
             Some("compact") => ("command-compact", 0xc4b5fd, 0x6d28d9),
             Some("stage") => (GitAction::Stage.icon(), 0xbbf7d0, 0x15803d),
             Some("commit") => (GitAction::Commit.icon(), 0xfed7aa, 0xc2410c),
+            Some("swarm") => ("share", 0xfbbf24, 0xb45309),
             Some("visualize") => return ("command-visualize", accent_color()),
             _ => {
                 return (
@@ -766,11 +767,19 @@ impl Completion {
                     "Visualize",
                     "Create an inline visual of this topic or a specific request",
                 ),
+                (
+                    "swarm",
+                    "Swarm",
+                    "Coordinate parallel Antigravity workers on a shared board",
+                ),
             ]
             .into_iter()
             .enumerate()
             {
                 if matches!(id, "stage" | "commit") && self.has_user_command(id) {
+                    continue;
+                }
+                if id == "swarm" && self.provider != monocode_core::provider::Kind::Antigravity {
                     continue;
                 }
                 if id == "btw"
@@ -799,7 +808,13 @@ impl Completion {
                             builtin: Some(id),
                             mode: (!matches!(
                                 id,
-                                "compact" | "btw" | "stage" | "commit" | "queue" | "visualize"
+                                "compact"
+                                    | "btw"
+                                    | "stage"
+                                    | "commit"
+                                    | "queue"
+                                    | "visualize"
+                                    | "swarm"
                             ))
                             .then_some(id),
                             file: false,
@@ -809,6 +824,11 @@ impl Completion {
                 }
             }
             for command in &self.native_commands {
+                if self.provider == monocode_core::provider::Kind::Antigravity
+                    && command.invocation.eq_ignore_ascii_case("swarm")
+                {
+                    continue;
+                }
                 if let Some(score) = composer::score(
                     &token.query,
                     &format!(

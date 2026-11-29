@@ -19,8 +19,8 @@ mod acp;
 mod claude_settings;
 mod commands;
 pub use commands::{
-    compact, discover_commands, native_invocation, native_prompt, prepare_prompt, supports_compact,
-    NativeCommand, NativeSubcommand,
+    compact, discover_commands, is_antigravity_swarm_command, native_invocation, native_prompt,
+    prepare_prompt, supports_compact, NativeCommand, NativeSubcommand,
 };
 mod attachments;
 mod compaction;
@@ -136,6 +136,8 @@ pub enum Event {
     Status(String),
     /// What the turn still waits on after the provider yielded; empty clears it.
     Background(Vec<BackgroundTask>),
+    /// Live Antigravity `/swarm` board, roster, and workstreams snapshot.
+    Swarm(Box<crate::tool::swarm::SwarmState>),
     UsageLimited(crate::usage::Limit),
     Interjection {
         text: String,

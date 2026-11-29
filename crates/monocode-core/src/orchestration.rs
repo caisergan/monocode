@@ -930,6 +930,15 @@ The CLI returns {ok,result,requestId}. Retry uncertain mutations with the same r
 /// Every turn of a thread that is not a lead yet: it can still hand work to
 /// agents when the user asks, and its first `agents.start` makes it their lead.
 pub fn delegation_hint(cli: &str) -> String {
+    delegation_hint_for(cli, false)
+}
+
+/// Like `delegation_hint`; when `mcp` is true, instructs the thread to call
+/// the `app` tool on MCP server `monocode_app` instead of shelling out.
+pub fn delegation_hint_for(cli: &str, mcp: bool) -> String {
+    if mcp {
+        return format!("<monocode_agents>\nMonoCode adds this, not the user. When the user asks you to delegate or hand work to other MonoCode sessions or agents, start each one as a MonoCode chat session using your `app` tool (MCP server `monocode_app`) with action `agents.start` (read action `help` with input `{{\"topic\":\"agents\"}}` first). Prefer the `app` tool over shell commands; if it is unavailable, use `{cli} app agents.start --json JSON` (`{cli} app help agents`). They appear under this thread in the sidebar, where the user can open them. Your first agents.start makes this thread their lead: MonoCode sends you an [Orchestration update] turn when one finishes or needs input, so never poll.\n</monocode_agents>");
+    }
     format!("<monocode_agents>\nMonoCode adds this, not the user. When the user asks you to delegate or hand work to other MonoCode sessions or agents, start each one as a MonoCode chat session with `{cli} app agents.start --json JSON` (read `{cli} app help agents` first). They appear under this thread in the sidebar, where the user can open them. Your first agents.start makes this thread their lead: MonoCode sends you an [Orchestration update] turn when one finishes or needs input, so never poll.\n</monocode_agents>")
 }
 
@@ -939,14 +948,29 @@ pub const BECAME_LEAD: &str = "This thread now leads its agents. MonoCode sends 
 /// The lead's instructions. `full` on the turn that turned Orchestrator on;
 /// later turns get a reminder, since the full text stays in its history.
 pub fn lead_context(cli: &str, full: bool) -> String {
+    lead_context_for(cli, full, false)
+}
+
+/// Like `lead_context`; when `mcp` is true, instructs the lead to use the
+/// `app` tool on MCP server `monocode_app` and fall back to the CLI only if
+/// the tool is unavailable.
+pub fn lead_context_for(cli: &str, full: bool, mcp: bool) -> String {
     if !full {
+        if mcp {
+            return format!("<monocode_orchestration>\nYou are this thread's orchestrator. Drive your agents with your `app` tool (MCP server `monocode_app`, passing `action` and `input`; reference: action `help` with `{{\"topic\":\"agents\"}}`). Prefer the `app` tool over shell commands; if it is unavailable, use `{cli} app ACTION --json JSON` (`{cli} app help agents`). MonoCode sends [Orchestration update] turns when they finish, stop, fail or need input; never poll. Never push, open PRs or deploy without the user's explicit OK.\n</monocode_orchestration>");
+        }
         return format!("<monocode_orchestration>\nYou are this thread's orchestrator. Drive your agents with `{cli} app ACTION --json JSON` (reference: `{cli} app help agents`). MonoCode sends [Orchestration update] turns when they finish, stop, fail or need input; never poll. Never push, open PRs or deploy without the user's explicit OK.\n</monocode_orchestration>");
     }
+    let drive = if mcp {
+        format!("Drive them with your `app` tool (MCP server `monocode_app`, passing `action` and `input`; full reference: action `help` with `{{\"topic\":\"agents\"}}`). Prefer the `app` tool over shell commands; if it is unavailable, use `{cli} app ACTION --json JSON` (`{cli} app help agents`).")
+    } else {
+        format!("Drive them with `{cli} app ACTION --json JSON` (full reference: `{cli} app help agents`).")
+    };
     format!(
         r#"<monocode_orchestration>
 MonoCode adds this context, not the user. You are this thread's orchestrator. You plan the work, start agents, brief them, watch them, review and integrate what they produce, run the tests, and keep the user informed. You do not write feature code yourself, except small integration fixes or when the user asks. The user can talk to you at any time, also while agents work.
 
-Each agent is a separate MonoCode chat session. Drive them with `{cli} app ACTION --json JSON` (full reference: `{cli} app help agents`). App credentials are in your environment; never print them.
+Each agent is a separate MonoCode chat session. {drive} App credentials are in your environment; never print them.
 - agents.start {{name, prompt, title?, harness?, model?, effort?, runtimeMode?, workspace?, base?}}: own git worktree and branch from your HEAD by default (base names another branch or commit), so commit what it needs first; inherits your model and access policy unless you set them. model and effort go to the agent's CLI as given: an alias from models.list or a full model ID such as claude-haiku-4-5, and a level such as high.
 - agents.list {{}} and agents.read {{name, view?}}: states, and what an agent is doing right now (view activity) or its final report (view last).
 - agents.prompt {{name, prompt, mode?}}: next task for an idle agent; steer or queue a note to a working one.
@@ -1423,5 +1447,32 @@ mod tests {
         let json = events[1].json(100);
         assert_eq!(json["needsInput"]["requestId"], "r1");
         assert_eq!(json["state"], "blocked");
+    }
+
+    #[test]
+    fn mcp_prompts_prefer_the_app_tool_and_keep_cli_fallback() {
+        let cli = r#""/bin/monocode-gpui""#;
+        let cli_hint = delegation_hint(cli);
+        assert!(!cli_hint.contains("monocode_app"));
+        assert!(cli_hint.contains(r#"`"/bin/monocode-gpui" app agents.start --json JSON`"#));
+
+        let mcp_hint = delegation_hint_for(cli, true);
+        assert!(mcp_hint.starts_with("<monocode_agents>"));
+        assert!(mcp_hint.contains("MCP server `monocode_app`"));
+        assert!(mcp_hint.contains("`agents.start`"));
+        assert!(mcp_hint.contains(r#"`"/bin/monocode-gpui" app agents.start --json JSON`"#));
+
+        let cli_lead = lead_context(cli, true);
+        assert!(!cli_lead.contains("monocode_app"));
+
+        let mcp_lead_full = lead_context_for(cli, true, true);
+        assert!(mcp_lead_full.contains("MCP server `monocode_app`"));
+        assert!(mcp_lead_full.contains("How to run the work"));
+        assert!(mcp_lead_full.contains(r#"`"/bin/monocode-gpui" app ACTION --json JSON`"#));
+
+        let mcp_lead_short = lead_context_for(cli, false, true);
+        assert!(mcp_lead_short.starts_with("<monocode_orchestration>"));
+        assert!(mcp_lead_short.contains("MCP server `monocode_app`"));
+        assert!(!mcp_lead_short.contains("How to run the work"));
     }
 }

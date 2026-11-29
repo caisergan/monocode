@@ -61,7 +61,6 @@ type Resume = {
 const INIT_TIMEOUT_MS = 12_000;
 const SESSION_TIMEOUT_MS = 45_000;
 const CONTROL_TIMEOUT_MS = 15_000;
-const PROMPT_TIMEOUT_MS = 30 * 60_000;
 
 const AUTH_HELP =
   "fx has no Vercel AI Gateway credential it can read from here. " +
@@ -447,14 +446,10 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
   try {
     const blocks = fxPromptBlocks(input.text);
     if (blocks.length === 0) return;
-    await live.acp.request(
-      "session/prompt",
-      {
-        sessionId: live.acpSessionId,
-        prompt: blocks,
-      },
-      PROMPT_TIMEOUT_MS,
-    );
+    await live.acp.request("session/prompt", {
+      sessionId: live.acpSessionId,
+      prompt: blocks,
+    });
     if (live.cancelled) return;
     live.onEvent({ type: "message.completed" });
     live.onEvent({ type: "reasoning.completed" });

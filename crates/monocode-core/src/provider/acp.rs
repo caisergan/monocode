@@ -45,7 +45,7 @@ pub(super) struct State {
     pending_method: &'static str,
     pending_params: Value,
     deadline: Option<Instant>,
-    cancelling: bool,
+    pub(super) cancelling: bool,
     background: HashMap<String, BackgroundDispatch>,
     background_poll: Option<Instant>,
     spent_effort: bool,
@@ -82,9 +82,16 @@ pub(super) struct State {
     /// Whether any usage object in this Antigravity turn reported cache fields,
     /// so `cache_hit_percent` is recomputed across accumulated prompt parts.
     usage_cache_reported: bool,
+    /// Latest context window reported by `usage_update` (e.g. Antigravity's
+    /// `size` field), reused as a fallback for subagent context rings.
+    pub(super) context_window: Option<u64>,
     /// Where in its log the DSH turn last reported started.
     dsh_turn: Option<u64>,
     hermes: hermes::State,
+    /// Incremental reader for Antigravity's native `.system_generated/swarm/` state.
+    pub(super) antigravity_swarm: Option<crate::tool::swarm::SwarmReader>,
+    pub(super) antigravity_swarm_poll: Option<Instant>,
+    pub(super) antigravity_swarm_dirty: bool,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), String> {
@@ -149,9 +156,13 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
 }
 
 impl Protocol {
-    /// The native visual tools, plus a Mono's app tool.
+    /// The native visual tools, plus MonoCode's app tool for Monos and
+    /// eligible project threads.
     fn mcp_servers(&self) -> Value {
         let settings = &self.request.settings;
+        if self.probe || self.acp.mcp_plain {
+            return json!([]);
+        }
         // A Hermes whose sessions cannot reach its own servers once they are
         // given the editor's (0.23) gets none of ours; one that can gets both.
         if self.request.kind == Kind::Hermes
@@ -161,13 +172,10 @@ impl Protocol {
         {
             return json!([]);
         }
-        if self.acp.mcp_plain {
-            return json!([]);
-        }
         let mut servers = crate::visual_bridge::acp_servers(&settings.environment);
         if let (Some(list), Some(app)) = (
             servers.as_array_mut(),
-            crate::mono::bridge::acp_server(settings.mono.as_ref(), &settings.environment),
+            crate::mono::bridge::acp_server_for(settings),
         ) {
             list.push(app);
         }
@@ -226,7 +234,8 @@ impl Protocol {
         )
     }
 
-    /// ACP deadlines apply to individual requests, never to a quiet stream.
+    /// ACP deadlines apply to bounded setup, control, and compaction requests,
+    /// never to active prompt turns or a quiet stream.
     pub(super) fn acp_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
         if self
             .acp
@@ -323,11 +332,11 @@ impl Protocol {
                     Some(15)
                 }
                 (Kind::Devin, Stage::Configure) => Some(20),
-                // Hermes's gateway owns the turn and runs it whether this
-                // child lives or not: giving up on a long one would leave it
-                // running unseen, with every later prompt queued behind it.
-                (Kind::Hermes, Stage::Prompt) => None,
-                (_, Stage::Prompt) => Some(30 * 60),
+                // Compaction (`_x.ai/compact_conversation`) keeps a bounded
+                // timeout; normal `session/prompt` turns stay open for the
+                // entire multi-step run and have no wall-clock turn timeout.
+                (_, Stage::Prompt) if self.compact => Some(30 * 60),
+                (_, Stage::Prompt) => None,
                 (Kind::Devin, Stage::ThoughtProbe) => Some(5),
                 (Kind::Devin, Stage::DeleteProbe) => Some(30),
                 _ => None,
@@ -1069,16 +1078,44 @@ impl Protocol {
                     let kind = tool["kind"]
                         .as_str()
                         .or_else(|| self.acp.tool_kinds.get(call_id).map(String::as_str));
-                    let title = match kind {
-                        Some("edit" | "delete" | "move") => "Allow file changes?".into(),
-                        Some("execute") => "Allow this command?".into(),
-                        _ => format!(
-                            "Allow {}?",
-                            tool["title"]
-                                .as_str()
-                                .or_else(|| known.map(|t| t.name.as_str()))
-                                .unwrap_or("this tool")
-                        ),
+                    let is_app_tool = tool["name"].as_str().is_some_and(crate::tool::app_tool)
+                        || tool["title"].as_str().is_some_and(crate::tool::app_tool)
+                        || known.is_some_and(|t| crate::tool::app_tool(&t.name));
+                    let app_action = is_app_tool
+                        .then(|| {
+                            tool.get("rawInput")
+                                .or_else(|| tool.get("raw_input"))
+                                .or_else(|| tool.get("args"))
+                                .and_then(|input| input["action"].as_str())
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    known
+                                        .and_then(|t| serde_json::from_str::<Value>(&t.input).ok())
+                                        .and_then(|input| {
+                                            input["action"].as_str().map(str::to_owned)
+                                        })
+                                })
+                        })
+                        .flatten();
+                    let title = if is_app_tool {
+                        match app_action.as_deref() {
+                            Some(action) if !action.trim().is_empty() => {
+                                format!("Allow {}?", action.trim())
+                            }
+                            _ => "Allow MonoCode app?".into(),
+                        }
+                    } else {
+                        match kind {
+                            Some("edit" | "delete" | "move") => "Allow file changes?".into(),
+                            Some("execute") => "Allow this command?".into(),
+                            _ => format!(
+                                "Allow {}?",
+                                tool["title"]
+                                    .as_str()
+                                    .or_else(|| known.map(|t| t.name.as_str()))
+                                    .unwrap_or("this tool")
+                            ),
+                        }
                     };
                     let detail = known
                         .map(|call| format!("{}\n{}\n{}", call.name, call.input, call.output))
@@ -1097,13 +1134,17 @@ impl Protocol {
                     }
                     self.approvals
                         .insert(id.clone(), (v["id"].clone(), "acp".into(), permission));
-                    let read = matches!(kind, Some("read" | "search"));
+                    let read = matches!(kind, Some("read" | "search"))
+                        || app_action.as_deref().is_some_and(is_read_only_app_action);
                     let planning = self.probe
                         || self.request.settings.plan
                         || self.request.settings.access == AccessMode::ReadOnly;
                     let access = self.request.settings.access;
                     let auto = self.request.kind == Kind::Fx
                         || access == AccessMode::FullAccess
+                        || (is_app_tool
+                            && (access == AccessMode::Auto
+                                || self.request.settings.mono.is_some()))
                         || (access == AccessMode::Auto
                             && self.request.kind != Kind::Antigravity
                             && self.request.kind != Kind::Devin)
@@ -1397,7 +1438,7 @@ impl Protocol {
         events.append(&mut self.acp.notices);
         Ok(events)
     }
-    fn acp_update(&mut self, update: &Value, events: &mut Vec<Event>) {
+    pub(super) fn acp_update(&mut self, update: &Value, events: &mut Vec<Event>) {
         if self.request.kind == Kind::Hermes {
             // The adapter cuts a long result, and a dispatch with long briefs
             // is one: its whole text is in Hermes's own record of the call.
@@ -1495,7 +1536,13 @@ impl Protocol {
                 }
                 // ACP titles are often prose; retain semantic kind/locations
                 // separately, so actual provider arguments stay unchanged.
-                if let Some(input) = tool.get("rawInput").or_else(|| tool.get("raw_input")) {
+                let mut had_input = false;
+                if let Some(input) = tool
+                    .get("rawInput")
+                    .or_else(|| tool.get("raw_input"))
+                    .or_else(|| tool.get("args"))
+                {
+                    had_input = true;
                     call.input = input
                         .as_str()
                         .map(str::to_owned)
@@ -1541,10 +1588,52 @@ impl Protocol {
                 // is spawned and runs its work in a separate session it never
                 // streams over ACP. Hold the row open and read the child's own
                 // log instead, so it is not shown finished the moment it starts.
-                let dsh_subagent = self.request.kind == Kind::Dsh && is_dsh_subagent_tool(&call.name);
+                let dsh_subagent =
+                    self.request.kind == Kind::Dsh && is_dsh_subagent_tool(&call.name);
                 if dsh_subagent {
                     call.state = ToolState::Running;
                     let _ = call.agent_mut();
+                }
+                // Antigravity (`agy acp`) completes `invoke_subagent` as soon as
+                // the child spawns and never streams child work over ACP. Hold
+                // the row open and follow the child's descriptor and
+                // `transcript.jsonl` on disk instead.
+                let agy_name =
+                    (self.request.kind == Kind::Antigravity).then(|| agy_tool_name(tool, &call.name));
+                let agy_subagent = agy_name.as_deref().is_some_and(is_agy_subagent_name)
+                    || (self.request.kind == Kind::Antigravity
+                        && self.activities.agy_children.contains_key(id));
+                let mut agy_register = false;
+                let mut agy_failed_spawn = false;
+                if agy_subagent {
+                    if let Some(display) = call.display.as_mut() {
+                        display["kind"] = json!("agent");
+                    }
+                    let prior_model = call.agent_mut().and_then(|run| run.model.clone());
+                    if is_new || had_input {
+                        call.refresh_agent_input();
+                    }
+                    if let Some(run) = call.agent_mut() {
+                        run.started_at.get_or_insert_with(crate::time::now_ms);
+                        if !is_new && self.activities.agy_child_has_transcript_model(id) {
+                            if let Some(prior) = prior_model {
+                                run.model = Some(prior);
+                            }
+                        }
+                    }
+                    let spawn_failed = matches!(
+                        tool["status"].as_str(),
+                        Some("failed" | "cancelled" | "canceled" | "aborted")
+                    );
+                    if spawn_failed {
+                        agy_failed_spawn = true;
+                        if let Some(run) = call.agent_mut() {
+                            run.ended_at.get_or_insert_with(crate::time::now_ms);
+                        }
+                    } else if !self.activities.agy_child_done(id) {
+                        call.state = ToolState::Running;
+                        agy_register = true;
+                    }
                 }
                 if self.request.kind == Kind::Hermes {
                     self.hermes_tool(id, tool, events);
@@ -1553,13 +1642,56 @@ impl Protocol {
                     if dsh_subagent {
                         self.register_dsh_subagent(id, &snapshot.input);
                     }
-                    events.push(Event::Tool(snapshot));
+                    if agy_failed_spawn {
+                        self.fail_agy_subagent(id);
+                    } else if agy_register {
+                        self.register_agy_subagent(id, &snapshot.input);
+                    }
+                    if self.request.kind == Kind::Antigravity {
+                        let name_lower = snapshot.name.to_ascii_lowercase();
+                        if agy_name
+                            .as_deref()
+                            .is_some_and(|name| name.contains("swarm") || name == "post_message")
+                            || name_lower.contains("swarm")
+                            || snapshot.input.contains("plan.json")
+                            || snapshot.input.contains("board.jsonl")
+                        {
+                            self.acp.antigravity_swarm_dirty = true;
+                        }
+                    }
+                    events.push(Event::Tool(snapshot.clone()));
+                    if self.request.kind == Kind::Antigravity
+                        && tool["status"].as_str() == Some("completed")
+                    {
+                        match agy_name.as_deref() {
+                            Some("send_message") => {
+                                if let Some(recipient) = serde_json::from_str::<Value>(&snapshot.input)
+                                    .ok()
+                                    .and_then(|input| {
+                                        input["Recipient"]
+                                            .as_str()
+                                            .or_else(|| input["recipient"].as_str())
+                                            .map(str::to_owned)
+                                    })
+                                {
+                                    self.wake_agy_subagent(&recipient, events);
+                                }
+                            }
+                            Some("manage_subagents") => {
+                                self.nudge_agy_subagents();
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 if is_new {
                     self.acp.message += 1;
                 }
             }
             "usage_update" => {
+                if let Some(window) = usage_window(update) {
+                    self.acp.context_window = Some(window);
+                }
                 usage_events(update, events);
             }
             // agy names the conversation during its first turn, at no cost.
@@ -1627,6 +1759,12 @@ impl Protocol {
     }
     /// The prompt has its answer: detached work is waited for, or the run ends.
     pub(super) fn acp_turn_settled(&mut self, events: &mut Vec<Event>) {
+        if self.request.kind == Kind::Antigravity && !self.activities.agy_children.is_empty() {
+            self.settle_agy_children(events);
+        }
+        if self.request.kind == Kind::Antigravity && self.acp.antigravity_swarm.is_some() {
+            self.settle_antigravity_swarm(events);
+        }
         if self.request.kind == Kind::Hermes
             && !self.acp.background.is_empty()
             && !self.acp.cancelling
@@ -1683,7 +1821,7 @@ impl Protocol {
         }
         let trailing = !self.acp.trailing.is_empty();
         if self.request.kind == Kind::Antigravity {
-            self.acp.deadline = trailing.then(|| Instant::now() + Duration::from_secs(30 * 60));
+            self.acp.deadline = None;
         }
         trailing
     }
@@ -1739,9 +1877,6 @@ impl Protocol {
                     ));
                 }
                 self.acp_record_antigravity_usage(result, &mut events);
-            }
-            if !last {
-                self.acp.deadline = Some(Instant::now() + Duration::from_secs(30 * 60));
             }
         } else if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
             events.push(Event::Status(format!(
@@ -1917,6 +2052,20 @@ fn is_dsh_subagent_tool(name: &str) -> bool {
     let name = name.trim().to_lowercase();
     name == "subagent" || name.starts_with("subagent_") || name.starts_with("subagent ")
 }
+/// Canonical tool name for an Antigravity ACP tool update, preferring the wire
+/// `name` and falling back to `title` with any `"Run "` prefix stripped.
+fn agy_tool_name(tool: &Value, title: &str) -> String {
+    let raw = tool["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(title)
+        .trim()
+        .to_lowercase();
+    raw.strip_prefix("run ").map_or(raw.clone(), str::to_owned)
+}
+fn is_agy_subagent_name(name: &str) -> bool {
+    matches!(name, "invoke_subagent" | "browser_subagent")
+}
 /// The ACP kind of a DSH tool, from the names its shipped tools register.
 /// Only `bash`/`pwsh` and the file tools ask leave; the rest are named so
 /// their rows read right.
@@ -1994,6 +2143,32 @@ fn dispatch_from(id: &str, candidate: Value) -> Option<BackgroundDispatch> {
         transcripts,
         at: Instant::now(),
     })
+}
+/// App actions that only inspect state; allowed during planning / read-only
+/// turns (and checked again by `Shell::authorize_app_call`).
+fn is_read_only_app_action(action: &str) -> bool {
+    matches!(
+        action.trim(),
+        "help"
+            | "help agents"
+            | "agents.help"
+            | "models.list"
+            | "sessions.list"
+            | "sessions.read"
+            | "folders.list"
+            | "notes.list"
+            | "notes.read"
+            | "worktrees.list"
+            | "agents.list"
+            | "agents.read"
+            | "agents.wait"
+            | "artifacts.list"
+            | "artifacts.read"
+            | "memory.read"
+            | "memory.search"
+            | "soul.read"
+            | "habits.list"
+    )
 }
 /// Why a request failed. A server on the ACP SDK reports its own exceptions as
 /// "Internal error" and puts the reason, which is what a person can act on,
@@ -2092,6 +2267,25 @@ fn background_stalled(dispatch: &BackgroundDispatch) -> bool {
         .filter_map(|path| touched(&path))
         .min()
         .is_none_or(|quiet| quiet >= BACKGROUND_STALL)
+}
+
+fn usage_window(update: &Value) -> Option<u64> {
+    let usage = update
+        .get("usage")
+        .or_else(|| update.get("tokenUsage"))
+        .or_else(|| update.get("token_usage"))
+        .unwrap_or(update);
+    [
+        "window",
+        "size",
+        "contextWindow",
+        "context_window",
+        "maxTokens",
+        "max_tokens",
+    ]
+    .iter()
+    .find_map(|key| usage[*key].as_u64())
+    .filter(|window| *window > 0)
 }
 
 fn usage_events(update: &Value, events: &mut Vec<Event>) {
@@ -3802,7 +3996,8 @@ mod tests {
             .any(|event| matches!(event, Event::FollowUp(m) if m.id == "m1")));
         assert!(!events.contains(&Event::Done));
         assert!(!p.done);
-        assert!(p.acp.deadline.is_some());
+        assert!(p.acp.deadline.is_none());
+        assert!(p.acp_tick(&mut out).unwrap().is_empty());
         assert_eq!(p.acp.trailing, vec![steer["id"].as_str().unwrap()]);
 
         // Streaming continues after the steer.
@@ -3952,7 +4147,8 @@ mod tests {
             .unwrap();
         assert!(!mid.contains(&Event::Done));
         assert!(!p.done);
-        assert!(p.acp.deadline.is_some());
+        assert!(p.acp.deadline.is_none());
+        assert!(p.acp_tick(&mut out).unwrap().is_empty());
         let end = p
             .frame(
                 json!({"id":s2_id,"result":{"stopReason":"end_turn"}}),
@@ -4445,9 +4641,7 @@ mod tests {
     }
     #[test]
     fn agy_names_its_conversation_only_through_live_session_info_updates() {
-        let info = |session: &str, title: &str| {
-            json!({"method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"session_info_update","title":title}}})
-        };
+        let info = |session: &str, title: &str| json!({"method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"session_info_update","title":title}}});
         let mut out = Vec::new();
         let mut p = protocol(Kind::Antigravity);
         p.acp.session = "s".into();
@@ -4460,12 +4654,18 @@ mod tests {
             vec![Event::Title("Debug Agent Freezing Issue".into())]
         );
         assert!(p.frame(info("s", "  "), &mut out).unwrap().is_empty());
-        assert!(p.frame(info("other", "Not ours"), &mut out).unwrap().is_empty());
+        assert!(p
+            .frame(info("other", "Not ours"), &mut out)
+            .unwrap()
+            .is_empty());
         // Other ACP harnesses keep their own naming.
         let mut devin = protocol(Kind::Devin);
         devin.acp.session = "s".into();
         devin.acp.stage = Stage::Prompt;
-        assert!(devin.frame(info("s", "Resume repo work"), &mut out).unwrap().is_empty());
+        assert!(devin
+            .frame(info("s", "Resume repo work"), &mut out)
+            .unwrap()
+            .is_empty());
     }
     #[test]
     fn antigravity_configure_applies_auto_compact_override_without_clobbering_explicit_env() {
@@ -4508,5 +4708,240 @@ mod tests {
 
         super::set_antigravity_auto_compact(Some("   ".into()));
         assert_eq!(env_value(Kind::Antigravity, None), None);
+    }
+    #[test]
+    fn antigravity_sessions_attach_monocode_app_mcp_for_orchestrators_and_delegating_threads() {
+        let app_env: HashMap<String, String> = [
+            ("MONOCODE_APP_ENDPOINT", "127.0.0.1:43210"),
+            ("MONOCODE_APP_TOKEN", "secret"),
+            ("MONOCODE_APP_SESSION", "42"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+
+        // Ordinary delegating thread: session/new includes monocode_app (thread mode).
+        let mut ordinary = protocol(Kind::Antigravity);
+        ordinary.request.settings.environment = app_env.clone();
+        let mut out = Vec::new();
+        ordinary.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        assert_eq!(new["method"], "session/new");
+        let servers = new["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], crate::mono::bridge::MCP_SERVER);
+        assert_eq!(servers[0]["args"], json!(["app-mcp", "thread"]));
+        assert_eq!(servers[0]["env"].as_array().unwrap().len(), 3);
+
+        // Resumed Orchestrator lead (even in plan mode): session/resume sends monocode_app.
+        let mut lead = protocol(Kind::Antigravity);
+        lead.request.provider_id = Some("agy-conv-1".into());
+        lead.request.settings.environment = app_env.clone();
+        lead.request.settings.orchestrator_enabled = true;
+        lead.request.settings.plan = true;
+        lead.acp_session(&mut out).unwrap();
+        let resume = last(&mut out);
+        assert_eq!(resume["method"], "session/resume");
+        let servers = resume["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], crate::mono::bridge::MCP_SERVER);
+        assert_eq!(servers[0]["args"], json!(["app-mcp", "thread"]));
+
+        // Worker agent (no app credentials): never receives monocode_app.
+        let mut worker = protocol(Kind::Antigravity);
+        worker.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        assert_eq!(new["params"]["mcpServers"], json!([]));
+
+        // Ordinary read-only thread (not a lead or operator): skips monocode_app.
+        let mut read_only = protocol(Kind::Antigravity);
+        read_only.request.settings.environment = app_env.clone();
+        read_only.request.settings.access = AccessMode::ReadOnly;
+        read_only.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        assert_eq!(new["params"]["mcpServers"], json!([]));
+
+        // Probe runs skip all MCP servers even if env were present.
+        let mut probe = protocol(Kind::Antigravity);
+        probe.probe = true;
+        probe.request.settings.environment = app_env;
+        probe.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        assert_eq!(new["params"]["mcpServers"], json!([]));
+    }
+    #[test]
+    fn antigravity_monocode_app_permissions_match_access_mode() {
+        let permission = |action: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "agy-s",
+                    "toolCall": {
+                        "toolCallId": "call-1",
+                        "name": "mcp_monocode_app_app",
+                        "title": "Run mcp_monocode_app_app",
+                        "kind": "other",
+                        "rawInput": {"action": action, "input": {}}
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+        };
+
+        // Auto mode auto-approves monocode_app calls on Antigravity.
+        let mut auto = protocol(Kind::Antigravity);
+        auto.acp.stage = Stage::Prompt;
+        auto.request.settings.access = AccessMode::Auto;
+        let mut out = Vec::new();
+        let events = auto.frame(permission("agents.start"), &mut out).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
+
+        // Supervised mode asks the user with a clean action-based title.
+        let mut supervised = protocol(Kind::Antigravity);
+        supervised.acp.stage = Stage::Prompt;
+        supervised.request.settings.access = AccessMode::Supervised;
+        out.clear();
+        let events = supervised.frame(permission("agents.start"), &mut out).unwrap();
+        assert!(out.is_empty());
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Approval(approval)] if approval.title == "Allow agents.start?"
+        ));
+
+        // Planning mode allows read-only app actions and denies mutating ones.
+        let mut planning = protocol(Kind::Antigravity);
+        planning.acp.stage = Stage::Prompt;
+        planning.request.settings.access = AccessMode::Auto;
+        planning.request.settings.plan = true;
+        out.clear();
+        let events = planning.frame(permission("agents.list"), &mut out).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
+        out.clear();
+        let events = planning.frame(permission("agents.start"), &mut out).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "deny");
+
+        // Monos auto-approve monocode_app even in Supervised mode.
+        let mut mono = protocol(Kind::Antigravity);
+        mono.acp.stage = Stage::Prompt;
+        mono.request.settings.access = AccessMode::Supervised;
+        mono.request.settings.mono = Some(crate::agent::MonoContext {
+            mono: Default::default(),
+            root: "/monos".into(),
+            executable: "/bin/monocode-gpui".into(),
+        });
+        out.clear();
+        let events = mono.frame(permission("sessions.start"), &mut out).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
+    }
+    #[test]
+    fn acp_normal_prompts_have_no_deadline_while_setup_configure_and_probe_stay_bounded() {
+        let kinds = [
+            Kind::Antigravity,
+            Kind::Grok,
+            Kind::Fx,
+            Kind::Devin,
+            Kind::Dsh,
+            Kind::Hermes,
+            Kind::Cursor,
+        ];
+        for kind in kinds {
+            assert!(kind.is_acp(), "{kind:?} should be ACP");
+            let bounded = kind != Kind::Cursor;
+            let mut p = protocol(kind);
+            p.request.settings.effort = Some("high".into());
+            let mut out = Vec::new();
+
+            p.acp_start(&mut out).unwrap();
+            assert_eq!(last(&mut out)["method"], "initialize");
+            assert_eq!(p.acp.deadline.is_some(), bounded, "{kind:?} initialize");
+
+            p.acp_session(&mut out).unwrap();
+            let new = last(&mut out);
+            assert_eq!(new["method"], "session/new");
+            assert_eq!(p.acp.deadline.is_some(), bounded, "{kind:?} session/new");
+
+            let setup = json!({
+                "sessionId": "s",
+                "models": {"currentModelId": "m"},
+                "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}, {"id": "auto"}]},
+                "configOptions": [
+                    {"id": "reasoning_effort", "category": "thought_level", "currentValue": "low", "options": [{"value": "low"}, {"value": "high"}]}
+                ]
+            });
+            p.frame(json!({"id": new["id"], "result": setup}), &mut out)
+                .unwrap();
+
+            let mut saw_configure = false;
+            loop {
+                let request = last(&mut out);
+                if request["method"] == "session/prompt" {
+                    assert!(
+                        p.acp.deadline.is_none(),
+                        "{kind:?} normal session/prompt must not have a wall-clock deadline"
+                    );
+                    assert!(p.acp_tick(&mut out).unwrap().is_empty());
+                    break;
+                }
+                saw_configure = true;
+                assert_eq!(p.acp.deadline.is_some(), bounded, "{kind:?} configure");
+                p.frame(json!({"id": request["id"], "result": {}}), &mut out)
+                    .unwrap();
+            }
+            assert!(
+                saw_configure,
+                "{kind:?} should have sent at least one configure RPC"
+            );
+        }
+
+        // Probe requests still retain bounded deadlines across ACP providers.
+        for kind in [
+            Kind::Cursor,
+            Kind::Grok,
+            Kind::Antigravity,
+            Kind::Hermes,
+            Kind::Dsh,
+            Kind::Devin,
+        ] {
+            let mut p = protocol(kind);
+            p.probe = true;
+            let mut out = Vec::new();
+            p.acp_start(&mut out).unwrap();
+            assert!(
+                p.acp.deadline.is_some(),
+                "{kind:?} probe initialize must stay bounded"
+            );
+        }
+    }
+    #[test]
+    fn grok_compaction_retains_a_bounded_deadline() {
+        let mut p = protocol(Kind::Grok);
+        p.compact = true;
+        let mut out = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        p.frame(
+            json!({"id": new["id"], "result": {"sessionId": "s"}}),
+            &mut out,
+        )
+        .unwrap();
+        let request = last(&mut out);
+        assert_eq!(request["method"], "_x.ai/compact_conversation");
+        assert!(p.acp.deadline.is_some());
+
+        p.acp.deadline = Some(Instant::now() - Duration::from_secs(1));
+        let err = p.acp_tick(&mut out).unwrap_err();
+        assert!(
+            err.contains("_x.ai/compact_conversation timed out"),
+            "unexpected error: {err}"
+        );
     }
 }

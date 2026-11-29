@@ -157,6 +157,19 @@ export function applyHarnessEvent(
         return rest;
       }
       return { ...session, backgroundTasks: event.tasks };
+    case "swarm.updated": {
+      const prevLen = session.swarm?.posts.length ?? 0;
+      const nextLen = event.swarm.posts.length;
+      const delta = Math.max(0, nextLen - prevLen);
+      const prevUnread = session.swarm?.unreadPosts ?? 0;
+      return {
+        ...session,
+        swarm: {
+          ...event.swarm,
+          unreadPosts: delta > 0 ? prevUnread + delta : prevUnread,
+        },
+      };
+    }
     case "plan":
       return upsertPlan(session, event);
     case "session.error":

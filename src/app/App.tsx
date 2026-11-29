@@ -1,4 +1,6 @@
 import { browserTabLabel } from "../features/browser/model/browserUrl";
+import { fetchAntigravitySwarm } from "../features/sessions/model/antigravitySwarm";
+import { stopSwarmState } from "../features/sessions/model/swarm";
 import { recoverMobileUsage } from "../features/mobile/model/mobileUsageLimit";
 import { sessionConversationPage } from "../features/agent-app/model/sessionConversation";
 import { useMobileWorkspace } from "../features/mobile/hooks/useMobileWorkspace";
@@ -2497,6 +2499,30 @@ function Workspace({
       : (monoViewSession?.id ?? active?.id);
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+
+  // Restore persisted Antigravity /swarm state from disk when viewing a session.
+  const activeAntigravityProviderId =
+    active?.harness === "antigravity" && !active.swarm
+      ? active.providerSessionId
+      : undefined;
+  const activeAntigravityBusy = Boolean(active?.busy);
+  useEffect(() => {
+    const sessionId = active?.id;
+    const providerId = activeAntigravityProviderId;
+    if (!sessionId || !providerId) return;
+    let cancelled = false;
+    void fetchAntigravitySwarm(providerId, activeAntigravityBusy).then((swarm) => {
+      if (cancelled || !swarm) return;
+      setSessions((current) =>
+        current.map((s) =>
+          s.id === sessionId && !s.swarm ? { ...s, swarm } : s,
+        ),
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [active?.id, activeAntigravityProviderId, activeAntigravityBusy]);
 
   // Sessions that belong in the UI: a habit's hidden run is not one of them,
   // and asks through its Mono's chat rather than on its own.
@@ -11339,7 +11365,10 @@ function Workspace({
           const completed = isPreparingHandoff(stopped)
             ? completeHandoff(stopped, buildDeterministicHandoff(stopped))
             : stopped;
-          const ready = { ...completed, worktreePreparing: undefined };
+          const withStoppedSwarm = completed.swarm
+            ? { ...completed, swarm: stopSwarmState(completed.swarm) }
+            : completed;
+          const ready = { ...withStoppedSwarm, worktreePreparing: undefined };
           return ready.queuedMessages?.length
             ? { ...ready, queueStatus: "paused" }
             : ready;
