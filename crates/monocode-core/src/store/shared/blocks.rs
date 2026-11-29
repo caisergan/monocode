@@ -372,23 +372,43 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
         {
             let input: Value =
                 serde_json::from_str(&call.input).unwrap_or(json!({"command":call.input}));
+            let shown = call.presentation();
+            let display_kind = call
+                .display
+                .as_ref()
+                .and_then(|d| d["kind"].as_str())
+                .filter(|k| !k.is_empty() && *k != "other");
             let kind = if matches!(call.panel(), Some(tasks::Panel::Agent(_))) {
                 "agent"
+            } else if shown.command.is_some()
+                || matches!(display_kind, Some("execute" | "shell" | "bash"))
+            {
+                "execute"
             } else {
                 match call.name.as_str() {
-                    "Bash" | "commandExecution" => "execute",
+                    "Bash" | "commandExecution" | "run_command" | "Run run_command" => "execute",
                     "Read" => "read",
                     "Write" => "write",
                     "Edit" | "fileChange" => "edit",
                     "Grep" | "Glob" | "webSearch" => "search",
                     "Agent" | "Task" | "collabAgentToolCall" | "subAgentActivity" => "agent",
-                    _ => "other",
+                    _ => display_kind.unwrap_or("other"),
                 }
             };
             block["tool"]["kind"] = json!(kind);
-            block["tool"]["title"] = json!(input["command"]
-                .as_str()
-                .filter(|s| !s.is_empty())
+            let command = shown.command.as_deref().or_else(|| {
+                [
+                    "command",
+                    "CommandLine",
+                    "commandLine",
+                    "command_line",
+                    "cmd",
+                    "script",
+                ]
+                .into_iter()
+                .find_map(|key| input[key].as_str().filter(|s| !s.is_empty()))
+            });
+            block["tool"]["title"] = json!(command
                 .or(input["path"].as_str())
                 .or(input["file_path"].as_str())
                 .unwrap_or(&call.name));

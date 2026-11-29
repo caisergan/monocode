@@ -178,21 +178,35 @@ export function eventsFromAcpUpdate(params: unknown): HarnessEvent[] {
     );
     if (!callId) return [];
     const status = stringField(update, "status") ?? stringField(tool, "status");
-    const toolKind = stringField(update, "kind") ?? stringField(tool, "kind");
+    const rawToolKind = stringField(update, "kind") ?? stringField(tool, "kind");
+    const rawToolName = (
+      stringField(tool, "name") ??
+      stringField(update, "name") ??
+      ""
+    )
+      .trim()
+      .toLowerCase();
+    const command = extractShellCommand(
+      update.rawInput,
+      tool.rawInput,
+      update.raw_input,
+      tool.raw_input,
+      update.input,
+      tool.input,
+      update,
+    );
+    const toolKind =
+      rawToolKind && rawToolKind !== "other"
+        ? rawToolKind
+        : command || rawToolName === "run_command"
+          ? "execute"
+          : rawToolKind;
     const preview = extractToolPreview(update, tool);
     const title =
       composeToolTitle({
         kind: toolKind,
         title: toolLabel(update) ?? toolLabel(tool),
-        command: extractShellCommand(
-          update.rawInput,
-          tool.rawInput,
-          update.raw_input,
-          tool.raw_input,
-          update.input,
-          tool.input,
-          update,
-        ),
+        command,
         skill: extractSkillName(
           update.rawInput,
           tool.rawInput,

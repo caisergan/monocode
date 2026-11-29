@@ -147,15 +147,11 @@ impl Conversation {
         cx.emit(SessionChanged);
         cx.notify();
     }
-    /// withCreatedPullRequests: when a turn ends, the PRs its agent opened
-    /// with `gh pr create` join the session's links, newest first.
-    pub(super) fn link_created_pull_requests(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = monocode_core::session_groups::with_created_pull_requests(
-            self.summary.work_item.as_ref(),
-            self.transcript.read(cx).history_rows(),
-        ) else {
-            return;
-        };
+    fn apply_linked_work_item(
+        &mut self,
+        item: monocode_core::session_groups::WorkItem,
+        cx: &mut Context<Self>,
+    ) {
         self.summary.work_item = Some(item.clone());
         let store = self.store.clone();
         let id = self.summary.id;
@@ -166,6 +162,61 @@ impl Conversation {
             .detach();
         cx.emit(SessionChanged);
         cx.notify();
+    }
+    /// Prepend newly opened pull requests to the session's links.
+    pub(super) fn link_pull_requests(
+        &mut self,
+        items: Vec<monocode_core::session_groups::WorkItem>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(item) = monocode_core::session_groups::merge_created_pull_requests(
+            self.summary.work_item.as_ref(),
+            items,
+        ) else {
+            return false;
+        };
+        self.apply_linked_work_item(item, cx);
+        true
+    }
+    /// withCreatedPullRequests: when a turn ends, the PRs its agent opened
+    /// with `gh pr create` join the session's links, newest first.
+    pub(super) fn link_created_pull_requests(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = monocode_core::session_groups::with_created_pull_requests(
+            self.summary.work_item.as_ref(),
+            self.transcript.read(cx).history_rows(),
+        ) else {
+            return;
+        };
+        self.apply_linked_work_item(item, cx);
+    }
+    /// Link PRs opened by Antigravity `/swarm` members. Disk reloads only
+    /// backfill unlinked sessions; live updates link newly opened PRs once so
+    /// a link removed by hand stays removed.
+    pub(super) fn link_swarm_pull_requests(
+        &mut self,
+        prs: Vec<monocode_core::session_groups::WorkItem>,
+        from_disk: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut fresh = Vec::new();
+        for item in prs {
+            let key = (item.repo.to_ascii_lowercase(), item.number);
+            if self.seen_swarm_prs.insert(key) {
+                fresh.push(item);
+            }
+        }
+        if fresh.is_empty() || (from_disk && self.summary.work_item.is_some()) {
+            return;
+        }
+        self.link_pull_requests(fresh, cx);
+    }
+    pub(crate) fn swarm_created_pull_requests(
+        &self,
+    ) -> Vec<monocode_core::session_groups::WorkItem> {
+        self.swarm
+            .as_ref()
+            .map(monocode_core::tool::swarm::SwarmState::created_pull_requests)
+            .unwrap_or_default()
     }
     /// The provider's own name for the conversation (agy's
     /// `session_info_update`) replaces the first-message placeholder once.
@@ -499,6 +550,104 @@ mod tests {
                 .unwrap()
                 .work_item
                 .is_some()
+        );
+    }
+    #[gpui::test]
+    fn antigravity_run_command_and_swarm_link_opened_pull_requests(cx: &mut gpui::TestAppContext) {
+        use monocode_core::{
+            session_groups::parse_github_work_item,
+            tool::{
+                ToolCall,
+                swarm::{SwarmMember, SwarmState},
+            },
+            transcript::Row,
+        };
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store)
+            .unwrap()
+            .create("antigravity", "/tmp")
+            .unwrap();
+        let id = summary.id;
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+
+        let mut run_cmd = ToolCall::new("agy_pr_1", "Create PR");
+        run_cmd.display = Some(serde_json::json!({
+            "name": "run_command",
+            "title": "Create PR",
+            "kind": "execute"
+        }));
+        run_cmd.input = serde_json::json!({
+            "CommandLine": "gh pr create --title 'Fix agy' --fill",
+            "Cwd": "/tmp"
+        })
+        .to_string();
+        run_cmd.output = "https://github.com/acme/app/pull/81\n".into();
+        let rows = vec![
+            Row {
+                role: "user".into(),
+                text: "Open a PR".into(),
+                first: true,
+                sent_at: None,
+            },
+            Row {
+                role: "tool".into(),
+                text: serde_json::to_string(&run_cmd).unwrap(),
+                first: true,
+                sent_at: None,
+            },
+        ];
+        view.update(cx, |v, cx| {
+            v.transcript.update(cx, |t, cx| t.patch(0, rows, cx));
+            v.link_created_pull_requests(cx);
+        });
+        cx.run_until_parked();
+        let numbers = |cx: &mut gpui::TestAppContext| {
+            view.read_with(cx, |v, _| {
+                v.summary
+                    .work_item
+                    .as_ref()
+                    .map(|item| item.links().iter().map(|i| i.number).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            })
+        };
+        assert_eq!(numbers(cx), vec![81]);
+
+        let pr82 = parse_github_work_item("https://github.com/acme/app/pull/82").unwrap();
+        let pr83 = parse_github_work_item("https://github.com/acme/app/pull/83").unwrap();
+        let swarm_with = |prs: Vec<monocode_core::session_groups::WorkItem>| SwarmState {
+            id: "swarm-1".into(),
+            members: vec![SwarmMember {
+                name: "worker-1".into(),
+                created_pull_requests: prs,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| {
+            v.apply_swarm_state(swarm_with(vec![pr82.clone()]), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(numbers(cx), vec![82, 81]);
+
+        // Manually removing #82 stays removed on repeat swarm snapshots, while #83 links.
+        view.update(cx, |v, cx| {
+            v.summary.work_item = None;
+            v.apply_swarm_state(swarm_with(vec![pr82.clone()]), cx);
+        });
+        cx.run_until_parked();
+        assert!(numbers(cx).is_empty());
+
+        view.update(cx, |v, cx| {
+            v.apply_swarm_state(swarm_with(vec![pr83, pr82]), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(numbers(cx), vec![83]);
+        let saved = locked(&store).unwrap().sessions().unwrap();
+        assert_eq!(
+            saved.into_iter().find(|s| s.id == id).unwrap().work_item.unwrap().number,
+            83
         );
     }
 }

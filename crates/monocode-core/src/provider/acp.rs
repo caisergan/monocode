@@ -1512,26 +1512,38 @@ impl Protocol {
                 if is_new && self.request.kind == Kind::Hermes && hermes::approval_card(id) {
                     return;
                 }
+                let agy_wire_name = (self.request.kind == Kind::Antigravity)
+                    .then(|| agy_tool_name(tool, tool["title"].as_str().unwrap_or("")));
                 if let Some(kind) = tool["kind"].as_str() {
                     // DSH calls every tool `other`: its name says what it does.
                     let kind = match tool["title"].as_str() {
                         Some(name) if self.request.kind == Kind::Dsh && kind == "other" => {
                             dsh_tool_kind(name)
                         }
+                        _ if agy_wire_name.as_deref() == Some("run_command") && kind == "other" => {
+                            "execute"
+                        }
                         _ => kind,
                     };
-                    self.acp.tool_kinds.insert(id.into(), kind.into());
+                    if kind != "other" || !self.acp.tool_kinds.contains_key(id) {
+                        self.acp.tool_kinds.insert(id.into(), kind.into());
+                    }
+                } else if agy_wire_name.as_deref() == Some("run_command")
+                    && !self.acp.tool_kinds.contains_key(id)
+                {
+                    self.acp.tool_kinds.insert(id.into(), "execute".into());
                 }
                 let call = self.tools.entry(id.into()).or_insert_with(|| {
                     ToolCall::new(
                         id,
                         tool["title"]
                             .as_str()
+                            .or_else(|| tool["name"].as_str())
                             .or_else(|| tool["kind"].as_str())
                             .unwrap_or("Tool"),
                     )
                 });
-                if let Some(title) = tool["title"].as_str() {
+                if let Some(title) = tool["title"].as_str().filter(|t| !t.trim().is_empty()) {
                     call.name = title.into();
                 }
                 // ACP titles are often prose; retain semantic kind/locations
@@ -1541,6 +1553,9 @@ impl Protocol {
                     .get("rawInput")
                     .or_else(|| tool.get("raw_input"))
                     .or_else(|| tool.get("args"))
+                    .filter(|input| {
+                        !input.is_null() && (call.input.is_empty() || !empty_tool_input(input))
+                    })
                 {
                     had_input = true;
                     call.input = input
@@ -1550,6 +1565,9 @@ impl Protocol {
                 }
                 let mut presentation = call.display.take().unwrap_or_else(|| json!({}));
                 presentation["title"] = json!(call.name);
+                if let Some(name) = tool["name"].as_str().filter(|s| !s.trim().is_empty()) {
+                    presentation["name"] = json!(name);
+                }
                 if let Some(kind) = self.acp.tool_kinds.get(id) {
                     presentation["kind"] = json!(kind);
                 }
@@ -1566,7 +1584,11 @@ impl Protocol {
                 } else if !output.is_empty() {
                     call.output = output;
                 }
-                if let Some(raw) = tool.get("rawOutput").filter(|_| call.output.is_empty()) {
+                if let Some(raw) = tool
+                    .get("rawOutput")
+                    .or_else(|| tool.get("raw_output"))
+                    .filter(|raw| !raw.is_null() && call.output.is_empty())
+                {
                     call.output = content_text(raw);
                 }
                 call.bound_output();
@@ -2051,6 +2073,15 @@ fn dsh_permission_mode(settings: &Settings) -> &'static str {
 fn is_dsh_subagent_tool(name: &str) -> bool {
     let name = name.trim().to_lowercase();
     name == "subagent" || name.starts_with("subagent_") || name.starts_with("subagent ")
+}
+fn empty_tool_input(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Object(map) => map.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    }
 }
 /// Canonical tool name for an Antigravity ACP tool update, preferring the wire
 /// `name` and falling back to `title` with any `"Run "` prefix stripped.
@@ -4943,5 +4974,81 @@ mod tests {
             err.contains("_x.ai/compact_conversation timed out"),
             "unexpected error: {err}"
         );
+    }
+    #[test]
+    fn antigravity_run_command_preserves_command_line_across_updates() {
+        let (mut p, mut out, _) = antigravity_prompting();
+        let session_id = p.acp.session.clone();
+        let events = p
+            .frame(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "call-pr",
+                            "name": "run_command",
+                            "title": "Create PR",
+                            "kind": "other",
+                            "status": "in_progress",
+                            "rawInput": {
+                                "CommandLine": "gh pr create --fill",
+                                "Cwd": "/repo",
+                                "WaitMsBeforeAsync": 5000
+                            }
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        let Some(Event::Tool(started)) = events.first() else {
+            panic!("expected tool event, got {events:?}");
+        };
+        assert_eq!(
+            started.presentation().command.as_deref(),
+            Some("gh pr create --fill")
+        );
+        assert_eq!(
+            started.display.as_ref().and_then(|d| d["kind"].as_str()),
+            Some("execute")
+        );
+        assert_eq!(
+            started.display.as_ref().and_then(|d| d["name"].as_str()),
+            Some("run_command")
+        );
+
+        // Completion updates with empty rawInput and rawOutput must keep CommandLine.
+        let events = p
+            .frame(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "call-pr",
+                            "kind": "other",
+                            "status": "completed",
+                            "rawInput": {},
+                            "rawOutput": "https://github.com/acme/app/pull/77\n"
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        let Some(Event::Tool(done)) = events.first() else {
+            panic!("expected tool event, got {events:?}");
+        };
+        assert_eq!(done.state, ToolState::Completed);
+        assert_eq!(
+            done.presentation().command.as_deref(),
+            Some("gh pr create --fill")
+        );
+        assert_eq!(done.output, "https://github.com/acme/app/pull/77\n");
     }
 }

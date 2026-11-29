@@ -129,6 +129,10 @@ impl Conversation {
     /// Update the conversation's live swarm snapshot and track unread board posts
     /// while the Swarm Sheet is folded.
     pub(super) fn apply_swarm_state(&mut self, next: SwarmState, cx: &mut Context<Self>) {
+        self.install_swarm_state(next, false, cx);
+    }
+
+    fn install_swarm_state(&mut self, next: SwarmState, from_disk: bool, cx: &mut Context<Self>) {
         let prev_len = self.swarm.as_ref().map_or(0, |s| s.posts.len());
         let next_len = next.posts.len();
         if next_len > prev_len {
@@ -154,7 +158,9 @@ impl Conversation {
         {
             self.swarm_sheet.selected_member = Some(member.name.clone());
         }
+        let swarm_prs = next.created_pull_requests();
         self.swarm = Some(next);
+        self.link_swarm_pull_requests(swarm_prs, from_disk, cx);
         self.note_subagents_changed(cx);
         cx.notify();
     }
@@ -178,7 +184,7 @@ impl Conversation {
             };
             let _ = this.update(cx, |this, cx| {
                 if this.swarm.is_none() {
-                    this.apply_swarm_state(state, cx);
+                    this.install_swarm_state(state, true, cx);
                 }
             });
         })

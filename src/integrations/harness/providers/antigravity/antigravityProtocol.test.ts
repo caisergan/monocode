@@ -115,6 +115,27 @@ describe.each(providers)("$id ACP protocol", ({ id, protocol, mode, blocks, mode
       .toEqual([{ type: "reasoning.delta", text: "think" }]);
     expect(parse({ sessionUpdate: "tool_call", toolCallId: "t", title: "Read file", kind: "read", status: "completed" }))
       .toMatchObject([{ type: "tool.updated", callId: "t", kind: "read", status: "completed" }]);
+    expect(
+      parse({
+        sessionUpdate: "tool_call",
+        toolCallId: "t-pr",
+        name: "run_command",
+        title: "Create PR",
+        kind: "other",
+        status: "completed",
+        rawInput: { CommandLine: "gh pr create --fill", Cwd: "/repo" },
+        rawOutput: "https://github.com/acme/app/pull/55\n",
+      }),
+    ).toMatchObject([
+      {
+        type: "tool.updated",
+        callId: "t-pr",
+        kind: "execute",
+        title: "gh pr create --fill",
+        status: "completed",
+        detail: "https://github.com/acme/app/pull/55",
+      },
+    ]);
     expect(parse({ sessionUpdate: "plan", entries: [{ content: "Check code", status: "pending" }] }))
       .toMatchObject([{ type: "tasks.updated", items: [{ text: "Check code" }] }]);
     expect(parse({ sessionUpdate: "available_commands_update", availableCommands: [] })).toEqual([]);
