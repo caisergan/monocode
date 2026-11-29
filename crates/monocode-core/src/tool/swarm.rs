@@ -154,6 +154,8 @@ pub struct SwarmMember {
     pub usage: Option<AgentUsage>,
     #[serde(default)]
     pub steps: Vec<AgentStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_pull_requests: Vec<crate::session_groups::WorkItem>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +243,19 @@ impl SwarmState {
 
     pub fn mention_count(&self) -> usize {
         self.posts.iter().map(|post| post.mentions.len()).sum()
+    }
+
+    /// Pull requests opened by swarm members, newest first, deduplicated.
+    pub fn created_pull_requests(&self) -> Vec<crate::session_groups::WorkItem> {
+        let mut created: Vec<crate::session_groups::WorkItem> = Vec::new();
+        for member in &self.members {
+            for item in &member.created_pull_requests {
+                if !created.iter().any(|seen| seen.same(item)) {
+                    created.push(item.clone());
+                }
+            }
+        }
+        created
     }
 
     /// Prioritize working members, then coordinator, then active selection, then waiting.
@@ -386,17 +401,90 @@ impl FileStamp {
     }
 }
 
+#[derive(Clone, Debug)]
+enum SwarmPrAction {
+    None,
+    CreatePr,
+    CheckTask(String),
+}
+
+#[derive(Clone, Debug)]
+struct PendingSwarmTool {
+    step_pos: Option<usize>,
+    pr_action: SwarmPrAction,
+}
+
 #[derive(Default)]
 struct MemberLogCache {
     offset: u64,
     usage: AgentUsage,
     has_usage: bool,
     steps: Vec<AgentStep>,
-    pending_tools: Vec<usize>,
+    pending_tools: Vec<PendingSwarmTool>,
+    bg_pr_tasks: HashSet<String>,
+    created_prs: Vec<crate::session_groups::WorkItem>,
     started_at: Option<u64>,
     last_tool: Option<String>,
     brief: Option<String>,
     model: Option<String>,
+}
+
+fn swarm_arg_string(args: &Value, keys: &[&str]) -> Option<String> {
+    let obj = args.as_object()?;
+    for key in keys {
+        let Some(value) = obj.get(*key) else { continue };
+        let Some(raw) = value.as_str() else { continue };
+        let decoded = serde_json::from_str::<String>(raw)
+            .ok()
+            .unwrap_or_else(|| raw.to_owned());
+        let trimmed = decoded.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn swarm_pr_action(name: &str, args: &Value) -> SwarmPrAction {
+    let lower = name.trim().to_ascii_lowercase();
+    let canonical = lower.strip_prefix("run ").unwrap_or(&lower);
+    if matches!(
+        canonical,
+        "run_command" | "bash" | "shell" | "execute" | "exec_command" | "commandexecution"
+    ) {
+        if let Some(cmd) = swarm_arg_string(
+            args,
+            &[
+                "CommandLine",
+                "commandLine",
+                "command_line",
+                "command",
+                "cmd",
+                "script",
+            ],
+        ) {
+            if crate::session_groups::is_pr_create_command(&cmd) {
+                return SwarmPrAction::CreatePr;
+            }
+        }
+    } else if crate::session_groups::is_github_create_pr_tool_name(canonical) {
+        return SwarmPrAction::CreatePr;
+    } else if matches!(canonical, "manage_task" | "command_status") {
+        if let Some(id) = swarm_arg_string(
+            args,
+            &[
+                "TaskId",
+                "taskId",
+                "task_id",
+                "CommandId",
+                "commandId",
+                "command_id",
+            ],
+        ) {
+            return SwarmPrAction::CheckTask(id);
+        }
+    }
+    SwarmPrAction::None
 }
 
 impl MemberLogCache {
@@ -519,7 +607,10 @@ impl MemberLogCache {
                             };
                             let pos = self.push_step(step);
                             if name != "swarm_wait" {
-                                self.pending_tools.push(pos);
+                                self.pending_tools.push(PendingSwarmTool {
+                                    step_pos: Some(pos),
+                                    pr_action: swarm_pr_action(name, args),
+                                });
                             }
                         }
                     } else if let Some(text) = record["response"]
@@ -538,21 +629,46 @@ impl MemberLogCache {
                     }
                 }
                 "GENERIC" => {
-                    if let Some(pos) = self.pending_tools.first().copied() {
-                        self.pending_tools.remove(0);
-                        if let Some(step) = self.steps.get_mut(pos) {
+                    if !self.pending_tools.is_empty() {
+                        let pending = self.pending_tools.remove(0);
+                        let content = record["content"].as_str().unwrap_or("");
+                        match pending.pr_action {
+                            SwarmPrAction::CreatePr => {
+                                if let Some(item) =
+                                    crate::session_groups::created_pull_request_from_output(content)
+                                {
+                                    self.created_prs.push(item);
+                                } else if let Some(task_id) =
+                                    crate::session_groups::extract_background_task_id(content)
+                                {
+                                    self.bg_pr_tasks.insert(task_id);
+                                }
+                            }
+                            SwarmPrAction::CheckTask(task_id) => {
+                                if self.bg_pr_tasks.contains(&task_id) {
+                                    if let Some(item) =
+                                        crate::session_groups::created_pull_request_from_output(
+                                            content,
+                                        )
+                                    {
+                                        self.created_prs.push(item);
+                                    }
+                                }
+                            }
+                            SwarmPrAction::None => {}
+                        }
+                        if let Some(step) = pending.step_pos.and_then(|pos| self.steps.get_mut(pos))
+                        {
                             let status = record["status"].as_str().unwrap_or("DONE");
                             step.state = Some(match status {
                                 "ERROR" | "FAILED" => ToolState::Failed,
                                 "CANCELLED" | "CANCELED" => ToolState::Cancelled,
                                 _ => ToolState::Completed,
                             });
-                            if step.detail.is_empty() {
-                                if let Some(content) = record["content"].as_str() {
-                                    let cleaned = strip_tool_timestamps(content);
-                                    if !cleaned.is_empty() {
-                                        step.detail = truncate_chars(&cleaned, MAX_STEP_DETAIL);
-                                    }
+                            if step.detail.is_empty() && !content.is_empty() {
+                                let cleaned = strip_tool_timestamps(content);
+                                if !cleaned.is_empty() {
+                                    step.detail = truncate_chars(&cleaned, MAX_STEP_DETAIL);
                                 }
                             }
                         }
@@ -567,14 +683,12 @@ impl MemberLogCache {
     fn push_step(&mut self, step: AgentStep) -> usize {
         if self.steps.len() >= MAX_MEMBER_STEPS {
             self.steps.remove(0);
-            self.pending_tools.retain_mut(|ix| {
-                if *ix == 0 {
-                    false
-                } else {
-                    *ix -= 1;
-                    true
-                }
-            });
+            for pending in &mut self.pending_tools {
+                pending.step_pos = match pending.step_pos {
+                    Some(0) | None => None,
+                    Some(ix) => Some(ix - 1),
+                };
+            }
         }
         self.steps.push(step);
         self.steps.len() - 1
@@ -870,6 +984,17 @@ impl SwarmReader {
                     }
                 }
             }
+            let mut created_pull_requests = Vec::new();
+            if let Some(cache) = cache {
+                for item in cache.created_prs.iter().rev() {
+                    if !created_pull_requests
+                        .iter()
+                        .any(|seen: &crate::session_groups::WorkItem| seen.same(item))
+                    {
+                        created_pull_requests.push(item.clone());
+                    }
+                }
+            }
             members.push(SwarmMember {
                 name: name.clone(),
                 conversation_id: cid,
@@ -884,6 +1009,7 @@ impl SwarmReader {
                 brief,
                 usage,
                 steps,
+                created_pull_requests,
             });
         }
         members.sort_by(|a, b| {
@@ -1531,5 +1657,29 @@ mod tests {
         assert_eq!(cache.steps.len(), 1);
         assert_eq!(cache.steps[0].kind, "message");
         assert_eq!(cache.steps[0].text, "Finished review.");
+    }
+
+    #[test]
+    fn member_log_captures_pull_requests_from_run_command_async_and_mcp() {
+        let mut cache = MemberLogCache::default();
+        let lines = [
+            // Direct run_command with JSON-quoted CommandLine (as agy writes in transcript.jsonl).
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"gh pr create --fill\""}}]}"#,
+            r#"{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: 2026-11-30\nhttps://github.com/acme/app/pull/201\n"}"#,
+            // Non-PR command must be ignored.
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"gh pr view 999\""}}]}"#,
+            r#"{"step_index":4,"type":"GENERIC","status":"DONE","content":"https://github.com/acme/app/pull/999\n"}"#,
+            // Backgrounded run_command followed by manage_task status.
+            r#"{"step_index":5,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"gh pr create --draft\""}}]}"#,
+            r#"{"step_index":6,"type":"GENERIC","status":"DONE","content":"Task ID: task-55"}"#,
+            r#"{"step_index":7,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"manage_task","args":{"Action":"\"status\"","TaskId":"\"task-55\""}}]}"#,
+            r#"{"step_index":8,"type":"GENERIC","status":"DONE","content":"https://github.com/acme/app/pull/202\n"}"#,
+            // GitHub MCP create_pull_request.
+            r#"{"step_index":9,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"mcp_github_create_pull_request","args":{"owner":"\"acme\"","repo":"\"app\""}}]}"#,
+            r#"{"step_index":10,"type":"GENERIC","status":"DONE","content":"{\"html_url\":\"https://github.com/acme/app/pull/203\"}"}"#,
+        ];
+        assert!(cache.feed(lines.join("\n").as_bytes()));
+        let numbers: Vec<u64> = cache.created_prs.iter().map(|p| p.number).collect();
+        assert_eq!(numbers, vec![201, 202, 203]);
     }
 }

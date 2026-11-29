@@ -1560,3 +1560,242 @@ fn extract_host_orchestration_info_accepts_direct_and_wrapped_replies() {
     );
     assert_eq!(super::extract_host_orchestration_info(json!({ "ok": true })), None);
 }
+
+#[gpui::test]
+fn worker_opened_pull_requests_link_to_their_orchestrator_lead(cx: &mut TestAppContext) {
+    use monocode_core::{
+        tool::{ToolCall, ToolState},
+        transcript::Row,
+    };
+    let (window, _, lead_id) = lead(cx);
+    let worker_id = window
+        .update(cx, |shell, _, cx| {
+            let worker_summary = locked(&shell.store)
+                .unwrap()
+                .create("antigravity", "/tmp")
+                .unwrap();
+            let worker_id = worker_summary.id;
+            shell
+                .session_summaries
+                .insert(worker_id, worker_summary.clone());
+            shell.add_loaded(worker_summary, cx);
+            shell.save_summary(
+                lead_id,
+                Summary {
+                    tasks: vec![SummaryTask {
+                        session: Some(worker_id),
+                        name: "pr-worker".into(),
+                        title: "pr-worker: Open PR".into(),
+                        provider: "antigravity".into(),
+                        model: None,
+                        status: "running".into(),
+                        outcome: None,
+                    }],
+                    live: true,
+                },
+                cx,
+            );
+            // Put the worker into the running state first so settling emits Finished.
+            shell.sessions[&worker_id].update(cx, |v, cx| {
+                v.loaded = true;
+                v.busy = true;
+                cx.emit(crate::conversation::SessionChanged);
+            });
+            worker_id
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let mut run_cmd = ToolCall::new("agy_worker_pr", "Create PR");
+    run_cmd.display = Some(json!({
+        "name": "run_command",
+        "title": "Create PR",
+        "kind": "execute"
+    }));
+    run_cmd.input = json!({
+        "CommandLine": "gh pr create --title 'Fix orchestrator PR' --fill",
+        "Cwd": "/tmp"
+    })
+    .to_string();
+    run_cmd.output = "https://github.com/acme/app/pull/51\n".into();
+    run_cmd.state = ToolState::Completed;
+
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&worker_id].update(cx, |v, cx| {
+                let rows = vec![
+                    Row {
+                        role: "user".into(),
+                        text: "Open a PR for the fix".into(),
+                        first: true,
+                        sent_at: None,
+                    },
+                    Row {
+                        role: "tool".into(),
+                        text: serde_json::to_string(&run_cmd).unwrap(),
+                        first: true,
+                        sent_at: None,
+                    },
+                ];
+                v.transcript.update(cx, |t, cx| t.patch(0, rows, cx));
+                v.busy = false;
+                cx.emit(crate::conversation::SessionChanged);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let (lead_pr, summary_pr, stored_pr) = window
+        .update(cx, |shell, _, cx| {
+            let lead_pr = shell.sessions[&lead_id]
+                .read(cx)
+                .summary
+                .work_item
+                .as_ref()
+                .map(|w| (w.repo.clone(), w.number));
+            let summary_pr = shell
+                .session_summaries
+                .get(&lead_id)
+                .and_then(|s| s.work_item.as_ref())
+                .map(|w| (w.repo.clone(), w.number));
+            let stored_pr = locked(&shell.store)
+                .unwrap()
+                .sessions()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == lead_id)
+                .and_then(|s| s.work_item)
+                .map(|w| (w.repo, w.number));
+            (lead_pr, summary_pr, stored_pr)
+        })
+        .unwrap();
+    assert_eq!(lead_pr, Some(("acme/app".into(), 51)));
+    assert_eq!(summary_pr, Some(("acme/app".into(), 51)));
+    assert_eq!(stored_pr, Some(("acme/app".into(), 51)));
+
+    // Manually removing the link from the lead stays removed even when the agent is closed.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.orchestrations.backfilled_leads.insert(lead_id);
+            if let Some(summary) = shell.session_summaries.get_mut(&lead_id) {
+                summary.work_item = None;
+            }
+            shell.sessions[&lead_id].update(cx, |v, _| v.summary.work_item = None);
+            let _ = locked(&shell.store)
+                .unwrap()
+                .set_work_item(lead_id, None);
+        })
+        .unwrap();
+    let closed = call(
+        window,
+        lead_id,
+        "close-pr-worker",
+        "agents.close",
+        json!({"name": "pr-worker"}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(closed["closed"], true);
+    let after_close = window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&lead_id].read(cx).summary.work_item.clone()
+        })
+        .unwrap();
+    assert_eq!(after_close, None);
+}
+
+#[gpui::test]
+fn saved_unlinked_orchestrator_lead_backfills_pr_from_past_agent_on_load(cx: &mut TestAppContext) {
+    use monocode_core::{
+        tool::{ToolCall, ToolState},
+        transcript::Row,
+    };
+    let (window, _, lead_id) = lead(cx);
+    let mut run_cmd = ToolCall::new("agy_past_pr", "Run run_command");
+    run_cmd.input = json!({
+        "CommandLine": "gh pr create --fill",
+        "Cwd": "/tmp"
+    })
+    .to_string();
+    run_cmd.output = "https://github.com/acme/app/pull/62\n".into();
+    run_cmd.state = ToolState::Completed;
+
+    window
+        .update(cx, |shell, _, cx| {
+            let past_worker = {
+                let mut store = locked(&shell.store).unwrap();
+                let worker = store.create("antigravity", "/tmp").unwrap();
+                store
+                    .write_rows(
+                        worker.id,
+                        0,
+                        &[
+                            Row {
+                                role: "user".into(),
+                                text: "Open PR".into(),
+                                first: true,
+                                sent_at: None,
+                            },
+                            Row {
+                                role: "tool".into(),
+                                text: serde_json::to_string(&run_cmd).unwrap(),
+                                first: true,
+                                sent_at: None,
+                            },
+                        ],
+                    )
+                    .unwrap();
+                worker
+            };
+            shell
+                .session_summaries
+                .insert(past_worker.id, past_worker.clone());
+            shell.orchestrations.backfilled_leads.remove(&lead_id);
+            let mut task = SummaryTask {
+                session: Some(past_worker.id),
+                name: "past-worker".into(),
+                title: "past-worker: Fix".into(),
+                provider: "antigravity".into(),
+                model: None,
+                status: "done".into(),
+                outcome: Some("done".into()),
+            };
+            task.close();
+            shell.save_summary(
+                lead_id,
+                Summary {
+                    tasks: vec![task],
+                    live: false,
+                },
+                cx,
+            );
+            // Simulate opening / loading the saved unlinked lead.
+            shell.sessions[&lead_id].update(cx, |_, cx| {
+                cx.emit(crate::conversation::SessionChanged);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let (lead_pr, stored_pr) = window
+        .update(cx, |shell, _, cx| {
+            let lead_pr = shell.sessions[&lead_id]
+                .read(cx)
+                .summary
+                .work_item
+                .as_ref()
+                .map(|w| (w.repo.clone(), w.number));
+            let stored_pr = locked(&shell.store)
+                .unwrap()
+                .sessions()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == lead_id)
+                .and_then(|s| s.work_item)
+                .map(|w| (w.repo, w.number));
+            (lead_pr, stored_pr)
+        })
+        .unwrap();
+    assert_eq!(lead_pr, Some(("acme/app".into(), 62)));
+    assert_eq!(stored_pr, Some(("acme/app".into(), 62)));
+}

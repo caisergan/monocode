@@ -224,7 +224,7 @@ export function isExecuteTool(kind?: string, title?: string): boolean {
   const key = kind?.trim().toLowerCase() ?? "";
   if (key === "execute" || key === "shell" || key === "bash") return true;
   if (key && key !== "other") return false;
-  return /^(bash|shell|run(?:ning)?(?:\s+command)?)\b/i.test(
+  return /^(bash|shell|exec_command|run(?:ning)?(?:[_\s]+command)?)\b/i.test(
     title?.trim() ?? "",
   );
 }
@@ -232,7 +232,14 @@ export function isExecuteTool(kind?: string, title?: string): boolean {
 /** The argv / script a shell tool is about to run, if the harness sent it. */
 export function extractShellCommand(...values: unknown[]): string | undefined {
   for (const raw of inputRecords(...values)) {
-    for (const key of ["command", "cmd", "script"]) {
+    for (const key of [
+      "command",
+      "cmd",
+      "script",
+      "CommandLine",
+      "commandLine",
+      "command_line",
+    ]) {
       const found = commandField(raw[key]);
       if (found) return found;
     }

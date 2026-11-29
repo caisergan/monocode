@@ -68,27 +68,63 @@ const PR_CREATE_RE = /\bgh\s+pr\s+create\b/;
 const PR_URL_RE =
   /https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+\b/gi;
 
-/** PRs the agent opened with `gh pr create`, newest first, read from its output. */
+function isGithubCreatePrTool(title?: string): boolean {
+  const lower = (title ?? "").trim().toLowerCase().replace(/^run\s+/, "");
+  if (!lower.includes("github")) return false;
+  const tail = lower.split(/__|[:./]/).pop() ?? lower;
+  return tail === "create_pull_request" || tail.endsWith("_create_pull_request");
+}
+
+function pullRequestFromOutput(output: string): LinkedWorkItem | null {
+  // gh prints the new PR's URL last; earlier URLs can be warnings or links.
+  const urls = output.match(PR_URL_RE);
+  const url = urls ? urls[urls.length - 1] : undefined;
+  return url ? parseGithubWorkItemUrl(url) : null;
+}
+
+function pullRequestFromToolStep(
+  kind: string | undefined,
+  command: string,
+  output: string,
+): LinkedWorkItem | null {
+  const isCreate =
+    (isExecuteTool(kind, command) && PR_CREATE_RE.test(command)) ||
+    isGithubCreatePrTool(command);
+  return isCreate ? pullRequestFromOutput(output) : null;
+}
+
+/** PRs the agent (or its subagents) opened with `gh pr create` or GitHub MCP, newest first. */
 export function createdPullRequests(
   blocks: readonly Block[],
 ): LinkedWorkItem[] {
   const created: LinkedWorkItem[] = [];
+  const record = (item: LinkedWorkItem | null) => {
+    if (item && !created.some((seen) => sameLinkedWorkItem(seen, item))) {
+      created.push(item);
+    }
+  };
   for (let i = blocks.length - 1; i >= 0; i--) {
     const block = blocks[i];
     // A failed create still counts: gh exits non-zero when the branch already
     // has a PR, and prints that PR's URL.
     if (block.role !== "tool") continue;
-    const command = block.text || block.tool?.title || "";
-    if (!isExecuteTool(block.tool?.kind, command)) continue;
-    if (!PR_CREATE_RE.test(command)) continue;
-    const output = block.tool?.detail || block.tool?.preview?.output || "";
-    // gh prints the new PR's URL last; earlier URLs can be warnings or links.
-    const urls = output.match(PR_URL_RE);
-    const url = urls ? urls[urls.length - 1] : undefined;
-    const item = url ? parseGithubWorkItemUrl(url) : null;
-    if (item && !created.some((seen) => sameLinkedWorkItem(seen, item))) {
-      created.push(item);
+    const steps = block.agentRun?.steps;
+    if (steps) {
+      for (let j = steps.length - 1; j >= 0; j--) {
+        const step = steps[j];
+        if (step.kind !== "tool") continue;
+        record(
+          pullRequestFromToolStep(
+            step.toolKind,
+            step.text || step.preview?.title || "",
+            step.detail || step.preview?.output || "",
+          ),
+        );
+      }
     }
+    const command = block.text || block.tool?.title || "";
+    const output = block.tool?.detail || block.tool?.preview?.output || "";
+    record(pullRequestFromToolStep(block.tool?.kind, command, output));
   }
   return created;
 }

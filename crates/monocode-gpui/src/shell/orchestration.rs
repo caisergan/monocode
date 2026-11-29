@@ -27,6 +27,10 @@ pub(super) struct Orchestrations {
     watches: HashMap<i64, Watch>,
     /// Names whose agents.start is still creating its session and checkout.
     starting: HashSet<(i64, String)>,
+    /// Unlinked leads whose saved workers have already been checked for PRs.
+    pub(super) backfilled_leads: HashSet<i64>,
+    /// PRs already propagated from each worker so manual unlinks stay gone.
+    seen_worker_prs: HashMap<i64, HashSet<(String, u64)>>,
     next_wait: u64,
 }
 #[derive(Default)]
@@ -603,6 +607,8 @@ impl Shell {
             }
         }
         self.orchestrations.watches.remove(&id);
+        self.orchestrations.seen_worker_prs.remove(&id);
+        self.orchestrations.backfilled_leads.remove(&id);
         if self.orchestration_summaries.remove(&id).is_some() {
             self.invalidate_chrome(cx);
         }
@@ -700,6 +706,224 @@ impl Shell {
         false
     }
 
+    fn session_work_item(
+        &self,
+        id: i64,
+        cx: &App,
+    ) -> Option<monocode_core::session_groups::WorkItem> {
+        self.sessions
+            .get(&id)
+            .map(|view| view.read(cx).summary.work_item.clone())
+            .or_else(|| self.session_summaries.get(&id).map(|s| s.work_item.clone()))
+            .flatten()
+    }
+
+    fn link_lead_pull_requests(
+        &mut self,
+        lead: i64,
+        items: Vec<monocode_core::session_groups::WorkItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let current = self.session_work_item(lead, cx);
+        let Some(updated) =
+            monocode_core::session_groups::merge_created_pull_requests(current.as_ref(), items)
+        else {
+            return;
+        };
+        if let Some(summary) = self.session_summaries.get_mut(&lead) {
+            summary.work_item = Some(updated.clone());
+        }
+        if let Some(view) = self.sessions.get(&lead) {
+            view.update(cx, |v, cx| {
+                v.summary.work_item = Some(updated.clone());
+                cx.notify();
+            });
+        }
+        self.store_write("link the session", cx, move |s| {
+            s.set_work_item(lead, Some(&updated))
+        });
+        self.invalidate_chrome(cx);
+        cx.notify();
+    }
+
+    fn filter_unseen_worker_prs(
+        &mut self,
+        worker: i64,
+        prs: Vec<monocode_core::session_groups::WorkItem>,
+    ) -> Vec<monocode_core::session_groups::WorkItem> {
+        if prs.is_empty() {
+            return Vec::new();
+        }
+        let seen = self
+            .orchestrations
+            .seen_worker_prs
+            .entry(worker)
+            .or_default();
+        prs.into_iter()
+            .filter(|item| seen.insert((item.repo.to_ascii_lowercase(), item.number)))
+            .collect()
+    }
+
+    fn take_unseen_worker_swarm_prs(
+        &mut self,
+        worker: i64,
+        cx: &App,
+    ) -> Vec<monocode_core::session_groups::WorkItem> {
+        let Some(view) = self.sessions.get(&worker) else {
+            return Vec::new();
+        };
+        let prs = view.read(cx).swarm_created_pull_requests();
+        self.filter_unseen_worker_prs(worker, prs)
+    }
+
+    fn propagate_worker_pull_requests(
+        &mut self,
+        lead: i64,
+        worker: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let mut created = self
+            .sessions
+            .get(&worker)
+            .and_then(|view| view.read(cx).agent_rows(cx))
+            .map(|rows| monocode_core::session_groups::created_pull_requests_in_latest_turn(&rows))
+            .unwrap_or_default();
+        if let Some(view) = self.sessions.get(&worker) {
+            created.extend(view.read(cx).swarm_created_pull_requests());
+        }
+        let fresh = self.filter_unseen_worker_prs(worker, created);
+        if !fresh.is_empty() {
+            self.link_lead_pull_requests(lead, fresh, cx);
+        }
+    }
+
+    /// Saved unlinked orchestrator leads inherit PRs opened by their roster
+    /// agents when the lead loads, checked once so manual unlinks stay gone.
+    fn backfill_lead_pull_requests(&mut self, lead: i64, cx: &mut Context<Self>) {
+        if self.orchestrations.backfilled_leads.contains(&lead) {
+            return;
+        }
+        let Some(summary) = self.orchestration_summaries.get(&lead) else {
+            return;
+        };
+        let mut worker_ids: Vec<i64> = Vec::new();
+        for task in summary.tasks.iter().rev() {
+            if let Some(worker) = task.session
+                && !worker_ids.contains(&worker)
+            {
+                worker_ids.push(worker);
+            }
+        }
+        if worker_ids.is_empty() {
+            return;
+        }
+        self.orchestrations.backfilled_leads.insert(lead);
+        if self.session_work_item(lead, cx).is_some() {
+            return;
+        }
+        struct WorkerSource {
+            id: i64,
+            loaded_rows: Option<Vec<monocode_core::transcript::Row>>,
+            loaded_swarm_prs: Vec<monocode_core::session_groups::WorkItem>,
+            disk_swarm_id: Option<String>,
+        }
+        let sources: Vec<WorkerSource> = worker_ids
+            .into_iter()
+            .map(|worker| {
+                if let Some(view) = self.sessions.get(&worker) {
+                    let chat = view.read(cx);
+                    let loaded_rows = chat
+                        .history_loaded()
+                        .then(|| chat.transcript.read(cx).history_rows().to_vec());
+                    let loaded_swarm_prs = chat.swarm_created_pull_requests();
+                    let disk_swarm_id = (loaded_swarm_prs.is_empty()
+                        && chat.summary.provider == "antigravity"
+                        && !chat.is_remote())
+                    .then(|| chat.summary.provider_id.clone())
+                    .flatten();
+                    WorkerSource {
+                        id: worker,
+                        loaded_rows,
+                        loaded_swarm_prs,
+                        disk_swarm_id,
+                    }
+                } else {
+                    let disk_swarm_id = self
+                        .session_summaries
+                        .get(&worker)
+                        .filter(|s| {
+                            s.provider == "antigravity" && !s.cwd.starts_with("remote://")
+                        })
+                        .and_then(|s| s.provider_id.clone());
+                    WorkerSource {
+                        id: worker,
+                        loaded_rows: None,
+                        loaded_swarm_prs: Vec::new(),
+                        disk_swarm_id,
+                    }
+                }
+            })
+            .collect();
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move {
+            let mut found: Vec<monocode_core::session_groups::WorkItem> = Vec::new();
+            let mut per_worker: Vec<(i64, Vec<monocode_core::session_groups::WorkItem>)> =
+                Vec::new();
+            for source in sources {
+                let rows = match source.loaded_rows {
+                    Some(rows) => rows,
+                    None => locked(&store)
+                        .and_then(|s| s.load(source.id))
+                        .map(|history| history.rows)
+                        .unwrap_or_default(),
+                };
+                let mut worker_items =
+                    monocode_core::session_groups::created_pull_requests(&rows);
+                let swarm_prs = if !source.loaded_swarm_prs.is_empty() {
+                    source.loaded_swarm_prs
+                } else if let Some(provider_id) = source.disk_swarm_id.as_deref() {
+                    monocode_core::tool::swarm::load_antigravity_swarm(provider_id, false)
+                        .map(|state| state.created_pull_requests())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                worker_items.extend(swarm_prs);
+                if !worker_items.is_empty() {
+                    for item in &worker_items {
+                        if !found.iter().any(|seen| seen.same(item)) {
+                            found.push(item.clone());
+                        }
+                    }
+                    per_worker.push((source.id, worker_items));
+                }
+            }
+            (found, per_worker)
+        });
+        cx.spawn(async move |this, cx| {
+            let (found, per_worker) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                for (worker, prs) in per_worker {
+                    let seen = this
+                        .orchestrations
+                        .seen_worker_prs
+                        .entry(worker)
+                        .or_default();
+                    for item in prs {
+                        seen.insert((item.repo.to_ascii_lowercase(), item.number));
+                    }
+                }
+                if !found.is_empty() && this.session_work_item(lead, cx).is_none() {
+                    this.link_lead_pull_requests(lead, found, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Every session change: advance a watched agent and tell its lead, or
     /// deliver a lead's waiting updates once it is free.
     pub(super) fn orchestration_session_changed(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -715,6 +939,9 @@ impl Shell {
             && !self.is_host_orchestrated_lead(lead, cx)
         {
             self.observe_agent(lead, ix, id, cx);
+        }
+        if self.orchestration_summaries.contains_key(&id) {
+            self.backfill_lead_pull_requests(id, cx);
         }
         if !self.is_host_orchestrated_lead(id, cx)
             && self
@@ -748,12 +975,32 @@ impl Shell {
         let name = summary.tasks[ix].name.clone();
         summary.tasks[ix].status = state.summary_status().into();
         self.save_summary(lead, summary, cx);
+        let unseen_swarm = self.take_unseen_worker_swarm_prs(session, cx);
+        if !unseen_swarm.is_empty() {
+            self.link_lead_pull_requests(lead, unseen_swarm, cx);
+        }
         if kinds.is_empty() {
             return;
         }
-        let chat = view.read(cx);
-        let rows = chat.agent_rows(cx).unwrap_or_default();
-        let steers = chat.agent_steers(cx);
+        let (rows, steers) = {
+            let chat = view.read(cx);
+            (
+                chat.agent_rows(cx).unwrap_or_default(),
+                chat.agent_steers(cx),
+            )
+        };
+        if kinds
+            .iter()
+            .any(|kind| !matches!(kind, EventKind::Blocked(_)))
+        {
+            let created = self.filter_unseen_worker_prs(
+                session,
+                monocode_core::session_groups::created_pull_requests_in_latest_turn(&rows),
+            );
+            if !created.is_empty() {
+                self.link_lead_pull_requests(lead, created, cx);
+            }
+        }
         let report = orch::final_message(&rows, &steers);
         let elapsed = orch::turn_started_at(&rows, &steers).map(|at| now.saturating_sub(at));
         let events = kinds.into_iter().map(|kind| {
@@ -1420,6 +1667,7 @@ impl Shell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.propagate_worker_pull_requests(lead, id, cx);
         if let Some(mut summary) = self.orchestration_summaries.get(&lead).cloned()
             && ix < summary.tasks.len()
         {
@@ -1427,6 +1675,7 @@ impl Shell {
             self.save_summary(lead, summary, cx);
         }
         self.orchestrations.watches.remove(&id);
+        self.orchestrations.seen_worker_prs.remove(&id);
         if let Some(entry) = self.orchestrations.leads.get_mut(&lead) {
             entry.mailbox.retain(|event| event.session != id);
         }

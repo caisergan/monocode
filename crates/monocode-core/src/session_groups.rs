@@ -338,38 +338,252 @@ impl WorkItem {
     }
 }
 
-/// createdPullRequests: PRs the agent opened with `gh pr create`, newest
-/// first, read from the command's output. A failed create still counts: gh
-/// exits non-zero when the branch already has a PR, and prints its URL.
-pub fn created_pull_requests(rows: &[crate::transcript::Row]) -> Vec<WorkItem> {
+/// Whether a shell command invokes `gh pr create`.
+pub fn is_pr_create_command(command: &str) -> bool {
     static CREATE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\bgh\s+pr\s+create\b").unwrap());
+    CREATE.is_match(command)
+}
+
+/// Whether a tool name refers to a GitHub MCP `create_pull_request` tool.
+pub fn is_github_create_pr_tool_name(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let name = lower.strip_prefix("run ").unwrap_or(&lower);
+    if !name.contains("github") {
+        return false;
+    }
+    let tail = name
+        .rsplit_once("__")
+        .or_else(|| name.rsplit_once(':'))
+        .or_else(|| name.rsplit_once('.'))
+        .or_else(|| name.rsplit_once('/'))
+        .map_or(name, |(_, action)| action);
+    tail == "create_pull_request" || tail.ends_with("_create_pull_request")
+}
+
+/// The last GitHub pull request URL printed in a PR-creating tool's output.
+/// `gh` prints the new PR's URL last; earlier URLs can be warnings or links.
+pub fn created_pull_request_from_output(output: &str) -> Option<WorkItem> {
     static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+\b")
             .unwrap()
     });
-    let mut created: Vec<WorkItem> = Vec::new();
-    for row in rows.iter().rev().filter(|row| row.role == "tool") {
+    URL.find_iter(output)
+        .last()
+        .and_then(|url| parse_github_work_item(url.as_str()))
+}
+
+/// Extract a background task/command id emitted when `run_command` backgrounds.
+pub fn extract_background_task_id(output: &str) -> Option<String> {
+    static ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)\b(?:(?:task|command)[\s_-]*id|(?:task|command)\b[^\n\r]{0,32}\bid)\s*[:=]\s*["']?([A-Za-z0-9._-]+)"#,
+        )
+        .unwrap()
+    });
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(output) {
+        if let Some(id) = [
+            "TaskId",
+            "taskId",
+            "task_id",
+            "CommandId",
+            "commandId",
+            "command_id",
+        ]
+        .into_iter()
+        .find_map(|key| value[key].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        {
+            return Some(id.to_owned());
+        }
+    }
+    ID.captures(output)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_owned())
+}
+
+fn tool_canonical_names(tool: &crate::tool::ToolCall) -> [Option<&str>; 2] {
+    let wire = tool
+        .display
+        .as_ref()
+        .and_then(|d| d["name"].as_str())
+        .filter(|s| !s.trim().is_empty());
+    [wire, Some(tool.name.as_str())]
+}
+
+fn tool_input_string(input: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let mut stack = vec![input];
+    for _ in 0..8 {
+        let Some(value) = stack.pop() else { break };
+        if let Some(obj) = value.as_object() {
+            for key in keys {
+                if let Some(found) = obj
+                    .get(*key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(found.to_owned());
+                }
+            }
+            for nested in ["rawInput", "raw_input", "input", "args", "arguments"] {
+                if let Some(child) = obj.get(nested) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn github_mcp_pr_fallback(tool: &crate::tool::ToolCall) -> Option<WorkItem> {
+    let out: serde_json::Value = serde_json::from_str(&tool.output).ok()?;
+    let number = out["number"]
+        .as_u64()
+        .or_else(|| out["pull_number"].as_u64())
+        .filter(|&n| n > 0)?;
+    let input: serde_json::Value = serde_json::from_str(&tool.input).unwrap_or_default();
+    let repo = tool_input_string(&input, &["repo_full_name", "repository_full_name"]).or_else(
+        || {
+            let owner = tool_input_string(&input, &["owner"])?;
+            let repo = tool_input_string(&input, &["repo"])?;
+            Some(format!("{owner}/{repo}"))
+        },
+    )?;
+    if !valid_repo(&repo) {
+        return None;
+    }
+    Some(WorkItem {
+        kind: "pr".into(),
+        url: github_url(&repo, "pr", number),
+        repo,
+        number,
+        more: Vec::new(),
+    })
+}
+
+fn is_task_status_tool(tool: &crate::tool::ToolCall) -> bool {
+    tool_canonical_names(tool).into_iter().flatten().any(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        let name = lower.strip_prefix("run ").unwrap_or(&lower);
+        matches!(name, "manage_task" | "command_status")
+    })
+}
+
+fn collect_tool_pull_requests(
+    tool: &crate::tool::ToolCall,
+    bg_tasks: &mut std::collections::HashSet<String>,
+    out: &mut Vec<WorkItem>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    let shown = tool.presentation();
+    let is_pr_create = shown
+        .command
+        .as_deref()
+        .is_some_and(is_pr_create_command)
+        || (shown.command.is_none()
+            && shown.action == "Run"
+            && is_pr_create_command(&shown.target));
+    if is_pr_create {
+        if let Some(item) = created_pull_request_from_output(&tool.output) {
+            out.push(item);
+        } else if let Some(task_id) = extract_background_task_id(&tool.output) {
+            bg_tasks.insert(task_id);
+        }
+    } else if tool_canonical_names(tool)
+        .into_iter()
+        .flatten()
+        .any(is_github_create_pr_tool_name)
+    {
+        if let Some(item) = created_pull_request_from_output(&tool.output)
+            .or_else(|| github_mcp_pr_fallback(tool))
+        {
+            out.push(item);
+        }
+    } else if !bg_tasks.is_empty() && is_task_status_tool(tool) {
+        let input: serde_json::Value = serde_json::from_str(&tool.input).unwrap_or_default();
+        if let Some(task_id) = tool_input_string(
+            &input,
+            &[
+                "TaskId",
+                "taskId",
+                "task_id",
+                "CommandId",
+                "commandId",
+                "command_id",
+            ],
+        ) {
+            if bg_tasks.contains(&task_id) {
+                if let Some(item) = created_pull_request_from_output(&tool.output) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+
+    if let Some(crate::tool::tasks::Panel::Agent(run)) = tool.panel() {
+        let mut child_bg = std::collections::HashSet::new();
+        for step in &run.steps {
+            if step.kind != "tool" {
+                continue;
+            }
+            let child = step.to_tool_call();
+            collect_tool_pull_requests(&child, &mut child_bg, out, depth + 1);
+        }
+    }
+}
+
+/// createdPullRequests: PRs the agent (or its subagents) opened with
+/// `gh pr create` or GitHub's `create_pull_request`, newest first, read from
+/// tool outputs. A failed create still counts: gh exits non-zero when the
+/// branch already has a PR, and prints its URL.
+pub fn created_pull_requests(rows: &[crate::transcript::Row]) -> Vec<WorkItem> {
+    let mut chronological: Vec<WorkItem> = Vec::new();
+    let mut bg_tasks = std::collections::HashSet::new();
+    for row in rows.iter().filter(|row| row.role == "tool") {
         let Ok(tool) = serde_json::from_str::<crate::tool::ToolCall>(&row.text) else {
             continue;
         };
-        if !tool
-            .presentation()
-            .command
-            .is_some_and(|command| CREATE.is_match(&command))
-        {
-            continue;
-        }
-        // gh prints the new PR's URL last; earlier URLs can be warnings or links.
-        let item = URL
-            .find_iter(&tool.output)
-            .last()
-            .and_then(|url| parse_github_work_item(url.as_str()));
-        if let Some(item) = item.filter(|item| !created.iter().any(|seen| seen.same(item))) {
+        collect_tool_pull_requests(&tool, &mut bg_tasks, &mut chronological, 0);
+    }
+    let mut created: Vec<WorkItem> = Vec::new();
+    for item in chronological.into_iter().rev() {
+        if !created.iter().any(|seen| seen.same(&item)) {
             created.push(item);
         }
     }
     created
+}
+
+/// Rows belonging to the latest turn (after the final user/orchestration prompt).
+pub fn latest_turn_rows(rows: &[crate::transcript::Row]) -> &[crate::transcript::Row] {
+    rows.iter()
+        .rposition(|row| row.is_prompt() && row.first)
+        .map_or(rows, |start| &rows[start + 1..])
+}
+
+/// PRs opened in the latest turn of `rows`, newest first.
+pub fn created_pull_requests_in_latest_turn(rows: &[crate::transcript::Row]) -> Vec<WorkItem> {
+    created_pull_requests(latest_turn_rows(rows))
+}
+
+/// Prepend any newly created pull requests not already linked, or `None` when
+/// nothing new was added.
+pub fn merge_created_pull_requests(
+    linked: Option<&WorkItem>,
+    created: Vec<WorkItem>,
+) -> Option<WorkItem> {
+    let current = linked.map(WorkItem::links).unwrap_or_default();
+    let fresh: Vec<_> = created
+        .into_iter()
+        .filter(|item| !current.iter().any(|seen| seen.same(item)))
+        .collect();
+    if fresh.is_empty() {
+        return None;
+    }
+    WorkItem::from_links(fresh.into_iter().chain(current))
 }
 
 /// withCreatedPullRequests: the session's links with the PRs its agent
@@ -381,21 +595,10 @@ pub fn with_created_pull_requests(
     rows: &[crate::transcript::Row],
 ) -> Option<WorkItem> {
     let rows = match linked {
-        Some(_) => rows
-            .iter()
-            .rposition(|row| row.is_prompt() && row.first)
-            .map_or(rows, |start| &rows[start + 1..]),
+        Some(_) => latest_turn_rows(rows),
         None => rows,
     };
-    let current = linked.map(WorkItem::links).unwrap_or_default();
-    let created: Vec<_> = created_pull_requests(rows)
-        .into_iter()
-        .filter(|item| !current.iter().any(|seen| seen.same(item)))
-        .collect();
-    if created.is_empty() {
-        return None;
-    }
-    WorkItem::from_links(created.into_iter().chain(current))
+    merge_created_pull_requests(linked, created_pull_requests(rows))
 }
 
 /// parseGithubWorkItemUrl: the first github.com issue or pull request URL.
@@ -736,6 +939,75 @@ mod tests {
         // Removing #48 by hand: its turn is no longer the latest, so it stays gone.
         let kept = WorkItem::from_links([pr(49)]).unwrap();
         assert_eq!(with_created_pull_requests(Some(&kept), &rows), None);
+    }
+
+    #[test]
+    fn created_pull_requests_cover_antigravity_async_mcp_and_subagents() {
+        // 1. Direct Antigravity `run_command` with PascalCase `CommandLine`.
+        let mut agy_cmd = crate::tool::ToolCall::new("agy_1", "Create PR");
+        agy_cmd.display = Some(serde_json::json!({
+            "name": "run_command",
+            "title": "Create PR",
+            "kind": "execute"
+        }));
+        agy_cmd.input = serde_json::json!({
+            "CommandLine": "gh pr create --title Fix --fill",
+            "Cwd": "/repo"
+        })
+        .to_string();
+        agy_cmd.output = "https://github.com/acme/app/pull/101\n".into();
+
+        // 2. Async Antigravity `run_command` -> `manage_task` status output.
+        let mut bg_cmd = crate::tool::ToolCall::new("agy_2", "Run run_command");
+        bg_cmd.input = serde_json::json!({
+            "CommandLine": "gh pr create --fill",
+            "WaitMsBeforeAsync": 500
+        })
+        .to_string();
+        bg_cmd.output = "Background task started with ID: task-88".into();
+
+        let mut poll = crate::tool::ToolCall::new("agy_3", "Run manage_task");
+        poll.display = Some(serde_json::json!({"name": "manage_task"}));
+        poll.input = serde_json::json!({"Action": "status", "TaskId": "task-88"}).to_string();
+        poll.output = "Finished:\nhttps://github.com/acme/app/pull/102\n".into();
+
+        // Unrelated manage_task for a non-PR command must not match.
+        let mut other_poll = crate::tool::ToolCall::new("agy_4", "Run manage_task");
+        other_poll.display = Some(serde_json::json!({"name": "manage_task"}));
+        other_poll.input = serde_json::json!({"Action": "status", "TaskId": "task-other"}).to_string();
+        other_poll.output = "https://github.com/acme/app/pull/999\n".into();
+
+        // 3. GitHub MCP `create_pull_request`.
+        let mut mcp = crate::tool::ToolCall::new("agy_5", "Run mcp_github_create_pull_request");
+        mcp.input = serde_json::json!({"owner": "acme", "repo": "app"}).to_string();
+        mcp.output = r#"{"html_url":"https://github.com/acme/app/pull/103","number":103}"#.into();
+
+        // 4. Nested subagent (`invoke_subagent`) step running `gh pr create`.
+        let mut child_cmd = crate::tool::ToolCall::new("sub_cmd_1", "Bash");
+        child_cmd.input = serde_json::json!({"command": "gh pr create --fill"}).to_string();
+        child_cmd.output = "https://github.com/acme/app/pull/104\n".into();
+        let mut subagent = crate::tool::ToolCall::new("agy_sub", "Run invoke_subagent");
+        subagent.panel = Some(crate::tool::tasks::Panel::Agent(Box::new(
+            crate::tool::tasks::AgentRun {
+                name: Some("PR opener".into()),
+                steps: vec![crate::tool::tasks::AgentStep::from_tool_call(&child_cmd)],
+                ..Default::default()
+            },
+        )));
+
+        let rows = [
+            row("tool", serde_json::to_string(&agy_cmd).unwrap()),
+            row("tool", serde_json::to_string(&bg_cmd).unwrap()),
+            row("tool", serde_json::to_string(&poll).unwrap()),
+            row("tool", serde_json::to_string(&other_poll).unwrap()),
+            row("tool", serde_json::to_string(&mcp).unwrap()),
+            row("tool", serde_json::to_string(&subagent).unwrap()),
+        ];
+        let numbers: Vec<u64> = created_pull_requests(&rows)
+            .into_iter()
+            .map(|item| item.number)
+            .collect();
+        assert_eq!(numbers, vec![104, 103, 102, 101]);
     }
 
     #[test]

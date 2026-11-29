@@ -260,7 +260,7 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
     inputs(&input, 0, &mut records);
     inputs(desktop, 0, &mut records);
     let field = |keys: &[&str]| -> Option<String> { records.iter().find_map(|v| string(v, keys)) };
-    let cwd = field(&["cwd", "workingDirectory", "working_directory"])
+    let cwd = field(&["cwd", "Cwd", "workingDirectory", "working_directory"])
         .or_else(|| fallback_cwd.map(str::to_owned));
     let path = field(&[
         "file_path",
@@ -296,16 +296,35 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
         .or_else(|| string(preview, &["kind"]))
         .unwrap_or_default();
     let name = call.name.to_lowercase();
+    let raw_name = string(desktop, &["name"])
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
     let execute = matches!(
         name.as_str(),
-        "bash" | "commandexecution" | "shell" | "execute" | "exec_command"
+        "bash"
+            | "commandexecution"
+            | "shell"
+            | "execute"
+            | "exec_command"
+            | "run_command"
+            | "run run_command"
+    ) || matches!(
+        raw_name.as_str(),
+        "bash" | "commandexecution" | "shell" | "execute" | "exec_command" | "run_command"
     ) || matches!(kind.as_str(), "execute" | "shell" | "bash");
     let raw_command = records
         .iter()
         .find_map(|v| {
-            ["command", "cmd", "script"]
-                .iter()
-                .find_map(|key| command_value(&v[*key]))
+            [
+                "command",
+                "cmd",
+                "script",
+                "CommandLine",
+                "commandLine",
+                "command_line",
+            ]
+            .iter()
+            .find_map(|key| command_value(&v[*key]))
         })
         .or_else(|| string(&input, &["__command"]))
         .or_else(|| execute.then(|| string(preview, &["title"])).flatten())
@@ -1205,6 +1224,50 @@ mod tests {
         let shown = call("Bash", json!({"command":"cd src && cat a.rs"})).presentation();
         assert_eq!(shown.action, "Read");
         assert!(shown.steps.is_empty());
+    }
+    #[test]
+    fn antigravity_run_command_extracts_command_line_and_cwd() {
+        let agy = call(
+            "run_command",
+            json!({
+                "CommandLine": "gh pr create --title Fix --body body",
+                "Cwd": "/repo",
+                "toolSummary": "Create PR"
+            }),
+        );
+        let shown = agy.presentation();
+        assert_eq!(shown.action, "Run");
+        assert_eq!(
+            shown.command.as_deref(),
+            Some("gh pr create --title Fix --body body")
+        );
+        assert_eq!(shown.target, "gh pr create --title Fix --body body");
+
+        let mut prose = call(
+            "Create pull request",
+            json!({
+                "CommandLine": "cat /repo/src/lib.rs",
+                "Cwd": "/repo"
+            }),
+        );
+        prose.display = Some(json!({
+            "name": "run_command",
+            "title": "Create pull request",
+            "kind": "other"
+        }));
+        let shown = prose.presentation();
+        assert_eq!(shown.action, "Read");
+        assert_eq!(shown.target, "src/lib.rs");
+        assert_eq!(shown.command.as_deref(), Some("cat /repo/src/lib.rs"));
+
+        let prefixed = call(
+            "Run run_command",
+            json!({"CommandLine": "gh pr create --fill"}),
+        );
+        assert_eq!(
+            prefixed.presentation().command.as_deref(),
+            Some("gh pr create --fill")
+        );
     }
 }
 

@@ -1905,6 +1905,7 @@ impl Shell {
             std::iter::once(item).chain(dialog.links.clone()).collect()
         };
         let item = WorkItem::from_links(links);
+        self.orchestrations.backfilled_leads.insert(id);
         if let Some(summary) = self.session_summaries.get_mut(&id) {
             summary.work_item = item.clone();
         }

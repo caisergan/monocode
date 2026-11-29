@@ -349,6 +349,41 @@ describe("PRs the agent opened", () => {
     };
     expect(withCreatedPullRequests(queued).linkedWorkItem?.number).toBe(40);
   });
+
+  it("extracts PRs from subagent steps and GitHub MCP create_pull_request", () => {
+    const subagentBlock: Block = {
+      id: "sub-1",
+      role: "tool",
+      text: "Run invoke_subagent",
+      tool: { kind: "agent", status: "completed" },
+      agentRun: {
+        name: "PR opener",
+        steps: [
+          {
+            id: "s1",
+            kind: "tool",
+            toolKind: "execute",
+            text: "gh pr create --fill",
+            detail: "https://github.com/acme/web/pull/91\n",
+          },
+        ],
+      },
+    };
+    const mcpBlock: Block = {
+      id: "mcp-1",
+      role: "tool",
+      text: "Run mcp_github_create_pull_request",
+      tool: {
+        kind: "other",
+        status: "completed",
+        title: "Run mcp_github_create_pull_request",
+        detail: '{"html_url":"https://github.com/acme/web/pull/92"}',
+      },
+    };
+    expect(
+      createdPullRequests([subagentBlock, mcpBlock]).map((item) => item.number),
+    ).toEqual([92, 91]);
+  });
 });
 
 describe("linked work item lists", () => {

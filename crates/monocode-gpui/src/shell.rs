@@ -1545,6 +1545,9 @@ impl Shell {
                 {
                     this.remote_host_orchestration_envs.insert(env.to_owned());
                 }
+                if let Some(summary) = this.session_summaries.get_mut(&id) {
+                    summary.work_item = view.read(cx).summary.work_item.clone();
+                }
                 this.session_worktrees
                     .insert(id, view.read(cx).settings.worktree_cwd.clone());
                 // A finished turn may have edited files or moved to a worktree.

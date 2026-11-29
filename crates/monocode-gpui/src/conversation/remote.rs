@@ -276,6 +276,9 @@ impl Conversation {
                             this.settings.remote_action = Some(json!({"type":"attach"}));
                             this.launch_prompt(String::new(), cx);
                         } else {
+                            if initial && this.summary.work_item.is_none() {
+                                this.link_created_pull_requests(cx);
+                            }
                             this.run_history_actions(cx);
                         }
                     }

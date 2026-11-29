@@ -648,16 +648,19 @@ pub fn activity(rows: &[Row], steers: &[usize], max_chars: usize) -> Value {
         let Ok(tool) = serde_json::from_str::<ToolCall>(&block.text) else {
             continue;
         };
-        let (action, target) = tool.summary();
+        let shown = tool.presentation();
+        let (action, target) = (shown.action, shown.target);
         // The display summary keeps a command's first line only.
-        let target = match serde_json::from_str::<Value>(&tool.input_detail()) {
-            Ok(input) if action == "Run" => input["command"]
-                .as_str()
-                .map(crate::tool::shell_command)
-                .filter(|command| !command.trim().is_empty())
-                .map(|command| crate::response::limit(command.trim(), 400))
-                .unwrap_or(target),
-            _ => target,
+        let target = if action == "Run" {
+            shown
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+                .map(|command| crate::response::limit(command, 400))
+                .unwrap_or(target)
+        } else {
+            target
         };
         if matches!(action.as_str(), "Edit" | "Write")
             && !target.is_empty()

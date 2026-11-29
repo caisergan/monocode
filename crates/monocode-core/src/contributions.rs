@@ -149,7 +149,7 @@ fn raw_input(tool: &ToolCall) -> serde_json::Value {
 /// arguments; never execute the recorded shell command to recover a checkout.
 fn commit_checkouts(tool: &ToolCall, command: &str) -> Option<Vec<PathBuf>> {
     let input = raw_input(tool);
-    let base = ["workdir", "cwd", "workingDirectory", "working_directory"]
+    let base = ["workdir", "cwd", "Cwd", "workingDirectory", "working_directory"]
         .iter()
         .find_map(|key| input[*key].as_str())
         .map(PathBuf::from);
