@@ -41,6 +41,7 @@ impl Conversation {
         if let Some(cancel) = self.title_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        self.provider_title_seed = None;
     }
     pub(super) fn generate_title(&mut self, message: &str, cx: &mut Context<Self>) {
         if self.summary.has_messages
@@ -69,6 +70,11 @@ impl Conversation {
         let cancel = Arc::new(AtomicBool::new(false));
         self.title_cancel = Some(cancel.clone());
         let text = self.background_text_model(cx);
+        // A harness without a background title model (agy) names the
+        // conversation itself during this turn; see `apply_provider_title`.
+        if !monocode_core::session_title::supports(text.kind) {
+            self.provider_title_seed = Some(seed.clone());
+        }
         let cwd = self
             .settings
             .worktree_cwd
@@ -161,6 +167,40 @@ impl Conversation {
         cx.emit(SessionChanged);
         cx.notify();
     }
+    /// The provider's own name for the conversation (agy's
+    /// `session_info_update`) replaces the first-message placeholder once.
+    /// Storage decides: a manual name saved meanwhile keeps the title.
+    pub(super) fn apply_provider_title(&mut self, title: String, cx: &mut Context<Self>) {
+        let Some(seed) = self.provider_title_seed.take() else {
+            return;
+        };
+        if self.summary.title != seed || title == seed {
+            return;
+        }
+        let store = self.store.clone();
+        let id = self.summary.id;
+        let write = cx.background_executor().spawn({
+            let (seed, title) = (seed.clone(), title.clone());
+            async move {
+                locked(&store)
+                    .and_then(|s| s.replace_title(id, &seed, &title))
+                    .unwrap_or(false)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if !write.await {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.summary.title == seed {
+                    this.summary.title = title;
+                    cx.emit(SessionChanged);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
     pub(super) fn apply_generated_title(
         &mut self,
         seed: &str,
@@ -239,6 +279,80 @@ mod tests {
             assert_eq!(v.summary.title, "My session name");
         });
         assert!(locked(&store).unwrap().load(id).unwrap().rows.is_empty());
+    }
+    #[gpui::test]
+    fn agy_names_a_new_conversation_once_and_never_over_a_manual_name(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let started = |provider: &str, cx: &mut gpui::TestAppContext| {
+            let mut summary = locked(&store).unwrap().create(provider, "/tmp").unwrap();
+            summary.title = format!("New {} session", Kind::from_id(provider).label());
+            locked(&store)
+                .unwrap()
+                .title(summary.id, &summary.title)
+                .unwrap();
+            let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+            view.update(cx, |v, cx| {
+                v.generate_title("Agy çalışırken bazen 20 saniyede bir donuyor", cx)
+            });
+            cx.run_until_parked();
+            view
+        };
+        let saved = |id: i64| {
+            let sessions = locked(&store).unwrap().sessions().unwrap();
+            sessions.into_iter().find(|s| s.id == id).unwrap().title
+        };
+        let title = |view: &Entity<Conversation>, cx: &mut gpui::TestAppContext| {
+            view.read_with(cx, |v, _| (v.summary.id, v.summary.title.clone()))
+        };
+        let named = |view: &Entity<Conversation>, name: &str, cx: &mut gpui::TestAppContext| {
+            view.update(cx, |v, cx| v.apply_provider_title(name.into(), cx));
+            cx.run_until_parked();
+        };
+        let seed = "Agy çalışırken bazen 20 saniyede bir donuy";
+
+        // agy's name replaces the placeholder, in the view and in storage.
+        let view = started("antigravity", cx);
+        let (id, shown) = title(&view, cx);
+        assert_eq!((shown.as_str(), saved(id).as_str()), (seed, seed));
+        named(&view, "Debug Agent Freezing Issue", cx);
+        assert_eq!(title(&view, cx).1, "Debug Agent Freezing Issue");
+        assert_eq!(saved(id), "Debug Agent Freezing Issue");
+        // Only the first name counts.
+        named(&view, "Agent Freeze Follow-up", cx);
+        assert_eq!(saved(id), "Debug Agent Freezing Issue");
+
+        // A rename before agy's name arrives wins.
+        let view = started("antigravity", cx);
+        let id = title(&view, cx).0;
+        view.update(cx, |v, cx| v.rename("My session name".into(), cx));
+        locked(&store)
+            .unwrap()
+            .title(id, "My session name")
+            .unwrap();
+        named(&view, "Debug Agent Freezing Issue", cx);
+        assert_eq!(title(&view, cx).1, "My session name");
+        assert_eq!(saved(id), "My session name");
+
+        // A name saved elsewhere meanwhile is not overwritten either.
+        let view = started("antigravity", cx);
+        let id = title(&view, cx).0;
+        locked(&store)
+            .unwrap()
+            .title(id, "Saved elsewhere")
+            .unwrap();
+        named(&view, "Debug Agent Freezing Issue", cx);
+        assert_eq!(title(&view, cx).1, seed);
+        assert_eq!(saved(id), "Saved elsewhere");
+
+        // Harnesses that have a background title model ignore provider names.
+        let view = started("codex", cx);
+        let id = title(&view, cx).0;
+        named(&view, "Debug Agent Freezing Issue", cx);
+        assert_eq!((title(&view, cx).1, saved(id)), (seed.into(), seed.into()));
     }
     #[gpui::test]
     fn first_prompts_link_a_pasted_pull_request_without_replacing_a_link(

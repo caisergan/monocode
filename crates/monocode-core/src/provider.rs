@@ -93,6 +93,9 @@ pub enum Event {
     },
     SessionId(String),
     TurnId(String),
+    /// The name the provider gave the conversation itself, as agy's
+    /// `session_info_update`. Only an automatic session title gives way to it.
+    Title(String),
     Model(String),
     Context {
         used: Option<u64>,

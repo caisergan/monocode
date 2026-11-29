@@ -28,6 +28,7 @@ fn update(status: impl Into<String>, finished: bool) -> Update {
         config_settings: None,
         config_effort: None,
         title: None,
+        provider_title: None,
         context: None,
         metrics: None,
         usage_limit: None,
