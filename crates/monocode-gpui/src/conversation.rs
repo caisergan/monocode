@@ -1161,6 +1161,9 @@ impl Conversation {
             return;
         }
         self.settings.usage_limit = None;
+        if self.clear_empty_pause() {
+            self.save_follow_ups(cx);
+        }
         self.attach_account(cx);
         let worktree_message = if prompt.trim().is_empty() {
             self.settings

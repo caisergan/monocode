@@ -298,6 +298,7 @@ impl Conversation {
                     };
                     message.send_at = Some(at);
                     message.error = None;
+                    self.clear_empty_pause();
                     self.save_follow_ups(cx);
                 }
                 None => self.send_scheduled_now(&id, cx),
