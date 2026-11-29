@@ -4323,6 +4323,10 @@ html.theme-light .btw-burst {
   top: clamp(2.5rem, 16%, 11rem);
 }
 
+.subagent-sheet.swarm-sheet-expanded {
+  top: 0.75rem;
+}
+
 .subagent-sheet-glass {
   border: 1px solid color-mix(in srgb, var(--color-content) 10%, transparent);
   border-bottom: 0;
@@ -4330,6 +4334,32 @@ html.theme-light .btw-burst {
   box-shadow:
     0 20px 25px -5px rgb(0 0 0 / 0.1),
     0 8px 10px -6px rgb(0 0 0 / 0.1);
+}
+
+/* Dense swarm boards keep high readability over bright transcript code while
+   preserving the native frosted backdrop blur. */
+.popover-backdrop.swarm-sheet-glass {
+  background: color-mix(in srgb, var(--color-background-base) 92%, transparent);
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+}
+
+html.theme-light .popover-backdrop.swarm-sheet-glass {
+  background: var(--color-background-base);
+}
+
+/* Confirmation popovers stacked over a frosted sheet keep an opaque-tinted
+   surface so underlying swarm text never bleeds through. */
+[data-popover-layer]:has([data-swarm-stop-popover]) .popover-backdrop {
+  background: color-mix(in srgb, var(--color-background-base) 96%, transparent);
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+}
+
+html.theme-light
+  [data-popover-layer]:has([data-swarm-stop-popover])
+  .popover-backdrop {
+  background: var(--color-background-base);
 }
 
 /* The card the sheet stands on squares off its top to read as its base. */

@@ -10,6 +10,7 @@ import type {
   TurnMetrics,
 } from "../../../features/sessions/model/session";
 import type { UserQuestion } from "../../../features/sessions/model/userQuestion";
+import type { SwarmState } from "../../../features/sessions/model/swarm";
 
 export type HarnessEvent =
   | { type: "session.started" }
@@ -31,6 +32,7 @@ export type HarnessEvent =
    * running and will wake it again. Empty once it is back at work.
    */
   | { type: "background.updated"; tasks: string[] }
+  | { type: "swarm.updated"; swarm: SwarmState }
   | ({ type: "interjection"; text: string } & InterjectionMeta)
   | { type: "message.delta"; text: string }
   | { type: "message.completed" }

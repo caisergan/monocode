@@ -27,6 +27,8 @@ pub(crate) mod subagent_dock;
 mod subagent_sheet;
 #[cfg(test)]
 mod submission_tests;
+pub(crate) mod swarm_dock;
+pub(crate) mod swarm_sheet;
 mod title;
 mod worktree_naming;
 use crate::{
@@ -235,6 +237,10 @@ pub(crate) struct Conversation {
     pub(crate) continued_in: Option<monocode_core::agent::ContinuedChat>,
     subagent_dock: subagent_dock::Dock,
     subagent_sheet: subagent_sheet::SubagentSheet,
+    swarm: Option<monocode_core::tool::swarm::SwarmState>,
+    swarm_unread: usize,
+    swarm_dock: swarm_dock::SwarmDock,
+    swarm_sheet: swarm_sheet::SwarmSheet,
     prompt_cache: PromptCacheWarning,
     /// The running reply's speed, until the turn's measured average takes over.
     live_speed: LiveSpeed,
@@ -711,6 +717,10 @@ impl Conversation {
             continued_in: None,
             subagent_dock: Default::default(),
             subagent_sheet: Default::default(),
+            swarm: None,
+            swarm_unread: 0,
+            swarm_dock: Default::default(),
+            swarm_sheet: Default::default(),
             prompt_cache: PromptCacheWarning::default(),
             live_speed: LiveSpeed::default(),
             send_alternate: false,
@@ -877,6 +887,7 @@ impl Conversation {
                         });
                         this.status = "Ready".into();
                         this.loaded = true;
+                        this.load_swarm_from_disk(cx);
                         // A session saved before PRs were linked at turn end
                         // links the ones its agent opened when it loads.
                         if this.summary.work_item.is_none() {
@@ -1490,6 +1501,9 @@ impl Conversation {
                         }
                         if let Some(tasks) = update.background.filter(|_| !stopping) {
                             this.set_background(tasks, cx);
+                        }
+                        if let Some(swarm) = update.swarm {
+                            this.apply_swarm_state(swarm, cx);
                         }
                         if !stopping {
                             this.approvals.extend(update.approvals);
@@ -2891,6 +2905,10 @@ impl Conversation {
     }
     /// `Session: Stop` on Escape: cancels a running turn.
     pub(crate) fn stop_if_busy(&mut self, cx: &mut Context<Self>) {
+        if self.swarm_stop_confirm_open() {
+            self.dismiss_stop_swarm(cx);
+            return;
+        }
         if self.prompt_cache.confirming.is_some() {
             self.answer_cache_confirm(false, cx);
             return;
@@ -2899,7 +2917,11 @@ impl Conversation {
             return;
         }
         if self.busy {
-            self.stop(cx);
+            if self.has_active_swarm() {
+                self.request_stop_swarm(swarm_sheet::StopAnchor::Composer, cx);
+            } else {
+                self.stop(cx);
+            }
         }
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -3017,7 +3039,11 @@ impl Conversation {
             .children(menu)
             .children(self.schedule_popover(cx))
             .children(self.model_list_popover(cx))
-            .children(self.subagent_dock(window, cx))
+            .children(if self.has_swarm() {
+                self.swarm_dock(window, cx)
+            } else {
+                self.subagent_dock(window, cx)
+            })
             .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
             .child(self.changes_shelf(window, cx))
             .child(self.background_shelf(window, cx))
@@ -3257,7 +3283,8 @@ impl Conversation {
                                     .children(self.prompt_cache_mark(cx))
                                     .children(self.schedule_pill(cx))
                                     .child(self.action(has_value, window, cx))
-                                    .children(self.prompt_cache_confirm(cx)),
+                                    .children(self.prompt_cache_confirm(cx))
+                                    .children(self.swarm_stop_confirm_popover(cx)),
                             ),
                     )
                     .children(self.attachment_drop_overlay(12.)),
@@ -3679,7 +3706,11 @@ impl Conversation {
                 return;
             }
             if busy {
-                this.stop(cx);
+                if this.has_active_swarm() {
+                    this.request_stop_swarm(swarm_sheet::StopAnchor::Composer, cx);
+                } else {
+                    this.stop(cx);
+                }
             } else {
                 let modifiers = event.modifiers();
                 let alternate = if cfg!(target_os = "macos") {
@@ -4177,8 +4208,26 @@ impl Render for Conversation {
         }
         self.attachment_drop_target("session-chat", cx)
             .relative()
+            .on_action(
+                cx.listener(|this, _: &crate::shell::ToggleSwarmBoard, _, cx| {
+                    if this.has_swarm() {
+                        this.toggle_swarm_sheet(cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .capture_action(
                 cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| {
+                    if this.swarm_stop_confirm_open() {
+                        this.dismiss_stop_swarm(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.swarm_sheet_open() {
+                        this.close_swarm_sheet(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.close_remote_plan(cx) {
                         cx.stop_propagation();
                         return;
@@ -4282,6 +4331,7 @@ impl Render for Conversation {
                     ),
             )
             .children(self.subagent_sheet(window, cx))
+            .children(self.swarm_sheet(window, cx))
             .when_some(self.btw.as_ref(), |d, sheet| d.child(sheet.clone()))
             .children(self.remote_plan_reader(cx))
             .into_any()

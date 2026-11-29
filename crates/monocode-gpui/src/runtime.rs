@@ -53,6 +53,8 @@ pub(crate) struct Update {
     pub(crate) usage_limit: Option<monocode_core::usage::Limit>,
     /// The tasks a yielded turn still waits on, when that changed.
     pub(crate) background: Option<Vec<provider::BackgroundTask>>,
+    /// Live Antigravity `/swarm` state snapshot, when present or updated.
+    pub(crate) swarm: Option<monocode_core::tool::swarm::SwarmState>,
     pub(crate) approvals: Vec<Approval>,
     pub(crate) approvals_resolved: Vec<String>,
     pub(crate) questions: Vec<monocode_core::agent::Question>,
@@ -258,6 +260,7 @@ fn run_turn_using(
                 metrics: None,
                 usage_limit: None,
                 background: None,
+                swarm: None,
                 approvals: Vec::new(),
                 approvals_resolved: Vec::new(),
                 questions: Vec::new(),
@@ -315,6 +318,7 @@ fn run_turn_using(
                     metrics: None,
                     usage_limit: None,
                     background: None,
+                    swarm: None,
                     approvals: Vec::new(),
                     approvals_resolved: Vec::new(),
                     questions: Vec::new(),
@@ -365,6 +369,7 @@ fn run_turn_using(
                     metrics: None,
                     usage_limit: None,
                     background: None,
+                    swarm: None,
                     approvals: Vec::new(),
                     approvals_resolved: Vec::new(),
                     questions: Vec::new(),
@@ -427,6 +432,7 @@ fn run_turn_using(
                     metrics: None,
                     usage_limit: None,
                     background: None,
+                    swarm: None,
                     approvals: Vec::new(),
                     approvals_resolved: Vec::new(),
                     questions: Vec::new(),
@@ -450,10 +456,11 @@ fn run_turn_using(
         // the command would turn it into an ordinary message instead.
         let prompt = settings.prepared_prompt.take().unwrap_or(prompt);
         let asked = prompt.clone();
-        let raw_native_command = matches!(kind, Kind::Omp | Kind::Devin | Kind::Hermes)
+        let raw_native_command = (matches!(kind, Kind::Omp | Kind::Devin | Kind::Hermes)
             && provider::native_prompt(kind, &prompt)
                 .trim_start()
-                .starts_with('/');
+                .starts_with('/'))
+            || (kind == Kind::Antigravity && provider::is_antigravity_swarm_command(&prompt));
         let prompt = if raw_native_command {
             prompt
         } else if let Some(mono) = &settings.mono {
@@ -673,6 +680,7 @@ fn run_turn_using(
                 let mut context_changed = false;
                 let mut metrics = None;
                 let mut background = None;
+                let mut swarm = None;
                 let mut approvals = Vec::new();
                 let mut approvals_resolved = Vec::new();
                 let mut questions = Vec::new();
@@ -916,6 +924,7 @@ fn run_turn_using(
                         }
                         Event::Status(text) => status = text,
                         Event::Background(tasks) => background = Some(tasks),
+                        Event::Swarm(state) => swarm = Some(*state),
                         Event::UsageLimited(limit) => usage_limit = Some(limit),
                         Event::Done => {
                             status = "Ready".into();
@@ -961,6 +970,7 @@ fn run_turn_using(
                             metrics,
                             usage_limit: None,
                             background,
+                            swarm,
                             approvals,
                             approvals_resolved,
                             questions,
@@ -1131,6 +1141,17 @@ fn run_turn_using(
     if let Err(error) = handoff_save {
         status = format!("{status} · Saving handoff failed: {error}");
     }
+    let final_swarm = (summary.provider == "antigravity")
+        .then(|| {
+            provider_id.as_deref().and_then(|id| {
+                let mut state = monocode_core::tool::swarm::load_antigravity_swarm(id, false)?;
+                if cancelled {
+                    state.stop_all();
+                }
+                Some(state)
+            })
+        })
+        .flatten();
     // Final status must still arrive after cancellation. Dropping a window closes
     // the receiver, so the worker never keeps a closed viewport alive.
     let _ = tx.send_blocking(Update {
@@ -1156,6 +1177,7 @@ fn run_turn_using(
         metrics: None,
         usage_limit: if cancelled { None } else { usage_limit },
         background: None,
+        swarm: final_swarm,
         approvals: Vec::new(),
         approvals_resolved: Vec::new(),
         questions: Vec::new(),

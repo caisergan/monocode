@@ -862,6 +862,7 @@ impl Protocol {
     /// Read the running runs' transcripts every so often.
     pub(super) fn subagent_tick(&mut self) -> Vec<Event> {
         let mut events = std::mem::take(&mut self.activities.queued);
+        self.antigravity_swarm_tick(&mut events);
         let due = self
             .activities
             .subagents_read_at
@@ -886,6 +887,32 @@ impl Protocol {
         // Finish any DSH child whose log now shows its run has ended.
         self.dsh_finish_children(&mut events);
         events
+    }
+
+    fn antigravity_swarm_tick(&mut self, events: &mut Vec<Event>) {
+        const SWARM_POLL: Duration = Duration::from_millis(400);
+        if self.request.kind != Kind::Antigravity || self.acp.session.is_empty() {
+            return;
+        }
+        let dirty = std::mem::take(&mut self.acp.antigravity_swarm_dirty);
+        let due = dirty
+            || self
+                .acp
+                .antigravity_swarm_poll
+                .is_none_or(|at| at.elapsed() >= SWARM_POLL);
+        if !due {
+            return;
+        }
+        self.acp.antigravity_swarm_poll = Some(Instant::now());
+        if self.acp.antigravity_swarm.is_none() {
+            self.acp.antigravity_swarm =
+                crate::tool::swarm::SwarmReader::for_session(&self.acp.session);
+        }
+        if let Some(reader) = self.acp.antigravity_swarm.as_mut() {
+            if let Some(state) = reader.poll(!self.done) {
+                events.push(Event::Swarm(Box::new(state)));
+            }
+        }
     }
 
     fn refresh_subagent(&mut self, call: &str, events: &mut Vec<Event>) {
@@ -1201,7 +1228,9 @@ fn text_content(value: &Value) -> String {
 pub(super) fn dsh_sessions_root() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("DSH_HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".dsh")))?;
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".dsh"))
+        })?;
     let sessions = home.join("sessions");
     sessions.is_dir().then_some(sessions)
 }
@@ -1267,7 +1296,11 @@ fn dsh_find_child_log_in(
         if !slug.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        for child in std::fs::read_dir(slug.path()).into_iter().flatten().flatten() {
+        for child in std::fs::read_dir(slug.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let log = child.path().join("session.v4.jsonl.zstd");
             if claimed.contains(&log) || !log.is_file() {
                 continue;

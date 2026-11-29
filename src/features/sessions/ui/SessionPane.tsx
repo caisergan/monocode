@@ -43,6 +43,16 @@ import {
 import { SubagentDock } from "./SubagentDock";
 import { SubagentSheet } from "./SubagentSheet";
 import {
+  closeSwarmSheet,
+  holdSwarmSheet,
+  openSwarmSheet,
+  peekSwarmSheet,
+  subscribeSwarmSheets,
+  toggleSwarmSheet,
+} from "../model/swarm";
+import { SwarmDock } from "./SwarmDock";
+import { StopSwarmConfirm, SwarmSheet } from "./SwarmSheet";
+import {
   looksLikeProject,
   type RecentProject,
 } from "../../projects/model/recents";
@@ -746,12 +756,85 @@ const LocalSessionPane = memo(function LocalSessionPane({
   );
   // Showing the session keeps its sheet; leaving it closes the sheet.
   useEffect(() => holdSubagentSheet(session.id), [session.id]);
-  const openSubagent =
-    turnSubagents.find((run) => run.id === openSubagentId) ?? null;
+  const openSwarm = useSyncExternalStore(
+    subscribeSwarmSheets,
+    () => peekSwarmSheet(session.id),
+    () => null,
+  );
+  useEffect(() => holdSwarmSheet(session.id), [session.id]);
+  const [swarmPrefill, setSwarmPrefill] = useState<
+    { id: number; text: string } | undefined
+  >();
+  const [confirmStopAnchor, setConfirmStopAnchor] =
+    useState<HTMLElement | null>(null);
+  const swarmActive =
+    !!session.swarm &&
+    (!!session.busy ||
+      (session.swarm.status === "working" &&
+        session.swarm.members.some((m) => m.state === "working")));
+  const requestStopSwarm = useCallback(
+    (anchor?: HTMLElement | null) => {
+      if (!swarmActive) {
+        onStop(session.id);
+        return;
+      }
+      const target =
+        anchor ??
+        document.querySelector<HTMLElement>(
+          `[data-session-drop="${session.id}"] [data-swarm-stop-trigger]`,
+        ) ??
+        composerDockMotion.dockedRef.current;
+      setConfirmStopAnchor((current) =>
+        current && current === target ? null : target,
+      );
+    },
+    [composerDockMotion.dockedRef, onStop, session.id, swarmActive],
+  );
+  useEffect(() => {
+    if (!swarmActive) setConfirmStopAnchor(null);
+  }, [swarmActive]);
+  // When a sidebar SubagentTree row belongs to this session's Swarm, open that
+  // member directly inside SwarmSheet rather than the plain SubagentSheet.
+  useEffect(() => {
+    if (!session.swarm || !openSubagentId) return;
+    const member = session.swarm.members.find(
+      (m) => m.runBlock.id === openSubagentId,
+    );
+    if (!member) return;
+    closeSubagentSheet(session.id);
+    openSwarmSheet(session.id, "member", member.name);
+  }, [openSubagentId, session.id, session.swarm]);
+  // Alt+S toggles the Swarm control plane while this session is visible.
+  useEffect(() => {
+    if (!session.swarm || !visible) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (
+        event.altKey &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        (event.code === "KeyS" || event.key.toLowerCase() === "s")
+      ) {
+        event.preventDefault();
+        toggleSwarmSheet(session.id);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [session.id, session.swarm, visible]);
+  const openSubagent = session.swarm
+    ? null
+    : (turnSubagents.find((run) => run.id === openSubagentId) ?? null);
   const closeSubagent = useCallback(
     () => closeSubagentSheet(session.id),
     [session.id],
   );
+  const closeSwarm = useCallback(
+    () => closeSwarmSheet(session.id),
+    [session.id],
+  );
+  const handleSteerSwarmMember = useCallback((memberName: string) => {
+    setSwarmPrefill({ id: Date.now(), text: `@${memberName} ` });
+  }, []);
   const draftRef = useRef<string | undefined>(getComposerDraft(session.id));
   const composer = (
     <Composer
@@ -861,7 +944,16 @@ const LocalSessionPane = memo(function LocalSessionPane({
         return onSubmit(session.id, text, attachments, options);
       }}
       onBtwCommand={btw.openWith}
-      onStop={() => onStop(session.id)}
+      onStop={() => {
+        if (session.swarm && swarmActive) {
+          const composerStop = document.querySelector<HTMLElement>(
+            `[data-session-drop="${session.id}"] [data-session-composer] button[aria-label="Stop"]`,
+          );
+          requestStopSwarm(composerStop);
+        } else {
+          onStop(session.id);
+        }
+      }}
       onCompactContext={() => onCompactContext(session.id)}
       onPlaceInFolder={(target) => onPlaceSessionInFolder(session.id, target)}
       queuedMessages={session.queuedMessages}
@@ -899,13 +991,27 @@ const LocalSessionPane = memo(function LocalSessionPane({
         recallLastTurnRef.current = recall;
       }}
       onEditingLastTurnChange={setEditingLastTurn}
+      prefillRequest={swarmPrefill}
     >
-      <SubagentDock
-        runs={turnSubagents}
-        live={!!session.busy}
-        selectedId={openSubagent?.id}
-        onOpen={(id) => toggleSubagentSheet(session.id, id)}
-      />
+      {session.swarm ? (
+        <SwarmDock
+          swarm={session.swarm}
+          live={!!session.busy}
+          openState={openSwarm}
+          onToggleBoard={() => toggleSwarmSheet(session.id)}
+          onInspectMember={(memberName) =>
+            openSwarmSheet(session.id, "member", memberName)
+          }
+          onStopSwarm={requestStopSwarm}
+        />
+      ) : (
+        <SubagentDock
+          runs={turnSubagents}
+          live={!!session.busy}
+          selectedId={openSubagent?.id}
+          onOpen={(id) => toggleSubagentSheet(session.id, id)}
+        />
+      )}
     </Composer>
   );
 
@@ -1238,6 +1344,34 @@ const LocalSessionPane = memo(function LocalSessionPane({
                   onOpenFile={onOpenFile}
                   onOpenDiff={onOpenDiff}
                 />
+                {session.swarm ? (
+                  <SwarmSheet
+                    swarm={session.swarm}
+                    live={!!session.busy}
+                    openState={openSwarm}
+                    cwd={workCwd}
+                    visible={visible}
+                    onChangeState={(tab, member) =>
+                      openSwarmSheet(session.id, tab, member)
+                    }
+                    onClose={closeSwarm}
+                    onStopSwarm={requestStopSwarm}
+                    onSteerMember={handleSteerSwarmMember}
+                    onOpenFile={onOpenFile}
+                    onOpenDiff={onOpenDiff}
+                  />
+                ) : null}
+                {session.swarm && confirmStopAnchor ? (
+                  <StopSwarmConfirm
+                    anchor={confirmStopAnchor}
+                    swarm={session.swarm}
+                    onCancel={() => setConfirmStopAnchor(null)}
+                    onConfirm={() => {
+                      setConfirmStopAnchor(null);
+                      onStop(session.id);
+                    }}
+                  />
+                ) : null}
                 </ToolDetailSession.Provider>
                 <TranscriptJumpToBottom
                   visibility={jumpVisibility}

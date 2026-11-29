@@ -173,6 +173,7 @@ import {
 } from "../model/orchestratorCommand";
 import { consumeDraftCommand, DRAFT_COMMAND } from "../model/draftCommand";
 import { consumeQueueCommand, QUEUE_COMMAND } from "../model/queueCommand";
+import { SWARM_COMMAND } from "../model/swarmCommand";
 import {
   leadingModeCommand,
   MODE_COMMAND_INDENT,
@@ -264,6 +265,7 @@ type Props = {
   promptCache?: PromptCacheState;
   compactSupported?: boolean;
   quoteRequest?: QuoteRequest;
+  prefillRequest?: { id: number; text: string };
   initialDraft?: string;
   draftResetToken?: number;
   inboxCard?: InboxComposerCard;
@@ -394,6 +396,7 @@ export function Composer({
   promptCache,
   compactSupported = false,
   quoteRequest,
+  prefillRequest,
   initialDraft,
   draftResetToken,
   inboxCard,
@@ -621,6 +624,7 @@ export function Composer({
             ...(canSaveDraft && onSaveDraft ? [DRAFT_COMMAND] : []),
             QUEUE_COMMAND,
             COMPACT_COMMAND,
+            ...(harness === "antigravity" ? [SWARM_COMMAND] : []),
             ...(supportsBtwHarness(harness) ? [BTW_COMMAND] : []),
             ...skills.filter(
               (skill) =>
@@ -635,6 +639,7 @@ export function Composer({
                     skill.name !== ORCHESTRATOR_COMMAND.name &&
                     skill.name !== DRAFT_COMMAND.name &&
                     skill.name !== QUEUE_COMMAND.name &&
+                    skill.name !== SWARM_COMMAND.name &&
                     skill.name !== BTW_COMMAND.name)),
             ),
           ],
@@ -1094,6 +1099,24 @@ export function Composer({
     }
     onQuoteRequestConsumed?.(quoteRequest.id);
   }, [onQuoteRequestConsumed, quoteRequest, syncHasValue]);
+
+  const consumedPrefillId = useRef<number | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !prefillRequest || consumedPrefillId.current === prefillRequest.id) {
+      return;
+    }
+    consumedPrefillId.current = prefillRequest.id;
+    el.value = prefillRequest.text;
+    resizeComposer(el);
+    setDraft(prefillRequest.text);
+    onDraftChange?.(prefillRequest.text);
+    syncHasValue(prefillRequest.text, attachmentsRef.current);
+    setSlash(null);
+    setMention(null);
+    el.setSelectionRange(prefillRequest.text.length, prefillRequest.text.length);
+    el.focus();
+  }, [onDraftChange, prefillRequest, syncHasValue]);
 
   // `/btw ` opens the side conversation as soon as it is typed, carrying any
   // text after it over as the unsent side question.

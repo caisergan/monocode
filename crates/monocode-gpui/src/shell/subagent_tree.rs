@@ -65,6 +65,9 @@ impl Shell {
         if view.is_remote() || view.settings.mono.is_some() {
             return None;
         }
+        if let Some(swarm) = view.swarm_sidebar_agents() {
+            return Some(swarm);
+        }
         Some((view.subagents(cx), view.busy, view.subagent_sheet_run()))
     }
 
@@ -360,7 +363,13 @@ impl Shell {
             return;
         };
         view.update(cx, |view, cx| {
-            if selected {
+            if let Some(member) = run.strip_prefix("swarm:") {
+                if selected {
+                    view.close_swarm_sheet(cx);
+                } else {
+                    view.open_swarm_member(member, cx);
+                }
+            } else if selected {
                 view.close_subagent_sheet(cx);
             } else {
                 view.open_subagent_sheet(run, cx);

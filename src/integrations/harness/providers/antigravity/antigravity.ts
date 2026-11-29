@@ -1,4 +1,5 @@
 import { nativeModelId } from "../../../../features/sessions/model/models";
+import { fetchAntigravitySwarm } from "../../../../features/sessions/model/antigravitySwarm";
 import { AcpSubagents } from "../../core/acpSubagents";
 import type {
   RuntimeMode,
@@ -834,6 +835,24 @@ async function setConfigOption(
 
 async function prompt(live: Live, input: SendTurnInput): Promise<void> {
   let accumulatedMetrics: TurnMetrics | null = null;
+  let lastSwarmFingerprint = "";
+  let swarmPollInFlight = false;
+  const pollSwarm = (isLive: boolean) => {
+    if (swarmPollInFlight || !live.acpSessionId) return;
+    swarmPollInFlight = true;
+    void fetchAntigravitySwarm(live.acpSessionId, isLive)
+      .then((swarm) => {
+        if (!swarm || (isLive && live.cancelled)) return;
+        const fingerprint = JSON.stringify(swarm);
+        if (fingerprint === lastSwarmFingerprint) return;
+        lastSwarmFingerprint = fingerprint;
+        live.onEvent({ type: "swarm.updated", swarm });
+      })
+      .finally(() => {
+        swarmPollInFlight = false;
+      });
+  };
+  const swarmTimer = setInterval(() => pollSwarm(true), 800);
   try {
     const blocks = antigravityPromptBlocks(input.text, input.attachments);
     if (blocks.length === 0) return;
@@ -908,6 +927,8 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
     });
     throw failure;
   } finally {
+    clearInterval(swarmTimer);
+    if (!live.cancelled) pollSwarm(false);
     live.promptInFlight = false;
     rejectTrailingPrompts(
       live,
