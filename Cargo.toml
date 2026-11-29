@@ -12,3 +12,11 @@ license = "MIT"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+
+# Keep Tauri dev/test target directories small across worktrees while retaining
+# readable panic backtraces (file + line numbers).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
