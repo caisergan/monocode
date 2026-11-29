@@ -1240,6 +1240,40 @@ mod tests {
         assert_eq!(value["editedFiles"], json!(["src/lib.rs"]));
         // Without receipts the steer still reads as a new turn, as before.
         assert_eq!(turn_started_at(&rows, &[]), Some(9_000));
+
+        // A steered internal coordinator update (`mono-system`) behaves the same.
+        let internal_rows = vec![
+            at(row("user", "Coordinate the fix", true), 1_000),
+            row("tool", &serde_json::to_string(&run).unwrap(), true),
+            at(
+                row("mono-system", "[Orchestration update] api finished", true),
+                5_000,
+            ),
+            row("assistant", "Integrated api's fix.", true),
+        ];
+        let mut internal_turns = std::collections::HashMap::new();
+        internal_turns.insert(1, crate::agent::TurnInfo::default());
+        internal_turns.insert(
+            3,
+            crate::agent::TurnInfo {
+                joined_turn: Some(1),
+                ..Default::default()
+            },
+        );
+        let internal_steers = steer_prompts(&internal_rows, &internal_turns);
+        assert_eq!(internal_steers, vec![2]);
+        assert_eq!(turn_started_at(&internal_rows, &internal_steers), Some(1_000));
+        assert_eq!(
+            final_message(&internal_rows, &internal_steers),
+            "Integrated api's fix."
+        );
+        let internal_activity = activity(&internal_rows, &internal_steers, 4_000);
+        assert_eq!(internal_activity["prompt"], "Coordinate the fix");
+        assert_eq!(internal_activity["steps"][1]["action"], "Steer");
+        assert_eq!(
+            internal_activity["steps"][1]["target"],
+            "[Orchestration update] api finished"
+        );
     }
 
     #[test]

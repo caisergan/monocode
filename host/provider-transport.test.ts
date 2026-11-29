@@ -34,16 +34,19 @@ vi.mock("node:os", async (importOriginal) => {
 // through the existing production adapters without contacting a paid model.
 const fixture = `#!/usr/bin/env node
 const readline = require('node:readline');
+const fs = require('node:fs');
+const path = require('node:path');
 const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
 // Records what each turn actually received, so tests can prove that settings
 // applied between turns reach the provider.
-const record = value => require('node:fs').appendFileSync(require('node:path').join(__dirname, 'calls.log'), JSON.stringify(value) + '\\n');
+const record = value => fs.appendFileSync(path.join(__dirname, 'calls.log'), JSON.stringify(value) + '\\n');
+let heldAcpPrompt = null;
 if (!process.argv.includes('app-server')) record({claudeArgs: process.argv.slice(2)});
 // Isolated Claude text helpers announce readiness without a control request.
 if (process.argv.includes('--no-session-persistence') && !process.argv.includes('--session-id')) send({type: 'system', subtype: 'init', session_id: 'fixture-claude'});
 // Devin reports where \`devin auth login\` saved its key.
 if (process.argv.slice(2).join(' ') === 'auth status') {
-  process.stdout.write('Logged in.\\n  Credentials path: ' + require('node:path').join(__dirname, 'credentials.toml') + '\\n');
+  process.stdout.write('Logged in.\\n  Credentials path: ' + path.join(__dirname, 'credentials.toml') + '\\n');
   process.exit(0);
 }
 readline.createInterface({input: process.stdin}).on('line', line => {
@@ -52,6 +55,51 @@ readline.createInterface({input: process.stdin}).on('line', line => {
     if (request.id == null) return;
     if (request.method === 'authenticate') record({authenticate: request.params});
     if (request.method === 'session/prompt') {
+      const promptText = Array.isArray(request.params?.prompt)
+        ? request.params.prompt.map(block => block?.text || '').join('')
+        : '';
+      if (promptText.includes('STEER_HOLD') && !heldAcpPrompt) {
+        heldAcpPrompt = { id: request.id };
+        send({jsonrpc: '2.0', method: 'session/update', params: {sessionId: 'fixture_acp', update: {sessionUpdate: 'tool_call', toolCallId: 'steer-tool', title: 'Run check', kind: 'execute', status: 'in_progress'}}});
+        send({jsonrpc: '2.0', method: 'session/update', params: {sessionId: 'fixture_acp', update: {sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'Initial segment '}}}});
+        record({acpHeld: request.id});
+        return;
+      }
+      if (heldAcpPrompt) {
+        const prior = heldAcpPrompt;
+        heldAcpPrompt = null;
+        // Mimic agy 1.5.19: immediately resolve the prior prompt with early end_turn
+        // while keeping the tool and steered continuation running under this request id.
+        send({
+          jsonrpc: '2.0',
+          id: prior.id,
+          result: {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 100, cachedReadTokens: 0, cachedWriteTokens: 100, outputTokens: 20, thoughtTokens: 5, totalTokens: 220 },
+          },
+        });
+        record({acpEarlyEnd: prior.id, acpSteerPrompt: promptText});
+        const gate = path.join(__dirname, 'steer-release.flag');
+        const finishSteer = () => {
+          send({jsonrpc: '2.0', method: 'session/update', params: {sessionId: 'fixture_acp', update: {sessionUpdate: 'tool_call_update', toolCallId: 'steer-tool', status: 'completed'}}});
+          send({jsonrpc: '2.0', method: 'session/update', params: {sessionId: 'fixture_acp', update: {sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'Steered continuation completed'}}}});
+          send({
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              stopReason: 'end_turn',
+              usage: { inputTokens: 50, cachedReadTokens: 250, cachedWriteTokens: 0, outputTokens: 30, thoughtTokens: 10, totalTokens: 330 },
+            },
+          });
+          record({acpFinalEnd: request.id});
+        };
+        const poll = setInterval(() => {
+          if (!fs.existsSync(gate)) return;
+          clearInterval(poll);
+          finishSteer();
+        }, 10);
+        return;
+      }
       send({jsonrpc: '2.0', method: 'session/update', params: {sessionId: 'fixture_acp', update: {sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'Headless ACP completed'}}}});
       setTimeout(() => send({jsonrpc: '2.0', id: request.id, result: {stopReason: 'end_turn'}}), 30);
     } else {
@@ -104,6 +152,10 @@ type FixtureCall = {
     args: string[];
     content: Array<{ type: string; text?: string }>;
   };
+  acpHeld?: number;
+  acpEarlyEnd?: number;
+  acpSteerPrompt?: string;
+  acpFinalEnd?: number;
 };
 
 describe("existing providers over headless process I/O", () => {
@@ -271,7 +323,10 @@ describe("existing providers over headless process I/O", () => {
         commandId: `create-${harness}`,
         projectId: project.id,
         harness,
-        model: `${harness}:default`,
+        model:
+          harness === "antigravity"
+            ? "antigravity:gemini-4-neon"
+            : `${harness}:default`,
         runtimeMode: "supervised",
       });
       engine.command({
@@ -319,6 +374,103 @@ describe("existing providers over headless process I/O", () => {
       }
     },
   );
+
+  it("steers an active antigravity turn end-to-end across early end_turn handoff", async () => {
+    expect(engine.canSteer("antigravity")).toBe(true);
+    expect(engine.canSteer("grok")).toBe(false);
+    const gatePath = join(directory, "steer-release.flag");
+    rmSync(gatePath, { force: true });
+    const project = await engine.openProject(directory);
+    const { sessionId } = engine.command({
+      type: "create",
+      commandId: "create-antigravity-steer",
+      projectId: project.id,
+      harness: "antigravity",
+      model: "antigravity:gemini-4-neon",
+      runtimeMode: "supervised",
+    });
+    engine.command({
+      type: "send",
+      commandId: "antigravity-steer-initial",
+      sessionId,
+      text: "STEER_HOLD",
+    });
+    await vi.waitFor(
+      () => expect(readCalls().some((call) => call.acpHeld != null)).toBe(true),
+      { timeout: 4_000 },
+    );
+    const running = store.session(sessionId);
+    expect(running.status).toBe("running");
+
+    engine.command({
+      type: "steer",
+      commandId: "antigravity-steer-followup",
+      sessionId,
+      runId: running.runId!,
+      text: "Pivot to steered path",
+    });
+
+    // Wait until prompt 1's early end_turn has been received and its segment
+    // metrics have been flushed to SQLite, proving the turn stayed running
+    // across prompt 1's early end_turn while waiting for prompt 2.
+    await vi.waitFor(
+      () => {
+        const snapshot = store.session(sessionId);
+        const steeredUser = snapshot.session.blocks.find(
+          (block) => block.id === "antigravity-steer-followup",
+        );
+        expect(steeredUser?.turnMetrics?.inputTokens).toBe(100);
+      },
+      { timeout: 4_000 },
+    );
+    expect(readCalls().some((call) => call.acpEarlyEnd != null)).toBe(true);
+    expect(readCalls().some((call) => call.acpFinalEnd != null)).toBe(false);
+    expect(store.session(sessionId).status).toBe("running");
+
+    // Release prompt 2's steered continuation and final end_turn.
+    writeFileSync(gatePath, "release");
+    await vi.waitFor(
+      () => expect(store.session(sessionId).status).toBe("idle"),
+      { timeout: 4_000 },
+    );
+    expect(readCalls().some((call) => call.acpFinalEnd != null)).toBe(true);
+
+    const finalState = store.session(sessionId).session;
+    const steeredBlock = finalState.blocks.find(
+      (block) => block.id === "antigravity-steer-followup",
+    );
+    expect(steeredBlock).toMatchObject({
+      role: "user",
+      text: "Pivot to steered path",
+      turnMetrics: {
+        inputTokens: 150,
+        outputTokens: 50,
+        cacheReadTokens: 250,
+        cacheWriteTokens: 100,
+        cacheHitPercent: 50,
+      },
+    });
+    expect(
+      finalState.blocks.some(
+        (block) =>
+          block.role === "tool" &&
+          block.tool?.callId === "steer-tool" &&
+          block.tool?.status === "completed",
+      ),
+    ).toBe(true);
+    expect(
+      finalState.blocks.some(
+        (block) =>
+          block.role === "assistant" &&
+          block.text.includes("Steered continuation completed"),
+      ),
+    ).toBe(true);
+    expect(
+      finalState.blocks.some(
+        (block) => block.role === "system" && block.notice === "error",
+      ),
+    ).toBe(false);
+  });
 
   it.each([
     ["codex", "codex", "reasoningEffort", false],

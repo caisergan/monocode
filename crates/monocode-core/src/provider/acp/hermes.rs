@@ -55,9 +55,6 @@ pub(in crate::provider) struct State {
     fresh: bool,
     /// The `messageId` of the reply text shown last; None for a notice.
     message_id: Option<String>,
-    /// Messages Hermes runs as prompts of their own after the turn they were
-    /// meant to steer had ended, by request id, until each is answered.
-    trailing: Vec<String>,
     /// Delegations whose runs' sessions could not be read yet, and how often
     /// to look again.
     unsettled: Vec<(String, u8)>,
@@ -71,28 +68,12 @@ impl State {
         self.fresh = new;
         self.usage = None;
     }
-    pub(in crate::provider) fn trail(&mut self, wire: String) {
-        self.trailing.push(wire);
-    }
     /// Whether a chunk with this id belongs to another message than the last shown.
     pub(in crate::provider) fn another_message(&self, id: Option<&str>) -> bool {
         self.message_id.as_deref() != id
     }
     pub(in crate::provider) fn message_is(&mut self, id: Option<&str>) {
         self.message_id = id.map(str::to_owned);
-    }
-    pub(in crate::provider) fn forget_trailing(&mut self) {
-        self.trailing.clear();
-    }
-    /// One of the prompts still out, if any is.
-    pub(in crate::provider) fn trailing_prompt(&self) -> Option<String> {
-        self.trailing.first().cloned()
-    }
-    /// A trailing prompt was answered. True when it was one, and the last.
-    pub(in crate::provider) fn trailed(&mut self, wire: &str) -> Option<bool> {
-        let at = self.trailing.iter().position(|trailing| trailing == wire)?;
-        self.trailing.remove(at);
-        Some(self.trailing.is_empty())
     }
 }
 

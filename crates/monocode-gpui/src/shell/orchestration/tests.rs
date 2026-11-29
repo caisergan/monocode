@@ -1083,3 +1083,321 @@ fn a_busy_lead_queues_its_agents_updates_for_the_next_turn(cx: &mut TestAppConte
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn a_busy_steerable_antigravity_lead_receives_agent_updates_mid_turn_via_steer(
+    cx: &mut TestAppContext,
+) {
+    let (window, worker, lead) = lead(cx);
+    let lead_controls = window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&lead].update(cx, |v, _| v.summary.provider = "antigravity".into());
+            shell.save_summary(
+                lead,
+                Summary {
+                    tasks: vec![SummaryTask {
+                        session: Some(worker),
+                        name: "docs".into(),
+                        title: "docs: README".into(),
+                        provider: "fixture".into(),
+                        model: None,
+                        status: "running".into(),
+                        outcome: None,
+                    }],
+                    live: true,
+                },
+                cx,
+            );
+            shell.sessions[&worker].update(cx, |v, cx| v.test_begin_turn(cx));
+            shell.sessions[&lead].update(cx, |v, cx| v.test_begin_steerable_turn(cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // The worker finishes while the Antigravity lead is mid-turn and ready.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&worker].update(cx, |v, cx| v.test_end_turn(cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let control = lead_controls
+        .try_recv()
+        .expect("busy steerable Antigravity lead must receive update mid-turn via steer");
+    let Decision::Steer(msg) = control.decision else {
+        panic!("expected Decision::Steer, got {:?}", control.decision);
+    };
+    assert!(msg.internal, "steered update must be marked internal");
+    assert!(msg.steer, "steered update must be marked steer");
+    assert!(
+        msg.text.starts_with("[Orchestration update]"),
+        "unexpected steer text: {}",
+        msg.text
+    );
+    assert!(msg.text.contains("docs finished"), "{}", msg.text);
+
+    // Once the runtime delivers the steer, has_pending_coordinator_report clears
+    // so subsequent worker updates can also be delivered.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&lead].update(cx, |v, cx| v.test_deliver_follow_up(&msg.id, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(
+                !shell.sessions[&lead]
+                    .read(cx)
+                    .has_pending_coordinator_report(),
+                "delivered steer must clear pending coordinator report"
+            );
+        })
+        .unwrap();
+
+    // A second worker completion steers again cleanly.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&worker].update(cx, |v, cx| v.test_begin_turn(cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&worker].update(cx, |v, cx| v.test_end_turn(cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let second = lead_controls
+        .try_recv()
+        .expect("subsequent worker update must also steer once the first is delivered");
+    assert!(matches!(second.decision, Decision::Steer(m) if m.internal && m.text.contains("docs finished")));
+}
+
+#[gpui::test]
+fn a_busy_non_steerable_lead_queues_agent_updates_even_when_ready(cx: &mut TestAppContext) {
+    let (window, worker, lead) = lead(cx);
+    let lead_controls = window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&lead].update(cx, |v, _| v.summary.provider = "grok".into());
+            shell.save_summary(
+                lead,
+                Summary {
+                    tasks: vec![SummaryTask {
+                        session: Some(worker),
+                        name: "docs".into(),
+                        title: "docs: README".into(),
+                        provider: "fixture".into(),
+                        model: None,
+                        status: "running".into(),
+                        outcome: None,
+                    }],
+                    live: true,
+                },
+                cx,
+            );
+            shell.sessions[&worker].update(cx, |v, cx| v.test_begin_turn(cx));
+            shell.sessions[&lead].update(cx, |v, cx| v.test_begin_steerable_turn(cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&worker].update(cx, |v, cx| v.test_end_turn(cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        lead_controls.try_recv().is_err(),
+        "non-steerable grok lead must not receive Decision::Steer"
+    );
+    assert!(wake_ups(window, lead, cx).is_empty());
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(
+                shell.sessions[&lead]
+                    .read(cx)
+                    .has_pending_coordinator_report(),
+                "non-steerable lead must keep the update queued for the next turn"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_remote_leads_capabilities_seed_a_started_remote_worker_for_turn_1_steering(
+    cx: &mut TestAppContext,
+) {
+    let (window, _, lead_id) = lead(cx);
+    let remote_cwd = "remote://env-steer/home/me/repo";
+    let (worker_id, worker_controls) = window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&lead_id].update(cx, |v, _| {
+                v.summary.provider = "antigravity".into();
+                v.summary.cwd = remote_cwd.into();
+                v.seed_remote_capabilities(
+                    [
+                        "sessions.steer".to_owned(),
+                        monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY.to_owned(),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    ["antigravity".to_owned()].into_iter().collect(),
+                    true,
+                );
+            });
+            let worker_summary = {
+                let store = locked(&shell.store).unwrap();
+                let project = store
+                    .remember_remote_project(
+                        "env-steer",
+                        &json!({"id": "proj-1", "cwd": "/home/me/repo", "name": "repo"}),
+                    )
+                    .unwrap();
+                let mut summary = store.create("antigravity", &project.key).unwrap();
+                summary.has_messages = true;
+                summary
+            };
+            let worker_id = worker_summary.id;
+            shell.save_summary(
+                lead_id,
+                Summary {
+                    tasks: vec![SummaryTask {
+                        session: Some(worker_id),
+                        name: "api".into(),
+                        title: "api: Implement feature".into(),
+                        provider: "antigravity".into(),
+                        model: None,
+                        status: "running".into(),
+                        outcome: None,
+                    }],
+                    live: true,
+                },
+                cx,
+            );
+            shell.launch_started_agent(
+                lead_id,
+                worker_summary,
+                Settings::default(),
+                Some("Implement feature".into()),
+                None,
+                "antigravity",
+                cx,
+            );
+            let worker = shell.sessions[&worker_id].read(cx);
+            let (caps, steer_providers, online) = worker.remote_capabilities();
+            assert!(caps.contains("sessions.steer"));
+            assert!(steer_providers.contains("antigravity"));
+            assert!(online);
+            assert!(
+                worker.turn_takes_steer(),
+                "newly started remote antigravity worker must inherit Turn 1 steering capability"
+            );
+            let controls = shell.sessions[&worker_id].update(cx, |v, cx| {
+                v.loaded = true;
+                v.test_begin_steerable_turn(cx)
+            });
+            (worker_id, controls)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // During Turn 1, agents.prompt steers the running remote antigravity worker.
+    let prompted = call(
+        window,
+        lead_id,
+        "steer-turn-1",
+        "agents.prompt",
+        json!({"name": "api", "prompt": "Also cover the edge case"}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(prompted["sessionId"], worker_id);
+    assert_eq!(prompted["delivered"], "steer");
+    let control = worker_controls
+        .try_recv()
+        .expect("remote worker must receive Decision::Steer during Turn 1");
+    assert!(matches!(
+        control.decision,
+        Decision::Steer(ref m) if m.text == "Also cover the edge case"
+    ));
+
+    // A remote lead whose host does not list antigravity in steerProviders seeds
+    // a remote worker that falls back to queued delivery on Turn 1.
+    let (window_old, _, lead_old) = lead(cx);
+    let worker_b_controls = window_old
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&lead_old].update(cx, |v, _| {
+                v.summary.provider = "antigravity".into();
+                v.summary.cwd = remote_cwd.into();
+                v.seed_remote_capabilities(
+                    ["sessions.steer".to_owned()].into_iter().collect(),
+                    ["codex".to_owned()].into_iter().collect(),
+                    true,
+                );
+            });
+            let worker_summary = {
+                let store = locked(&shell.store).unwrap();
+                let project = store
+                    .remember_remote_project(
+                        "env-steer",
+                        &json!({"id": "proj-1", "cwd": "/home/me/repo", "name": "repo"}),
+                    )
+                    .unwrap();
+                let mut summary = store.create("antigravity", &project.key).unwrap();
+                summary.has_messages = true;
+                summary
+            };
+            let worker_b_id = worker_summary.id;
+            shell.save_summary(
+                lead_old,
+                Summary {
+                    tasks: vec![SummaryTask {
+                        session: Some(worker_b_id),
+                        name: "web".into(),
+                        title: "web: UI".into(),
+                        provider: "antigravity".into(),
+                        model: None,
+                        status: "running".into(),
+                        outcome: None,
+                    }],
+                    live: true,
+                },
+                cx,
+            );
+            shell.launch_started_agent(
+                lead_old,
+                worker_summary,
+                Settings::default(),
+                Some("Build UI".into()),
+                None,
+                "antigravity",
+                cx,
+            );
+            let worker = shell.sessions[&worker_b_id].read(cx);
+            assert!(
+                !worker.turn_takes_steer(),
+                "remote antigravity worker must not steer when host only lists codex"
+            );
+            shell.sessions[&worker_b_id].update(cx, |v, cx| {
+                v.loaded = true;
+                v.test_begin_steerable_turn(cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let queued = call(
+        window_old,
+        lead_old,
+        "queue-turn-1",
+        "agents.prompt",
+        json!({"name": "web", "prompt": "Check spacing"}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(queued["delivered"], "queued");
+    assert!(worker_b_controls.try_recv().is_err());
+}

@@ -700,7 +700,11 @@ fn run_turn_using(
                             }
                         }
                         Event::FollowUp(message) => {
-                            let at = transcript.begin("user");
+                            let at = transcript.begin(if message.internal {
+                                "mono-system"
+                            } else {
+                                "user"
+                            });
                             transcript.rows[at].sent_at =
                                 message.sent_at.or(transcript.rows[at].sent_at);
                             start = start.min(at);

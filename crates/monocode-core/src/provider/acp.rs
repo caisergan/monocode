@@ -76,6 +76,12 @@ pub(super) struct State {
     /// The prompt Stop cancelled, by its request id, until its answer comes:
     /// what the session sends before that is the cancelled turn's tail.
     unsettled: Option<Value>,
+    /// Steer `session/prompt` requests still in flight after the prompt they
+    /// steered settled, by request id, until each is answered.
+    trailing: Vec<String>,
+    /// Whether any usage object in this Antigravity turn reported cache fields,
+    /// so `cache_hit_percent` is recomputed across accumulated prompt parts.
+    usage_cache_reported: bool,
     /// Where in its log the DSH turn last reported started.
     dsh_turn: Option<u64>,
     hermes: hermes::State,
@@ -195,11 +201,11 @@ impl Protocol {
         if self.request.kind == Kind::Hermes {
             if std::mem::take(&mut self.acp.prompt_open) {
                 self.acp.unsettled = Some(self.acp.sequence.into());
-            } else if let Some(wire) = self.acp.hermes.trailing_prompt() {
+            } else if let Some(wire) = self.acp.trailing.first().cloned() {
                 self.acp.unsettled = Some(wire.into());
             }
-            self.acp.hermes.forget_trailing();
         }
+        self.acp.trailing.clear();
         // Tauri rejects the local prompt promise immediately after notifying;
         // ACP does not promise a response to a cancelled prompt.
         self.done = true;
@@ -363,6 +369,8 @@ impl Protocol {
     pub(super) fn acp_resume_warm(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         self.acp.message = 0;
         self.acp.cancelling = false;
+        self.acp.trailing.clear();
+        self.acp.usage_cache_reported = false;
         self.acp.options.clear();
         self.acp.settings_applied = false;
         self.acp.spent_effort = false;
@@ -1380,13 +1388,13 @@ impl Protocol {
                 // agy reports the turn's tokens, cache reads included, only on
                 // the prompt result; its usage_update carries the context size.
                 if self.request.kind == Kind::Antigravity {
-                    if let Some(metrics) = usage_metrics(&result["usage"], &Value::Null) {
-                        events.push(Event::Metrics(metrics));
-                    }
+                    self.acp_record_antigravity_usage(result, &mut events);
                 }
-                // A message Hermes had not yet taken into the turn runs as a
-                // prompt of its own now: the run stays open for its reply.
-                if !self.hermes_trail_steers(&mut events) {
+                // A late Hermes steer or an Antigravity mid-turn steer runs on
+                // its own `session/prompt`: keep the run open until it settles.
+                // Never trail pending steers when the prompt was cancelled.
+                let cancelled = result["stopReason"].as_str() == Some("cancelled");
+                if cancelled || !self.acp_trail_steers(&mut events) {
                     self.acp_turn_settled(&mut events);
                 }
             }
@@ -1634,44 +1642,122 @@ impl Protocol {
             events.push(Event::Done);
         }
     }
-    /// Steers still unanswered when the turn's own prompt is: Hermes could
-    /// not hand them to the turn (it had just ended) and runs each as a
-    /// prompt, answered when that ends. They are delivered, and their replies
-    /// belong to this run. True while any is out.
-    pub(super) fn hermes_trail_steers(&mut self, events: &mut Vec<Event>) -> bool {
-        if self.request.kind != Kind::Hermes || self.acp.cancelling {
+    /// Accumulate Antigravity usage across the initial prompt response and any
+    /// trailing steer responses, recomputing `cache_hit_percent` from totals.
+    fn acp_record_antigravity_usage(&mut self, result: &Value, events: &mut Vec<Event>) {
+        let usage = &result["usage"];
+        let Some(part) = usage_metrics(usage, &Value::Null) else {
+            return;
+        };
+        if part.cache_hit_percent.is_some() || usage_has_cache_fields(usage) {
+            self.acp.usage_cache_reported = true;
+        }
+        self.metrics.input_tokens += part.input_tokens;
+        self.metrics.output_tokens += part.output_tokens;
+        self.metrics.cache_read_tokens += part.cache_read_tokens;
+        self.metrics.cache_write_tokens += part.cache_write_tokens;
+        self.metrics.reasoning_tokens += part.reasoning_tokens;
+        let total = self.metrics.input_tokens
+            + self.metrics.cache_read_tokens
+            + self.metrics.cache_write_tokens;
+        self.metrics.cache_hit_percent = (self.acp.usage_cache_reported && total > 0)
+            .then(|| self.metrics.cache_read_tokens as f64 / total as f64 * 100.);
+        events.push(Event::Metrics(self.metrics));
+    }
+    /// Steers still unanswered when the turn's prompt settles: Hermes runs a
+    /// late steer as a prompt of its own, and Antigravity settles the earlier
+    /// `session/prompt` early while keeping the run alive under the steer's
+    /// request id. They are delivered, and their replies belong to this run.
+    /// True while any trailing prompt is out.
+    pub(super) fn acp_trail_steers(&mut self, events: &mut Vec<Event>) -> bool {
+        if !matches!(self.request.kind, Kind::Hermes | Kind::Antigravity) || self.acp.cancelling {
             return false;
         }
-        for (wire, (message, _)) in self.steering.drain() {
-            self.acp.hermes.trail(wire);
+        let mut drained: Vec<(String, crate::follow_up::Message, u64)> = self
+            .steering
+            .drain()
+            .map(|(wire, (message, _, seq))| (wire, message, seq))
+            .collect();
+        drained.sort_by_key(|(_, _, seq)| *seq);
+        for (wire, message, _) in drained {
+            self.acp.trailing.push(wire);
+            self.acp.message += 1;
             self.text_key = None;
             events.push(Event::FollowUp(message));
         }
-        self.acp.hermes.trailing_prompt().is_some()
+        let trailing = !self.acp.trailing.is_empty();
+        if self.request.kind == Kind::Antigravity {
+            self.acp.deadline = trailing.then(|| Instant::now() + Duration::from_secs(30 * 60));
+        }
+        trailing
     }
-    /// The answer to a prompt Hermes ran for a steer that came too late for
-    /// its turn, or to one Stop cancelled. None when it is neither.
-    pub(super) fn hermes_trailed(&mut self, wire: &str, value: &Value) -> Option<Vec<Event>> {
-        if self.request.kind != Kind::Hermes {
-            return None;
+    /// The answer to a trailed steer `session/prompt` (Hermes late steer or
+    /// Antigravity mid-turn steer), or to one Stop cancelled. Ok(None) when it
+    /// is neither.
+    pub(super) fn acp_trailed(
+        &mut self,
+        wire: &str,
+        value: &Value,
+    ) -> Result<Option<Vec<Event>>, String> {
+        if !matches!(self.request.kind, Kind::Hermes | Kind::Antigravity) {
+            return Ok(None);
         }
-        if self.acp.unsettled.as_ref() == Some(&value["id"]) {
+        if self.request.kind == Kind::Hermes && self.acp.unsettled.as_ref() == Some(&value["id"]) {
             self.acp.unsettled = None;
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        let last = self.acp.hermes.trailed(wire)?;
+        let Some(at) = self
+            .acp
+            .trailing
+            .iter()
+            .position(|trailing| trailing == wire)
+        else {
+            return Ok(None);
+        };
+        self.acp.trailing.remove(at);
+        let last = self.acp.trailing.is_empty();
         let mut events = Vec::new();
-        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let cancelled = value["result"]["stopReason"].as_str() == Some("cancelled");
+        if self.request.kind == Kind::Antigravity {
+            self.acp.deadline = None;
+            if self.acp.cancelling {
+                self.done = true;
+                return Ok(Some(vec![Event::Done]));
+            }
+            if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+                return Err(format!(
+                    "{}: {}",
+                    self.request.kind.label(),
+                    error_text(error)
+                ));
+            }
+            if let Some(result) = value.get("result") {
+                if result["stopReason"]
+                    .as_str()
+                    .is_some_and(|reason| !matches!(reason, "end_turn" | "cancelled"))
+                {
+                    return Err(format!(
+                        "{} ended the turn ({}).",
+                        self.request.kind.label(),
+                        result["stopReason"].as_str().unwrap_or("")
+                    ));
+                }
+                self.acp_record_antigravity_usage(result, &mut events);
+            }
+            if !last {
+                self.acp.deadline = Some(Instant::now() + Duration::from_secs(30 * 60));
+            }
+        } else if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
             events.push(Event::Status(format!(
                 "{}: {}",
                 self.request.kind.label(),
                 error_text(error)
             )));
         }
-        if last && !self.acp.cancelling && !self.hermes_trail_steers(&mut events) {
+        if last && !self.acp.cancelling && (cancelled || !self.acp_trail_steers(&mut events)) {
             self.acp_turn_settled(&mut events);
         }
-        Some(events)
+        Ok(Some(events))
     }
     /// The turn failed after its prompt went out. Hermes keeps an unanswered
     /// submit's identity in the child that sent it, for the same prompt sent
@@ -2044,6 +2130,19 @@ fn usage_events(update: &Value, events: &mut Vec<Event>) {
     }
 }
 
+fn usage_has_cache_fields(usage: &Value) -> bool {
+    [
+        "cachedReadTokens",
+        "cacheReadTokens",
+        "cache_read_input_tokens",
+        "cachedWriteTokens",
+        "cacheWriteTokens",
+        "cache_creation_input_tokens",
+    ]
+    .iter()
+    .any(|key| usage[*key].as_u64().is_some())
+}
+
 /// A turn's token split from an ACP usage object. The spec's names are
 /// `cachedReadTokens`/`cachedWriteTokens` (agy's prompt result); Devin puts
 /// its counts in namespaced metadata.
@@ -2067,7 +2166,13 @@ fn usage_metrics(usage: &Value, meta: &Value) -> Option<TurnMetrics> {
         "cacheWriteTokens",
         "cache_creation_input_tokens",
     ]);
-    if input.is_none() && output.is_none() && read.is_none() && write.is_none() {
+    let reasoning = number(&["thoughtTokens", "thought_tokens"]);
+    if input.is_none()
+        && output.is_none()
+        && read.is_none()
+        && write.is_none()
+        && reasoning.is_none()
+    {
         return None;
     }
     let total = input.unwrap_or(0) + read.unwrap_or(0) + write.unwrap_or(0);
@@ -2079,6 +2184,7 @@ fn usage_metrics(usage: &Value, meta: &Value) -> Option<TurnMetrics> {
         cache_hit_percent: ((read.is_some() || write.is_some()) && total > 0)
             .then(|| read.unwrap_or(0) as f64 / total as f64 * 100.),
         cache_ttl_seconds: None,
+        reasoning_tokens: reasoning.unwrap_or(0),
         ..Default::default()
     })
 }
@@ -3480,5 +3586,700 @@ mod tests {
             assert!(events.is_empty());
             assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "no");
         }
+    }
+    /// An Antigravity session, opened and with its initial prompt out.
+    fn antigravity_prompting() -> (Protocol, Vec<u8>, Value) {
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.access = AccessMode::FullAccess;
+        let mut out = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        p.frame(
+            json!({"id":new["id"],"result":{"sessionId":"agy-s","models":{"currentModelId":"gemini-4-neon"},"modes":{"currentModeId":"auto","availableModes":[{"id":"auto"}]}}}),
+            &mut out,
+        )
+        .unwrap();
+        loop {
+            let request = last(&mut out);
+            if request["method"] == "session/prompt" {
+                return (p, out, request);
+            }
+            p.frame(json!({"id":request["id"],"result":{}}), &mut out)
+                .unwrap();
+        }
+    }
+    fn agy_update(kind: &str, text: &str) -> Value {
+        json!({"method":"session/update","params":{"sessionId":"agy-s","update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}}})
+    }
+    #[test]
+    fn antigravity_single_steer_keeps_turn_open_until_steer_prompt_ends() {
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        let before = p
+            .frame(agy_update("agent_message_chunk", "Initial"), &mut out)
+            .unwrap();
+        assert!(before.contains(&Event::Text("Initial".into())));
+
+        let message = crate::follow_up::Message {
+            id: "m1".into(),
+            text: "switch to plan B".into(),
+            ..Default::default()
+        };
+        assert!(p.steer(message, &mut out).unwrap().is_empty());
+        let steer = last(&mut out);
+        assert_eq!(steer["method"], "session/prompt");
+        assert_eq!(steer["params"]["prompt"][0]["text"], "switch to plan B");
+
+        // Early `end_turn` on original prompt delivers the steer and keeps the turn alive.
+        let events = p
+            .frame(
+                json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Event::FollowUp(m) if m.id == "m1")));
+        assert!(!events.contains(&Event::Done));
+        assert!(!p.done);
+        assert!(p.acp.deadline.is_some());
+        assert_eq!(p.acp.trailing, vec![steer["id"].as_str().unwrap()]);
+
+        // Streaming continues after the steer.
+        let after = p
+            .frame(agy_update("agent_message_chunk", "Plan B done"), &mut out)
+            .unwrap();
+        assert!(after.contains(&Event::BeginAssistant));
+        assert!(after.contains(&Event::Text("Plan B done".into())));
+
+        // Final `end_turn` on the steer request id ends the turn.
+        let events = p
+            .frame(
+                json!({"id":steer["id"],"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events, vec![Event::Done]);
+        assert!(p.done);
+        assert!(p.acp.trailing.is_empty());
+        assert!(p.acp.deadline.is_none());
+    }
+    #[test]
+    fn antigravity_chained_double_steer_preserves_order_and_post_steer_snapshots() {
+        // Sequential double steer: original -> steer 1 -> steer 2.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        let first = p
+            .frame(agy_update("agent_message", "Working"), &mut out)
+            .unwrap();
+        assert!(first.contains(&Event::Text("Working".into())));
+
+        let m1 = crate::follow_up::Message {
+            id: "m1".into(),
+            text: "first redirect".into(),
+            ..Default::default()
+        };
+        assert!(p.steer(m1, &mut out).unwrap().is_empty());
+        let steer1 = last(&mut out);
+
+        let events = p
+            .frame(
+                json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::FollowUp(m) if m.id == "m1")));
+        assert!(!p.done);
+        assert_eq!(p.acp.message, 1);
+
+        // Identical post-steer `agent_message` snapshot must not collide with pre-steer `emitted`.
+        let after1 = p
+            .frame(agy_update("agent_message", "Working"), &mut out)
+            .unwrap();
+        assert!(after1.contains(&Event::BeginAssistant));
+        assert!(after1.contains(&Event::Text("Working".into())));
+
+        let m2 = crate::follow_up::Message {
+            id: "m2".into(),
+            text: "second redirect".into(),
+            ..Default::default()
+        };
+        assert!(p.steer(m2, &mut out).unwrap().is_empty());
+        let steer2 = last(&mut out);
+
+        // Steer 1 settles early -> hands off to steer 2 without ending the turn.
+        let events = p
+            .frame(
+                json!({"id":steer1["id"],"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::FollowUp(m) if m.id == "m2")));
+        assert!(!events.contains(&Event::Done));
+        assert!(!p.done);
+        assert_eq!(p.acp.message, 2);
+
+        let after2 = p
+            .frame(agy_update("agent_message", "Working"), &mut out)
+            .unwrap();
+        assert!(after2.contains(&Event::BeginAssistant));
+        assert!(after2.contains(&Event::Text("Working".into())));
+
+        // Only the final steer completes the turn.
+        let events = p
+            .frame(
+                json!({"id":steer2["id"],"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events, vec![Event::Done]);
+        assert!(p.done);
+
+        // Two steers queued simultaneously drain in strict submission sequence
+        // order even when they share an Instant and wire strings sort oppositely.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        let m1 = crate::follow_up::Message {
+            id: "z-first".into(),
+            text: "one".into(),
+            ..Default::default()
+        };
+        let m2 = crate::follow_up::Message {
+            id: "a-second".into(),
+            text: "two".into(),
+            ..Default::default()
+        };
+        p.steer(m1, &mut out).unwrap();
+        let s1 = last(&mut out);
+        p.steer(m2, &mut out).unwrap();
+        let s2 = last(&mut out);
+        let s1_id = s1["id"].as_str().unwrap().to_owned();
+        let s2_id = s2["id"].as_str().unwrap().to_owned();
+        assert!(
+            s2_id < s1_id,
+            "lexicographic wire order must differ from submission order"
+        );
+        let now = Instant::now();
+        p.steering.get_mut(&s1_id).unwrap().1 = now;
+        p.steering.get_mut(&s2_id).unwrap().1 = now;
+        assert!(p.steering[&s1_id].2 < p.steering[&s2_id].2);
+
+        let events = p
+            .frame(
+                json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        let follow_up_ids: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::FollowUp(m) => Some(m.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(follow_up_ids, vec!["z-first", "a-second"]);
+        assert_eq!(p.acp.trailing, vec![s1_id.clone(), s2_id.clone()]);
+        assert!(!p.done);
+
+        // First trailing answer leaves the second active; only the last ends the turn.
+        let mid = p
+            .frame(
+                json!({"id":s1_id,"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(!mid.contains(&Event::Done));
+        assert!(!p.done);
+        assert!(p.acp.deadline.is_some());
+        let end = p
+            .frame(
+                json!({"id":s2_id,"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(end, vec![Event::Done]);
+        assert!(p.done);
+        assert!(p.acp.deadline.is_none());
+    }
+    #[test]
+    fn antigravity_accumulates_token_usage_across_steered_responses() {
+        // Both original and steer report usage: totals sum and cache_hit_percent recomputes.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m1".into(),
+                text: "keep going".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer = last(&mut out);
+
+        let first_events = p
+            .frame(
+                json!({"id":prompt["id"],"result":{"stopReason":"end_turn","usage":{
+                    "inputTokens":200,"outputTokens":10,"cachedReadTokens":800,"cachedWriteTokens":0,"thoughtTokens":5}}}),
+                &mut out,
+            )
+            .unwrap();
+        let first_metrics = first_events
+            .iter()
+            .find_map(|e| match e {
+                Event::Metrics(m) => Some(*m),
+                _ => None,
+            })
+            .expect("first metrics");
+        assert_eq!(
+            (
+                first_metrics.input_tokens,
+                first_metrics.output_tokens,
+                first_metrics.cache_read_tokens,
+                first_metrics.reasoning_tokens,
+                first_metrics.cache_hit_percent
+            ),
+            (200, 10, 800, 5, Some(80.))
+        );
+
+        let second_events = p
+            .frame(
+                json!({"id":steer["id"],"result":{"stopReason":"end_turn","usage":{
+                    "inputTokens":300,"outputTokens":25,"cachedReadTokens":700,"cachedWriteTokens":0,"thoughtTokens":12}}}),
+                &mut out,
+            )
+            .unwrap();
+        let total_metrics = second_events
+            .iter()
+            .find_map(|e| match e {
+                Event::Metrics(m) => Some(*m),
+                _ => None,
+            })
+            .expect("accumulated metrics");
+        assert_eq!(
+            (
+                total_metrics.input_tokens,
+                total_metrics.output_tokens,
+                total_metrics.cache_read_tokens,
+                total_metrics.cache_write_tokens,
+                total_metrics.reasoning_tokens
+            ),
+            (500, 35, 1500, 0, 17)
+        );
+        // 1500 / (500 + 1500 + 0) * 100 = 75.0
+        assert_eq!(total_metrics.cache_hit_percent, Some(75.));
+        assert_eq!(second_events.last(), Some(&Event::Done));
+
+        // Early `end_turn` with no `usage` emits no Metrics; final steer usage populates it cleanly.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m2".into(),
+                text: "steered early".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer = last(&mut out);
+        let early = p
+            .frame(
+                json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(!early.iter().any(|e| matches!(e, Event::Metrics(_))));
+
+        let final_events = p
+            .frame(
+                json!({"id":steer["id"],"result":{"stopReason":"end_turn","usage":{
+                    "inputTokens":100,"outputTokens":40,"cachedReadTokens":300,"cachedWriteTokens":100,"thought_tokens":8}}}),
+                &mut out,
+            )
+            .unwrap();
+        let final_metrics = final_events
+            .iter()
+            .find_map(|e| match e {
+                Event::Metrics(m) => Some(*m),
+                _ => None,
+            })
+            .expect("final metrics");
+        assert_eq!(
+            (
+                final_metrics.input_tokens,
+                final_metrics.output_tokens,
+                final_metrics.cache_read_tokens,
+                final_metrics.cache_write_tokens,
+                final_metrics.reasoning_tokens
+            ),
+            (100, 40, 300, 100, 8)
+        );
+        // 300 / (100 + 300 + 100) * 100 = 60.0
+        assert_eq!(final_metrics.cache_hit_percent, Some(60.));
+    }
+    #[test]
+    fn antigravity_trailing_steer_errors_and_bad_stop_reasons_fail_the_turn() {
+        // RPC error on trailing steer returns Err.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m1".into(),
+                text: "go on".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer = last(&mut out);
+        p.frame(
+            json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        let err = p
+            .frame(
+                json!({"id":steer["id"],"error":{"code":-32603,"message":"Internal error","data":{"details":"quota exceeded"}}}),
+                &mut out,
+            )
+            .unwrap_err();
+        assert_eq!(err, "Antigravity: quota exceeded");
+        assert!(p.acp.deadline.is_none());
+
+        // Non-`end_turn`/`cancelled` stopReason on trailing steer returns Err.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m2".into(),
+                text: "keep writing".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer = last(&mut out);
+        p.frame(
+            json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        let err = p
+            .frame(
+                json!({"id":steer["id"],"result":{"stopReason":"max_tokens"}}),
+                &mut out,
+            )
+            .unwrap_err();
+        assert_eq!(err, "Antigravity ended the turn (max_tokens).");
+        assert!(p.acp.deadline.is_none());
+    }
+    #[test]
+    fn antigravity_cancel_and_warm_resume_reset_trailing_state() {
+        // `acp_cancel` while steer is trailing clears trailing state and sends session/cancel.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m1".into(),
+                text: "change course".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.acp.trailing.is_empty());
+        p.acp_cancel(&mut out).unwrap();
+        assert!(p.acp.trailing.is_empty());
+        assert!(p.acp.deadline.is_none());
+        assert!(p.done);
+        assert_eq!(last(&mut out)["method"], "session/cancel");
+
+        // `acp_cancel` while steer is still pending does not leave trailing state behind.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m2".into(),
+                text: "pending steer".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        p.acp_cancel(&mut out).unwrap();
+        assert!(p.acp.trailing.is_empty());
+        assert!(p.done);
+        let _ = p.frame(
+            json!({"id":prompt["id"],"result":{"stopReason":"cancelled"}}),
+            &mut out,
+        );
+        assert!(p.acp.trailing.is_empty());
+
+        // `acp_resume_warm` after a steered turn resets trailing and per-turn cache flags.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m3".into(),
+                text: "turn 1 steer".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer = last(&mut out);
+        p.frame(
+            json!({"id":prompt["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":900}}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"id":steer["id"],"result":{"stopReason":"end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.done);
+
+        // Simulate parked reuse carrying `cached.protocol.acp` into Turn 2 (even with stale trailing).
+        let mut next = protocol(Kind::Antigravity);
+        next.request.settings.access = AccessMode::FullAccess;
+        next.acp = std::mem::take(&mut p.acp);
+        next.acp.trailing.push("stale-wire".into());
+        next.acp_resume_warm(&mut out).unwrap();
+        assert!(next.acp.trailing.is_empty());
+        assert!(!next.acp.usage_cache_reported);
+        assert_eq!(next.acp.message, 0);
+        let prompt2 = loop {
+            let req = last(&mut out);
+            if req["method"] == "session/prompt" {
+                break req;
+            }
+            next.frame(json!({"id":req["id"],"result":{}}), &mut out)
+                .unwrap();
+        };
+        let events = next
+            .frame(
+                json!({"id":prompt2["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10}}}),
+                &mut out,
+            )
+            .unwrap();
+        let m = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Metrics(m) => Some(*m),
+                _ => None,
+            })
+            .expect("turn 2 metrics");
+        assert_eq!(
+            (m.input_tokens, m.output_tokens, m.cache_hit_percent),
+            (50, 10, None)
+        );
+        assert_eq!(events.last(), Some(&Event::Done));
+        assert!(next.done);
+
+        // Hermes preserves its `unsettled` trailing-prompt marker across `acp_cancel`.
+        let (mut h, mut out, h_prompt) = hermes_prompting();
+        h.steer(
+            crate::follow_up::Message {
+                id: "hm1".into(),
+                text: "late steer".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let h_steer = last(&mut out);
+        h.frame(
+            json!({"id":h_prompt["id"],"result":{"stopReason":"end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(h.acp.trailing, vec![h_steer["id"].as_str().unwrap()]);
+        h.acp_cancel(&mut out).unwrap();
+        assert!(h.acp.trailing.is_empty());
+        assert_eq!(h.acp.unsettled, Some(h_steer["id"].clone()));
+    }
+    #[test]
+    fn antigravity_cancelled_stop_reason_does_not_trail_pending_steers() {
+        // Original prompt returns `stopReason: "cancelled"` without `acp_cancel`
+        // while a steer is pending -> do NOT emit FollowUp; settle cleanly.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m1".into(),
+                text: "pending when cancelled".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer1 = last(&mut out);
+        assert!(!p.acp.cancelling);
+
+        let events = p
+            .frame(
+                json!({"id":prompt["id"],"result":{"stopReason":"cancelled"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events, vec![Event::Done]);
+        assert!(p.done);
+        assert!(p.acp.trailing.is_empty());
+        assert!(p.acp.deadline.is_none());
+        assert!(p.steering.contains_key(steer1["id"].as_str().unwrap()));
+
+        // A subsequent `stopReason: "cancelled"` on the steer id reports FollowUpFailed.
+        let steer_events = p
+            .frame(
+                json!({"id":steer1["id"],"result":{"stopReason":"cancelled"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            steer_events,
+            vec![Event::FollowUpFailed {
+                id: "m1".into(),
+                error: "Stopped before this message ran".into(),
+            }]
+        );
+
+        // Trailing steer returns `stopReason: "cancelled"` without `acp_cancel`
+        // while a second steer is pending -> do NOT emit FollowUp for steer 2.
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m1".into(),
+                text: "first steer".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer1 = last(&mut out);
+        p.frame(
+            json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        p.steer(
+            crate::follow_up::Message {
+                id: "m2".into(),
+                text: "second steer".into(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        let steer2 = last(&mut out);
+        assert!(!p.acp.cancelling);
+
+        let events = p
+            .frame(
+                json!({"id":steer1["id"],"result":{"stopReason":"cancelled"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events, vec![Event::Done]);
+        assert!(p.done);
+        assert!(p.acp.trailing.is_empty());
+        assert!(p.acp.deadline.is_none());
+        assert!(p.steering.contains_key(steer2["id"].as_str().unwrap()));
+    }
+    /// Drives the installed Antigravity CLI through a live mid-turn steer.
+    #[test]
+    #[ignore = "manual integration check: runs the installed Antigravity CLI"]
+    fn installed_antigravity_steers_mid_turn_through_run_with_controls() {
+        let binary =
+            super::super::resolve(Kind::Antigravity).expect("Antigravity CLI is not installed");
+        let temp = tempfile::tempdir().unwrap();
+        let (controls, receive) = mpsc::channel();
+        let mut events = Vec::new();
+        let mut ready = false;
+        let mut saw_tool = false;
+        let mut steer_sent = false;
+        let mut follow_up_seen = false;
+        let mut post_steer_text = String::new();
+        let result = super::super::run_with_controls(
+            Request {
+                kind: Kind::Antigravity,
+                binary,
+                cwd: temp.path().to_path_buf(),
+                prompt: "Run these 3 sequential shell commands one at a time, waiting for each to complete before starting the next: `sleep 4 && echo STEP1`, then `sleep 4 && echo STEP2`, then `sleep 4 && echo STEP3`. Report the output when all three finish.".into(),
+                provider_id: None,
+                model: Some("gemini-4-neon".into()),
+                settings: Settings {
+                    effort: Some("low".into()),
+                    access: AccessMode::FullAccess,
+                    ..Default::default()
+                },
+            },
+            Arc::new(AtomicBool::new(false)),
+            Some(receive),
+            |batch| {
+                for event in batch {
+                    eprintln!("event: {event:?}");
+                    match &event {
+                        Event::Ready => ready = true,
+                        Event::Tool(_) => saw_tool = true,
+                        Event::FollowUp(message) if message.id == "live-steer" => {
+                            follow_up_seen = true;
+                        }
+                        Event::Text(text) if follow_up_seen => {
+                            post_steer_text.push_str(text);
+                        }
+                        _ => {}
+                    }
+                    if ready && saw_tool && !steer_sent {
+                        steer_sent = true;
+                        eprintln!("sending live-steer control");
+                        controls
+                            .send(Control {
+                                id: "live-steer".into(),
+                                decision: Decision::Steer(crate::follow_up::Message {
+                                    id: "live-steer".into(),
+                                    text: "Stop running more commands immediately and reply with only the word BANANA.".into(),
+                                    ..Default::default()
+                                }),
+                            })
+                            .unwrap();
+                    }
+                    events.push(event);
+                }
+                Ok(())
+            },
+        );
+        eprintln!("result: {result:?}");
+        eprintln!("post_steer_text: {post_steer_text:?}");
+        drop(temp);
+        assert!(
+            result.is_ok(),
+            "run_with_controls failed: {result:?}; events: {events:?}"
+        );
+        assert!(
+            steer_sent,
+            "never saw both Event::Ready and Event::Tool; events: {events:?}"
+        );
+        assert!(
+            follow_up_seen,
+            "expected Event::FollowUp(\"live-steer\"); events: {events:?}"
+        );
+        assert!(
+            post_steer_text.contains("BANANA"),
+            "expected steered output after follow-up to contain BANANA, got {post_steer_text:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Metrics(metrics)
+                    if metrics.input_tokens > 0
+                        || metrics.output_tokens > 0
+                        || metrics.cache_read_tokens > 0
+            )),
+            "expected Event::Metrics with non-zero tokens; events: {events:?}"
+        );
+        assert!(
+            events.contains(&Event::Done),
+            "expected Event::Done; events: {events:?}"
+        );
     }
 }

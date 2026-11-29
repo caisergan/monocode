@@ -13,6 +13,7 @@ import type { AddressInfo } from "node:net";
 import { request } from "node:http";
 import { HostEngine } from "./engine";
 import { HostStore } from "./store";
+import { hostProviders } from "./providers";
 import { createHostServer } from "./server";
 import { HostChildBackend } from "./child-backend";
 import { AppRelay } from "./app-relay";
@@ -323,6 +324,46 @@ describe("remote host API", () => {
     expect((await s.call("environment.describe", {
       supportedProviders: ["codex", "cursor"],
     })).value.result.providers).toEqual(["codex", "cursor"]);
+  });
+  it("advertises antigravity in steerProviders when wired with hostProviders", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "monocode-server-steer-test-"));
+    const store = new HostStore(join(directory, "host.db"));
+    const engine = new HostEngine(store, hostProviders);
+    const server = createHostServer(engine, ["antigravity", "grok"]);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+    } catch (error) {
+      await engine.close();
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+      throw error;
+    }
+    cleanups.push(async () => {
+      await engine.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/rpc`;
+    const device = store.issueDevice("Laptop");
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${device.token}` },
+      body: JSON.stringify({
+        version: 1,
+        environmentId: store.environmentId,
+        method: "environment.describe",
+        params: { supportedProviders: ["antigravity", "grok"] },
+      }),
+    });
+    const payload = (await response.json()) as { result: { providers: string[]; steerProviders: string[] } };
+    expect(response.status).toBe(200);
+    expect(payload.result.providers).toEqual(["antigravity", "grok"]);
+    expect(payload.result.steerProviders).toEqual(["antigravity"]);
   });
   it("reports the commit a packaged host was built from", async () => {
     const s = await setup();

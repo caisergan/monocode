@@ -1,6 +1,9 @@
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import { AcpSubagents } from "../../core/acpSubagents";
-import type { RuntimeMode } from "../../../../features/sessions/model/session";
+import type {
+  RuntimeMode,
+  TurnMetrics,
+} from "../../../../features/sessions/model/session";
 import { AcpClient, type AcpHandlers } from "../../core/acp";
 import {
   killChild,
@@ -10,6 +13,7 @@ import {
   watchChild,
 } from "../../core/child";
 import {
+  accumulateTurnMetrics,
   autoPermissionOption,
   asRecord,
   eventsFromAcpUpdate,
@@ -24,19 +28,30 @@ import {
   readConfigOptions,
   resolveSettingConfigId,
   sessionIdFromResult,
+  turnMetricsFromPromptResult,
   type SessionConfigOption,
 } from "./antigravityProtocol";
-import type {
-  ApprovalDecision,
-  HarnessEvent,
-  SendTurnInput,
-  SteerTurnInput,
+import {
+  TurnNotReadyError,
+  type ApprovalDecision,
+  type HarnessEvent,
+  type SendTurnInput,
+  type SteerTurnInput,
 } from "../../core/types";
 
 type SessionSetupResult = {
   sessionId?: string;
   session_id?: string;
   configOptions?: unknown;
+};
+
+type TrailingSteer = {
+  /** In-flight `session/prompt` RPC for a mid-turn follow-up. */
+  response: Promise<unknown>;
+  settled: boolean;
+  promoted: boolean;
+  accept: () => void;
+  reject: (error: Error) => void;
 };
 
 type Live = {
@@ -58,6 +73,8 @@ type Live = {
   planning: boolean;
   onEvent: (event: HarnessEvent) => void;
   approvals: Map<number, (decision: ApprovalDecision) => void>;
+  /** Steered follow-up prompts waiting for the prior prompt's early `end_turn`. */
+  trailingPrompts: TrailingSteer[];
   promptInFlight: boolean;
   /** True while the owning turn may have state-changing requests in flight —
    *  a cancel here makes the transport indeterminate even mid-config. */
@@ -206,8 +223,86 @@ export async function sendAntigravityTurn(input: SendTurnInput): Promise<void> {
   }
 }
 
-export async function steerAntigravityTurn(_input: SteerTurnInput): Promise<void> {
-  throw new Error("Antigravity does not support steering an in-flight turn");
+export async function steerAntigravityTurn(
+  input: SteerTurnInput,
+): Promise<void> {
+  const live = liveByThread.get(input.sessionId);
+  if (!live || !live.promptInFlight || live.cancelled) {
+    throw new TurnNotReadyError("No active Antigravity turn to steer");
+  }
+  const blocks = antigravityPromptBlocks(input.text, input.attachments);
+  if (blocks.length === 0) return;
+
+  const response = live.acp.request(
+    "session/prompt",
+    {
+      sessionId: live.acpSessionId,
+      prompt: blocks,
+    },
+    PROMPT_TIMEOUT_MS,
+  );
+  // Observe the raw RPC promise immediately so bulk cancellation/teardown
+  // never leaves an unhandled rejection behind while queued for handoff.
+  response.catch(() => undefined);
+
+  let acceptHandoff!: () => void;
+  let rejectHandoff!: (error: Error) => void;
+  const handoff = new Promise<void>((resolve, reject) => {
+    acceptHandoff = resolve;
+    rejectHandoff = reject;
+  });
+
+  const entry: TrailingSteer = {
+    response,
+    settled: false,
+    promoted: false,
+    accept: () => {
+      if (entry.settled) return;
+      entry.settled = true;
+      acceptHandoff();
+    },
+    reject: (error) => {
+      if (entry.settled) return;
+      entry.settled = true;
+      rejectHandoff(error);
+    },
+  };
+  live.trailingPrompts.push(entry);
+  noteActivity(live);
+
+  void response.then(
+    (result) => {
+      if (entry.promoted) return;
+      const stopReason = asRecord(result)?.stopReason;
+      if (live.cancelled || stopReason === "cancelled") {
+        removeTrailingPrompt(live, entry);
+        entry.reject(new Error("Antigravity turn cancelled"));
+        return;
+      }
+      if (stopReason != null && stopReason !== "end_turn") {
+        removeTrailingPrompt(live, entry);
+        entry.reject(
+          new Error(`Antigravity ended the turn (${String(stopReason)}).`),
+        );
+        return;
+      }
+      // Defensive fallback if a server acknowledges the steer request directly
+      // without first resolving the prior prompt: confirm delivery now while
+      // leaving `entry` queued so `prompt()` still folds in any usage.
+      entry.accept();
+    },
+    (error) => {
+      if (entry.promoted) return;
+      removeTrailingPrompt(live, entry);
+      entry.reject(
+        live.cancelled
+          ? new Error("Antigravity turn cancelled")
+          : antigravityError(error),
+      );
+    },
+  );
+
+  await handoff;
 }
 
 export function respondAntigravityApproval(
@@ -234,6 +329,7 @@ export async function cancelAntigravityTurn(sessionId: string): Promise<void> {
   if (live.turnActive) live.stale = true;
   for (const resolve of live.approvals.values()) resolve("deny");
   live.approvals.clear();
+  rejectTrailingPrompts(live, new Error("Antigravity turn cancelled"));
   // Unwind the local turn first: a blocked stdin must not keep the UI's send
   // promise (or this cancel) wedged. The wire notify is best-effort.
   live.acp.rejectPending(new Error("cancelled"));
@@ -297,8 +393,20 @@ export function bindAntigravitySession(
   resumeByThread.set(threadId, { acpSessionId: sessionId, cwd });
 }
 
+function rejectTrailingPrompts(live: Live, error: Error): void {
+  const pending = live.trailingPrompts.splice(0);
+  for (const entry of pending) {
+    entry.reject(error);
+  }
+}
+
+function removeTrailingPrompt(live: Live, entry: TrailingSteer): void {
+  const index = live.trailingPrompts.indexOf(entry);
+  if (index >= 0) live.trailingPrompts.splice(index, 1);
+}
+
 /** Terminal settle for a retired transport: stop the clock and release waits. */
-function settleLive(live: Live): void {
+function settleLive(live: Live, reason = "Antigravity session stopped"): void {
   live.cancelled = true;
   live.muteUpdates = true;
   live.promptInFlight = false;
@@ -308,6 +416,7 @@ function settleLive(live: Live): void {
   }
   for (const resolve of live.approvals.values()) resolve("deny");
   live.approvals.clear();
+  rejectTrailingPrompts(live, new Error(reason));
 }
 
 /**
@@ -449,7 +558,7 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       }
       // Settle before closing so in-flight requests unwind as cancelled rather
       // than surfacing a transport error for a dead process.
-      if (live) settleLive(live);
+      if (live) settleLive(live, "Antigravity exited");
       acp.close(new Error("Antigravity exited"));
       // A generation retired by user intent settles quietly — no session.ended
       // for a setup the user already cancelled or stopped.
@@ -566,6 +675,7 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       planning: input.intent === "plan",
       onEvent: input.onEvent,
       approvals: new Map(),
+      trailingPrompts: [],
       promptInFlight: false,
       turnActive: false,
       stallNotified: false,
@@ -723,12 +833,13 @@ async function setConfigOption(
 }
 
 async function prompt(live: Live, input: SendTurnInput): Promise<void> {
+  let accumulatedMetrics: TurnMetrics | null = null;
   try {
     const blocks = antigravityPromptBlocks(input.text, input.attachments);
     if (blocks.length === 0) return;
     live.promptInFlight = true;
     noteActivity(live);
-    const result = await live.acp.request(
+    let currentPrompt: Promise<unknown> = live.acp.request(
       "session/prompt",
       {
         sessionId: live.acpSessionId,
@@ -736,22 +847,61 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
       },
       PROMPT_TIMEOUT_MS,
     );
-    const stopReason = asRecord(result)?.stopReason;
-    if (live.cancelled || stopReason === "cancelled") return;
-    // A fulfilled request is not necessarily a normal end: refusals,
-    // truncations, and provider-specific reasons all surface as errors.
-    if (stopReason != null && stopReason !== "end_turn") {
-      live.onEvent({
-        type: "session.error",
-        message: `Antigravity ended the turn (${String(stopReason)}).`,
-      });
-      return;
+    currentPrompt.catch(() => undefined);
+    input.onAccepted?.();
+
+    for (;;) {
+      const result = await currentPrompt;
+      const stopReason = asRecord(result)?.stopReason;
+      if (live.cancelled || stopReason === "cancelled") {
+        if (live.trailingPrompts.length > 0) live.stale = true;
+        rejectTrailingPrompts(live, new Error("Antigravity turn cancelled"));
+        return;
+      }
+      // A fulfilled request is not necessarily a normal end: refusals,
+      // truncations, and provider-specific reasons all surface as errors.
+      if (stopReason != null && stopReason !== "end_turn") {
+        const message = `Antigravity ended the turn (${String(stopReason)}).`;
+        if (live.trailingPrompts.length > 0) live.stale = true;
+        rejectTrailingPrompts(live, new Error(message));
+        live.onEvent({
+          type: "session.error",
+          message,
+        });
+        return;
+      }
+      const segmentMetrics = turnMetricsFromPromptResult(result);
+      if (segmentMetrics) {
+        accumulatedMetrics = accumulateTurnMetrics(
+          accumulatedMetrics,
+          segmentMetrics,
+        );
+        if (accumulatedMetrics) {
+          live.onEvent({ type: "turn.metrics", ...accumulatedMetrics });
+        }
+      }
+      if (live.cancelled) return;
+      // When a mid-turn steer arrives, agy resolves the prior session/prompt
+      // immediately with `end_turn` and streams the steered continuation under
+      // the new request id. Promote the queued steer to keep this turn open.
+      const next = live.trailingPrompts.shift();
+      if (!next) break;
+      next.promoted = true;
+      next.accept();
+      live.promptInFlight = true;
+      noteActivity(live);
+      currentPrompt = next.response;
     }
+
     live.onEvent({ type: "message.completed" });
     live.onEvent({ type: "reasoning.completed" });
   } catch (error) {
-    if (live.cancelled) return;
+    if (live.cancelled) {
+      rejectTrailingPrompts(live, new Error("Antigravity turn cancelled"));
+      return;
+    }
     const failure = antigravityError(error);
+    rejectTrailingPrompts(live, failure);
     live.onEvent({
       type: "session.error",
       message: failure.message,
@@ -759,6 +909,10 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
     throw failure;
   } finally {
     live.promptInFlight = false;
+    rejectTrailingPrompts(
+      live,
+      new TurnNotReadyError("No active Antigravity turn to steer"),
+    );
     if (live.watchdog) {
       clearTimeout(live.watchdog);
       live.watchdog = undefined;

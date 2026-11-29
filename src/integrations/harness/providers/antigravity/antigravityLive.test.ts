@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HarnessEvent, SendTurnInput } from "../../core/types";
+import { TurnNotReadyError, type HarnessEvent, type SendTurnInput } from "../../core/types";
 import { modelsFor, resetHarnessModelOverlays } from "../../../../features/sessions/model/models";
 
 const mock = vi.hoisted(() => {
@@ -88,10 +88,11 @@ vi.mock("../../core/child", () => ({
 }));
 
 const agy = await import("./antigravity");
+const { antigravityAdapter } = await import("./antigravityAdapter");
 const { refreshAntigravityCatalog } = await import("./antigravityCatalog");
 
 const providers = [
-  { id: "antigravity", send: agy.sendAntigravityTurn, cancel: agy.cancelAntigravityTurn,
+  { id: "antigravity", send: agy.sendAntigravityTurn, steer: agy.steerAntigravityTurn, cancel: agy.cancelAntigravityTurn,
     stop: agy.stopAntigravitySession, forget: agy.forgetAntigravitySession,
     bind: agy.bindAntigravitySession, respond: agy.respondAntigravityApproval,
     refresh: refreshAntigravityCatalog, path: "/fake/agy", args: ["acp"] as string[], plan: "plan", auth: "agy` once" },
@@ -115,6 +116,18 @@ function permission(kind = "execute", id = 100) {
 function finishPrompt() {
   const prompt = mock.sent.findLast((message) => message.method === "session/prompt")!;
   childListener()(JSON.stringify({ jsonrpc: "2.0", id: prompt.id, result: { stopReason: mock.promptStop } }));
+}
+function promptCalls() {
+  return mock.sent.filter((message) => message.method === "session/prompt");
+}
+function respondPrompt(id: number, result: Record<string, unknown> = { stopReason: "end_turn" }) {
+  childListener()(JSON.stringify({ jsonrpc: "2.0", id, result }));
+}
+function failPrompt(id: number, message = "steer failed", code = -32602) {
+  childListener()(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }));
+}
+function emitUpdate(update: Record<string, unknown>) {
+  childListener()(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update } }));
 }
 const response = (id = 100) => mock.sent.findLast((message) => message.id === id && message.result)?.result;
 const waitPrompt = () => vi.waitFor(() => expect(mock.sent.some((m) => m.method === "session/prompt")).toBe(true));
@@ -926,5 +939,326 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
     const configCalls = mock.sent.filter((m) => m.method === "session/set_config_option");
     expect(configCalls).toHaveLength(1);
     expect(configCalls[0].params).toMatchObject({ configId: "thought_level", value: "high" });
+  });
+
+  it("keeps desktop antigravityAdapter.canSteer false for Phase 2 remote-host-only scope", () => {
+    expect(antigravityAdapter.canSteer).toBe(false);
+  });
+
+  it("steers mid-turn via trailing session/prompt, keeping send open across early end_turn and calling onAccepted", async () => {
+    const onAccepted = vi.fn();
+    let turnDone = false;
+    const turn = provider.send({ ...input, onAccepted }).finally(() => {
+      turnDone = true;
+    });
+    await waitPrompt();
+    expect(onAccepted).toHaveBeenCalledTimes(1);
+    const firstId = promptCalls()[0].id!;
+
+    emitUpdate({ sessionUpdate: "tool_call", toolCallId: "t1", title: "Run build", kind: "execute", status: "in_progress" });
+    emitUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "before " } });
+
+    const steer = provider.steer({
+      sessionId: "thread",
+      cwd: "/repo",
+      model: `${provider.id}:gemini-m1`,
+      text: "focus on tests",
+      attachments: [
+        { id: "img", name: "img.png", kind: "image", mimeType: "image/png", size: 4, data: "aGV5" },
+      ],
+    });
+    await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+    const secondPrompt = promptCalls()[1];
+    expect(secondPrompt.params).toMatchObject({
+      sessionId: "provider-session",
+      prompt: [
+        { type: "text", text: "focus on tests" },
+        { type: "image", mimeType: "image/png", data: "aGV5" },
+      ],
+    });
+
+    // agy answers the original session/prompt immediately with end_turn while
+    // keeping running tools and steered updates streaming under prompt 2.
+    respondPrompt(firstId, { stopReason: "end_turn" });
+    await steer;
+    await flush();
+    expect(turnDone).toBe(false);
+    expect(events.some((e) => e.type === "message.completed")).toBe(false);
+
+    emitUpdate({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" });
+    emitUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "after" } });
+    respondPrompt(secondPrompt.id!, { stopReason: "end_turn" });
+
+    await turn;
+    expect(turnDone).toBe(true);
+    expect(events.filter((e) => e.type === "message.delta").map((e) => e.text)).toEqual(["before ", "after"]);
+    expect(events).toContainEqual(expect.objectContaining({ type: "tool.updated", callId: "t1", status: "completed" }));
+    expect(events.filter((e) => e.type === "message.completed")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "reasoning.completed")).toHaveLength(1);
+  });
+
+  it("supports chained double steers across three session/prompt requests", async () => {
+    let turnDone = false;
+    const turn = provider.send(input).finally(() => {
+      turnDone = true;
+    });
+    await waitPrompt();
+    const firstId = promptCalls()[0].id!;
+
+    const steer1 = provider.steer({
+      sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "first pivot",
+    });
+    await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+    const secondId = promptCalls()[1].id!;
+    respondPrompt(firstId, { stopReason: "end_turn" });
+    await steer1;
+    await flush();
+    expect(turnDone).toBe(false);
+
+    emitUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "mid " } });
+
+    const steer2 = provider.steer({
+      sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "second pivot",
+    });
+    await vi.waitFor(() => expect(promptCalls()).toHaveLength(3));
+    const thirdId = promptCalls()[2].id!;
+    respondPrompt(secondId, { stopReason: "end_turn" });
+    await steer2;
+    await flush();
+    expect(turnDone).toBe(false);
+    expect(events.some((e) => e.type === "message.completed")).toBe(false);
+
+    emitUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "final" } });
+    respondPrompt(thirdId, { stopReason: "end_turn" });
+
+    await turn;
+    expect(turnDone).toBe(true);
+    expect(events.filter((e) => e.type === "message.delta").map((e) => e.text)).toEqual(["mid ", "final"]);
+    expect(events.filter((e) => e.type === "message.completed")).toHaveLength(1);
+  });
+
+  it("accumulates turn.metrics across prompt segments including cachedReadTokens and omitted initial usage", async () => {
+    // Case 1: both segments report disjoint usage.
+    const firstTurn = provider.send(input);
+    await waitPrompt();
+    const id1 = promptCalls()[0].id!;
+    const steer1 = provider.steer({
+      sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "keep going",
+    });
+    await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+    const id2 = promptCalls()[1].id!;
+
+    respondPrompt(id1, {
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 100,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 100,
+        outputTokens: 20,
+        thoughtTokens: 5,
+        totalTokens: 220,
+      },
+    });
+    await steer1;
+    respondPrompt(id2, {
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 50,
+        cachedReadTokens: 250,
+        cachedWriteTokens: 0,
+        outputTokens: 30,
+        thoughtTokens: 10,
+        totalTokens: 330,
+      },
+    });
+    await firstTurn;
+
+    const metrics1 = events.filter((e) => e.type === "turn.metrics");
+    expect(metrics1).toEqual([
+      {
+        type: "turn.metrics",
+        inputTokens: 100,
+        outputTokens: 20,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 100,
+        cacheHitPercent: 0,
+      },
+      {
+        type: "turn.metrics",
+        inputTokens: 150,
+        outputTokens: 50,
+        cacheReadTokens: 250,
+        cacheWriteTokens: 100,
+        cacheHitPercent: 50,
+      },
+    ]);
+
+    // Case 2: initial early end_turn omits usage, trailing steer provides usage.
+    events.length = 0;
+    mock.sent.length = 0;
+    const secondTurn = provider.send(input);
+    await waitPrompt();
+    const id3 = promptCalls()[0].id!;
+    const steer2 = provider.steer({
+      sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "second steer",
+    });
+    await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+    const id4 = promptCalls()[1].id!;
+
+    respondPrompt(id3, { stopReason: "end_turn" });
+    await steer2;
+    expect(events.filter((e) => e.type === "turn.metrics")).toHaveLength(0);
+
+    respondPrompt(id4, {
+      stopReason: "end_turn",
+      usage: { inputTokens: 80, cachedReadTokens: 320, outputTokens: 40 },
+    });
+    await secondTurn;
+    expect(events.filter((e) => e.type === "turn.metrics")).toEqual([
+      {
+        type: "turn.metrics",
+        inputTokens: 80,
+        outputTokens: 40,
+        cacheReadTokens: 320,
+        cacheHitPercent: 80,
+      },
+    ]);
+  });
+
+  it("emits session.error on bad stopReason for a trailing steer and handles early steer RPC rejection cleanly", async () => {
+    // Early JSON-RPC error on steer removes it without killing the running turn.
+    const turn1 = provider.send(input);
+    await waitPrompt();
+    const id1 = promptCalls()[0].id!;
+    const rejectedSteer = provider.steer({
+      sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "bad steer",
+    });
+    const steerOutcome = rejectedSteer.then(() => "ok", (err: Error) => err.message);
+    await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+    failPrompt(promptCalls()[1].id!, "invalid steer payload");
+    await expect(steerOutcome).resolves.toMatch(/invalid steer payload/);
+
+    respondPrompt(id1, { stopReason: "end_turn" });
+    await turn1;
+    expect(events).toContainEqual({ type: "message.completed" });
+
+    // Bad stopReason on promoted trailing steer emits session.error and skips message.completed.
+    events.length = 0;
+    mock.sent.length = 0;
+    const turn2 = provider.send(input);
+    await waitPrompt();
+    const id2 = promptCalls()[0].id!;
+    const steer2 = provider.steer({
+      sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "refused follow-up",
+    });
+    await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+    const id3 = promptCalls()[1].id!;
+    respondPrompt(id2, { stopReason: "end_turn" });
+    await steer2;
+    respondPrompt(id3, { stopReason: "refusal" });
+    await turn2;
+    expect(events.some((e) => e.type === "session.error" && /refusal/.test(e.message))).toBe(true);
+    expect(events.some((e) => e.type === "message.completed")).toBe(false);
+  });
+
+  it("unwinds pending and active steers cleanly on cancel with zero unhandled rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // (a) Cancel while steer is queued waiting for handoff.
+      const turn1 = provider.send(input);
+      await waitPrompt();
+      const pendingSteer = provider.steer({
+        sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "queued steer",
+      });
+      const pendingOutcome = pendingSteer.then(() => "ok", (err: Error) => err.message);
+      await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+      await provider.cancel("thread");
+      await turn1;
+      await expect(pendingOutcome).resolves.toMatch(/cancel/i);
+      expect(events.some((e) => e.type === "message.completed")).toBe(false);
+
+      // (b) Cancel after steer was promoted to active prompt.
+      events.length = 0;
+      mock.sent.length = 0;
+      const turn2 = provider.send(input);
+      await waitPrompt();
+      const id1 = promptCalls()[0].id!;
+      const activeSteer = provider.steer({
+        sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "active steer",
+      });
+      await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+      respondPrompt(id1, { stopReason: "end_turn" });
+      await activeSteer;
+      await provider.cancel("thread");
+      await turn2;
+      expect(events.some((e) => e.type === "message.completed")).toBe(false);
+
+      // (c) Server returns stopReason: "cancelled" on initial prompt while steer is queued.
+      events.length = 0;
+      mock.sent.length = 0;
+      const turn3 = provider.send(input);
+      await waitPrompt();
+      const id3 = promptCalls()[0].id!;
+      const serverCancelledSteer = provider.steer({
+        sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "never promoted",
+      });
+      const serverCancelledOutcome = serverCancelledSteer.then(() => "ok", (err: Error) => err.message);
+      await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+      respondPrompt(id3, { stopReason: "cancelled" });
+      await turn3;
+      await expect(serverCancelledOutcome).resolves.toMatch(/cancel/i);
+      expect(events.some((e) => e.type === "message.completed")).toBe(false);
+
+      await flush();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("throws TurnNotReadyError when steering while idle or before a prompt is active", async () => {
+    const steerInput = {
+      sessionId: "thread",
+      cwd: "/repo",
+      model: `${provider.id}:gemini-m1`,
+      text: "too early",
+    };
+    await expect(provider.steer(steerInput)).rejects.toThrow(TurnNotReadyError);
+
+    mock.autoPrompt = true;
+    await provider.send(input);
+    await expect(provider.steer(steerInput)).rejects.toThrow(TurnNotReadyError);
+  });
+
+  it("accepts a direct steer response defensively if the prior prompt has not ended early", async () => {
+    let turnDone = false;
+    const turn = provider.send(input).finally(() => {
+      turnDone = true;
+    });
+    await waitPrompt();
+    const id1 = promptCalls()[0].id!;
+    const steer = provider.steer({
+      sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "direct ack",
+    });
+    await vi.waitFor(() => expect(promptCalls()).toHaveLength(2));
+    const id2 = promptCalls()[1].id!;
+
+    // Server answers prompt 2 directly while prompt 1 stays open.
+    respondPrompt(id2, { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 10 } });
+    await steer;
+    await flush();
+    expect(turnDone).toBe(false);
+
+    respondPrompt(id1, { stopReason: "end_turn", usage: { inputTokens: 80, outputTokens: 40 } });
+    await turn;
+    expect(turnDone).toBe(true);
+    expect(events.filter((e) => e.type === "turn.metrics").at(-1)).toEqual({
+      type: "turn.metrics",
+      inputTokens: 100,
+      outputTokens: 50,
+    });
+    expect(events).toContainEqual({ type: "message.completed" });
   });
 });

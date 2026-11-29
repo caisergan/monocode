@@ -300,7 +300,7 @@ struct Protocol {
     /// When a `get_settings` question stops holding the turn open.
     claude_settings_check: Option<Instant>,
     follow_up_ready: bool,
-    steering: HashMap<String, (crate::follow_up::Message, Instant)>,
+    steering: HashMap<String, (crate::follow_up::Message, Instant, u64)>,
     request: Request,
     emitted: HashMap<String, String>,
     claude_message: usize,
@@ -466,7 +466,7 @@ impl Protocol {
         if self.activity(&v, &mut activity_events) {
             return Ok(activity_events);
         }
-        if let Some(events) = self.steer_response(&v) {
+        if let Some(events) = self.steer_response(&v)? {
             return Ok(events);
         }
         let mut started_turn = None;

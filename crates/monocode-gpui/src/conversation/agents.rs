@@ -369,6 +369,24 @@ impl Conversation {
         self.status = "Working".into();
         cx.emit(SessionChanged);
     }
+    /// A provider running a turn that is ready to accept mid-turn steers;
+    /// the receiver sees every `Control` sent while the turn runs.
+    pub(crate) fn test_begin_steerable_turn(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> std::sync::mpsc::Receiver<Control> {
+        let (controls, received) = std::sync::mpsc::channel();
+        self.controls = Some(controls);
+        self.busy = true;
+        self.follow_ups.ready = true;
+        self.status = "Working".into();
+        cx.emit(SessionChanged);
+        received
+    }
+    /// Simulate the runtime acknowledging a delivered follow-up mid-turn.
+    pub(crate) fn test_deliver_follow_up(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.follow_up_delivered(id, cx);
+    }
     /// The provider reports the end of a turn the test drove by hand.
     pub(crate) fn test_end_turn(&mut self, cx: &mut Context<Self>) {
         self.busy = false;
