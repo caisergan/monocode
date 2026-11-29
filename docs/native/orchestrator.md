@@ -98,8 +98,11 @@ sessions in the same project on that machine.
 
 ## Commands
 
-The lead runs `<monocode-gpui> app ACTION --json JSON`. `app help agents`
-prints the reference (`orchestration::HELP`).
+The lead runs `<monocode-gpui> app ACTION --json JSON` (or, on native ACP
+providers such as Antigravity, calls the `app` tool on the `monocode_app` stdio
+MCP server started as `app-mcp thread`, which runs outside the provider's
+terminal sandbox). `app help agents` (or `action: "help"` with
+`{"topic":"agents"}`) prints the reference (`orchestration::HELP`).
 
 | Action | Does |
 |---|---|

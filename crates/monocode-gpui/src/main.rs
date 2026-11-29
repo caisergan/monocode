@@ -197,8 +197,12 @@ fn main() {
         return;
     }
     if cli_args.first().is_some_and(|a| a == "app-mcp") {
-        let master = cli_args.get(1).is_some_and(|a| a == "master");
-        if let Err(error) = monocode_core::mono::bridge::mcp_stdio(master) {
+        let mode = match cli_args.get(1).map(String::as_str) {
+            Some("master") => monocode_core::mono::bridge::McpMode::Master,
+            Some("thread") => monocode_core::mono::bridge::McpMode::Thread,
+            _ => monocode_core::mono::bridge::McpMode::Mono,
+        };
+        if let Err(error) = monocode_core::mono::bridge::mcp_stdio(mode) {
             eprintln!("{error}");
             std::process::exit(1);
         }

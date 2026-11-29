@@ -473,13 +473,18 @@ pub fn visual_tool(name: &str) -> Option<VisualStep> {
     }
 }
 
-/// A Mono's app tool however a provider names it: `mcp__monocode_app__app`,
-/// `monocode_app.app` or `monocode_app:app`.
+/// MonoCode's `app` tool however a provider names it: `mcp__monocode_app__app`,
+/// `mcp_monocode_app_app`, `Run mcp_monocode_app_app`, `monocode_app.app`,
+/// `monocode_app:app` or `monocode_app/app`.
 pub fn app_tool(name: &str) -> bool {
-    name.rsplit_once("__")
-        .or_else(|| name.rsplit_once(':'))
-        .or_else(|| name.rsplit_once('.'))
-        .is_some_and(|(server, tool)| server.contains("monocode_app") && tool == "app")
+    let name = name.strip_prefix("Run ").unwrap_or(name);
+    name == "mcp_monocode_app_app"
+        || name
+            .rsplit_once("__")
+            .or_else(|| name.rsplit_once(':'))
+            .or_else(|| name.rsplit_once('.'))
+            .or_else(|| name.rsplit_once('/'))
+            .is_some_and(|(server, tool)| server.contains("monocode_app") && tool == "app")
 }
 
 /// The action of a Mono's app CLI call in a shell command:
@@ -516,6 +521,15 @@ pub fn app_activity(action: &str, running: bool) -> (&'static str, &'static str)
         "soul.update" => ("Updating", "Updated", "instructions"),
         "soul.read" => ("Checking", "Checked", "instructions"),
         "models.list" => ("Checking", "Checked", "models"),
+        "agents.start" => ("Starting", "Started", "an agent"),
+        "agents.prompt" => ("Messaging", "Messaged", "an agent"),
+        "agents.list" | "agents.read" => ("Checking", "Checked", "agents"),
+        "agents.wait" => ("Waiting on", "Heard from", "agents"),
+        "agents.approve" | "agents.answer" => ("Responding to", "Responded to", "an agent"),
+        "agents.stop" => ("Stopping", "Stopped", "an agent"),
+        "agents.open" => ("Opening", "Opened", "an agent"),
+        "agents.close" => ("Closing", "Closed", "an agent"),
+        "help" | "help agents" | "agents.help" => ("Reading", "Read", "app help"),
         "chat.card" => ("Preparing", "Prepared", "a card"),
         a if a.starts_with("worktrees.") || a.starts_with("folders.") => {
             ("Organizing", "Organized", "the project")
@@ -951,7 +965,11 @@ mod tests {
     #[test]
     fn mono_app_calls_read_as_what_they_do() {
         assert!(app_tool("mcp__monocode_app__app"));
+        assert!(app_tool("mcp_monocode_app_app"));
+        assert!(app_tool("Run mcp_monocode_app_app"));
         assert!(app_tool("monocode_app.app"));
+        assert!(app_tool("monocode_app:app"));
+        assert!(app_tool("monocode_app/app"));
         assert!(!app_tool("mcp__other__app"));
         assert!(!app_tool("mcp__monocode_visual__visual_show"));
         assert_eq!(
@@ -971,6 +989,15 @@ mod tests {
         assert_eq!(
             (shown.action.as_str(), shown.target.as_str()),
             ("Starting", "a session")
+        );
+        let agent_running = call(
+            "mcp_monocode_app_app",
+            json!({"action":"agents.start","input":{"name":"api","prompt":"x"}}),
+        );
+        let shown = agent_running.presentation();
+        assert_eq!(
+            (shown.action.as_str(), shown.target.as_str()),
+            ("Starting", "an agent")
         );
         let mut done = call(
             "Bash",

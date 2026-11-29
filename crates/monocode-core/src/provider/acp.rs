@@ -152,9 +152,13 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
 }
 
 impl Protocol {
-    /// The native visual tools, plus a Mono's app tool.
+    /// The native visual tools, plus MonoCode's app tool for Monos and
+    /// eligible project threads.
     fn mcp_servers(&self) -> Value {
         let settings = &self.request.settings;
+        if self.probe || self.acp.mcp_plain {
+            return json!([]);
+        }
         // A Hermes whose sessions cannot reach its own servers once they are
         // given the editor's (0.23) gets none of ours; one that can gets both.
         if self.request.kind == Kind::Hermes
@@ -164,13 +168,10 @@ impl Protocol {
         {
             return json!([]);
         }
-        if self.acp.mcp_plain {
-            return json!([]);
-        }
         let mut servers = crate::visual_bridge::acp_servers(&settings.environment);
         if let (Some(list), Some(app)) = (
             servers.as_array_mut(),
-            crate::mono::bridge::acp_server(settings.mono.as_ref(), &settings.environment),
+            crate::mono::bridge::acp_server_for(settings),
         ) {
             list.push(app);
         }
@@ -1072,16 +1073,44 @@ impl Protocol {
                     let kind = tool["kind"]
                         .as_str()
                         .or_else(|| self.acp.tool_kinds.get(call_id).map(String::as_str));
-                    let title = match kind {
-                        Some("edit" | "delete" | "move") => "Allow file changes?".into(),
-                        Some("execute") => "Allow this command?".into(),
-                        _ => format!(
-                            "Allow {}?",
-                            tool["title"]
-                                .as_str()
-                                .or_else(|| known.map(|t| t.name.as_str()))
-                                .unwrap_or("this tool")
-                        ),
+                    let is_app_tool = tool["name"].as_str().is_some_and(crate::tool::app_tool)
+                        || tool["title"].as_str().is_some_and(crate::tool::app_tool)
+                        || known.is_some_and(|t| crate::tool::app_tool(&t.name));
+                    let app_action = is_app_tool
+                        .then(|| {
+                            tool.get("rawInput")
+                                .or_else(|| tool.get("raw_input"))
+                                .or_else(|| tool.get("args"))
+                                .and_then(|input| input["action"].as_str())
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    known
+                                        .and_then(|t| serde_json::from_str::<Value>(&t.input).ok())
+                                        .and_then(|input| {
+                                            input["action"].as_str().map(str::to_owned)
+                                        })
+                                })
+                        })
+                        .flatten();
+                    let title = if is_app_tool {
+                        match app_action.as_deref() {
+                            Some(action) if !action.trim().is_empty() => {
+                                format!("Allow {}?", action.trim())
+                            }
+                            _ => "Allow MonoCode app?".into(),
+                        }
+                    } else {
+                        match kind {
+                            Some("edit" | "delete" | "move") => "Allow file changes?".into(),
+                            Some("execute") => "Allow this command?".into(),
+                            _ => format!(
+                                "Allow {}?",
+                                tool["title"]
+                                    .as_str()
+                                    .or_else(|| known.map(|t| t.name.as_str()))
+                                    .unwrap_or("this tool")
+                            ),
+                        }
                     };
                     let detail = known
                         .map(|call| format!("{}\n{}\n{}", call.name, call.input, call.output))
@@ -1100,13 +1129,17 @@ impl Protocol {
                     }
                     self.approvals
                         .insert(id.clone(), (v["id"].clone(), "acp".into(), permission));
-                    let read = matches!(kind, Some("read" | "search"));
+                    let read = matches!(kind, Some("read" | "search"))
+                        || app_action.as_deref().is_some_and(is_read_only_app_action);
                     let planning = self.probe
                         || self.request.settings.plan
                         || self.request.settings.access == AccessMode::ReadOnly;
                     let access = self.request.settings.access;
                     let auto = self.request.kind == Kind::Fx
                         || access == AccessMode::FullAccess
+                        || (is_app_tool
+                            && (access == AccessMode::Auto
+                                || self.request.settings.mono.is_some()))
                         || (access == AccessMode::Auto
                             && self.request.kind != Kind::Antigravity
                             && self.request.kind != Kind::Devin)
@@ -2092,6 +2125,32 @@ fn dispatch_from(id: &str, candidate: Value) -> Option<BackgroundDispatch> {
         transcripts,
         at: Instant::now(),
     })
+}
+/// App actions that only inspect state; allowed during planning / read-only
+/// turns (and checked again by `Shell::authorize_app_call`).
+fn is_read_only_app_action(action: &str) -> bool {
+    matches!(
+        action.trim(),
+        "help"
+            | "help agents"
+            | "agents.help"
+            | "models.list"
+            | "sessions.list"
+            | "sessions.read"
+            | "folders.list"
+            | "notes.list"
+            | "notes.read"
+            | "worktrees.list"
+            | "agents.list"
+            | "agents.read"
+            | "agents.wait"
+            | "artifacts.list"
+            | "artifacts.read"
+            | "memory.read"
+            | "memory.search"
+            | "soul.read"
+            | "habits.list"
+    )
 }
 /// Why a request failed. A server on the ACP SDK reports its own exceptions as
 /// "Internal error" and puts the reason, which is what a person can act on,
@@ -4625,5 +4684,138 @@ mod tests {
 
         super::set_antigravity_auto_compact(Some("   ".into()));
         assert_eq!(env_value(Kind::Antigravity, None), None);
+    }
+    #[test]
+    fn antigravity_sessions_attach_monocode_app_mcp_for_orchestrators_and_delegating_threads() {
+        let app_env: HashMap<String, String> = [
+            ("MONOCODE_APP_ENDPOINT", "127.0.0.1:43210"),
+            ("MONOCODE_APP_TOKEN", "secret"),
+            ("MONOCODE_APP_SESSION", "42"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+
+        // Ordinary delegating thread: session/new includes monocode_app (thread mode).
+        let mut ordinary = protocol(Kind::Antigravity);
+        ordinary.request.settings.environment = app_env.clone();
+        let mut out = Vec::new();
+        ordinary.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        assert_eq!(new["method"], "session/new");
+        let servers = new["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], crate::mono::bridge::MCP_SERVER);
+        assert_eq!(servers[0]["args"], json!(["app-mcp", "thread"]));
+        assert_eq!(servers[0]["env"].as_array().unwrap().len(), 3);
+
+        // Resumed Orchestrator lead (even in plan mode): session/resume sends monocode_app.
+        let mut lead = protocol(Kind::Antigravity);
+        lead.request.provider_id = Some("agy-conv-1".into());
+        lead.request.settings.environment = app_env.clone();
+        lead.request.settings.orchestrator_enabled = true;
+        lead.request.settings.plan = true;
+        lead.acp_session(&mut out).unwrap();
+        let resume = last(&mut out);
+        assert_eq!(resume["method"], "session/resume");
+        let servers = resume["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], crate::mono::bridge::MCP_SERVER);
+        assert_eq!(servers[0]["args"], json!(["app-mcp", "thread"]));
+
+        // Worker agent (no app credentials): never receives monocode_app.
+        let mut worker = protocol(Kind::Antigravity);
+        worker.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        assert_eq!(new["params"]["mcpServers"], json!([]));
+
+        // Ordinary read-only thread (not a lead or operator): skips monocode_app.
+        let mut read_only = protocol(Kind::Antigravity);
+        read_only.request.settings.environment = app_env.clone();
+        read_only.request.settings.access = AccessMode::ReadOnly;
+        read_only.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        assert_eq!(new["params"]["mcpServers"], json!([]));
+
+        // Probe runs skip all MCP servers even if env were present.
+        let mut probe = protocol(Kind::Antigravity);
+        probe.probe = true;
+        probe.request.settings.environment = app_env;
+        probe.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        assert_eq!(new["params"]["mcpServers"], json!([]));
+    }
+    #[test]
+    fn antigravity_monocode_app_permissions_match_access_mode() {
+        let permission = |action: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "agy-s",
+                    "toolCall": {
+                        "toolCallId": "call-1",
+                        "name": "mcp_monocode_app_app",
+                        "title": "Run mcp_monocode_app_app",
+                        "kind": "other",
+                        "rawInput": {"action": action, "input": {}}
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+        };
+
+        // Auto mode auto-approves monocode_app calls on Antigravity.
+        let mut auto = protocol(Kind::Antigravity);
+        auto.acp.stage = Stage::Prompt;
+        auto.request.settings.access = AccessMode::Auto;
+        let mut out = Vec::new();
+        let events = auto.frame(permission("agents.start"), &mut out).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
+
+        // Supervised mode asks the user with a clean action-based title.
+        let mut supervised = protocol(Kind::Antigravity);
+        supervised.acp.stage = Stage::Prompt;
+        supervised.request.settings.access = AccessMode::Supervised;
+        out.clear();
+        let events = supervised.frame(permission("agents.start"), &mut out).unwrap();
+        assert!(out.is_empty());
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Approval(approval)] if approval.title == "Allow agents.start?"
+        ));
+
+        // Planning mode allows read-only app actions and denies mutating ones.
+        let mut planning = protocol(Kind::Antigravity);
+        planning.acp.stage = Stage::Prompt;
+        planning.request.settings.access = AccessMode::Auto;
+        planning.request.settings.plan = true;
+        out.clear();
+        let events = planning.frame(permission("agents.list"), &mut out).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
+        out.clear();
+        let events = planning.frame(permission("agents.start"), &mut out).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "deny");
+
+        // Monos auto-approve monocode_app even in Supervised mode.
+        let mut mono = protocol(Kind::Antigravity);
+        mono.acp.stage = Stage::Prompt;
+        mono.request.settings.access = AccessMode::Supervised;
+        mono.request.settings.mono = Some(crate::agent::MonoContext {
+            mono: Default::default(),
+            root: "/monos".into(),
+            executable: "/bin/monocode-gpui".into(),
+        });
+        out.clear();
+        let events = mono.frame(permission("sessions.start"), &mut out).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
     }
 }
