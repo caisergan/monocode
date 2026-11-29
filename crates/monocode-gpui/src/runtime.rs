@@ -578,6 +578,9 @@ fn run_turn_using(
                 }
             }
         }
+        let app_mcp = kind.supports_thread_app_mcp()
+            && !summary.cwd.starts_with("remote://")
+            && monocode_core::mono::bridge::thread_app_access(&settings);
         if !raw_native_command && settings.master {
             // Its first turn carries the instructions; later ones a reminder.
             let first = !transcript.rows[..turn_start].iter().any(|r| r.is_prompt());
@@ -586,16 +589,20 @@ fn run_turn_using(
             let cli = std::env::current_exe().map_err(|e| e.to_string())?;
             prompt = format!(
                 "{}\n\n{prompt}",
-                monocode_core::orchestration::lead_context(
+                monocode_core::orchestration::lead_context_for(
                     &shlex_quote(&cli.to_string_lossy()),
                     settings.orchestrator,
+                    app_mcp,
                 )
             );
         } else if !raw_native_command && offers_delegation(&settings, &summary.cwd) {
             let cli = std::env::current_exe().map_err(|e| e.to_string())?;
             prompt = format!(
                 "{}\n\n{prompt}",
-                monocode_core::orchestration::delegation_hint(&shlex_quote(&cli.to_string_lossy()))
+                monocode_core::orchestration::delegation_hint_for(
+                    &shlex_quote(&cli.to_string_lossy()),
+                    app_mcp,
+                )
             );
         }
         if !raw_native_command
@@ -603,10 +610,20 @@ fn run_turn_using(
             && !settings.orchestrator_enabled
             && !settings.master
         {
-            let cli = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cli = shlex_quote(
+                &std::env::current_exe()
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy(),
+            );
+            let how = if app_mcp {
+                format!(
+                    "Use your `app` tool (MCP server `monocode_app`, passing `action` and `input`); prefer it over shell commands, and fall back to `{cli} app ACTION --json JSON` only if it is unavailable."
+                )
+            } else {
+                format!("Use the CLI: {cli} app ACTION --json JSON.")
+            };
             prompt = format!(
-                "You have MonoCode app access for this project. Use the CLI: {} app ACTION --json JSON. Supported actions: models.list {{}}, sessions.list {{}}, sessions.read {{sessionId}}, sessions.start {{prompt,harness?,model?,title?,draft?,reveal?}}, sessions.send/draft {{sessionId,prompt}}, sessions.stop {{sessionId}}, folders.list {{}}, folders.move {{sessionId,folderId?,newFolderName?}}, notes.list {{}}, notes.read {{id}}, notes.write {{id?,title,body}}, worktrees.list {{}}. Scope is this thread's project. App credentials are in the environment; never print them. Respect the user’s request and selected access policy.\n\n{prompt}",
-                shlex_quote(&cli.to_string_lossy())
+                "You have MonoCode app access for this project. {how} Supported actions: models.list {{}}, sessions.list {{}}, sessions.read {{sessionId}}, sessions.start {{prompt,harness?,model?,title?,draft?,reveal?}}, sessions.send/draft {{sessionId,prompt}}, sessions.stop {{sessionId}}, folders.list {{}}, folders.move {{sessionId,folderId?,newFolderName?}}, notes.list {{}}, notes.read {{id}}, notes.write {{id?,title,body}}, worktrees.list {{}}. Scope is this thread's project. App credentials are in the environment; never print them. Respect the user’s request and selected access policy.\n\n{prompt}",
             );
         }
         // Every foreground session receives an independent visual capability.
