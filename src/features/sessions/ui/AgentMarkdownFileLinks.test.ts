@@ -144,12 +144,41 @@ describe("markdown file navigation", () => {
   it("opens absolute file URLs at the referenced line", async () => {
     await render("[Source](file:///Users/me/My%20Project/main.ts#L4)");
     expect(container.innerHTML).toContain("<a");
-    await act(async () =>
-      container.querySelector<HTMLAnchorElement>("a")!.click(),
-    );
+    const link = container.querySelector<HTMLAnchorElement>("a")!;
+    expect(link.querySelector('[aria-hidden="true"]')).toBeNull();
+    await act(async () => link.click());
     expect(onOpenFile).toHaveBeenCalledWith("/Users/me/My Project/main.ts", {
       line: 4,
     });
+  });
+
+  it("renders file-named markdown links as file chips with one icon", async () => {
+    await render(
+      "Updated [follow_up.rs](file:///Users/me/repo/src/follow_up.rs#L10-L20) and [`schedule.rs`](file:///Users/me/repo/src/schedule.rs#L5) plus [main.rs](https://example.com/main.rs)",
+    );
+    const links = [...container.querySelectorAll<HTMLAnchorElement>("a")];
+    expect(links).toHaveLength(3);
+
+    expect(
+      links[0].querySelectorAll(':scope > span[aria-hidden="true"]'),
+    ).toHaveLength(1);
+    await act(async () => links[0].click());
+    expect(onOpenFile).toHaveBeenCalledWith(
+      "/Users/me/repo/src/follow_up.rs",
+      { line: 10 },
+    );
+
+    // Code inside a link already renders its own icon; don't duplicate it.
+    expect(
+      links[1].querySelectorAll(':scope > span[aria-hidden="true"]'),
+    ).toHaveLength(0);
+    expect(
+      links[1].querySelectorAll('code > span[aria-hidden="true"]'),
+    ).toHaveLength(1);
+    // Web links never render file chip icons even when the text looks like a filename.
+    expect(
+      links[2].querySelectorAll('[aria-hidden="true"]'),
+    ).toHaveLength(0);
   });
 
   it.each([

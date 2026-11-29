@@ -387,7 +387,7 @@ fn inline_selected(
     selection: Option<TextSelection>,
     prepared: Option<&cache::PreparedInline>,
 ) -> AnyElement {
-    if runs.iter().any(|r| r.style.code) {
+    if uses_rich_inline(runs) {
         return rich_inline(runs, id, tone, fade, now, word_base, font_size, selection);
     }
     let uncached;
@@ -504,14 +504,24 @@ fn rich_inline(
     let mut offset = 0;
     for (run_ix, run) in runs.iter().enumerate() {
         let style = &run.style;
-        if style.code {
+        let file_link = is_file_link_chip(run);
+        if style.code || file_link {
             let text = run.text.clone();
-            let file = is_file_chip(&text);
+            let file_code = style.code
+                && is_file_chip(&text)
+                && style.link.as_deref().is_none_or(is_file_link);
+            let show_file_icon = file_link || file_code;
+            let icon_source = file_chip_icon_source(&text, style.link.as_deref());
+            let target = style
+                .link
+                .clone()
+                .or_else(|| file_code.then(|| text.clone()));
+            let clickable = target.is_some();
             let styled = StyledText::new(text.clone());
             let layout = styled.layout().clone();
             let selected = selection.as_ref().map(|s| {
                 let selected = s.offset(offset);
-                if file {
+                if clickable {
                     selected.with_cursor(gpui::CursorStyle::PointingHand)
                 } else {
                     selected
@@ -524,9 +534,12 @@ fn rich_inline(
             } else {
                 child
             };
+            let chip_debug_id = id.clone();
+            let icon_debug_id = id.clone();
             children.push(
                 div()
                     .id(SharedString::from(format!("{id}-code-{run_ix}")))
+                    .debug_selector(move || format!("{chip_debug_id}-chip-{run_ix}"))
                     .flex()
                     .items_center()
                     .gap_1()
@@ -542,8 +555,7 @@ fn rich_inline(
                     .text_size(px(font_size * 0.8))
                     .line_height(px(24.))
                     .text_color(content(1.))
-                    .when(file, |d| {
-                        let path = style.link.clone().unwrap_or_else(|| text.clone());
+                    .when_some(target, |d, path| {
                         let menu_path = path.clone();
                         d.cursor(gpui::CursorStyle::PointingHand)
                             .hover(|s| s.bg(content(0.13)))
@@ -556,7 +568,18 @@ fn rich_inline(
                                 link_menu(&menu_path, event.position, window, cx);
                                 cx.stop_propagation();
                             })
-                            .child(crate::activity::file_icon(&text, 14.))
+                    })
+                    .when(show_file_icon, |d| {
+                        d.child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("{icon_debug_id}-file-icon-{run_ix}")
+                                })
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(crate::activity::file_icon(icon_source, 14.)),
+                        )
                     })
                     .child(child)
                     .into_any_element(),
@@ -663,13 +686,132 @@ fn rich_inline(
         .children(children)
         .into_any_element()
 }
-fn is_file_chip(text: &str) -> bool {
-    !text.chars().any(char::is_whitespace)
-        && text
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.contains('.'))
+fn is_extensionless_file_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "dockerfile" | "makefile" | "gemfile" | "license"
+    )
 }
+
+fn is_file_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if is_extensionless_file_name(name) {
+        return true;
+    }
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !ext.is_empty()
+        && ext.len() <= 12
+        && ext.as_bytes()[0].is_ascii_alphabetic()
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'))
+}
+
+fn is_line_location_suffix(rest: &str) -> bool {
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if is_digits(rest) {
+        return true;
+    }
+    if let Some((a, b)) = rest.split_once(':') {
+        return is_digits(a) && is_digits(b);
+    }
+    if let Some((a, b)) = rest.split_once('-') {
+        return is_digits(a) && is_digits(b);
+    }
+    false
+}
+
+fn is_file_link(url: &str) -> bool {
+    if url.is_empty() || url.starts_with(['#', '?']) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+    {
+        return false;
+    }
+    if url.contains("://") {
+        return lower.starts_with("file://") || lower.starts_with("remote://");
+    }
+    if let Some((scheme, rest)) = url.split_once(':')
+        && scheme.len() > 1
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        && !((scheme.contains('.') || is_extensionless_file_name(scheme))
+            && is_line_location_suffix(rest))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_file_chip(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty()
+        || text.len() > 240
+        || text.chars().any(char::is_whitespace)
+        || text.contains("://")
+    {
+        return false;
+    }
+    let clean = crate::activity::strip_file_location(text);
+    if clean.ends_with(['/', '\\']) {
+        return false;
+    }
+    let Some(name) = clean.rsplit(['/', '\\']).find(|part| !part.is_empty()) else {
+        return false;
+    };
+    is_file_name(name)
+}
+
+fn is_file_link_chip(run: &InlineRun) -> bool {
+    if run.style.code {
+        return false;
+    }
+    let Some(url) = run.style.link.as_deref() else {
+        return false;
+    };
+    if !is_file_link(url) {
+        return false;
+    }
+    if is_file_chip(&run.text) {
+        return true;
+    }
+    let label = crate::activity::strip_file_location(run.text.trim());
+    if label.is_empty() || label.ends_with(['/', '\\']) {
+        return false;
+    }
+    let label_name = label.rsplit(['/', '\\']).next().unwrap_or(label);
+    let target_name = crate::activity::file_icon_filename(url);
+    label_name == target_name.as_ref()
+        && (is_file_name(target_name.as_ref())
+            || crate::file_icons::file_icon_name(target_name.as_ref()) != "file")
+}
+
+fn file_chip_icon_source<'a>(text: &'a str, link: Option<&'a str>) -> &'a str {
+    if let Some(link) = link
+        && is_file_link(link)
+    {
+        let name = crate::activity::file_icon_filename(link);
+        if crate::file_icons::file_icon_name(&name) != "file" {
+            return link;
+        }
+    }
+    text
+}
+
+pub(super) fn uses_rich_inline(runs: &[InlineRun]) -> bool {
+    runs.iter().any(|run| run.style.code || is_file_link_chip(run))
+}
+
 /// Bind preview links to their document, independent of the focused pane.
 pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
     fn resolve(runs: &mut [InlineRun], base: &str) {
@@ -679,9 +821,7 @@ pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
                     (run.style.code && is_file_chip(&run.text)).then(|| run.text.clone())
                 });
             if let Some(target) = target
-                && !target.starts_with('#')
-                && !target.starts_with("mailto:")
-                && (!target.contains("://") || target.starts_with("file://"))
+                && is_file_link(&target)
             {
                 let (path, location) = crate::file_editor::file_location(&target, base);
                 run.style.link = Some(location.map_or_else(
@@ -703,9 +843,11 @@ pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
 }
 
 fn open_link(url: &str, window: &mut Window, cx: &mut App) {
-    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    {
         cx.open_url(url);
-    } else if !url.starts_with('#') && (!url.contains("://") || url.starts_with("file://")) {
+    } else if is_file_link(url) {
         window.dispatch_action(Box::new(crate::file_editor::OpenPath(url.into())), cx);
     }
 }
@@ -994,7 +1136,7 @@ fn table_offset(part: &Part, row: usize, col: usize) -> usize {
             .sum::<usize>()
 }
 fn runs_text(runs: &[InlineRun]) -> String {
-    let rich = runs.iter().any(|run| run.style.code);
+    let rich = uses_rich_inline(runs);
     runs.iter()
         .map(|run| {
             format!(
@@ -1074,6 +1216,104 @@ mod file_link_tests {
             Some("/project/docs/src/lib.rs")
         );
         assert_eq!(runs[2].style.link.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn file_links_with_filename_labels_become_file_chips_while_prose_and_web_links_stay_links() {
+        let agy_link = InlineRun {
+            text: "follow_up.rs".into(),
+            style: InlineStyle {
+                link: Some("file:///repo/crates/monocode-gpui/src/conversation/follow_up.rs#L10-L20".into()),
+                ..Default::default()
+            },
+        };
+        assert!(is_file_link_chip(&agy_link));
+        assert!(uses_rich_inline(std::slice::from_ref(&agy_link)));
+        assert_eq!(
+            crate::file_icons::file_icon_name(&crate::activity::file_icon_filename(
+                file_chip_icon_source(&agy_link.text, agy_link.style.link.as_deref())
+            )),
+            "rust"
+        );
+
+        let resolved_agy_link = InlineRun {
+            text: "follow_up.rs".into(),
+            style: InlineStyle {
+                link: Some("/repo/crates/monocode-gpui/src/conversation/follow_up.rs:10:1".into()),
+                ..Default::default()
+            },
+        };
+        assert!(is_file_link_chip(&resolved_agy_link));
+        assert!(uses_rich_inline(&[resolved_agy_link]));
+
+        let ranged_label = InlineRun {
+            text: "follow_up.rs:10-20".into(),
+            style: InlineStyle {
+                link: Some("file:///repo/src/follow_up.rs#L10-L20".into()),
+                ..Default::default()
+            },
+        };
+        assert!(is_file_link_chip(&ranged_label));
+
+        let spaced_file = InlineRun {
+            text: "my file.rs".into(),
+            style: InlineStyle {
+                link: Some("file:///repo/my%20file.rs#L3".into()),
+                ..Default::default()
+            },
+        };
+        assert!(is_file_link_chip(&spaced_file));
+
+        let known_extensionless = InlineRun {
+            text: "Justfile".into(),
+            style: InlineStyle {
+                link: Some("file:///repo/Justfile".into()),
+                ..Default::default()
+            },
+        };
+        assert!(is_file_link_chip(&known_extensionless));
+
+        let remote_file = InlineRun {
+            text: "agents.rs".into(),
+            style: InlineStyle {
+                link: Some("remote://box/repo/src/agents.rs:42:1".into()),
+                ..Default::default()
+            },
+        };
+        assert!(is_file_link_chip(&remote_file));
+
+        // Prose links, web links, anchors, and non-file schemes must stay plain links.
+        for (text, url) in [
+            ("source", "../main.rs:5"),
+            ("the contributing guide", "CONTRIBUTING.md"),
+            ("follow_up.rs", "https://github.com/org/repo/blob/main/follow_up.rs"),
+            ("follow_up.rs", "#follow-up"),
+            ("follow_up.rs", "mailto:dev@example.com"),
+            ("follow_up.rs", "conversation://abc-123"),
+            ("follow_up.rs", "javascript:alert(1)"),
+        ] {
+            let run = InlineRun {
+                text: text.into(),
+                style: InlineStyle {
+                    link: Some(url.into()),
+                    ..Default::default()
+                },
+            };
+            assert!(
+                !is_file_link_chip(&run),
+                "unexpected file chip for [{text}]({url})"
+            );
+        }
+
+        // Inline code detection accepts real file references and rejects method calls / versions.
+        assert!(is_file_chip("follow_up.rs"));
+        assert!(is_file_chip("src/main.rs:12:3"));
+        assert!(is_file_chip("Dockerfile"));
+        assert!(is_file_chip(".gitignore"));
+        assert!(!is_file_chip("cx.notify()"));
+        assert!(!is_file_chip("1.5.18"));
+        assert!(!is_file_chip("https://example.com/main.rs"));
+        assert!(!is_file_chip("src/"));
     }
 }
 
@@ -1165,5 +1405,118 @@ mod rich_wrap_tests {
             prose.size.height > px(24.),
             "long prose did not wrap: {prose:?}"
         );
+    }
+
+    struct FileLinkFixture {
+        focus: gpui::FocusHandle,
+        opened: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        cache: RenderCache,
+        row: Arc<MarkdownRow>,
+    }
+    impl FileLinkFixture {
+        fn new(markdown: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let tree = crate::markdown_model::parse_full(markdown);
+            let row = Arc::new(rows(&tree.blocks[0].block).remove(0));
+            Self {
+                focus,
+                opened: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                cache: RenderCache::default(),
+                row,
+            }
+        }
+    }
+    impl gpui::Render for FileLinkFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let base = Some("/repo".to_owned());
+            self.cache.begin_frame(&base, &None);
+            let prepared = self.cache.get((0, 0), &self.row);
+            let opened = self.opened.clone();
+            div()
+                .w(px(520.))
+                .track_focus(&self.focus)
+                .on_action(cx.listener(
+                    move |_, action: &crate::file_editor::OpenPath, _, _| {
+                        opened.borrow_mut().push(action.0.clone());
+                    },
+                ))
+                .child(body_selected(
+                    &prepared.row,
+                    "agy".into(),
+                    Tone::Normal,
+                    None,
+                    Instant::now(),
+                    None,
+                    Some(&prepared),
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn agy_file_links_render_with_file_icons_and_open_on_click(cx: &mut TestAppContext) {
+        let md = "Added three GPUI tests in [follow_up.rs](file:///repo/crates/monocode-gpui/src/conversation/follow_up.rs#L10-L20):";
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| FileLinkFixture::new(md, window, cx))
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let chip = visual
+            .debug_bounds("agy-chip-1")
+            .expect("agy file link should render as a chip even without backticks");
+        let icon = visual
+            .debug_bounds("agy-file-icon-1")
+            .expect("agy file link chip should render a file symbol");
+        assert!(icon.size.width > px(0.) && icon.size.height > px(0.));
+
+        // PreparedInline must be skipped so cached transcript rows enter rich_inline.
+        window
+            .update(visual, |view, _, _| {
+                let prepared = view.cache.get((0, 0), &view.row);
+                assert!(prepared.inline.is_none());
+                assert_eq!(
+                    prepared.selection.as_ref(),
+                    "Added three GPUI tests in follow_up.rs:"
+                );
+            })
+            .unwrap();
+
+        visual.simulate_click(chip.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        let opened = window
+            .update(visual, |view, _, _| view.opened.borrow().clone())
+            .unwrap();
+        assert_eq!(
+            opened,
+            vec!["/repo/crates/monocode-gpui/src/conversation/follow_up.rs:10:1"]
+        );
+    }
+
+    #[gpui::test]
+    fn prose_and_web_links_do_not_render_file_icons(cx: &mut TestAppContext) {
+        let md = "See [source](file:///repo/src/main.rs#L5) and [main.rs](https://example.com/main.rs).";
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| FileLinkFixture::new(md, window, cx))
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        assert!(visual.debug_bounds("agy-file-icon-1").is_none());
+        assert!(visual.debug_bounds("agy-file-icon-3").is_none());
+        window
+            .update(visual, |view, _, _| {
+                let prepared = view.cache.get((0, 0), &view.row);
+                assert!(prepared.inline.is_some());
+            })
+            .unwrap();
     }
 }

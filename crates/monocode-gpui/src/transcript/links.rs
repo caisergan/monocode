@@ -66,7 +66,7 @@ impl Target {
         }
         if url.is_empty()
             || url.starts_with(['#', '?'])
-            || (url.contains("://") && !url.starts_with("file://"))
+            || (url.contains("://") && !url.starts_with("file://") && !url.starts_with("remote://"))
         {
             return None;
         }
@@ -285,6 +285,25 @@ mod tests {
         let (title, message) = describe_error(true, path, "No application could open this file.");
         assert_eq!(title, "Couldn't open the file");
         assert_eq!(message, "plan.md: No application could open this file.");
+    }
+
+    #[test]
+    fn target_resolves_local_file_urls_and_resolved_remote_paths() {
+        let local = Target::resolve("file:///Users/me/repo/follow_up.rs#L10-L20", Some("/Users/me/repo"));
+        assert!(matches!(
+            local,
+            Some(Target::File { ref path, location: Some((10, 1)), .. })
+                if path == "/Users/me/repo/follow_up.rs"
+        ));
+        let remote = Target::resolve(
+            "remote://box/repo/follow_up.rs:10:1",
+            Some("remote://box/repo"),
+        );
+        assert!(matches!(
+            remote,
+            Some(Target::File { ref path, location: Some((10, 1)), .. })
+                if path == "remote://box/repo/follow_up.rs"
+        ));
     }
 
     #[gpui::test]
