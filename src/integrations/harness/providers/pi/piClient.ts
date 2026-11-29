@@ -50,18 +50,21 @@ export class PiRpc {
     if (this.pending.has(id)) throw new Error(`Duplicate RPC request id: ${id}`);
     const payload = { ...command, id };
     const pending = new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        const type = stringField(command, "type") ?? "command";
-        reject(new Error(`${this.label} ${type} timed out`));
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              const type = stringField(command, "type") ?? "command";
+              reject(new Error(`${this.label} ${type} timed out`));
+            }, timeoutMs)
+          : undefined;
       this.pending.set(id, {
         resolve: (value) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           resolve(value);
         },
         reject: (error) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           reject(error);
         },
       });

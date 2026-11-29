@@ -132,7 +132,7 @@ describe.skipIf(!REAL)("antigravity real ACP endpoint", () => {
       await waitFor(() => events.some((e) => e.type === "approval.requested"));
       const cancelledAt = Date.now();
       await agy.cancelAntigravityTurn("real-thread");
-      await pending; // must resolve promptly, not after the 30-minute timeout
+      await pending; // must resolve promptly, not hang waiting for the turn
       expect(Date.now() - cancelledAt).toBeLessThan(60_000);
       expect(sentMethods()).toContain("session/cancel");
 

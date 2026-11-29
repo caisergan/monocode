@@ -84,7 +84,7 @@ impl Protocol {
         &mut self,
         id: &'static str,
         mut request: Value,
-        seconds: u64,
+        seconds: Option<u64>,
         stdin: &mut impl Write,
     ) -> Result<(), String> {
         let wire = if self.pi.generation <= 1 {
@@ -98,9 +98,13 @@ impl Protocol {
         if id == "native-prompt" {
             self.pi.prompt_id = wire;
         }
-        self.pi
-            .deadlines
-            .insert(id, Instant::now() + Duration::from_secs(seconds));
+        if let Some(seconds) = seconds {
+            self.pi
+                .deadlines
+                .insert(id, Instant::now() + Duration::from_secs(seconds));
+        } else {
+            self.pi.deadlines.remove(id);
+        }
         write_json(stdin, request)
     }
     pub(super) fn pi_cancel(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -122,7 +126,7 @@ impl Protocol {
                 stdin,
             )?;
         }
-        self.pi_send("native-abort", json!({"type":"abort"}), 5, stdin)
+        self.pi_send("native-abort", json!({"type":"abort"}), Some(5), stdin)
     }
     pub(super) fn pi_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
         if self.probe && self.request.kind == Kind::Pi {
@@ -146,7 +150,7 @@ impl Protocol {
                 self.pi_send(
                     "native-models",
                     json!({"type":"get_available_models"}),
-                    45,
+                    Some(45),
                     stdin,
                 )?;
             }
@@ -213,7 +217,10 @@ impl Protocol {
         };
         if self.command_probe {
             self.pi_send(
-                "native-commands", json!({"type":if self.request.kind == Kind::Omp { "get_available_commands" } else { "get_commands" }}), 15, stdin,
+                "native-commands",
+                json!({"type":if self.request.kind == Kind::Omp { "get_available_commands" } else { "get_commands" }}),
+                Some(15),
+                stdin,
             )
         } else if self.probe {
             self.pi.catalog_started = Some(Instant::now());
@@ -221,11 +228,11 @@ impl Protocol {
             self.pi_send(
                 "native-models",
                 json!({"type":"get_available_models"}),
-                45,
+                Some(45),
                 stdin,
             )
         } else {
-            self.pi_send("native-state", json!({"type":"get_state"}), 45, stdin)
+            self.pi_send("native-state", json!({"type":"get_state"}), Some(45), stdin)
         }
     }
     fn pi_catalog_finish(&mut self) {
@@ -237,11 +244,21 @@ impl Protocol {
     }
     fn pi_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         if self.compact {
-            return self.pi_send("native-compact", json!({"type":"compact"}), 30 * 60, stdin);
+            return self.pi_send(
+                "native-compact",
+                json!({"type":"compact"}),
+                Some(30 * 60),
+                stdin,
+            );
         }
+        // OMP keeps its prompt RPC open for the entire turn, whereas Pi only
+        // acknowledges prompt acceptance before streaming turn events.
+        let timeout = (self.request.kind != Kind::Omp).then_some(15);
         self.pi_send(
-            "native-prompt", json!({"type":"prompt","message":self.request.prompt,"images":self.request.pi_images()?}),
-            if self.request.kind == Kind::Omp {30 * 60} else {15}, stdin,
+            "native-prompt",
+            json!({"type":"prompt","message":self.request.prompt,"images":self.request.pi_images()?}),
+            timeout,
+            stdin,
         )
     }
     fn pi_fast(&mut self, stdin: &mut impl Write) -> Result<(), String> {
@@ -249,7 +266,7 @@ impl Protocol {
             self.pi_send(
                 "native-fast",
                 json!({"type":"set_fast_mode","enabled":self.request.settings.fast}),
-                15,
+                Some(15),
                 stdin,
             )
         } else {
@@ -273,7 +290,7 @@ impl Protocol {
             self.pi_send(
                 "native-thinking",
                 json!({"type":"set_thinking_level","level":level}),
-                15,
+                Some(15),
                 stdin,
             )
         } else {
@@ -287,7 +304,7 @@ impl Protocol {
         self.pi_send(
             "native-stats",
             json!({"type":"get_session_stats"}),
-            4,
+            Some(4),
             stdin,
         )
     }
@@ -387,7 +404,10 @@ impl Protocol {
                 "native-state" => {
                     if !self.compact && !self.request.settings.text_only {
                         self.pi_send(
-                            "native-commands", json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}), 15, stdin,
+                            "native-commands",
+                            json!({"type":if self.request.kind == Kind::Omp {"get_available_commands"} else {"get_commands"}}),
+                            Some(15),
+                            stdin,
                         )?;
                     }
                     if let Some(id) = v["data"]["sessionId"]
@@ -422,7 +442,7 @@ impl Protocol {
                         self.pi_send(
                             "native-model",
                             json!({"type":"set_model","provider":provider,"modelId":id}),
-                            15,
+                            Some(15),
                             stdin,
                         )?;
                     } else {
@@ -875,5 +895,103 @@ mod tests {
             )
             .unwrap_err()
             .contains("Unauthorized"));
+    }
+    #[test]
+    fn omp_prompt_has_no_deadline_while_pi_prompt_ack_and_compaction_stay_bounded() {
+        // OMP: startup/control RPCs keep deadlines, native-prompt has none.
+        let mut omp = protocol(Kind::Omp);
+        let mut out = Vec::new();
+        omp.pi_start(&mut out).unwrap();
+        assert!(omp.pi.deadlines.contains_key("native-state"));
+        omp.frame(
+            json!({"type":"response","id":"native-state","success":true,"data":{}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(omp.pi.deadlines.contains_key("native-commands"));
+        assert!(omp.pi.deadlines.contains_key("native-fast"));
+        omp.frame(
+            json!({"type":"response","id":"native-commands","success":true,"data":{"commands":[]}}),
+            &mut out,
+        )
+        .unwrap();
+        omp.frame(
+            json!({"type":"response","id":"native-fast","success":true}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(omp.pi.pending.values().any(|id| *id == "native-prompt"));
+        assert!(!omp.pi.deadlines.contains_key("native-prompt"));
+        assert!(omp.pi_tick(&mut out).unwrap().is_empty());
+        // An immediate non-invoking prompt response still completes the turn cleanly.
+        let events = omp
+            .frame(
+                json!({"type":"response","id":"native-prompt","success":true,"data":{"agentInvoked":false}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events, vec![Event::Done]);
+        assert!(omp.done);
+
+        // Pi: native-prompt retains its 15s acceptance-ack deadline.
+        let mut pi = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        pi.pi_start(&mut out).unwrap();
+        pi.frame(
+            json!({"type":"response","id":"native-state","success":true,"data":{}}),
+            &mut out,
+        )
+        .unwrap();
+        let prompt_deadline = pi
+            .pi
+            .deadlines
+            .get("native-prompt")
+            .copied()
+            .expect("Pi native-prompt must keep an ack deadline");
+        assert!(
+            prompt_deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(15)
+        );
+        pi.pi
+            .deadlines
+            .insert("native-prompt", Instant::now() - Duration::from_secs(1));
+        assert!(pi
+            .pi_tick(&mut out)
+            .unwrap_err()
+            .contains("RPC request timed out"));
+
+        // Compaction retains its 30-minute deadline on both Pi and OMP.
+        for kind in [Kind::Pi, Kind::Omp] {
+            let mut p = protocol(kind);
+            p.compact = true;
+            let mut out = Vec::new();
+            p.pi_start(&mut out).unwrap();
+            p.frame(
+                json!({"type":"response","id":"native-state","success":true,"data":{}}),
+                &mut out,
+            )
+            .unwrap();
+            if kind == Kind::Omp {
+                p.frame(
+                    json!({"type":"response","id":"native-fast","success":true}),
+                    &mut out,
+                )
+                .unwrap();
+            }
+            let compact_deadline =
+                p.pi.deadlines
+                    .get("native-compact")
+                    .copied()
+                    .expect("native-compact must keep a bounded deadline");
+            assert!(
+                compact_deadline.saturating_duration_since(Instant::now())
+                    > Duration::from_secs(29 * 60)
+            );
+            p.pi.deadlines
+                .insert("native-compact", Instant::now() - Duration::from_secs(1));
+            assert!(p
+                .pi_tick(&mut out)
+                .unwrap_err()
+                .contains("RPC request timed out"));
+        }
     }
 }

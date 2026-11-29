@@ -46,4 +46,30 @@ describe("PiRpc.request", () => {
     write.resolve();
     rpc.close();
   });
+
+  it("waits without a timer when timeoutMs is 0", async () => {
+    vi.useFakeTimers();
+    mocks.writeChild.mockResolvedValue(undefined);
+    const rpc = new PiRpc("omp", vi.fn(), "OMP");
+    let settled = false;
+    const request = rpc.request({ type: "prompt", id: "p1" }, 0).finally(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(31 * 60_000);
+    expect(settled).toBe(false);
+
+    rpc.pushLine(
+      JSON.stringify({
+        type: "response",
+        id: "p1",
+        command: "prompt",
+        success: true,
+        data: {},
+      }),
+    );
+    await expect(request).resolves.toMatchObject({ id: "p1", success: true });
+    expect(settled).toBe(true);
+    rpc.close();
+  });
 });

@@ -277,4 +277,65 @@ describe("grok live turn sequence", () => {
     await compact;
     await stopGrokSession("t4");
   });
+
+  it("keeps a long-running session/prompt alive past 31 minutes while compaction stays bounded", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const events: HarnessEvent[] = [];
+      let settled = false;
+      const turn = sendGrokTurn({
+        sessionId: "t-long",
+        cwd: "/repo",
+        model: "grok:grok-4.6",
+        runtimeMode: "supervised",
+        text: "long task",
+        attachments: [],
+        onEvent: (e) => events.push(e),
+      }).finally(() => {
+        settled = true;
+      });
+      await handshake();
+      await waitFor(
+        () => parse().some((message) => message.method === "session/prompt"),
+        "session/prompt",
+      );
+      const prompt = parse().find(
+        (message) => message.method === "session/prompt",
+      )!;
+
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      expect(settled).toBe(false);
+      expect(events.some((e) => e.type === "session.error")).toBe(false);
+
+      reply(prompt.id, { stopReason: "end_turn" });
+      await turn;
+      expect(settled).toBe(true);
+      expect(events).toContainEqual({ type: "message.completed" });
+
+      // Compaction still retains its 30-minute timeout.
+      sent.length = 0;
+      const compact = compactGrokContext({
+        sessionId: "t-long",
+        cwd: "/repo",
+        model: "grok:grok-4.6",
+        runtimeMode: "supervised",
+        onEvent: () => undefined,
+      });
+      const compactFailure = expect(compact).rejects.toThrow(
+        /_x\.ai\/compact_conversation timed out/,
+      );
+      await waitFor(
+        () =>
+          parse().some(
+            (message) => message.method === "_x.ai/compact_conversation",
+          ),
+        "compact_conversation",
+      );
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      await compactFailure;
+    } finally {
+      vi.useRealTimers();
+      await stopGrokSession("t-long");
+    }
+  });
 });

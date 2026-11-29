@@ -96,7 +96,6 @@ const INIT_TIMEOUT_MS = 20_000;
 const AUTH_TIMEOUT_MS = 5 * 60_000;
 const SESSION_TIMEOUT_MS = 45_000;
 const CONTROL_TIMEOUT_MS = 20_000;
-const PROMPT_TIMEOUT_MS = 30 * 60_000;
 const TITLE_TIMEOUT_MS = 90_000;
 const TITLE_LIMIT = 50;
 
@@ -605,11 +604,10 @@ async function prompt(
   if (blocks.length === 0) return;
   live.promptInFlight = true;
   try {
-    const result = await live.rpc.request(
-      "session/prompt",
-      { sessionId: live.acpSessionId, prompt: blocks },
-      PROMPT_TIMEOUT_MS,
-    );
+    const result = await live.rpc.request("session/prompt", {
+      sessionId: live.acpSessionId,
+      prompt: blocks,
+    });
     const stopReason = asRecord(result)?.stopReason;
     if (live.cancelled || stopReason === "cancelled") return;
     if (stopReason != null && stopReason !== "end_turn") {

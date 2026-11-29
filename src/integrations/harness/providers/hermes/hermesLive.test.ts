@@ -385,4 +385,50 @@ describe("Hermes live ACP sequence", () => {
     expect(settled).toBe(true);
     await stopHermesSession("hermes-live-background");
   });
+
+  it("keeps a long-running session/prompt alive past 31 minutes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const events: HarnessEvent[] = [];
+      let settled = false;
+      const turn = sendHermesTurn({
+        sessionId: "hermes-live-long",
+        cwd: "/repo",
+        model: "hermes:nous:hermes-4",
+        runtimeMode: "supervised",
+        text: "long task",
+        attachments: [],
+        onEvent: (event) => events.push(event),
+      }).finally(() => {
+        settled = true;
+      });
+
+      await initialize();
+      await newSession();
+      await waitFor(
+        () => parse().some((message) => message.method === "session/set_mode"),
+        "session/set_mode",
+      );
+      reply(parse().find((message) => message.method === "session/set_mode")!.id, {});
+      await waitFor(
+        () => parse().some((message) => message.method === "session/prompt"),
+        "session/prompt",
+      );
+      const prompt = parse().find(
+        (message) => message.method === "session/prompt",
+      )!;
+
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      expect(settled).toBe(false);
+      expect(events.some((event) => event.type === "session.error")).toBe(false);
+
+      reply(prompt.id, { stopReason: "end_turn" });
+      await turn;
+      expect(settled).toBe(true);
+      expect(events).toContainEqual({ type: "message.completed" });
+    } finally {
+      vi.useRealTimers();
+      await stopHermesSession("hermes-live-long");
+    }
+  });
 });
