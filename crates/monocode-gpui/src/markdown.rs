@@ -536,14 +536,16 @@ fn rich_inline(
             };
             let chip_debug_id = id.clone();
             let icon_debug_id = id.clone();
+            let text_debug_id = id.clone();
             children.push(
                 div()
                     .id(SharedString::from(format!("{id}-code-{run_ix}")))
                     .debug_selector(move || format!("{chip_debug_id}-chip-{run_ix}"))
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap_1()
                     .min_h(px(24.))
+                    .min_w_0()
                     .max_w_full()
                     .px(px(6.))
                     .rounded(px(6.))
@@ -576,12 +578,21 @@ fn rich_inline(
                                     format!("{icon_debug_id}-file-icon-{run_ix}")
                                 })
                                 .flex_shrink_0()
+                                .h(px(24.))
                                 .flex()
                                 .items_center()
                                 .child(crate::activity::file_icon(icon_source, 14.)),
                         )
                     })
-                    .child(child)
+                    .child(
+                        // GPUI measures a text leaf's min-content width unwrapped, so a
+                        // bare flex child cannot shrink below its single-line width and
+                        // overflows past max_w_full() instead of wrapping inside the chip.
+                        div()
+                            .debug_selector(move || format!("{text_debug_id}-chip-text-{run_ix}"))
+                            .min_w_0()
+                            .child(child),
+                    )
                     .into_any_element(),
             );
             offset += run.text.len();
@@ -1518,5 +1529,295 @@ mod rich_wrap_tests {
                 assert!(prepared.inline.is_some());
             })
             .unwrap();
+    }
+
+    struct InlineCodeWrapFixture {
+        width: Pixels,
+        runs: Vec<InlineRun>,
+    }
+    impl gpui::Render for InlineCodeWrapFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(self.width)
+                .debug_selector(|| "code-wrap".into())
+                .child(rich_inline(
+                    &self.runs,
+                    "code".into(),
+                    Tone::Normal,
+                    None,
+                    Instant::now(),
+                    0,
+                    14.,
+                    None,
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn long_inline_code_wraps_within_column(cx: &mut TestAppContext) {
+        let runs = vec![
+            InlineRun {
+                text: "CARGO_PROFILE_DEV_DEBUG=0 cargo test --manifest-path crates/monocode-gpui/Cargo.toml -p monocode-core -- app_access mono::bridge::capability_tests::remote_relays"
+                    .into(),
+                style: InlineStyle {
+                    code: true,
+                    ..Default::default()
+                },
+            },
+            InlineRun {
+                text: " → 74 passed; 0 failed".into(),
+                style: InlineStyle::default(),
+            },
+        ];
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| InlineCodeWrapFixture {
+                    width: px(460.),
+                    runs,
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let column = visual.debug_bounds("code-wrap").unwrap();
+        let chip = visual.debug_bounds("code-chip-0").unwrap();
+        let chip_text = visual.debug_bounds("code-chip-text-0").unwrap();
+        assert!(
+            chip.right() <= column.right(),
+            "inline code chip {chip:?} exceeds column {column:?}"
+        );
+        assert!(
+            chip_text.right() <= chip.right(),
+            "inline code text {chip_text:?} overflows chip {chip:?}"
+        );
+        assert!(
+            chip.size.height > px(24.),
+            "long inline code chip did not wrap: {chip:?}"
+        );
+        assert!(
+            chip_text.size.height > px(24.),
+            "long inline code text did not wrap: {chip_text:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn long_unspaced_file_chip_wraps_within_column_with_icon(cx: &mut TestAppContext) {
+        let runs = vec![InlineRun {
+            text: "crates/monocode-gpui/src/conversation/very_long_directory_name/extremely_long_file_name_for_wrapping.rs"
+                .into(),
+            style: InlineStyle {
+                code: true,
+                ..Default::default()
+            },
+        }];
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| InlineCodeWrapFixture {
+                    width: px(280.),
+                    runs,
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let column = visual.debug_bounds("code-wrap").unwrap();
+        let chip = visual.debug_bounds("code-chip-0").unwrap();
+        let chip_text = visual.debug_bounds("code-chip-text-0").unwrap();
+        let icon = visual.debug_bounds("code-file-icon-0").unwrap();
+        assert!(
+            chip.right() <= column.right(),
+            "file chip {chip:?} exceeds column {column:?}"
+        );
+        assert!(
+            chip_text.right() <= chip.right(),
+            "file chip text {chip_text:?} overflows chip {chip:?}"
+        );
+        assert!(
+            chip_text.left() >= icon.right(),
+            "file chip text {chip_text:?} overlaps icon {icon:?}"
+        );
+        assert!(
+            chip.size.height > px(24.),
+            "long file chip did not wrap: {chip:?}"
+        );
+        assert!(
+            icon.size.width > px(0.) && icon.size.height > px(0.),
+            "file icon collapsed: {icon:?}"
+        );
+        assert!(
+            icon.top() >= chip.top() && icon.bottom() <= chip.top() + px(24.),
+            "file icon {icon:?} did not stay aligned with the first line of {chip:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn short_inline_code_stays_compact_on_one_line(cx: &mut TestAppContext) {
+        let runs = vec![
+            InlineRun {
+                text: "monocode-core".into(),
+                style: InlineStyle {
+                    code: true,
+                    ..Default::default()
+                },
+            },
+            InlineRun {
+                text: " tests:".into(),
+                style: InlineStyle::default(),
+            },
+        ];
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| InlineCodeWrapFixture {
+                    width: px(520.),
+                    runs,
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let chip = visual.debug_bounds("code-chip-0").unwrap();
+        assert!(
+            chip.size.height <= px(24.),
+            "short inline code wrapped unexpectedly: {chip:?}"
+        );
+        assert!(
+            chip.size.width < px(200.),
+            "short inline code expanded unexpectedly: {chip:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn long_inline_code_after_prose_wraps_within_column(cx: &mut TestAppContext) {
+        let runs = vec![
+            InlineRun {
+                text: "Run ".into(),
+                style: InlineStyle::default(),
+            },
+            InlineRun {
+                text: "CARGO_PROFILE_DEV_DEBUG=0 cargo test --manifest-path crates/monocode-gpui/Cargo.toml -p monocode-gpui -- orchestration remote_agents mobile app_commands rails agents"
+                    .into(),
+                style: InlineStyle {
+                    code: true,
+                    ..Default::default()
+                },
+            },
+            InlineRun {
+                text: " → 99 passed".into(),
+                style: InlineStyle::default(),
+            },
+        ];
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| InlineCodeWrapFixture {
+                    width: px(460.),
+                    runs,
+                })
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let column = visual.debug_bounds("code-wrap").unwrap();
+        let chip = visual.debug_bounds("code-chip-1").unwrap();
+        let chip_text = visual.debug_bounds("code-chip-text-1").unwrap();
+        assert_eq!(
+            chip.left(),
+            column.left(),
+            "long inline code chip after prose should move to its own full-width line: {chip:?}"
+        );
+        assert!(
+            chip.right() <= column.right(),
+            "inline code chip {chip:?} exceeds column {column:?}"
+        );
+        assert!(
+            chip_text.right() <= chip.right(),
+            "inline code text {chip_text:?} overflows chip {chip:?}"
+        );
+        assert!(
+            chip.size.height > px(24.),
+            "long inline code chip after prose did not wrap: {chip:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn long_inline_code_wraps_inside_transcript_list_with_selection(cx: &mut TestAppContext) {
+        let md = "2. `monocode-core` tests:\n   - `CARGO_PROFILE_DEV_DEBUG=0 cargo test --manifest-path crates/monocode-gpui/Cargo.toml -p monocode-core -- app_access mono::bridge::capability_tests::remote_relays` → **74 passed; 0 failed**";
+        let window = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                        None,
+                        gpui::size(px(640.), px(400.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut view = crate::transcript::TranscriptView::new();
+                        view.patch(
+                            0,
+                            vec![monocode_core::transcript::Row {
+                                role: "assistant".into(),
+                                text: md.into(),
+                                first: true,
+                                sent_at: None,
+                            }],
+                            cx,
+                        );
+                        view
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        // Find the rendered chip for the long nested-list command row.
+        const SELECTORS: [(&str, &str); 6] = [
+            ("md-0-chip-0", "md-0-chip-text-0"),
+            ("md-1-chip-0", "md-1-chip-text-0"),
+            ("md-2-chip-0", "md-2-chip-text-0"),
+            ("md-3-chip-0", "md-3-chip-text-0"),
+            ("md-4-chip-0", "md-4-chip-text-0"),
+            ("md-5-chip-0", "md-5-chip-text-0"),
+        ];
+        let (chip, chip_text) = SELECTORS
+            .into_iter()
+            .find_map(|(chip_id, text_id)| {
+                let chip = visual.debug_bounds(chip_id)?;
+                let text = visual.debug_bounds(text_id)?;
+                (chip.size.width > px(300.)).then_some((chip, text))
+            })
+            .expect("expected long inline code chip in nested transcript list");
+        assert!(
+            chip.right() <= px(640.),
+            "nested list chip {chip:?} exceeded viewport width"
+        );
+        assert!(
+            chip_text.right() <= chip.right(),
+            "nested list chip text {chip_text:?} overflowed chip {chip:?}"
+        );
+        assert!(
+            chip.size.height > px(24.),
+            "nested list inline code chip did not wrap with selection: {chip:?}"
+        );
+        assert!(
+            chip_text.size.height > px(24.),
+            "nested list inline code text did not wrap with selection: {chip_text:?}"
+        );
     }
 }
