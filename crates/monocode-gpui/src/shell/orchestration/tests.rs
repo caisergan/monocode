@@ -1538,3 +1538,25 @@ fn remote_help_mailbox_preservation_watch_seeding_and_host_orchestration_mirrori
         })
         .unwrap();
 }
+
+#[test]
+fn extract_host_orchestration_info_accepts_direct_and_wrapped_replies() {
+    let direct = json!({
+        "enabled": true,
+        "live": true,
+        "driver": "host",
+        "agents": [],
+        "runningCount": 0,
+        "blockedCount": 0,
+        "failedCount": 0
+    });
+    assert_eq!(
+        super::extract_host_orchestration_info(direct.clone()),
+        Some(direct.clone())
+    );
+    assert_eq!(
+        super::extract_host_orchestration_info(json!({ "orchestration": direct.clone() })),
+        Some(direct)
+    );
+    assert_eq!(super::extract_host_orchestration_info(json!({ "ok": true })), None);
+}

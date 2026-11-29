@@ -49,6 +49,21 @@ struct Wait {
     until: Vec<State>,
 }
 
+/// Extracts an `OrchestrationInfo` JSON object from a host `orchestration.*`
+/// RPC reply, accepting both the direct object returned by `host/server.ts`
+/// (`{ enabled, live, agents, ... }`) and a `{ orchestration: { ... } }` envelope.
+pub(super) fn extract_host_orchestration_info(reply: Value) -> Option<Value> {
+    if let Some(nested) = reply.get("orchestration")
+        && nested.is_object()
+    {
+        return Some(nested.clone());
+    }
+    if reply.is_object() && (reply.get("agents").is_some() || reply.get("enabled").is_some()) {
+        return Some(reply);
+    }
+    None
+}
+
 impl Shell {
     /// The lead of an agent's session.
     pub(super) fn agent_lead(&self, session: i64) -> Option<i64> {
@@ -356,7 +371,7 @@ impl Shell {
                         "name": name,
                     }),
                 )?;
-                Ok::<_, String>(reply.get("orchestration").cloned())
+                Ok::<_, String>(extract_host_orchestration_info(reply))
             });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
@@ -427,7 +442,7 @@ impl Shell {
                         "name": name,
                     }),
                 )?;
-                Ok::<_, String>(reply.get("orchestration").cloned())
+                Ok::<_, String>(extract_host_orchestration_info(reply))
             });
             let _ = window;
             cx.spawn(async move |this, cx| {
@@ -504,7 +519,7 @@ impl Shell {
                         "projectId": remote.project.project_id,
                     }),
                 )?;
-                Ok::<_, String>(reply.get("orchestration").cloned())
+                Ok::<_, String>(extract_host_orchestration_info(reply))
             });
             cx.spawn(async move |this, cx| {
                 let result = work.await;

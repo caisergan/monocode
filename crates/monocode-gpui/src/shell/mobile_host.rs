@@ -2027,7 +2027,7 @@ impl Shell {
                                 "projectId": remote.project.project_id,
                             }),
                         )?;
-                        Ok::<_, String>(res.get("orchestration").cloned())
+                        Ok::<_, String>(super::orchestration::extract_host_orchestration_info(res))
                     });
                     cx.spawn(async move |this, cx| {
                         let outcome = work.await;
@@ -2144,7 +2144,7 @@ impl Shell {
                         "name": name,
                     }),
                 )?;
-                Ok::<_, String>(res.get("orchestration").cloned())
+                Ok::<_, String>(super::orchestration::extract_host_orchestration_info(res))
             });
             cx.spawn(async move |this, cx| {
                 let outcome = work.await;
@@ -2247,7 +2247,7 @@ impl Shell {
                         "name": name,
                     }),
                 )?;
-                Ok::<_, String>(res.get("orchestration").cloned())
+                Ok::<_, String>(super::orchestration::extract_host_orchestration_info(res))
             });
             cx.spawn(async move |this, cx| {
                 let outcome = work.await;
@@ -2380,7 +2380,7 @@ impl Shell {
                         "enabled": enabled,
                     }),
                 )?;
-                Ok(res.get("orchestration").cloned().or(Some(res)))
+                Ok(super::orchestration::extract_host_orchestration_info(res))
             });
             cx.spawn(async move |this, cx| {
                 let outcome = work.await;
