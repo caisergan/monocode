@@ -89,8 +89,9 @@ pub struct SubagentTranscript {
     /// The conversation itself, kept only by readers that show it.
     entries: Option<Vec<Entry>>,
     tools: HashMap<String, usize>,
-    /// A live log names a result by its tool alone: the calls still waiting
-    /// for theirs, oldest first, with where each sits in `entries`.
+    /// A live log or agy transcript names a result by order rather than tool id:
+    /// the calls still waiting for theirs, oldest first, with where each sits
+    /// in `entries`.
     open_calls: Vec<(String, usize)>,
     /// The summary a live log closes with: the opening of the run's reply.
     summary: Option<String>,
@@ -101,6 +102,15 @@ pub struct SubagentTranscript {
     /// How a DSH child's latest turn ended, once one has: a spawned child runs
     /// a single task, so its `turn/end` is the run's own outcome.
     dsh_outcome: Option<ToolState>,
+    /// How an Antigravity (`agy`) child's latest turn ended, once a terminal
+    /// `PLANNER_RESPONSE` (no tool calls) or error step has landed.
+    agy_outcome: Option<ToolState>,
+    /// Latest message an `agy` child sent back via `send_message`, preferred
+    /// as its report over a closing acknowledgement.
+    agy_sent_message: Option<String>,
+    /// Counter for request ids in Pi/OMP JSONL transcripts (which have no
+    /// per-request message id).
+    pi_request_seq: u64,
 }
 
 impl SubagentTranscript {
@@ -118,12 +128,22 @@ impl SubagentTranscript {
             summary: None,
             dsh: false,
             dsh_outcome: None,
+            agy_outcome: None,
+            agy_sent_message: None,
+            pi_request_seq: 0,
         }
     }
     /// A reader that also keeps the conversation, for the context view.
+    /// Automatically enables DSH zstd decoding for `.zstd` logs.
     pub fn conversation(path: impl Into<PathBuf>) -> Self {
+        let path: PathBuf = path.into();
+        let dsh = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zstd"));
         Self {
             entries: Some(Vec::new()),
+            dsh,
             ..Self::usage_only(path)
         }
     }
@@ -136,6 +156,12 @@ impl SubagentTranscript {
             ..Self::conversation(path)
         }
     }
+    /// A reader of one Antigravity (`agy`) child conversation's
+    /// `transcript.jsonl`. Keeps the full conversation because `agy acp` does
+    /// not stream child tool calls or tokens over the parent's wire.
+    pub fn agy(path: impl Into<PathBuf>) -> Self {
+        Self::conversation(path)
+    }
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -144,6 +170,15 @@ impl SubagentTranscript {
     }
     pub fn usage(&self) -> Option<AgentUsage> {
         usage_from_requests(&self.requests, self.last_request.as_deref())
+    }
+    /// How many tool calls have been recorded in the conversation.
+    pub fn tool_uses(&self) -> u64 {
+        self.entries.as_ref().map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, Entry::Tool(_)))
+                .count() as u64
+        })
     }
 
     /// Read whatever the run has written since the last read. Returns true
@@ -195,6 +230,10 @@ impl SubagentTranscript {
         self.last_request = None;
         self.open_calls.clear();
         self.summary = None;
+        self.dsh_outcome = None;
+        self.agy_outcome = None;
+        self.agy_sent_message = None;
+        self.pi_request_seq = 0;
         if let Some(entries) = &mut self.entries {
             entries.clear();
         }
@@ -211,7 +250,6 @@ impl SubagentTranscript {
         }
         let decoded = zstd::stream::decode_all(&compressed[..])?;
         self.reset();
-        self.dsh_outcome = None;
         self.offset = size;
         self.dsh_feed(&decoded);
         Ok(true)
@@ -221,6 +259,24 @@ impl SubagentTranscript {
     /// works. The tick finishes the parent's agent row once this is `Some`.
     pub fn dsh_outcome(&self) -> Option<ToolState> {
         self.dsh_outcome.clone()
+    }
+
+    /// The outcome an Antigravity (`agy`) child's run has reached, or `None`
+    /// while it is still working.
+    pub fn agy_outcome(&self) -> Option<ToolState> {
+        self.agy_outcome.clone()
+    }
+
+    /// Latest message an `agy` child delivered via `send_message`, if any.
+    pub fn agy_sent_message(&self) -> Option<&str> {
+        self.agy_sent_message.as_deref()
+    }
+
+    /// Clear a settled Antigravity outcome when the parent wakes the child with
+    /// another `send_message`, before the child writes its next step to disk.
+    pub fn clear_agy_outcome(&mut self) {
+        self.agy_outcome = None;
+        self.agy_sent_message = None;
     }
 
     /// Take in a DSH child's committed v4 JSONL events: its reasoning and
@@ -339,8 +395,9 @@ impl SubagentTranscript {
         }
     }
 
-    /// Take in complete lines: Claude's JSONL records, or the lines of a Hermes
-    /// live log. Returns true when anything was recorded.
+    /// Take in complete lines: Claude's JSONL records, Antigravity (`agy`)
+    /// `transcript.jsonl` steps, Pi/OMP session JSONL records, or the lines of
+    /// a Hermes live log. Returns true when anything was recorded.
     pub fn feed(&mut self, bytes: &[u8]) -> bool {
         let mut changed = false;
         for line in bytes.split(|byte| *byte == b'\n') {
@@ -353,13 +410,369 @@ impl SubagentTranscript {
                 }
                 continue;
             };
+            if record["step_index"].is_u64() && record["type"].is_string() {
+                changed |= self.agy_step(&record);
+                continue;
+            }
             match record["type"].as_str() {
                 Some("assistant") => changed |= self.assistant(&record),
                 Some("user") if record["isMeta"] != true => changed |= self.user(&record),
+                Some("model_change") => {
+                    if let Some(model) = pi_model_name(&record["provider"], &record["modelId"]) {
+                        self.model = Some(model);
+                        changed = true;
+                    }
+                }
+                Some("message") if record["message"].is_object() => {
+                    changed |= self.pi_message(&record["message"]);
+                }
+                None if matches!(
+                    record["role"].as_str(),
+                    Some("user" | "assistant" | "toolResult")
+                ) =>
+                {
+                    changed |= self.pi_message(&record);
+                }
                 _ => {}
             }
         }
         changed
+    }
+
+    /// One step line of an Antigravity (`agy`) child's `transcript.jsonl`.
+    fn agy_step(&mut self, record: &Value) -> bool {
+        let step_type = record["type"].as_str().unwrap_or("");
+        let status = record["status"].as_str();
+        let step_index = record["step_index"].as_u64().unwrap_or(0);
+        match step_type {
+            "SYSTEM_MESSAGE" => {
+                self.agy_outcome = None;
+                self.agy_sent_message = None;
+                let Some(entries) = &mut self.entries else {
+                    return false;
+                };
+                let Some(raw) = trimmed(&record["content"]) else {
+                    return false;
+                };
+                let text = extract_agy_system_message(raw);
+                if text.is_empty() {
+                    return false;
+                }
+                push(
+                    entries,
+                    Entry::Said {
+                        role: "user",
+                        text: capped(text, MAX_TEXT),
+                    },
+                )
+            }
+            "USER_INPUT" => {
+                self.agy_outcome = None;
+                self.agy_sent_message = None;
+                let Some(entries) = &mut self.entries else {
+                    return false;
+                };
+                let Some(raw) = trimmed(&record["content"]) else {
+                    return false;
+                };
+                let text = extract_agy_user_text(raw);
+                if text.is_empty() {
+                    return false;
+                }
+                push(
+                    entries,
+                    Entry::Said {
+                        role: "user",
+                        text: capped(&text, MAX_TEXT),
+                    },
+                )
+            }
+            "PLANNER_RESPONSE" => {
+                let mut changed = false;
+                if let Some(model) = trimmed(&record["model"]) {
+                    if self.model.as_deref() != Some(model) {
+                        self.model = Some(model.to_owned());
+                        changed = true;
+                    }
+                }
+                let input = record["input_tokens"].as_u64().unwrap_or(0);
+                let cache_read = record["cache_read_tokens"].as_u64().unwrap_or(0);
+                let cache_write = record["cache_write_tokens"].as_u64().unwrap_or(0);
+                let output = record["output_tokens"].as_u64().unwrap_or(0);
+                if input + cache_read + cache_write + output > 0 {
+                    let id = format!("agy-{step_index}");
+                    merge_request(
+                        &mut self.requests,
+                        &id,
+                        RequestUsage {
+                            input,
+                            cache_read,
+                            cache_write,
+                            output,
+                        },
+                    );
+                    self.last_request = Some(id);
+                    changed = true;
+                }
+                let tool_calls = record["tool_calls"].as_array();
+                let has_tools = tool_calls.is_some_and(|calls| !calls.is_empty());
+                if let Some(entries) = &mut self.entries {
+                    if let Some(thought) = trimmed(&record["thinking"]) {
+                        changed |= push(
+                            entries,
+                            Entry::Said {
+                                role: "reasoning",
+                                text: capped(thought, MAX_TEXT),
+                            },
+                        );
+                    }
+                    if let Some(text) = trimmed(&record["content"]) {
+                        changed |= push(
+                            entries,
+                            Entry::Said {
+                                role: "assistant",
+                                text: capped(text, MAX_TEXT),
+                            },
+                        );
+                    } else if matches!(status, Some("ERROR" | "FAILED")) {
+                        if let Some(err) = trimmed(&record["error"]) {
+                            changed |= push(
+                                entries,
+                                Entry::Said {
+                                    role: "assistant",
+                                    text: capped(err, MAX_TEXT),
+                                },
+                            );
+                        }
+                    }
+                    for (idx, tc) in tool_calls.into_iter().flatten().enumerate() {
+                        let raw_name = tc["name"].as_str().unwrap_or("Tool");
+                        let args = unwrap_agy_args(&tc["args"]);
+                        if raw_name == "send_message" {
+                            if let Some(msg) = args
+                                .get("Message")
+                                .or_else(|| args.get("message"))
+                                .and_then(trimmed)
+                            {
+                                self.agy_sent_message = Some(capped(msg, MAX_TEXT));
+                            }
+                        }
+                        let call_id = format!("agy-{step_index}-tool-{idx}");
+                        let call = agy_tool_call(&call_id, raw_name, &args);
+                        if push(entries, Entry::Tool(Box::new(call))) {
+                            self.open_calls
+                                .push((raw_name.to_owned(), entries.len() - 1));
+                            changed = true;
+                        }
+                    }
+                } else {
+                    for tc in tool_calls.into_iter().flatten() {
+                        if tc["name"].as_str() == Some("send_message") {
+                            let args = unwrap_agy_args(&tc["args"]);
+                            if let Some(msg) = args
+                                .get("Message")
+                                .or_else(|| args.get("message"))
+                                .and_then(trimmed)
+                            {
+                                self.agy_sent_message = Some(capped(msg, MAX_TEXT));
+                            }
+                        }
+                    }
+                }
+                let next_outcome = match status {
+                    Some("ERROR" | "FAILED") => Some(ToolState::Failed),
+                    Some("CANCELED" | "CANCELLED" | "INTERRUPTED") => Some(ToolState::Cancelled),
+                    Some("DONE") if !has_tools => Some(ToolState::Completed),
+                    _ => None,
+                };
+                if self.agy_outcome != next_outcome {
+                    self.agy_outcome = next_outcome;
+                    changed = true;
+                }
+                changed
+            }
+            "ERROR_MESSAGE" => {
+                let mut changed = self.agy_outcome != Some(ToolState::Failed);
+                self.agy_outcome = Some(ToolState::Failed);
+                if let Some(entries) = &mut self.entries {
+                    if let Some(msg) = trimmed(&record["error"]).or_else(|| trimmed(&record["content"])) {
+                        changed |= push(
+                            entries,
+                            Entry::Said {
+                                role: "assistant",
+                                text: capped(msg, MAX_TEXT),
+                            },
+                        );
+                    }
+                }
+                changed
+            }
+            "CHECKPOINT" | "EPHEMERAL_MESSAGE" => false,
+            _ => {
+                if matches!(status, Some("RUNNING" | "PENDING" | "IN_PROGRESS")) {
+                    return false;
+                }
+                let Some(entries) = &mut self.entries else {
+                    return false;
+                };
+                if self.open_calls.is_empty() {
+                    return false;
+                }
+                let (_, index) = self.open_calls.remove(0);
+                let Some(Entry::Tool(call)) = entries.get_mut(index) else {
+                    return false;
+                };
+                call.state = match status {
+                    Some("ERROR" | "FAILED") => ToolState::Failed,
+                    Some("CANCELED" | "CANCELLED" | "INTERRUPTED") => ToolState::Cancelled,
+                    _ => ToolState::Completed,
+                };
+                let body = record["content"]
+                    .as_str()
+                    .map(strip_agy_step_headers)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| trimmed(&record["error"]))
+                    .unwrap_or("");
+                call.output = capped(body, MAX_TOOL_OUTPUT);
+                true
+            }
+        }
+    }
+
+    /// One Pi / OMP message object from a session `.jsonl` or raw JSONL log.
+    fn pi_message(&mut self, msg: &Value) -> bool {
+        match msg["role"].as_str() {
+            Some("user") => {
+                let Some(entries) = &mut self.entries else {
+                    return false;
+                };
+                let said = result_text(&msg["content"]);
+                if said.trim().is_empty() {
+                    return false;
+                }
+                push(
+                    entries,
+                    Entry::Said {
+                        role: "user",
+                        text: capped(said.trim(), MAX_TEXT),
+                    },
+                )
+            }
+            Some("assistant") => {
+                let mut changed = false;
+                if let Some(model) = pi_model_name(&msg["provider"], &msg["model"]) {
+                    if self.model.as_deref() != Some(model.as_str()) {
+                        self.model = Some(model);
+                        changed = true;
+                    }
+                }
+                if let Some(usage) = msg["usage"].as_object() {
+                    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+                    let input = count("input");
+                    let output = count("output");
+                    let cache_read = count("cacheRead");
+                    let cache_write = count("cacheWrite");
+                    if input + output + cache_read + cache_write > 0 {
+                        self.pi_request_seq += 1;
+                        let id = format!("pi-{}", self.pi_request_seq);
+                        merge_request(
+                            &mut self.requests,
+                            &id,
+                            RequestUsage {
+                                input,
+                                cache_read,
+                                cache_write,
+                                output,
+                            },
+                        );
+                        self.last_request = Some(id);
+                        changed = true;
+                    }
+                }
+                let Some(entries) = &mut self.entries else {
+                    return changed;
+                };
+                for block in msg["content"].as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("thinking") => {
+                            if let Some(text) =
+                                trimmed(&block["thinking"]).or_else(|| trimmed(&block["text"]))
+                            {
+                                changed |= push(
+                                    entries,
+                                    Entry::Said {
+                                        role: "reasoning",
+                                        text: capped(text, MAX_TEXT),
+                                    },
+                                );
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(text) = trimmed(&block["text"]) {
+                                changed |= push(
+                                    entries,
+                                    Entry::Said {
+                                        role: "assistant",
+                                        text: capped(text, MAX_TEXT),
+                                    },
+                                );
+                            }
+                        }
+                        Some("toolCall" | "tool_use") => {
+                            let Some(id) = block["id"].as_str() else {
+                                continue;
+                            };
+                            if self.tools.contains_key(id) {
+                                continue;
+                            }
+                            let raw_name = block["name"].as_str().unwrap_or("Tool");
+                            let name = normalize_pi_tool_name(raw_name);
+                            let mut call = ToolCall::new(id, name);
+                            let args = block
+                                .get("arguments")
+                                .or_else(|| block.get("input"))
+                                .filter(|v| !v.is_null());
+                            if let Some(args) = args {
+                                call.input = args
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| args.to_string());
+                            }
+                            call.state = ToolState::Running;
+                            if push(entries, Entry::Tool(Box::new(call))) {
+                                self.tools.insert(id.to_owned(), entries.len() - 1);
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                changed
+            }
+            Some("toolResult") => {
+                let Some(entries) = &mut self.entries else {
+                    return false;
+                };
+                let Some(index) = msg["toolCallId"]
+                    .as_str()
+                    .or_else(|| msg["tool_use_id"].as_str())
+                    .and_then(|id| self.tools.get(id))
+                else {
+                    return false;
+                };
+                let Some(Entry::Tool(call)) = entries.get_mut(*index) else {
+                    return false;
+                };
+                call.state = if msg["isError"] == true {
+                    ToolState::Failed
+                } else {
+                    ToolState::Completed
+                };
+                call.output = capped(result_text(&msg["content"]).trim(), MAX_TOOL_OUTPUT);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// One line of a Hermes subagent's live log, as its
@@ -650,23 +1063,27 @@ impl SubagentTranscript {
             .collect()
     }
 
-    /// What the run has to say for itself: the summary its log closed with,
-    /// or the latest thing it said while it is still going. A long reply is
-    /// logged in pieces, so its last piece alone is seldom its point.
+    /// What the run has to say for itself: a message the child sent back via
+    /// `send_message`, the summary its log closed with, or the latest thing it
+    /// said while it is still going. A long reply is logged in pieces, so its
+    /// last piece alone is seldom its point.
     pub fn reply(&self) -> Option<&str> {
-        self.summary.as_deref().or_else(|| {
-            self.entries
-                .iter()
-                .flatten()
-                .rev()
-                .find_map(|entry| match entry {
-                    Entry::Said {
-                        role: "assistant",
-                        text,
-                    } if !text.trim().is_empty() => Some(text.as_str()),
-                    _ => None,
-                })
-        })
+        self.agy_sent_message
+            .as_deref()
+            .or(self.summary.as_deref())
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .flatten()
+                    .rev()
+                    .find_map(|entry| match entry {
+                        Entry::Said {
+                            role: "assistant",
+                            text,
+                        } if !text.trim().is_empty() => Some(text.as_str()),
+                        _ => None,
+                    })
+            })
     }
 }
 
@@ -761,6 +1178,177 @@ fn result_text(content: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     })
+}
+
+/// Extract the inner message content from an Antigravity `<SYSTEM_MESSAGE>` block.
+fn extract_agy_system_message(raw: &str) -> &str {
+    let inner = if let Some(end) = raw.rfind("</SYSTEM_MESSAGE>") {
+        let before = &raw[..end];
+        if let Some(start) = before.rfind("<SYSTEM_MESSAGE>") {
+            before[start + "<SYSTEM_MESSAGE>".len()..].trim()
+        } else {
+            raw.trim()
+        }
+    } else {
+        raw.trim()
+    };
+    inner
+        .split_once(" content=")
+        .map(|(_, body)| body.trim())
+        .filter(|body| !body.is_empty())
+        .unwrap_or(inner)
+}
+
+/// Extract the human prompt from an Antigravity `USER_INPUT` step, dropping
+/// wrapper tags like `<ADDITIONAL_METADATA>` and `<USER_REQUEST>`.
+fn extract_agy_user_text(raw: &str) -> String {
+    if let (Some(start), Some(end)) = (raw.find("<USER_REQUEST>"), raw.rfind("</USER_REQUEST>")) {
+        let after = start + "<USER_REQUEST>".len();
+        if after <= end {
+            return raw[after..end].trim().to_owned();
+        }
+    }
+    let mut text = raw.to_owned();
+    for tag in [
+        "ADDITIONAL_METADATA",
+        "USER_SETTINGS_CHANGE",
+        "monocode_agents",
+    ] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        while let Some(start) = text.find(&open) {
+            if let Some(rel_end) = text[start..].find(&close) {
+                text.replace_range(start..start + rel_end + close.len(), "");
+            } else {
+                break;
+            }
+        }
+    }
+    text.trim().to_owned()
+}
+
+/// Antigravity encodes each tool-call argument value as a JSON string inside
+/// `args` (e.g. `{"Path": "\"/a/b\""}`). Unwrap each value when it parses as JSON.
+fn unwrap_agy_args(args: &Value) -> Value {
+    let Some(obj) = args.as_object() else {
+        return args.clone();
+    };
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (key, value) in obj {
+        let decoded = value
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_else(|| value.clone());
+        out.insert(key.clone(), decoded);
+    }
+    Value::Object(out)
+}
+
+/// Build a MonoCode `ToolCall` from an Antigravity `PLANNER_RESPONSE.tool_calls`
+/// entry, normalizing native tool names and argument keys for tool presentation.
+fn agy_tool_call(id: &str, raw_name: &str, args: &Value) -> ToolCall {
+    let mut normalized = args.as_object().cloned().unwrap_or_default();
+    let copy_first = |map: &mut serde_json::Map<String, Value>, from: &[&str], to: &str| {
+        if map.contains_key(to) {
+            return;
+        }
+        if let Some(val) = from.iter().find_map(|key| map.get(*key)).cloned() {
+            map.insert(to.to_owned(), val);
+        }
+    };
+    let name = match raw_name {
+        "read_file" | "view_file" => {
+            copy_first(&mut normalized, &["Path", "AbsolutePath", "TargetFile"], "file_path");
+            copy_first(&mut normalized, &["StartLine"], "startLine");
+            "Read"
+        }
+        "write_file" | "write_to_file" => {
+            copy_first(&mut normalized, &["Path", "TargetFile", "AbsolutePath"], "file_path");
+            "Write"
+        }
+        "edit_file" | "replace_file_content" | "multi_replace_file_content" => {
+            copy_first(&mut normalized, &["Path", "TargetFile", "AbsolutePath"], "file_path");
+            "Edit"
+        }
+        "run_command" => {
+            copy_first(&mut normalized, &["CommandLine"], "command");
+            copy_first(&mut normalized, &["Cwd"], "cwd");
+            "Bash"
+        }
+        "grep_search" => {
+            copy_first(&mut normalized, &["Query", "Pattern"], "pattern");
+            copy_first(&mut normalized, &["SearchPath"], "path");
+            "Grep"
+        }
+        "find_by_name" | "list_dir" => {
+            copy_first(&mut normalized, &["Pattern"], "pattern");
+            copy_first(
+                &mut normalized,
+                &["SearchDirectory", "DirectoryPath", "Path"],
+                "path",
+            );
+            "Glob"
+        }
+        "search_web" => {
+            copy_first(&mut normalized, &["Query"], "query");
+            "WebSearch"
+        }
+        "read_url_content" => {
+            copy_first(&mut normalized, &["Url"], "url");
+            "WebFetch"
+        }
+        "invoke_subagent" | "browser_subagent" => "Agent",
+        _ => raw_name,
+    };
+    let mut call = ToolCall::new(id, if name.is_empty() { "Tool" } else { name });
+    if !normalized.is_empty() {
+        call.input = Value::Object(normalized).to_string();
+    }
+    call.state = ToolState::Running;
+    call
+}
+
+/// Strip Antigravity's `Created At:` / `Completed At:` header lines from tool output.
+fn strip_agy_step_headers(content: &str) -> &str {
+    let mut rest = content.trim_start_matches(['\r', '\n']);
+    loop {
+        if let Some(after) = rest
+            .strip_prefix("Created At:")
+            .or_else(|| rest.strip_prefix("Completed At:"))
+        {
+            rest = after
+                .find('\n')
+                .map_or("", |nl| &after[nl + 1..]);
+        } else {
+            break;
+        }
+    }
+    rest.trim()
+}
+
+fn pi_model_name(provider: &Value, model: &Value) -> Option<String> {
+    let model = trimmed(model)?;
+    if model.contains('/') {
+        return Some(model.to_owned());
+    }
+    match trimmed(provider) {
+        Some(provider) => Some(format!("{provider}/{model}")),
+        None => Some(model.to_owned()),
+    }
+}
+
+pub(crate) fn normalize_pi_tool_name(name: &str) -> &str {
+    match name.trim() {
+        "read" | "Read" => "Read",
+        "write" | "Write" => "Write",
+        "edit" | "Edit" | "patch" => "Edit",
+        "bash" | "Bash" | "shell" | "execute" => "Bash",
+        "grep" | "Grep" => "Grep",
+        "find" | "ls" | "glob" | "Glob" => "Glob",
+        "web_search" | "webSearch" => "WebSearch",
+        "web_fetch" | "webFetch" | "fetch" => "WebFetch",
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -1011,6 +1599,196 @@ started: 2026-11-10 01:26:07
         transcript.read().unwrap();
         assert_eq!(transcript.dsh_outcome(), Some(ToolState::Failed));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conversation_auto_detects_dsh_zstd_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-auto-{}-{}",
+            std::process::id(),
+            crate::time::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("child.v4.jsonl.zstd");
+        let log = line(json!({"type":"assistant/message","seq":1,"data":{"message":{"role":"assistant","content":[{"type":"text","text":"Hi from zstd"}]}}}));
+        std::fs::write(&path, zstd::stream::encode_all(log.as_bytes(), 0).unwrap()).unwrap();
+        let mut transcript = SubagentTranscript::conversation(&path);
+        assert!(transcript.read().unwrap());
+        assert_eq!(transcript.reply(), Some("Hi from zstd"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_agy_child_transcript_reads_conversation_tokens_and_outcome() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-child-{}-{}",
+            std::process::id(),
+            crate::time::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let part1 = line(json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "The following is a <SYSTEM_MESSAGE> from another agent.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-29T05:10:00Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=Read Cargo.toml and report the version.\n</SYSTEM_MESSAGE>"
+        })) + &line(json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-4-hydrogen-tiered-high",
+            "input_tokens": 13520,
+            "cache_read_tokens": 0,
+            "output_tokens": 267,
+            "thinking": "I will read Cargo.toml first.",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": "\"/repo/Cargo.toml\"", "StartLine": "1"}},
+                {"name": "read_file", "args": {"Path": "\"/repo/missing.toml\""}}
+            ]
+        })) + &line(json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Created At: 2026-11-29T05:10:01Z\nCompleted At: 2026-11-29T05:10:01Z\nShowing lines 1-2 of 2\n1: [package]\n2: version = \"0.9.1\""
+        })) + &line(json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "ERROR",
+            "error": "file does not exist",
+            "content": "Created At: 2026-11-29T05:10:01Z\nEncountered error in step execution: file does not exist"
+        }));
+        std::fs::write(&path, &part1).unwrap();
+
+        let mut transcript = SubagentTranscript::agy(&path);
+        assert!(transcript.read().unwrap());
+        assert_eq!(transcript.model(), Some("gemini-4-hydrogen-tiered-high"));
+        assert_eq!(transcript.agy_outcome(), None, "planner requested tools");
+        assert_eq!(transcript.tool_uses(), 2);
+        let usage = transcript.usage().unwrap();
+        assert_eq!(usage.uncached, 13520);
+        assert_eq!(usage.output, 267);
+        assert_eq!(usage.context_used, Some(13787));
+
+        // Append send_message and terminal PLANNER_RESPONSE.
+        let part2 = part1
+            + &line(json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-hydrogen-tiered-high",
+                "input_tokens": 2329,
+                "cache_read_tokens": 11866,
+                "output_tokens": 90,
+                "tool_calls": [
+                    {"name": "send_message", "args": {"Recipient": "\"parent-1\"", "Message": "\"The version is 0.9.1.\""}}
+                ]
+            }))
+            + &line(json!({
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Created At: 2026-11-29T05:10:02Z\nCompleted At: 2026-11-29T05:10:02Z\nMessage sent."
+            }))
+            + &line(json!({
+                "step_index": 6,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-hydrogen-tiered-high",
+                "input_tokens": 100,
+                "cache_read_tokens": 14195,
+                "output_tokens": 20,
+                "content": "Sent the version to the caller."
+            }));
+        std::fs::write(&path, &part2).unwrap();
+        assert!(transcript.read().unwrap());
+        assert_eq!(transcript.agy_outcome(), Some(ToolState::Completed));
+        assert_eq!(transcript.tool_uses(), 3);
+        assert_eq!(transcript.agy_sent_message(), Some("The version is 0.9.1."));
+        assert_eq!(
+            transcript.reply(),
+            Some("The version is 0.9.1."),
+            "prefer delivered send_message over closing acknowledgement"
+        );
+        let final_usage = transcript.usage().unwrap();
+        assert_eq!(final_usage.uncached, 13520 + 2329 + 100);
+        assert_eq!(final_usage.cache_read, 11866 + 14195);
+        assert_eq!(final_usage.output, 267 + 90 + 20);
+        assert_eq!(final_usage.context_used, Some(100 + 14195 + 20));
+
+        let rows = transcript.rows();
+        assert_eq!(rows[0].role, "user");
+        assert_eq!(rows[0].text, "Read Cargo.toml and report the version.");
+        let calls: Vec<ToolCall> = rows
+            .iter()
+            .filter(|row| row.role == "tool")
+            .map(|row| serde_json::from_str(&row.text).unwrap())
+            .collect();
+        assert_eq!(calls[0].name, "Read");
+        assert_eq!(calls[0].state, ToolState::Completed);
+        assert!(calls[0].input.contains("\"file_path\":\"/repo/Cargo.toml\""));
+        assert!(calls[0].output.starts_with("Showing lines 1-2 of 2"));
+        assert_eq!(calls[1].state, ToolState::Failed);
+        assert_eq!(
+            calls[1].output,
+            "Encountered error in step execution: file does not exist"
+        );
+        assert_eq!(calls[2].name, "send_message");
+        assert_eq!(calls[2].state, ToolState::Completed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pi_session_jsonl_reads_conversation_and_tokens() {
+        let mut transcript = SubagentTranscript::conversation("/nowhere/pi-subagent.jsonl");
+        let text = line(json!({"type":"session","version":3,"id":"s1","cwd":"/repo"}))
+            + &line(json!({"type":"model_change","provider":"anthropic","modelId":"claude-sonnet-4-5"}))
+            + &line(json!({"type":"message","id":"m1","message":{
+                "role":"user",
+                "content":[{"type":"text","text":"Inspect src/main.rs"}]
+            }}))
+            + &line(json!({"type":"message","id":"m2","message":{
+                "role":"assistant",
+                "provider":"anthropic",
+                "model":"claude-sonnet-4-5",
+                "usage":{"input":120,"output":45,"cacheRead":800,"cacheWrite":30,"totalTokens":995},
+                "content":[
+                    {"type":"thinking","thinking":"Checking entry point"},
+                    {"type":"toolCall","id":"tc-1","name":"read","arguments":{"path":"src/main.rs"}}
+                ]
+            }}))
+            + &line(json!({"type":"message","id":"m3","message":{
+                "role":"toolResult",
+                "toolCallId":"tc-1",
+                "isError":false,
+                "content":[{"type":"text","text":"fn main() {}"}]
+            }}))
+            + &line(json!({"role":"assistant","model":"claude-sonnet-4-5","usage":{"input":200,"output":60,"cacheRead":900,"cacheWrite":0},"content":[
+                {"type":"text","text":"src/main.rs has an empty main."}
+            ]}));
+        assert!(transcript.feed(text.as_bytes()));
+        assert_eq!(transcript.model(), Some("claude-sonnet-4-5"));
+        let usage = transcript.usage().unwrap();
+        assert_eq!(usage.uncached, 120 + 30 + 200);
+        assert_eq!(usage.cache_read, 800 + 900);
+        assert_eq!(usage.cache_write, 30);
+        assert_eq!(usage.output, 45 + 60);
+        assert_eq!(usage.context_used, Some(200 + 900 + 60));
+        assert_eq!(transcript.tool_uses(), 1);
+        assert_eq!(transcript.reply(), Some("src/main.rs has an empty main."));
+        let rows = transcript.rows();
+        let roles: Vec<_> = rows.iter().map(|r| r.role.as_str()).collect();
+        assert_eq!(roles, ["user", "reasoning", "tool", "assistant"]);
+        let call: ToolCall = serde_json::from_str(&rows[2].text).unwrap();
+        assert_eq!(call.name, "Read");
+        assert_eq!(call.state, ToolState::Completed);
+        assert_eq!(call.output, "fn main() {}");
     }
 }
 

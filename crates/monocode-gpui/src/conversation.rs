@@ -1172,6 +1172,9 @@ impl Conversation {
             return;
         }
         self.settings.usage_limit = None;
+        if self.clear_empty_pause() {
+            self.save_follow_ups(cx);
+        }
         self.attach_account(cx);
         let worktree_message = if prompt.trim().is_empty() {
             self.settings
@@ -1502,7 +1505,7 @@ impl Conversation {
                         if let Some(tasks) = update.background.filter(|_| !stopping) {
                             this.set_background(tasks, cx);
                         }
-                        if let Some(swarm) = update.swarm {
+                        if let Some(swarm) = update.swarm.filter(|_| !stopping || finished) {
                             this.apply_swarm_state(swarm, cx);
                         }
                         if !stopping {

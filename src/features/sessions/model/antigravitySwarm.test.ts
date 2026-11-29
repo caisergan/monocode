@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { parseAntigravitySwarm, formatModelLabel } from "./antigravitySwarm";
-import { stopSwarmState, swarmProgress, swarmTokenTotals } from "./swarm";
+import {
+  isSwarmActive,
+  stopSwarmState,
+  swarmProgress,
+  swarmTokenTotals,
+} from "./swarm";
 import { consumeSwarmCommand } from "./swarmCommand";
 import { applyHarnessEvent } from "../../../integrations/harness/core/apply";
 import { isNativeCommandPrompt } from "../../skills/model/skills";
@@ -134,10 +139,24 @@ describe("antigravity swarm parser & state transitions", () => {
     expect(pro.runBlock.agentRun?.steps[0].status).toBe("completed");
 
     const stopped = stopSwarmState(state!, 1_700_000_000_000);
+    expect(isSwarmActive(state!)).toBe(true);
+    expect(isSwarmActive(stopped)).toBe(false);
     expect(stopped.status).toBe("stopped");
     expect(stopped.members.find((m) => m.name === "pro")?.state).toBe("stopped");
     expect(stopped.members.find((m) => m.name === "con")?.state).toBe("retired");
     expect(stopped.posts.at(-1)?.body).toContain("[stopped]");
+
+    // Empty workstreams report 0% while working and 100% only once done.
+    expect(swarmProgress({ ...state!, workstreams: [], status: "working" })).toEqual({
+      done: 0,
+      total: 0,
+      percent: 0,
+    });
+    expect(swarmProgress({ ...state!, workstreams: [], status: "done" })).toEqual({
+      done: 0,
+      total: 0,
+      percent: 100,
+    });
   });
 
   it("applies swarm.updated harness events and tracks unread posts", () => {

@@ -45,6 +45,7 @@ import { SubagentSheet } from "./SubagentSheet";
 import {
   closeSwarmSheet,
   holdSwarmSheet,
+  isSwarmActive,
   openSwarmSheet,
   peekSwarmSheet,
   subscribeSwarmSheets,
@@ -769,9 +770,8 @@ const LocalSessionPane = memo(function LocalSessionPane({
     useState<HTMLElement | null>(null);
   const swarmActive =
     !!session.swarm &&
-    (!!session.busy ||
-      (session.swarm.status === "working" &&
-        session.swarm.members.some((m) => m.state === "working")));
+    (isSwarmActive(session.swarm) ||
+      (!!session.busy && session.swarm.status === "stalled"));
   const requestStopSwarm = useCallback(
     (anchor?: HTMLElement | null) => {
       if (!swarmActive) {

@@ -9,6 +9,7 @@ import { Popover } from "../../../shared/ui/Popover";
 import { contextRatio, formatTokens } from "../model/contextUsage";
 import { formatLiveElapsed } from "../model/liveAgents";
 import {
+  isSwarmActive,
   memberToSubagentState,
   swarmProgress,
   swarmTokenTotals,
@@ -45,8 +46,7 @@ export function SwarmDock({
   onStopSwarm?: (anchor: HTMLElement | null) => void;
 }) {
   const working = swarm.members.filter((m) => m.state === "working").length;
-  const activeSwarm =
-    live || (swarm.status === "working" && working > 0);
+  const activeSwarm = isSwarmActive(swarm) || (live && swarm.status === "stalled");
   const now = useSecondClock(working > 0);
   const selectedMember =
     openState?.tab === "member" ? openState.member : undefined;
@@ -58,7 +58,31 @@ export function SwarmDock({
   const progress = swarmProgress(swarm);
   const totals = swarmTokenTotals(swarm);
   const attached = openState != null;
-  const unread = !attached && (swarm.unreadPosts ?? 0) > 0;
+  const [seenState, setSeenState] = useState<{ swarmId: string; posts: number }>(() => ({
+    swarmId: swarm.id,
+    posts: Math.max(0, swarm.posts.length - (swarm.unreadPosts ?? 0)),
+  }));
+  useEffect(() => {
+    setSeenState((prev) => {
+      if (prev.swarmId !== swarm.id) {
+        return {
+          swarmId: swarm.id,
+          posts: attached
+            ? swarm.posts.length
+            : Math.max(0, swarm.posts.length - (swarm.unreadPosts ?? 0)),
+        };
+      }
+      if (attached && prev.posts !== swarm.posts.length) {
+        return { swarmId: swarm.id, posts: swarm.posts.length };
+      }
+      return prev;
+    });
+  }, [attached, swarm.id, swarm.posts.length, swarm.unreadPosts]);
+  const unread =
+    !attached &&
+    (seenState.swarmId === swarm.id
+      ? swarm.posts.length > seenState.posts
+      : (swarm.unreadPosts ?? 0) > 0);
 
   const statusLabel =
     swarm.status === "stopped"

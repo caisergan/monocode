@@ -57,6 +57,15 @@ struct ContextReader {
     _task: Task<()>,
 }
 
+/// A run's full conversation materialized inline from `AgentRun::context_rows`
+/// when a provider (such as Pi `--no-session`) streams messages without writing
+/// a separate transcript file on disk.
+struct InlineContext {
+    source: String,
+    view: Entity<TranscriptView>,
+    rows: Vec<Row>,
+}
+
 struct OpenRun {
     id: String,
     /// The run as last seen, kept drawn while the sheet folds.
@@ -65,6 +74,7 @@ struct OpenRun {
     trail: Entity<TranscriptView>,
     trail_source: String,
     context: Option<ContextReader>,
+    inline_context: Option<InlineContext>,
     /// The brief as markdown, parsed once for each text.
     brief: std::cell::RefCell<Option<(String, std::rc::Rc<Vec<MarkdownRow>>)>>,
     shown_at: Instant,
@@ -140,6 +150,7 @@ impl Conversation {
                 trail,
                 trail_source: String::new(),
                 context: None,
+                inline_context: None,
                 brief: Default::default(),
                 shown_at: Instant::now(),
                 stopping: None,
@@ -279,7 +290,64 @@ impl Conversation {
                 .as_ref()
                 .is_none_or(|context| context.path != path)
         {
-            run.context = Some(start_context_reader(path, run.id.clone(), provider, cx));
+            run.context = Some(start_context_reader(
+                path,
+                run.id.clone(),
+                provider.clone(),
+                cx,
+            ));
+        }
+        // When no readable transcript file exists and the provider streamed the
+        // run's messages inline (e.g. Pi `--no-session`), build the Context
+        // conversation directly from `AgentRun::context_rows`.
+        if run.view == SheetView::Context
+            && run.context.as_ref().is_none_or(|context| context.failed)
+            && run.agent.run.inline_context
+        {
+            let started_at = run.agent.run.started_at;
+            let model = run.agent.run.model.clone().unwrap_or_default();
+            let inline = run.inline_context.get_or_insert_with(|| {
+                let view = cx.new(|_| {
+                    let mut view = TranscriptView::new();
+                    view.side_question();
+                    view
+                });
+                InlineContext {
+                    source: String::new(),
+                    view,
+                    rows: Vec::new(),
+                }
+            });
+            if inline.source != run.agent.source {
+                inline.source = run.agent.source.clone();
+                let rows = run.agent.run.context_rows(started_at);
+                let from = rows
+                    .iter()
+                    .zip(&inline.rows)
+                    .take_while(|(new, old)| new == old)
+                    .count();
+                if from < rows.len() || rows.len() < inline.rows.len() {
+                    let patch = rows[from..].to_vec();
+                    inline.view.update(cx, |view, cx| {
+                        view.streaming(running, cx);
+                        view.patch(from, patch, cx);
+                        view.identity(&provider, &model);
+                        view.turn_started_at(started_at);
+                    });
+                } else {
+                    inline.view.update(cx, |view, cx| {
+                        view.streaming(running, cx);
+                        view.identity(&provider, &model);
+                        view.turn_started_at(started_at);
+                    });
+                }
+                inline.rows = rows;
+            } else {
+                inline.view.update(cx, |view, cx| {
+                    view.streaming(running, cx);
+                    view.turn_started_at(started_at);
+                });
+            }
         }
     }
 
@@ -848,6 +916,22 @@ fn context_view(run: &OpenRun, can_read: bool) -> AnyElement {
             )
             .into_any_element();
     }
+    if let Some(inline) = run
+        .inline_context
+        .as_ref()
+        .filter(|inline| !inline.rows.is_empty())
+    {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .child(
+                inline
+                    .view
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            )
+            .into_any_element();
+    }
     let path = run.agent.run.transcript_path.as_ref();
     let reading =
         path.is_some() && can_read && run.context.as_ref().is_none_or(|context| !context.failed);
@@ -1127,5 +1211,210 @@ mod tests {
             "Failed after 2s"
         );
         assert_eq!(status_phrase(RunState::Stopped, None), "Stopped");
+    }
+
+    fn open_provider(
+        provider: &str,
+        rows: Vec<Row>,
+        busy: bool,
+        cx: &mut gpui::TestAppContext,
+    ) -> gpui::WindowHandle<Conversation> {
+        let store = monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create(provider, "/tmp").unwrap();
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            cx.set_reduce_motion(true);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = Conversation::new(
+                        summary,
+                        std::sync::Arc::new(std::sync::Mutex::new(store)),
+                        cx,
+                    );
+                    view.loaded = true;
+                    view.summary.has_messages = true;
+                    view.busy = busy;
+                    view.transcript.update(cx, |t, cx| t.patch(0, rows, cx));
+                    view
+                })
+            })
+            .unwrap()
+        })
+    }
+
+    #[gpui::test]
+    fn pi_inline_context_subagent_opens_modal_and_renders_context_without_a_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::subagent_dock::tests::{redraw, row};
+        use monocode_core::tool::{
+            ToolCall, ToolState,
+            tasks::{AgentRun, AgentStep, AgentUsage, Panel},
+        };
+        let mut child_read = ToolCall::new("tc-1:tool:r1", "Read");
+        child_read.input = serde_json::json!({"file_path": "src/lib.rs"}).to_string();
+        child_read.output = "pub mod api;".into();
+        child_read.state = ToolState::Completed;
+
+        let mut call = ToolCall::new("pi-sub-1", "subagent");
+        call.state = ToolState::Completed;
+        call.output = "Exports `pub mod api;`.".into();
+        call.display = Some(serde_json::json!({"kind": "agent", "title": "scout"}));
+        call.panel = Some(Panel::Agent(Box::new(AgentRun {
+            name: Some("scout".into()),
+            agent_type: Some("scout".into()),
+            model: Some("claude-sonnet-4-5".into()),
+            brief: "Inspect src/lib.rs".into(),
+            prompt: Some("Inspect src/lib.rs for exports".into()),
+            started_at: Some(monocode_core::time::now_ms().saturating_sub(3_000)),
+            ended_at: Some(monocode_core::time::now_ms()),
+            usage: Some(AgentUsage {
+                uncached: 1_500,
+                cache_read: 5_000,
+                cache_write: 300,
+                output: 120,
+                context_used: Some(6_620),
+                context_window: Some(200_000),
+                tool_uses: Some(1),
+                duration_ms: None,
+            }),
+            steps: vec![
+                AgentStep {
+                    id: "pi-sub-1:msg:0:0".into(),
+                    kind: "reasoning".into(),
+                    text: "Checking lib.rs".into(),
+                    ..AgentStep::default()
+                },
+                AgentStep::from_tool_call(&child_read),
+            ],
+            response: Some("Exports `pub mod api;`.".into()),
+            inline_context: true,
+            ..AgentRun::default()
+        })));
+        let rows = vec![
+            row("user", "Run scout".into()),
+            row("tool", serde_json::to_string(&call).unwrap()),
+        ];
+        let window = open_provider("pi", rows, true, cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        redraw(visual);
+        redraw(visual);
+        assert!(visual.debug_bounds("subagent-dock").is_some());
+        let chip = visual.debug_bounds("subagent-chip-pi-sub-1").unwrap();
+        visual.simulate_click(chip.center(), Default::default());
+        redraw(visual);
+        redraw(visual);
+        assert!(visual.debug_bounds("subagent-sheet").is_some());
+        assert!(
+            visual.debug_bounds("subagent-stop").is_none(),
+            "Pi has no per-subagent stop control"
+        );
+        let context_tab = visual.debug_bounds("subagent-tab-context").unwrap();
+        visual.simulate_click(context_tab.center(), Default::default());
+        redraw(visual);
+        redraw(visual);
+        window
+            .update(visual, |view, _, _| {
+                let run = view.subagent_sheet.run.as_ref().unwrap();
+                assert!(run.context.is_none(), "no file on disk");
+                let inline = run
+                    .inline_context
+                    .as_ref()
+                    .expect("inline context initialized");
+                let roles: Vec<_> = inline.rows.iter().map(|r| r.role.as_str()).collect();
+                assert_eq!(roles, ["user", "reasoning", "tool", "assistant"]);
+                assert_eq!(inline.rows[0].text, "Inspect src/lib.rs for exports");
+                assert_eq!(inline.rows[3].text, "Exports `pub mod api;`.");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn antigravity_subagent_opens_modal_and_loads_transcript_jsonl_in_context(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::subagent_dock::tests::{redraw, row};
+        use monocode_core::tool::{
+            ToolCall, ToolState,
+            tasks::{AgentRun, AgentUsage, Panel},
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "agy-sheet-test-{}-{}",
+            std::process::id(),
+            monocode_core::time::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let content = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=p content=Read version\n</SYSTEM_MESSAGE>"}),
+            serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-tiered-high","input_tokens":8000,"output_tokens":90,"thinking":"Opening Cargo.toml","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/Cargo.toml\""}}]}),
+            serde_json::json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created At: 2026-11-29\nversion = \"0.16.0\""}),
+            serde_json::json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-tiered-high","input_tokens":500,"cache_read_tokens":8000,"output_tokens":20,"content":"Version is 0.16.0."})
+        );
+        std::fs::write(&path, content).unwrap();
+
+        let mut call = ToolCall::new("agy-sub-1", "Run invoke_subagent");
+        call.state = ToolState::Completed;
+        call.output = "Version is 0.16.0.".into();
+        call.display = Some(serde_json::json!({"kind": "agent", "title": "Version Reader"}));
+        call.panel = Some(Panel::Agent(Box::new(AgentRun {
+            name: Some("Version Reader".into()),
+            agent_type: Some("research".into()),
+            model: Some("gemini-4-hydrogen-tiered-high".into()),
+            brief: "Read version".into(),
+            prompt: Some("Read version".into()),
+            transcript_path: Some(path.to_string_lossy().into_owned()),
+            started_at: Some(monocode_core::time::now_ms().saturating_sub(2_000)),
+            ended_at: Some(monocode_core::time::now_ms()),
+            usage: Some(AgentUsage {
+                uncached: 8_500,
+                cache_read: 8_000,
+                cache_write: 0,
+                output: 110,
+                context_used: Some(8_520),
+                context_window: Some(1_048_576),
+                tool_uses: Some(1),
+                duration_ms: None,
+            }),
+            response: Some("Version is 0.16.0.".into()),
+            ..AgentRun::default()
+        })));
+        let rows = vec![
+            row("user", "Check version".into()),
+            row("tool", serde_json::to_string(&call).unwrap()),
+        ];
+        let window = open_provider("antigravity", rows, true, cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        redraw(visual);
+        redraw(visual);
+        assert!(visual.debug_bounds("subagent-dock").is_some());
+        let chip = visual.debug_bounds("subagent-chip-agy-sub-1").unwrap();
+        visual.simulate_click(chip.center(), Default::default());
+        redraw(visual);
+        redraw(visual);
+        assert!(visual.debug_bounds("subagent-sheet").is_some());
+        assert!(
+            visual.debug_bounds("subagent-stop").is_none(),
+            "Antigravity has no per-subagent stop RPC"
+        );
+        let context_tab = visual.debug_bounds("subagent-tab-context").unwrap();
+        visual.simulate_click(context_tab.center(), Default::default());
+        redraw(visual);
+        visual.run_until_parked();
+        redraw(visual);
+        window
+            .update(visual, |view, _, _| {
+                let run = view.subagent_sheet.run.as_ref().unwrap();
+                let context = run.context.as_ref().expect("file context reader started");
+                assert!(context.loaded, "agy transcript.jsonl loaded");
+                assert!(!context.failed);
+                let roles: Vec<_> = context.rows.iter().map(|r| r.role.as_str()).collect();
+                assert_eq!(roles, ["user", "reasoning", "tool", "assistant"]);
+                assert_eq!(context.rows[0].text, "Read version");
+                assert_eq!(context.rows[3].text, "Version is 0.16.0.");
+            })
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

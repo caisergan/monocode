@@ -19,6 +19,7 @@ import {
 import { contextRatio, formatTokens } from "../model/contextUsage";
 import { formatLiveElapsed } from "../model/liveAgents";
 import {
+  isSwarmActive,
   memberToSubagentState,
   swarmMentionCount,
   swarmProgress,
@@ -168,12 +169,19 @@ export function SwarmSheet({
           return false;
         }
       }
-      if (filterWorkstream && post.workstreamId !== filterWorkstream) {
-        return false;
+      if (filterWorkstream) {
+        const wsOwners =
+          swarm.workstreams.find((w) => w.id === filterWorkstream)?.owners ?? [];
+        const matchesWs =
+          post.workstreamId === filterWorkstream ||
+          wsOwners.some(
+            (owner) => owner === post.author || post.mentions.includes(owner),
+          );
+        if (!matchesWs) return false;
       }
       return true;
     });
-  }, [swarm.posts, filterMember, filterWorkstream]);
+  }, [swarm.posts, swarm.workstreams, filterMember, filterWorkstream]);
 
   const activePost =
     filteredPosts.find((p) => p.seq === selectedSeq) ??
@@ -235,7 +243,7 @@ export function SwarmSheet({
   const waitingCount = swarm.members.filter((m) => m.state === "waiting").length;
   const stoppedCount = swarm.members.filter((m) => m.state === "stopped").length;
   const retiredCount = swarm.members.filter((m) => m.state === "retired").length;
-  const activeSwarm = live || (swarm.status === "working" && workingCount > 0);
+  const activeSwarm = isSwarmActive(swarm) || (live && swarm.status === "stalled");
   const progress = swarmProgress(swarm);
   const totals = swarmTokenTotals(swarm);
   const mentions = swarmMentionCount(swarm);
@@ -395,7 +403,8 @@ export function SwarmSheet({
                   <span className="h-1.5 w-14 shrink-0 overflow-hidden rounded-full bg-content/10">
                     <span
                       className={`block h-full rounded-full transition-[width] duration-300 ${
-                        progress.done === progress.total
+                        (progress.total > 0 && progress.done >= progress.total) ||
+                        (progress.total === 0 && swarm.status === "done")
                           ? "bg-emerald-400"
                           : "bg-amber-400"
                       }`}
@@ -1534,7 +1543,9 @@ export function StopSwarmConfirm({
 }) {
   const confirmRef = useRef<HTMLButtonElement>(null);
   const affected = swarm.members.filter((m) => m.state !== "retired");
-  const workingCount = affected.filter((m) => m.state === "working").length;
+  const workingCount = affected.filter(
+    (m) => m.role !== "coordinator" && m.state === "working",
+  ).length;
 
   useEffect(() => {
     const frame = requestAnimationFrame(() =>

@@ -337,15 +337,32 @@ pub fn antigravity_data_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".gemini").join("antigravity-cli"))
 }
 
+/// Ensure an identifier is a single safe path component under `brain/`.
+fn is_safe_id(id: &str) -> bool {
+    let id = id.trim();
+    if id.is_empty() || id.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(id).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
 /// One-shot snapshot load for an Antigravity session ID (used on history load and Tauri IPC).
 pub fn load_antigravity_swarm(session_id: &str, live: bool) -> Option<SwarmState> {
+    if !is_safe_id(session_id) {
+        return None;
+    }
     let root = antigravity_data_dir()?;
     load_swarm_from_root(&root, session_id, live)
 }
 
 /// Load a swarm snapshot from a custom Antigravity root (also used in tests).
 pub fn load_swarm_from_root(root: &Path, session_id: &str, live: bool) -> Option<SwarmState> {
-    let mut reader = SwarmReader::from_root(root.to_path_buf(), session_id.to_owned());
+    if !is_safe_id(session_id) {
+        return None;
+    }
+    let mut reader = SwarmReader::from_root(root.to_path_buf(), session_id.trim().to_owned());
     reader.poll(live)
 }
 
@@ -475,7 +492,7 @@ impl MemberLogCache {
                         }
                     }
                     let step_idx = record["step_index"].as_u64().unwrap_or(0);
-                    if let Some(calls) = record["tool_calls"].as_array() {
+                    if let Some(calls) = record["tool_calls"].as_array().filter(|c| !c.is_empty()) {
                         for (ix, call) in calls.iter().enumerate() {
                             let name = call["name"].as_str().unwrap_or("tool");
                             let args = &call["args"];
@@ -571,12 +588,16 @@ pub struct SwarmReader {
     stamps: HashMap<String, FileStamp>,
     member_logs: HashMap<String, MemberLogCache>,
     last: Option<SwarmState>,
+    last_live: Option<bool>,
 }
 
 impl SwarmReader {
     pub fn for_session(session_id: &str) -> Option<Self> {
+        if !is_safe_id(session_id) {
+            return None;
+        }
         let root = antigravity_data_dir()?;
-        Some(Self::from_root(root, session_id.to_owned()))
+        Some(Self::from_root(root, session_id.trim().to_owned()))
     }
 
     pub fn from_root(root: PathBuf, session_id: String) -> Self {
@@ -586,7 +607,12 @@ impl SwarmReader {
             stamps: HashMap::new(),
             member_logs: HashMap::new(),
             last: None,
+            last_live: None,
         }
+    }
+
+    pub fn last_cloned(&self) -> Option<SwarmState> {
+        self.last.clone()
     }
 
     fn swarm_dir(&self) -> PathBuf {
@@ -617,11 +643,14 @@ impl SwarmReader {
     /// Re-read modified swarm files and member transcripts. Returns `Some(state)`
     /// only when a swarm exists AND its state changed since the previous poll.
     pub fn poll(&mut self, live: bool) -> Option<SwarmState> {
+        if !is_safe_id(&self.session_id) {
+            return None;
+        }
         let dir = self.swarm_dir();
         if !dir.is_dir() {
             return None;
         }
-        let mut any_changed = self.last.is_none();
+        let mut any_changed = self.last.is_none() || self.last_live != Some(live);
         for name in ["swarm.json", "members.json", "plan.json", "board.jsonl"] {
             let path = dir.join(name);
             let stamp = FileStamp::of(&path);
@@ -650,8 +679,8 @@ impl SwarmReader {
             .map(|map| {
                 map.iter()
                     .filter_map(|(name, m)| {
-                        let cid = m["conversation_id"].as_str()?.to_owned();
-                        Some((name.clone(), cid))
+                        let cid = m["conversation_id"].as_str()?.trim();
+                        is_safe_id(cid).then(|| (name.clone(), cid.to_owned()))
                     })
                     .collect()
             })
@@ -677,6 +706,7 @@ impl SwarmReader {
             return None;
         }
 
+        self.last_live = Some(live);
         let state = self.build_state(&dir, members_raw.as_ref(), live)?;
         if self.last.as_ref() == Some(&state) {
             return None;
@@ -799,7 +829,7 @@ impl SwarmReader {
             } else {
                 SwarmMemberRole::Worker
             };
-            let subagent_state = if !cid.is_empty() {
+            let subagent_state = if is_safe_id(&cid) {
                 read_json(&self.subagents_dir().join(format!("{cid}.json")))
                     .and_then(|v| v["state"].as_str().map(str::to_owned))
             } else {
@@ -1228,13 +1258,15 @@ fn extract_time_label(raw: &str) -> String {
     let raw = raw.trim();
     if let Some(at) = raw.find('T') {
         let rest = &raw[at + 1..];
-        if rest.len() >= 8 {
-            return rest[..8].to_owned();
+        let label: String = rest.chars().take(8).collect();
+        if label.chars().count() >= 8 {
+            return label;
         }
     }
     if let Some((_, time)) = raw.split_once(' ') {
-        if time.len() >= 5 {
-            return time[..time.len().min(8)].to_owned();
+        let label: String = time.chars().take(8).collect();
+        if label.chars().count() >= 5 {
+            return label;
         }
     }
     raw.to_owned()
@@ -1440,6 +1472,20 @@ mod tests {
         // Second poll with no changes returns None.
         assert!(reader.poll(true).is_none());
 
+        // Transitioning live -> false settles working members and status even without file changes.
+        let settled = reader.poll(false).expect("live->false emits settled state");
+        assert_eq!(settled.status, SwarmStatus::Done);
+        assert_eq!(
+            settled
+                .members
+                .iter()
+                .find(|m| m.name == "pro")
+                .unwrap()
+                .state,
+            SwarmMemberState::Waiting
+        );
+        assert!(reader.poll(false).is_none());
+
         // Stop all transitions active & waiting members to stopped while leaving retired alone.
         let mut stopped = state.clone();
         stopped.stop_all();
@@ -1463,5 +1509,27 @@ mod tests {
             SwarmMemberState::Retired
         );
         assert_eq!(stopped.posts.last().unwrap().kind, SwarmPostKind::Stopped);
+    }
+
+    #[test]
+    fn rejects_path_traversal_handles_unicode_timestamps_and_empty_tool_calls() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        assert!(load_swarm_from_root(root, "../escape", true).is_none());
+        assert!(load_swarm_from_root(root, "a/b", true).is_none());
+        assert!(load_swarm_from_root(root, "..", true).is_none());
+        assert!(load_swarm_from_root(root, "", true).is_none());
+
+        // Non-ASCII timestamps never panic during label extraction.
+        assert_eq!(extract_time_label("2026-11-29Tééééééééé"), "éééééééé");
+        assert_eq!(extract_time_label("2026-11-29 ğüşıöç"), "ğüşıöç");
+
+        // Empty tool_calls array still records the assistant text response step.
+        let mut cache = MemberLogCache::default();
+        let line = r#"{"step_index":4,"type":"PLANNER_RESPONSE","tool_calls":[],"response":"Finished review."}"#;
+        assert!(cache.feed(line.as_bytes()));
+        assert_eq!(cache.steps.len(), 1);
+        assert_eq!(cache.steps[0].kind, "message");
+        assert_eq!(cache.steps[0].text, "Finished review.");
     }
 }

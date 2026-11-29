@@ -135,6 +135,7 @@ impl Conversation {
                     .map(|m| m.name.clone());
             }
         }
+        self.note_subagents_changed(cx);
         cx.notify();
     }
 
@@ -151,6 +152,7 @@ impl Conversation {
         if self.swarm_sheet.stop_confirm == Some(StopAnchor::Header) {
             self.swarm_sheet.stop_confirm = None;
         }
+        self.note_subagents_changed(cx);
         cx.notify();
     }
 
@@ -1246,11 +1248,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let seq = post.seq;
-        let short_time = if post.time_label.len() >= 5 {
-            &post.time_label[..5]
-        } else {
-            &post.time_label
-        };
+        let short_time: String = post.time_label.chars().take(5).collect();
         let snippet: String = post
             .body
             .lines()
@@ -1295,7 +1293,7 @@ impl Conversation {
                     .font_features(crate::right_panel::tabular())
                     .text_size(px(11.))
                     .text_color(content(0.38))
-                    .child(short_time.to_owned()),
+                    .child(short_time),
             )
             .child(
                 div()
@@ -1837,6 +1835,7 @@ impl Conversation {
                     .child(format!("@{}", m.name))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.swarm_sheet.selected_member = Some(pick.clone());
+                        this.note_subagents_changed(cx);
                         cx.notify();
                     }))
             }));
@@ -2480,23 +2479,36 @@ mod tests {
     fn swarm_dock_sheet_and_stop_confirmation_flow(cx: &mut TestAppContext) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let summary = store.create("antigravity", "/tmp").unwrap();
+        let subagents_changed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let changed_counter = subagents_changed.clone();
         let window = cx.update(|cx| {
             input::bind(cx);
             crate::popover::bind(cx);
             cx.set_reduce_motion(true);
             cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| {
+                let entity = cx.new(|cx| {
                     let mut view =
                         Conversation::new(summary, Arc::new(std::sync::Mutex::new(store)), cx);
                     view.loaded = true;
                     view.summary.has_messages = true;
                     view.busy = true;
-                    view.apply_swarm_state(demo_swarm(), cx);
                     view
+                });
+                cx.subscribe(&entity, move |_, _: &SubagentsChanged, _| {
+                    changed_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 })
+                .detach();
+                entity.update(cx, |view, cx| {
+                    view.apply_swarm_state(demo_swarm(), cx);
+                });
+                entity
             })
             .unwrap()
         });
+        assert!(
+            subagents_changed.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "applying swarm state must notify sidebar SubagentTree"
+        );
         let visual = &mut VisualTestContext::from_window(window.into(), cx);
         visual.refresh().unwrap();
         visual.update(|_, _| {});

@@ -122,9 +122,66 @@ pub(crate) fn glyph(name: &'static str, side: f32) -> gpui::Div {
         .flex_shrink_0()
         .child(crate::theme::icon(name, side))
 }
-pub(crate) fn file_icon(path: &str, side: f32) -> AnyElement {
+/// Strip a trailing `:line`, `:line:col`, `:line-line`, or `#...` location
+/// suffix so `file_icon_name` sees the real filename and extension.
+pub(crate) fn strip_file_location(path: &str) -> &str {
+    let path = path.strip_prefix("file://").unwrap_or(path);
+    let path = match path.rfind('#') {
+        Some(hash) if !path[..hash].is_empty() && !path[..hash].ends_with(['/', '\\']) => {
+            &path[..hash]
+        }
+        _ => path,
+    };
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_line_range = |s: &str| {
+        s.split_once('-')
+            .map_or_else(|| is_digits(s), |(a, b)| is_digits(a) && is_digits(b))
+    };
+    if let Some((prefix, last)) = path.rsplit_once(':')
+        && is_line_range(last)
+    {
+        if is_digits(last)
+            && let Some((file, line)) = prefix.rsplit_once(':')
+            && is_digits(line)
+            && !file.is_empty()
+        {
+            return file;
+        }
+        if !prefix.is_empty() {
+            return prefix;
+        }
+    }
+    path
+}
+
+pub(crate) fn file_icon_filename(path: &str) -> std::borrow::Cow<'_, str> {
+    let path = strip_file_location(path).trim_end_matches(['/', '\\']);
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    crate::file_icons::file_type_icon(name, false, false, side)
+    if !name.contains('%') {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let bytes = name.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(byte);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+pub(crate) fn file_icon(path: &str, side: f32) -> AnyElement {
+    let name = file_icon_filename(path);
+    crate::file_icons::file_type_icon(&name, false, false, side)
 }
 pub(crate) fn summary(tools: &[ToolCall], live: bool) -> (String, &'static str) {
     let mut order = Vec::new();
@@ -429,5 +486,35 @@ mod shimmer_tests {
                 first = Some(current);
             }
         }
+    }
+
+    #[test]
+    fn file_icon_filename_strips_file_scheme_and_locations() {
+        assert_eq!(
+            file_icon_filename("file:///Users/me/repo/src/follow_up.rs#L10-L20"),
+            "follow_up.rs"
+        );
+        assert_eq!(
+            crate::file_icons::file_icon_name(&file_icon_filename(
+                "file:///Users/me/repo/src/follow_up.rs#L10-L20"
+            )),
+            "rust"
+        );
+        assert_eq!(
+            file_icon_filename("/Users/me/repo/src/follow_up.rs:42:1"),
+            "follow_up.rs"
+        );
+        assert_eq!(file_icon_filename("src/follow_up.rs:42"), "follow_up.rs");
+        assert_eq!(file_icon_filename("follow_up.rs:10-20"), "follow_up.rs");
+        assert_eq!(
+            file_icon_filename("file:///Users/me/my%20file.rs#L3"),
+            "my file.rs"
+        );
+        assert_eq!(
+            file_icon_filename("README.md#installation"),
+            "README.md"
+        );
+        assert_eq!(file_icon_filename("/tmp/#autosave.rs"), "#autosave.rs");
+        assert_eq!(file_icon_filename("C:\\repo\\main.rs:12:4"), "main.rs");
     }
 }

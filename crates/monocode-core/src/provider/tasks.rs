@@ -6,6 +6,8 @@ use crate::tool::tasks::{AgentRun, AgentStep, AgentUsage, Panel, TaskList};
 
 /// How often a running run's own transcript is read again.
 const SUBAGENT_POLL: Duration = Duration::from_millis(1_500);
+/// Faster poll cadence while an ACP child's descriptor or log has not appeared on disk yet.
+const SUBAGENT_RESOLVE_POLL: Duration = Duration::from_millis(250);
 /// How many reads a transcript may be missing before the stream's own numbers
 /// stay in charge: Claude names the file before it writes to it.
 const TRANSCRIPT_MISSES: u32 = 15;
@@ -77,6 +79,25 @@ pub(super) struct Activities {
     /// work over ACP, so each is found by its own session log on disk and read
     /// from there, like a Hermes live log.
     pub(super) dsh_children: HashMap<String, DshChild>,
+    /// Antigravity (`agy`) subagents by their spawning `invoke_subagent` call id.
+    /// `agy acp` completes the spawn tool immediately and never streams child
+    /// progress over ACP, so each child is discovered via its parent-scoped
+    /// descriptor JSON and read from its own `transcript.jsonl`.
+    pub(super) agy_children: HashMap<String, AgyChild>,
+    #[cfg(test)]
+    pub(super) agy_brain_override: Option<std::path::PathBuf>,
+}
+impl Activities {
+    pub(super) fn agy_child_done(&self, call: &str) -> bool {
+        self.agy_children.get(call).is_some_and(|child| child.done)
+    }
+    pub(super) fn agy_child_has_transcript_model(&self, call: &str) -> bool {
+        self.tallies
+            .get(call)
+            .and_then(|tally| tally.transcript.as_ref())
+            .and_then(SubagentTranscript::model)
+            .is_some()
+    }
 }
 /// One DSH subagent tracked from its spawning tool call to its child log.
 pub(super) struct DshChild {
@@ -87,6 +108,16 @@ pub(super) struct DshChild {
     /// The child session log, once found by its parent and label.
     path: Option<std::path::PathBuf>,
     /// Set once the child's run has ended and the row has been finished.
+    done: bool,
+}
+/// One Antigravity (`agy`) subagent tracked from its spawning tool call to its
+/// descriptor and child `transcript.jsonl`.
+pub(super) struct AgyChild {
+    role: String,
+    type_name: String,
+    since: u64,
+    child_id: Option<String>,
+    descriptor_path: Option<std::path::PathBuf>,
     done: bool,
 }
 fn text(value: &Value) -> Option<&str> {
@@ -859,21 +890,333 @@ impl Protocol {
         }
     }
 
+    /// Track an Antigravity (`agy`) subagent from its spawning `invoke_subagent`
+    /// call. Its descriptor lands under `<brain>/<parent>/.system_generated/subagents/`.
+    pub(super) fn register_agy_subagent(&mut self, call: &str, input: &str) {
+        let parsed = serde_json::from_str::<Value>(input).ok();
+        let role = parsed
+            .as_ref()
+            .and_then(|value| text(&value["Role"]).or_else(|| text(&value["TaskName"])))
+            .unwrap_or_default()
+            .to_owned();
+        let type_name = parsed
+            .as_ref()
+            .and_then(|value| text(&value["TypeName"]))
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(existing) = self.activities.agy_children.get_mut(call) {
+            if existing.role.is_empty() && !role.is_empty() {
+                existing.role = role;
+            }
+            if existing.type_name.is_empty() && !type_name.is_empty() {
+                existing.type_name = type_name;
+            }
+        } else {
+            self.activities.agy_children.insert(
+                call.into(),
+                AgyChild {
+                    role,
+                    type_name,
+                    since: crate::time::now_ms(),
+                    child_id: None,
+                    descriptor_path: None,
+                    done: false,
+                },
+            );
+        }
+        self.activities.subagents_read_at = None;
+    }
+
+    /// Stop tracking an Antigravity subagent whose spawn tool itself failed or
+    /// was cancelled before starting a child.
+    pub(super) fn fail_agy_subagent(&mut self, call: &str) {
+        if let Some(child) = self.activities.agy_children.get_mut(call) {
+            child.done = true;
+        }
+        if let Some(tally) = self.activities.tallies.get_mut(call) {
+            tally.running = false;
+        }
+    }
+
+    /// Wake a settled Antigravity subagent when the parent sends it a follow-up
+    /// `send_message` by its child conversation id.
+    pub(super) fn wake_agy_subagent(&mut self, recipient: &str, events: &mut Vec<Event>) {
+        let Some(call) = self
+            .activities
+            .agy_children
+            .iter()
+            .find_map(|(call, child)| {
+                (child.child_id.as_deref() == Some(recipient)).then(|| call.clone())
+            })
+        else {
+            return;
+        };
+        let was_done = self
+            .activities
+            .agy_children
+            .get(&call)
+            .is_some_and(|child| child.done);
+        if !was_done {
+            return;
+        }
+        if let Some(child) = self.activities.agy_children.get_mut(&call) {
+            child.done = false;
+        }
+        if let Some(tally) = self.activities.tallies.get_mut(&call) {
+            tally.running = true;
+            if let Some(transcript) = tally.transcript.as_mut() {
+                transcript.clear_agy_outcome();
+            }
+        }
+        if let Some(tool) = self.tools.get_mut(&call) {
+            tool.state = ToolState::Running;
+            if let Some(run) = tool.agent_mut() {
+                run.ended_at = None;
+            }
+            events.push(Event::Tool(tool.clone()));
+        }
+        self.activities.subagents_read_at = None;
+    }
+
+    pub(super) fn nudge_agy_subagents(&mut self) {
+        if !self.activities.agy_children.is_empty() {
+            self.activities.subagents_read_at = None;
+        }
+    }
+
+    fn resolve_agy_brain_root(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = &self.activities.agy_brain_override {
+            return root.is_dir().then(|| root.clone());
+        }
+        agy_brain_root()
+    }
+
+    /// Discover child descriptors for unresolved Antigravity subagents and attach
+    /// each child's `transcript.jsonl` reader.
+    fn agy_resolve_children(&mut self, events: &mut Vec<Event>) {
+        if self.activities.agy_children.is_empty() {
+            return;
+        }
+        let parent = self.acp.session.clone();
+        if parent.is_empty() {
+            return;
+        }
+        let Some(brain_root) = self.resolve_agy_brain_root() else {
+            return;
+        };
+        let mut claimed: std::collections::HashSet<String> = self
+            .activities
+            .agy_children
+            .values()
+            .filter_map(|child| child.child_id.clone())
+            .collect();
+        let mut pending: Vec<(String, String, String, u64)> = self
+            .activities
+            .agy_children
+            .iter()
+            .filter(|(_, child)| child.child_id.is_none() && !child.done)
+            .map(|(call, child)| {
+                (
+                    call.clone(),
+                    child.role.clone(),
+                    child.type_name.clone(),
+                    child.since,
+                )
+            })
+            .collect();
+        pending.sort_by(|a, b| (a.3, &a.0).cmp(&(b.3, &b.0)));
+        for (call, role, type_name, since) in pending {
+            let Some((child_id, descriptor_path)) =
+                agy_find_child(&brain_root, &parent, &role, &type_name, since, &claimed)
+            else {
+                continue;
+            };
+            claimed.insert(child_id.clone());
+            if let Some(child) = self.activities.agy_children.get_mut(&call) {
+                child.child_id = Some(child_id.clone());
+                child.descriptor_path = Some(descriptor_path);
+            }
+            if let Some(tool) = self.tools.get_mut(&call) {
+                if let Some(run) = tool.agent_mut() {
+                    if !run.ids.contains(&child_id) {
+                        run.ids.push(child_id.clone());
+                    }
+                    run.task_id.get_or_insert_with(|| child_id.clone());
+                }
+            }
+            let transcript_path = brain_root
+                .join(&child_id)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            let tally = self.activities.tallies.entry(call.clone()).or_default();
+            if tally.transcript.is_none() {
+                tally.transcript = Some(SubagentTranscript::agy(&transcript_path));
+                tally.read = false;
+                tally.misses = 0;
+            }
+            self.refresh_subagent(&call, events);
+        }
+    }
+
+    /// Finish any Antigravity subagent whose descriptor reports `SUBAGENT_STATE_KILLED`
+    /// or whose `transcript.jsonl` reached a terminal `PLANNER_RESPONSE` / error.
+    fn agy_finish_children(&mut self, events: &mut Vec<Event>) {
+        let brain_root = self.resolve_agy_brain_root();
+        let parent = self.acp.session.clone();
+        let ended: Vec<(String, ToolState, Option<String>)> = self
+            .activities
+            .agy_children
+            .iter()
+            .filter(|(_, child)| !child.done)
+            .filter_map(|(call, child)| {
+                if child
+                    .descriptor_path
+                    .as_deref()
+                    .is_some_and(agy_descriptor_killed)
+                {
+                    return Some((call.clone(), ToolState::Cancelled, child.child_id.clone()));
+                }
+                let outcome = self
+                    .activities
+                    .tallies
+                    .get(call)
+                    .and_then(|tally| tally.transcript.as_ref())
+                    .and_then(SubagentTranscript::agy_outcome)?;
+                Some((call.clone(), outcome, child.child_id.clone()))
+            })
+            .collect();
+        for (call, outcome, child_id) in ended {
+            self.complete_agy_child(&call, outcome, child_id.as_deref(), brain_root.as_deref(), &parent, events);
+        }
+    }
+
+    /// Final settlement when an Antigravity parent turn finishes: resolve any
+    /// last-moment descriptors, read final transcript lines, and settle remaining
+    /// open child rows so none stay stranded as `Running`.
+    pub(super) fn settle_agy_children(&mut self, events: &mut Vec<Event>) {
+        self.agy_resolve_children(events);
+        let active: Vec<String> = self
+            .activities
+            .agy_children
+            .iter()
+            .filter(|(_, child)| !child.done)
+            .map(|(call, _)| call.clone())
+            .collect();
+        for call in &active {
+            self.refresh_subagent(call, events);
+        }
+        self.agy_finish_children(events);
+        let brain_root = self.resolve_agy_brain_root();
+        let parent = self.acp.session.clone();
+        let remaining: Vec<(String, Option<String>)> = self
+            .activities
+            .agy_children
+            .iter()
+            .filter(|(_, child)| !child.done)
+            .map(|(call, child)| (call.clone(), child.child_id.clone()))
+            .collect();
+        let fallback_state = if self.acp.cancelling {
+            ToolState::Cancelled
+        } else {
+            ToolState::Completed
+        };
+        for (call, child_id) in remaining {
+            self.complete_agy_child(
+                &call,
+                fallback_state.clone(),
+                child_id.as_deref(),
+                brain_root.as_deref(),
+                &parent,
+                events,
+            );
+        }
+    }
+
+    fn complete_agy_child(
+        &mut self,
+        call: &str,
+        outcome: ToolState,
+        child_id: Option<&str>,
+        brain_root: Option<&std::path::Path>,
+        parent: &str,
+        events: &mut Vec<Event>,
+    ) {
+        if let Some(child) = self.activities.agy_children.get_mut(call) {
+            child.done = true;
+        }
+        let report = self
+            .activities
+            .tallies
+            .get(call)
+            .and_then(|tally| tally.transcript.as_ref())
+            .and_then(|t| t.agy_sent_message().or_else(|| t.reply()))
+            .map(str::to_owned)
+            .or_else(|| {
+                let (root, child_id) = (brain_root?, child_id?);
+                agy_parent_message_from(root, parent, child_id)
+            });
+        if let Some(tool) = self.tools.get_mut(call) {
+            tool.state = outcome;
+            if let Some(report) = &report {
+                if let Some(run) = tool.agent_mut() {
+                    run.response = Some(report.clone());
+                }
+                if tool.output.is_empty() {
+                    tool.output = report.clone();
+                    tool.bound_output();
+                }
+            }
+        }
+        self.finish_agent_run(call, events);
+        // Ensure the settled tool state is emitted even if no usage was counted yet.
+        if let Some(tool) = self.tools.get(call) {
+            let emitted_latest = events
+                .last()
+                .is_some_and(|event| matches!(event, Event::Tool(last) if last.id == call && last.state == tool.state));
+            if !emitted_latest {
+                events.push(Event::Tool(tool.clone()));
+            }
+        }
+    }
+
     /// Read the running runs' transcripts every so often.
     pub(super) fn subagent_tick(&mut self) -> Vec<Event> {
         let mut events = std::mem::take(&mut self.activities.queued);
         self.antigravity_swarm_tick(&mut events);
+        let unresolved = self
+            .activities
+            .dsh_children
+            .values()
+            .any(|child| !child.done && child.path.is_none())
+            || self
+                .activities
+                .agy_children
+                .values()
+                .any(|child| !child.done && child.child_id.is_none());
+        let interval = if unresolved {
+            SUBAGENT_RESOLVE_POLL
+        } else {
+            SUBAGENT_POLL
+        };
         let due = self
             .activities
             .subagents_read_at
-            .is_none_or(|at| at.elapsed() >= SUBAGENT_POLL);
-        if !due || (self.activities.tallies.is_empty() && self.activities.dsh_children.is_empty()) {
+            .is_none_or(|at| at.elapsed() >= interval);
+        if !due
+            || (self.activities.tallies.is_empty()
+                && self.activities.dsh_children.is_empty()
+                && self.activities.agy_children.is_empty())
+        {
             return events;
         }
         self.activities.subagents_read_at = Some(Instant::now());
-        // A DSH child's log may have appeared since the last tick; find and
-        // begin reading any that have before the shared refresh pass.
+        // A DSH or Antigravity child's descriptor/log may have appeared since
+        // the last tick; find and begin reading any that have before the shared
+        // refresh pass.
         self.dsh_resolve_children(&mut events);
+        self.agy_resolve_children(&mut events);
         let calls: Vec<String> = self
             .activities
             .tallies
@@ -884,8 +1227,9 @@ impl Protocol {
         for call in calls {
             self.refresh_subagent(&call, &mut events);
         }
-        // Finish any DSH child whose log now shows its run has ended.
+        // Finish any DSH or Antigravity child whose log now shows its run has ended.
         self.dsh_finish_children(&mut events);
+        self.agy_finish_children(&mut events);
         events
     }
 
@@ -912,6 +1256,27 @@ impl Protocol {
             if let Some(state) = reader.poll(!self.done) {
                 events.push(Event::Swarm(Box::new(state)));
             }
+        }
+    }
+
+    pub(super) fn settle_antigravity_swarm(&mut self, events: &mut Vec<Event>) {
+        if self.request.kind != Kind::Antigravity || self.acp.session.is_empty() {
+            return;
+        }
+        let Some(reader) = self.acp.antigravity_swarm.as_mut() else {
+            return;
+        };
+        if self.acp.cancelling {
+            if let Some(mut state) = reader.poll(true).or_else(|| reader.last_cloned()) {
+                if state.is_active() {
+                    state.stop_all();
+                    events.push(Event::Swarm(Box::new(state)));
+                    return;
+                }
+            }
+        }
+        if let Some(state) = reader.poll(false) {
+            events.push(Event::Swarm(Box::new(state)));
         }
     }
 
@@ -1018,9 +1383,24 @@ impl Protocol {
             context_window: tally
                 .model
                 .as_deref()
-                .and_then(|model| self.activities.model_windows.get(model))
-                .copied(),
-            tool_uses: tally.task.and_then(|task| task.tool_uses),
+                .and_then(|model| self.activities.model_windows.get(model).copied())
+                .or_else(|| {
+                    (self.request.kind == Kind::Antigravity).then(|| {
+                        tally
+                            .model
+                            .as_deref()
+                            .and_then(agy_model_context_window)
+                            .or(self.acp.context_window)
+                    })?
+                }),
+            tool_uses: tally.task.and_then(|task| task.tool_uses).or_else(|| {
+                tally
+                    .transcript
+                    .as_ref()
+                    .filter(|_| tally.read)
+                    .map(SubagentTranscript::tool_uses)
+                    .filter(|count| *count > 0)
+            }),
             duration_ms: tally.task.and_then(|task| task.duration_ms),
             ..counted
         };
@@ -1328,6 +1708,164 @@ fn dsh_find_child_log_in(
         }
     }
     best.map(|(_, log)| log)
+}
+
+/// Where Antigravity (`agy`) keeps its conversation directories and transcripts:
+/// `~/.gemini/antigravity-cli/brain` (or `MONOCODE_AGY_BRAIN_DIR` when overridden).
+fn agy_brain_root() -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("MONOCODE_AGY_BRAIN_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                std::path::PathBuf::from(home)
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("brain")
+            })
+        })?;
+    root.is_dir().then_some(root)
+}
+
+/// Find an unclaimed Antigravity child descriptor under
+/// `<brain_root>/<parent>/.system_generated/subagents/*.json` created around or
+/// after `since`, preferring exact `(typeName, role)` matches ordered by
+/// `(spawnStepIndex, mtime)` so parallel siblings claim in spawn order.
+fn agy_find_child(
+    brain_root: &std::path::Path,
+    parent: &str,
+    role: &str,
+    type_name: &str,
+    since: u64,
+    claimed: &std::collections::HashSet<String>,
+) -> Option<(String, std::path::PathBuf)> {
+    let dir = brain_root
+        .join(parent)
+        .join(".system_generated")
+        .join("subagents");
+    if !dir.is_dir() {
+        return None;
+    }
+    let after = since.saturating_sub(5_000);
+    let mut best: Option<(u64, u64, String, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let mtime = path
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        if mtime < after {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(child_id) = text(&doc["conversationId"])
+            .or_else(|| path.file_stem().and_then(|stem| stem.to_str()))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if claimed.contains(&child_id) {
+            continue;
+        }
+        let desc = &doc["subagentDescriptor"];
+        let desc_role = desc["role"].as_str().unwrap_or("");
+        let desc_type = desc["typeName"].as_str().unwrap_or("");
+        let matches = match (!role.is_empty(), !type_name.is_empty()) {
+            (true, true) => {
+                desc_role.eq_ignore_ascii_case(role) && desc_type.eq_ignore_ascii_case(type_name)
+            }
+            (true, false) => desc_role.eq_ignore_ascii_case(role),
+            (false, true) => desc_type.eq_ignore_ascii_case(type_name),
+            (false, false) => true,
+        };
+        if !matches {
+            continue;
+        }
+        let spawn_step = doc["spawnStepIndex"].as_u64().unwrap_or(u64::MAX);
+        if best
+            .as_ref()
+            .is_none_or(|(best_step, best_mtime, _, _)| (spawn_step, mtime) < (*best_step, *best_mtime))
+        {
+            best = Some((spawn_step, mtime, child_id, path));
+        }
+    }
+    best.map(|(_, _, child_id, path)| (child_id, path))
+}
+
+fn agy_descriptor_killed(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|doc| doc["state"].as_str() == Some("SUBAGENT_STATE_KILLED"))
+}
+
+/// Latest message delivered from `child_id` into `<parent>/.system_generated/messages/*.json`.
+fn agy_parent_message_from(
+    brain_root: &std::path::Path,
+    parent: &str,
+    child_id: &str,
+) -> Option<String> {
+    let dir = brain_root
+        .join(parent)
+        .join(".system_generated")
+        .join("messages");
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut best: Option<(u64, String)> = None;
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if doc["sender"].as_str() != Some(child_id) {
+            continue;
+        }
+        let Some(content) = text(&doc["content"]) else {
+            continue;
+        };
+        let mtime = path
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        if best.as_ref().is_none_or(|(best_mtime, _)| mtime >= *best_mtime) {
+            best = Some((mtime, content.trim().to_owned()));
+        }
+    }
+    best.map(|(_, content)| content)
+}
+
+fn agy_model_context_window(model: &str) -> Option<u64> {
+    let lower = model.trim().to_lowercase();
+    if lower.contains("1m") {
+        return Some(1_000_000);
+    }
+    if lower.starts_with("gemini-") {
+        Some(1_048_576)
+    } else if lower.starts_with("claude-") {
+        Some(200_000)
+    } else if lower.starts_with("gpt-oss-") {
+        Some(128_000)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1851,5 +2389,264 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tick(&mut p), Some(Vec::new()));
+    }
+
+    fn agy_protocol(session: &str, brain_root: &std::path::Path) -> Protocol {
+        let mut p = protocol(Kind::Antigravity);
+        p.acp.session = session.into();
+        p.activities.agy_brain_override = Some(brain_root.to_path_buf());
+        p
+    }
+
+    #[test]
+    fn agy_invoke_subagent_holds_open_discovers_descriptor_streams_and_wakes() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-subagent-live-{}-{}",
+            std::process::id(),
+            crate::time::now_ms()
+        ));
+        let parent = "parent-conv-1";
+        let child = "child-conv-1";
+        let subagents_dir = dir.join(parent).join(".system_generated").join("subagents");
+        let child_logs = dir.join(child).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&subagents_dir).unwrap();
+        std::fs::create_dir_all(&child_logs).unwrap();
+
+        let mut p = agy_protocol(parent, &dir);
+        let mut events = Vec::new();
+        p.acp_update(
+            &json!({"sessionUpdate":"usage_update","used":12000,"size":1048576}),
+            &mut events,
+        );
+        // Spawn frame + immediate completed ack (as `agy acp` sends on spawn).
+        p.acp_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_sub_1",
+                "name": "invoke_subagent",
+                "title": "Run invoke_subagent",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": {
+                    "Role": "Version Reader",
+                    "TypeName": "research",
+                    "Model": "flash",
+                    "Prompt": "Read Cargo.toml and report the version."
+                }
+            }),
+            &mut events,
+        );
+        p.acp_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_sub_1",
+                "status": "completed"
+            }),
+            &mut events,
+        );
+        let spawned = &p.tools["call_sub_1"];
+        assert_eq!(spawned.state, ToolState::Running, "must hold open after spawn ack");
+        assert_eq!(
+            spawned.display.as_ref().and_then(|d| d["kind"].as_str()),
+            Some("agent")
+        );
+        let Some(Panel::Agent(run)) = spawned.panel() else {
+            panic!("expected agent panel");
+        };
+        assert_eq!(run.name.as_deref(), Some("Version Reader"));
+        assert_eq!(run.agent_type.as_deref(), Some("research"));
+        assert_eq!(
+            run.prompt.as_deref(),
+            Some("Read Cargo.toml and report the version.")
+        );
+        assert!(run.started_at.is_some());
+
+        // Write descriptor and in-progress child transcript.
+        std::fs::write(
+            subagents_dir.join(format!("{child}.json")),
+            serde_json::to_string(&json!({
+                "conversationId": child,
+                "subagentDescriptor": {"typeName": "research", "role": "Version Reader"},
+                "state": "SUBAGENT_STATE_ALIVE",
+                "spawnStepIndex": 2
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let transcript_path = child_logs.join("transcript.jsonl");
+        let step1 = format!(
+            "{}\n{}\n{}\n",
+            json!({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=parent-conv-1 content=Read Cargo.toml and report the version.\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-tiered-high","input_tokens":10000,"cache_read_tokens":500,"output_tokens":200,"thinking":"Inspecting Cargo.toml","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/Cargo.toml\""}}]}),
+            json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created At: 2026-11-29\n1: version = \"1.2.3\""})
+        );
+        std::fs::write(&transcript_path, &step1).unwrap();
+
+        p.activities.subagents_read_at = None;
+        let tick_events = p.subagent_tick();
+        assert!(!tick_events.is_empty());
+        let live_tool = &p.tools["call_sub_1"];
+        assert_eq!(live_tool.state, ToolState::Running);
+        let Some(Panel::Agent(run)) = live_tool.panel() else {
+            panic!();
+        };
+        assert_eq!(run.ids, vec![child]);
+        assert_eq!(run.model.as_deref(), Some("gemini-4-hydrogen-tiered-high"));
+        assert!(run.transcript_path.as_deref().is_some_and(|p| p.ends_with("transcript.jsonl")));
+        assert_eq!(run.steps.len(), 2, "thinking + read_file step");
+        let usage = run.usage.expect("usage populated from child transcript");
+        assert_eq!(usage.uncached, 10000);
+        assert_eq!(usage.cache_read, 500);
+        assert_eq!(usage.output, 200);
+        assert_eq!(usage.context_used, Some(10700));
+        assert_eq!(usage.context_window, Some(1_048_576));
+        assert_eq!(usage.tool_uses, Some(1));
+
+        // Child delivers its message and finishes.
+        let step2 = format!(
+            "{step1}{}\n{}\n{}\n",
+            json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-tiered-high","input_tokens":1000,"cache_read_tokens":10000,"output_tokens":40,"tool_calls":[{"name":"send_message","args":{"Recipient":format!("\"{parent}\""),"Message":"\"Version is 1.2.3\""}}]}),
+            json!({"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Message sent."}),
+            json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-tiered-high","input_tokens":100,"cache_read_tokens":11000,"output_tokens":15,"content":"Sent the version."})
+        );
+        std::fs::write(&transcript_path, &step2).unwrap();
+        p.activities.subagents_read_at = None;
+        let done_events = p.subagent_tick();
+        assert!(!done_events.is_empty());
+        let finished = &p.tools["call_sub_1"];
+        assert_eq!(finished.state, ToolState::Completed);
+        assert_eq!(finished.output, "Version is 1.2.3");
+        let Some(Panel::Agent(run)) = finished.panel() else {
+            panic!();
+        };
+        assert!(run.ended_at.is_some());
+        assert_eq!(run.response.as_deref(), Some("Version is 1.2.3"));
+
+        // Parent wakes the same child with a follow-up send_message.
+        let mut wake_events = Vec::new();
+        p.acp_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_msg_1",
+                "name": "send_message",
+                "title": "Run send_message",
+                "status": "completed",
+                "rawInput": {"Recipient": child, "Message": "Also check edition"}
+            }),
+            &mut wake_events,
+        );
+        assert_eq!(p.tools["call_sub_1"].state, ToolState::Running);
+        let Some(Panel::Agent(woken)) = p.tools["call_sub_1"].panel() else {
+            panic!();
+        };
+        assert!(woken.ended_at.is_none());
+        // Polling before the child appends its next step must not re-settle immediately.
+        p.activities.subagents_read_at = None;
+        let _ = p.subagent_tick();
+        assert_eq!(p.tools["call_sub_1"].state, ToolState::Running);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agy_parallel_siblings_killed_state_failed_spawn_and_turn_settlement() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-subagent-multi-{}-{}",
+            std::process::id(),
+            crate::time::now_ms()
+        ));
+        let parent = "parent-multi";
+        let subagents_dir = dir.join(parent).join(".system_generated").join("subagents");
+        let messages_dir = dir.join(parent).join(".system_generated").join("messages");
+        std::fs::create_dir_all(&subagents_dir).unwrap();
+        std::fs::create_dir_all(messages_dir.join("undelivered")).unwrap();
+
+        let mut p = agy_protocol(parent, &dir);
+        let mut events = Vec::new();
+        // Failed spawn must not remain running.
+        p.acp_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_fail",
+                "name": "invoke_subagent",
+                "status": "failed",
+                "rawInput": {"Role": "Broken", "TypeName": "research", "Prompt": "x"}
+            }),
+            &mut events,
+        );
+        assert_eq!(p.tools["call_fail"].state, ToolState::Failed);
+        assert!(p.tools.get_mut("call_fail").unwrap().agent_mut().unwrap().ended_at.is_some());
+
+        // Two siblings sharing identical Role + TypeName.
+        for call_id in ["call_a", "call_b"] {
+            p.acp_update(
+                &json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call_id,
+                    "name": "invoke_subagent",
+                    "status": "completed",
+                    "rawInput": {"Role": "Worker", "TypeName": "research", "Prompt": "Work"}
+                }),
+                &mut events,
+            );
+        }
+        std::fs::write(
+            subagents_dir.join("child-a.json"),
+            serde_json::to_string(&json!({
+                "conversationId": "child-a",
+                "subagentDescriptor": {"typeName": "research", "role": "Worker"},
+                "state": "SUBAGENT_STATE_ALIVE",
+                "spawnStepIndex": 2
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            subagents_dir.join("child-b.json"),
+            serde_json::to_string(&json!({
+                "conversationId": "child-b",
+                "subagentDescriptor": {"typeName": "research", "role": "Worker"},
+                "state": "SUBAGENT_STATE_KILLED",
+                "spawnStepIndex": 3
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            messages_dir.join("msg-1.json"),
+            serde_json::to_string(&json!({
+                "sender": "child-a",
+                "content": "Delivered via messages dir"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        p.activities.subagents_read_at = None;
+        let _ = p.subagent_tick();
+        assert_eq!(
+            p.tools.get_mut("call_a").unwrap().agent_mut().unwrap().ids,
+            vec!["child-a"]
+        );
+        assert_eq!(
+            p.tools.get_mut("call_b").unwrap().agent_mut().unwrap().ids,
+            vec!["child-b"]
+        );
+        assert_eq!(
+            p.tools["call_b"].state,
+            ToolState::Cancelled,
+            "SUBAGENT_STATE_KILLED settles child-b as Cancelled"
+        );
+        assert_eq!(p.tools["call_a"].state, ToolState::Running);
+
+        // Parent turn settles: child-a resolves its fallback message and finishes.
+        let mut settled_events = Vec::new();
+        p.acp_turn_settled(&mut settled_events);
+        assert!(p.done);
+        assert_eq!(p.tools["call_a"].state, ToolState::Completed);
+        assert_eq!(p.tools["call_a"].output, "Delivered via messages dir");
+        assert!(settled_events.contains(&Event::Done));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

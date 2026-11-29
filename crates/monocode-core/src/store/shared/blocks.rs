@@ -363,14 +363,18 @@ fn update(old: Option<&Value>, rows: &[Row]) -> Result<Value, String> {
         {
             let input: Value =
                 serde_json::from_str(&call.input).unwrap_or(json!({"command":call.input}));
-            let kind = match call.name.as_str() {
-                "Bash" | "commandExecution" => "execute",
-                "Read" => "read",
-                "Write" => "write",
-                "Edit" | "fileChange" => "edit",
-                "Grep" | "Glob" | "webSearch" => "search",
-                "Agent" | "Task" | "collabAgentToolCall" | "subAgentActivity" => "agent",
-                _ => "other",
+            let kind = if matches!(call.panel(), Some(tasks::Panel::Agent(_))) {
+                "agent"
+            } else {
+                match call.name.as_str() {
+                    "Bash" | "commandExecution" => "execute",
+                    "Read" => "read",
+                    "Write" => "write",
+                    "Edit" | "fileChange" => "edit",
+                    "Grep" | "Glob" | "webSearch" => "search",
+                    "Agent" | "Task" | "collabAgentToolCall" | "subAgentActivity" => "agent",
+                    _ => "other",
+                }
             };
             block["tool"]["kind"] = json!(kind);
             block["tool"]["title"] = json!(input["command"]

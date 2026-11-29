@@ -304,12 +304,21 @@ function MarkdownLink({
     return <InboxMedia src={href} alt={label} />;
   }
 
+  const chipFileName =
+    file && !hasCodeDescendant(children)
+      ? fileLinkChipName(label, file.path)
+      : undefined;
+
   const link = (
     <a
       href={href}
-      className={`text-sky-400/90 hover:text-sky-300 hover:underline ${className ?? ""}`}
+      className={
+        chipFileName
+          ? `inline-flex items-center gap-1 rounded-md bg-content/8 px-1.5 min-h-6 max-w-full [overflow-wrap:anywhere] align-baseline font-mono text-[0.8em] text-content hover:text-sky-300 hover:underline ${className ?? ""}`
+          : `text-sky-400/90 hover:text-sky-300 hover:underline ${className ?? ""}`
+      }
       {...props}
-      dir={dir ?? "auto"}
+      dir={chipFileName ? "ltr" : (dir ?? "auto")}
       onClick={(event) => {
         onClick?.(event);
         if (event.defaultPrevented) return;
@@ -331,6 +340,11 @@ function MarkdownLink({
         onFileContextMenu(event, file.path, file.navigation);
       }}
     >
+      {chipFileName ? (
+        <span aria-hidden="true">
+          <FileTypeIcon name={chipFileName} isDir={false} size={14} />
+        </span>
+      ) : null}
       {children}
     </a>
   );
@@ -1120,12 +1134,35 @@ function fileNameForLanguage(language: string): string {
   return LANGUAGE_FILE_NAMES[key] ?? `code.${key}`;
 }
 
+function hasCodeDescendant(value: ReactNode): boolean {
+  if (Array.isArray(value)) return value.some(hasCodeDescendant);
+  if (!isValidElement<{ children?: ReactNode }>(value)) return false;
+  if (value.type === MarkdownCode || value.type === "code") return true;
+  return hasCodeDescendant(value.props.children);
+}
+
+function fileLinkChipName(label: string, filePath: string): string | undefined {
+  const inline = inlineFileName(label);
+  if (inline) return inline;
+  const trimmed = label
+    .trim()
+    .replace(/(?::\d+(?:(?::|-)\d+)?|#L\d+(?:-L\d+)?)$/, "");
+  if (!trimmed || /[/\\]$/.test(trimmed)) return undefined;
+  const labelName = trimmed.split(/[/\\]/).filter(Boolean).pop();
+  const targetName = filePath.split(/[/\\]/).filter(Boolean).pop();
+  if (!labelName || !targetName || labelName !== targetName) return undefined;
+  return isExtensionlessFileName(targetName) ||
+    /\.[a-z][a-z0-9+-]{0,11}$/i.test(targetName)
+    ? targetName
+    : undefined;
+}
+
 function inlineFileName(value: string): string | undefined {
   const text = value.trim();
   if (!text || text.length > 240 || /\s/.test(text)) return undefined;
 
   const withoutLocation = text.replace(
-    /(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)$/,
+    /(?::\d+(?:(?::|-)\d+)?|#L\d+(?:-L\d+)?)$/,
     "",
   );
   const fileName = withoutLocation.split(/[/\\]/).filter(Boolean).pop();

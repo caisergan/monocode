@@ -837,22 +837,30 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
   let accumulatedMetrics: TurnMetrics | null = null;
   let lastSwarmFingerprint = "";
   let swarmPollInFlight = false;
-  const pollSwarm = (isLive: boolean) => {
-    if (swarmPollInFlight || !live.acpSessionId) return;
+  let swarmSettled = false;
+  const emitSwarm = (
+    swarm: Awaited<ReturnType<typeof fetchAntigravitySwarm>>,
+  ) => {
+    if (!swarm) return;
+    const fingerprint = JSON.stringify(swarm);
+    if (fingerprint === lastSwarmFingerprint) return;
+    lastSwarmFingerprint = fingerprint;
+    live.onEvent({ type: "swarm.updated", swarm });
+  };
+  const pollSwarm = () => {
+    if (swarmPollInFlight || swarmSettled || !live.acpSessionId) return;
     swarmPollInFlight = true;
-    void fetchAntigravitySwarm(live.acpSessionId, isLive)
+    const sessionId = live.acpSessionId;
+    void fetchAntigravitySwarm(sessionId, true)
       .then((swarm) => {
-        if (!swarm || (isLive && live.cancelled)) return;
-        const fingerprint = JSON.stringify(swarm);
-        if (fingerprint === lastSwarmFingerprint) return;
-        lastSwarmFingerprint = fingerprint;
-        live.onEvent({ type: "swarm.updated", swarm });
+        if (swarmSettled || live.cancelled) return;
+        emitSwarm(swarm);
       })
       .finally(() => {
         swarmPollInFlight = false;
       });
   };
-  const swarmTimer = setInterval(() => pollSwarm(true), 800);
+  const swarmTimer = setInterval(pollSwarm, 800);
   try {
     const blocks = antigravityPromptBlocks(input.text, input.attachments);
     if (blocks.length === 0) return;
@@ -928,7 +936,13 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
     throw failure;
   } finally {
     clearInterval(swarmTimer);
-    if (!live.cancelled) pollSwarm(false);
+    swarmSettled = true;
+    if (!live.cancelled && live.acpSessionId) {
+      const sessionId = live.acpSessionId;
+      void fetchAntigravitySwarm(sessionId, false).then((swarm) => {
+        if (!live.cancelled) emitSwarm(swarm);
+      });
+    }
     live.promptInFlight = false;
     rejectTrailingPrompts(
       live,

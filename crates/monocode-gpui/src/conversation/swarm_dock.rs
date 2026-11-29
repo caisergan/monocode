@@ -570,6 +570,9 @@ impl Conversation {
     }
 
     fn swarm_peek(&self, swarm: &SwarmState, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.swarm_sheet_open() {
+            return None;
+        }
         let name = self.swarm_dock.peek.as_deref()?;
         let member = swarm.members.iter().find(|m| m.name == name)?;
         let slot = self.swarm_dock.slots.borrow().get(name)?.clone();

@@ -67,6 +67,13 @@ export function memberToSubagentState(state: SwarmMemberState): SubagentRunState
   return "done";
 }
 
+export function isSwarmActive(swarm: SwarmState): boolean {
+  return (
+    swarm.status === "working" ||
+    swarm.members.some((member) => member.state === "working")
+  );
+}
+
 export function swarmProgress(swarm: SwarmState): {
   done: number;
   total: number;
@@ -78,7 +85,12 @@ export function swarmProgress(swarm: SwarmState): {
     done += ws.done;
     total += ws.total;
   }
-  const percent = total > 0 ? Math.round((done / total) * 100) : 100;
+  const percent =
+    total > 0
+      ? Math.round((done / total) * 100)
+      : swarm.status === "done"
+        ? 100
+        : 0;
   return { done, total, percent };
 }
 

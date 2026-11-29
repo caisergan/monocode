@@ -2,10 +2,15 @@
 //! turn completion, and retries/compaction can outlive an individual agent_end.
 use super::*;
 
+mod subagents;
+
 #[derive(Default)]
 pub(super) struct State {
     message: usize,
     window: Option<u64>,
+    active_model: Option<String>,
+    model_windows: HashMap<String, u64>,
+    subagent_batches: HashMap<String, Vec<String>>,
     retrying: bool,
     compacting: bool,
     finishing: bool,
@@ -396,7 +401,9 @@ impl Protocol {
                     if let (Some(provider), Some(id)) =
                         (model["provider"].as_str(), model["id"].as_str())
                     {
-                        events.push(Event::Model(format!("{provider}/{id}")));
+                        let full = format!("{provider}/{id}");
+                        self.record_pi_model(&full, self.pi.window);
+                        events.push(Event::Model(full));
                     }
                     let selected = self
                         .request
@@ -424,8 +431,9 @@ impl Protocol {
                 }
                 "native-model" => {
                     self.pi.window = v["data"]["contextWindow"].as_u64().or(self.pi.window);
-                    if let Some(model) = &self.request.model {
-                        events.push(Event::Model(model.clone()));
+                    if let Some(model) = self.request.model.clone() {
+                        self.record_pi_model(&model, self.pi.window);
+                        events.push(Event::Model(model));
                     }
                     self.pi_thinking(stdin)?;
                 }
@@ -557,6 +565,9 @@ impl Protocol {
                 });
             }
             "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
+                if self.pi_subagent_tool(kind, &v, &mut events) {
+                    return Ok(events);
+                }
                 let Some(id) = v["toolCallId"].as_str() else {
                     return Ok(events);
                 };
@@ -717,6 +728,9 @@ impl Protocol {
                     model = Some(format!("{provider}/{id}"));
                 }
                 self.pi.window = v["model"]["contextWindow"].as_u64().or(self.pi.window);
+                if let Some(model) = &model {
+                    self.record_pi_model(model, self.pi.window);
+                }
                 let mut model_settings = HashMap::new();
                 if let Some(thinking) = v["thinkingLevel"].as_str().filter(|level| {
                     matches!(
@@ -754,6 +768,17 @@ impl Protocol {
             _ => {}
         }
         Ok(events)
+    }
+    fn record_pi_model(&mut self, model: &str, window: Option<u64>) {
+        self.pi.active_model = Some(model.to_owned());
+        if let Some(window) = window.filter(|w| *w > 0) {
+            self.pi.model_windows.insert(model.to_owned(), window);
+            if let Some((_, bare)) = model.split_once('/') {
+                if !bare.is_empty() {
+                    self.pi.model_windows.insert(bare.to_owned(), window);
+                }
+            }
+        }
     }
 }
 
