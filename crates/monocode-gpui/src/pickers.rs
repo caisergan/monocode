@@ -2927,10 +2927,20 @@ impl ProjectPicker {
     }
     fn matching_monos(&self, cx: &gpui::App) -> Vec<&PickerMono> {
         let query = self.search.read(cx).content.trim().to_lowercase();
-        self.monos
+        if query.is_empty() {
+            return self.monos.iter().collect();
+        }
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let mut ranked: Vec<(u8, &PickerMono)> = self
+            .monos
             .iter()
-            .filter(|mono| mono.name.to_lowercase().contains(&query))
-            .collect()
+            .filter_map(|mono| {
+                let name = mono.name.to_lowercase();
+                name_match_rank(&name, &query, &words).map(|rank| (rank, mono))
+            })
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        ranked.into_iter().map(|(_, mono)| mono).collect()
     }
     fn label(&self, path: &str) -> String {
         self.appearance.get(path).map_or_else(
@@ -2945,14 +2955,64 @@ impl ProjectPicker {
         )
     }
     fn matches(&self, cx: &gpui::App) -> Vec<String> {
-        let query = self.search.read(cx).content.to_lowercase();
+        let query = self.search.read(cx).content.as_str();
+        self.matches_for_query(query, home_dir().as_deref())
+    }
+    fn matches_for_query(&self, query: &str, home: Option<&str>) -> Vec<String> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return self.projects.clone();
+        }
+        let words: Vec<&str> = query.split_whitespace().collect();
+        // Match against each project's displayed name (and folder basename if
+        // renamed) first so parent folders like `~/Desktop` never flood results
+        // or bury direct name matches.
+        let mut by_name: Vec<(u8, &String)> = self
+            .projects
+            .iter()
+            .filter_map(|path| {
+                let label = self.label(path).to_lowercase();
+                if let Some(rank) = name_match_rank(&label, &query, &words) {
+                    return Some((rank, path));
+                }
+                if path != "~" {
+                    let basename = project_name(path).to_lowercase();
+                    if basename != label
+                        && let Some(rank) = name_match_rank(&basename, &query, &words)
+                    {
+                        return Some((rank + 5, path));
+                    }
+                }
+                None
+            })
+            .collect();
+        if !by_name.is_empty() {
+            by_name.sort_by_key(|(rank, _)| *rank);
+            return by_name.into_iter().map(|(_, path)| path.clone()).collect();
+        }
+        // Only fall back to parent paths when nothing matches by project name
+        // (e.g., filtering by parent folder, remote host, or `folder/project`).
+        let explicit_abs = query.starts_with('/')
+            || query.starts_with('\\')
+            || (query
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && query
+                    .as_bytes()
+                    .get(1..3)
+                    .is_some_and(|s| s == b":\\" || s == b":/"));
         self.projects
             .iter()
             .filter(|path| {
-                query.is_empty()
-                    || format!("{}\n{}", self.label(path), path)
-                        .to_lowercase()
-                        .contains(&query)
+                let label = self.label(path);
+                let displayed = collapse_home(path, home);
+                let haystack = if explicit_abs {
+                    format!("{label}\n{displayed}\n{path}").to_lowercase()
+                } else {
+                    format!("{label}\n{displayed}").to_lowercase()
+                };
+                words.iter().all(|word| haystack.contains(word))
             })
             .cloned()
             .collect()
@@ -2977,18 +3037,56 @@ impl ProjectPicker {
         }
     }
 }
+/// Rank a non-empty, trimmed, lowercased query against a lowercased name.
+/// Lower ranks sort first: exact > prefix > word-start > substring > all words.
+fn name_match_rank(name: &str, query: &str, words: &[&str]) -> Option<u8> {
+    if name == query {
+        Some(0)
+    } else if name.starts_with(query) {
+        Some(1)
+    } else if name.match_indices(query).any(|(ix, _)| {
+        ix > 0
+            && name[..ix]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_alphanumeric())
+    }) {
+        Some(2)
+    } else if name.contains(query) {
+        Some(3)
+    } else if words.len() > 1 && words.iter().all(|word| name.contains(word)) {
+        Some(4)
+    } else {
+        None
+    }
+}
+fn collapse_home(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home
+        .map(|h| h.trim_end_matches(['/', '\\']))
+        .filter(|h| !h.is_empty())
+    else {
+        return path.to_owned();
+    };
+    if let Some(rest) = path.strip_prefix(home)
+        && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
+    {
+        return format!("~{rest}");
+    }
+    path.to_owned()
+}
+fn home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|h| !h.is_empty()))
+}
 /// `prettyParent`: the folder holding a project, with the home folder as `~`.
 pub(crate) fn pretty_parent(path: &str) -> String {
     let parent = std::path::Path::new(path)
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && parent.starts_with(&home) => {
-            format!("~{}", &parent[home.len()..])
-        }
-        _ => parent,
-    }
+    collapse_home(&parent, home_dir().as_deref())
 }
 impl Render for ProjectPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3278,5 +3376,280 @@ impl Render for ProjectPicker {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod project_picker_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    const HOME: &str = "/Users/egeayyildiz";
+
+    fn projects(names: &[&str]) -> Vec<String> {
+        names
+            .iter()
+            .map(|name| {
+                if name.starts_with('/') || name.starts_with("remote://") || *name == "~" {
+                    (*name).to_owned()
+                } else {
+                    format!("{HOME}/Desktop/personal-projects/{name}")
+                }
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn search_prefers_project_name_over_parent_folders(cx: &mut gpui::TestAppContext) {
+        let expected = format!("{HOME}/Desktop/personal-projects/design-tools");
+        let picked: Rc<RefCell<Vec<String>>> = Rc::default();
+        let (picker, _sub) = cx.update(|cx| {
+            let list = projects(&[
+                "trade-station",
+                "monocode",
+                "Search",
+                "egeasirlik-web",
+                "what-the-port",
+                "design-tools",
+                "rapsodo-research",
+                "~",
+            ]);
+            let current = list[0].clone();
+            let picker = cx.new(|cx| ProjectPicker::new(&list, &current, cx));
+            let sink = picked.clone();
+            let sub = cx.subscribe(&picker, move |_, event: &ProjectPicked, _| {
+                if let ProjectPicked::Project(path) = event {
+                    sink.borrow_mut().push(path.clone());
+                }
+            });
+
+            assert_eq!(
+                picker.read(cx).matches_for_query("des", Some(HOME)),
+                vec![expected.clone()]
+            );
+            assert_eq!(
+                picker.read(cx).matches_for_query("  DES  ", Some(HOME)),
+                vec![expected.clone()]
+            );
+            assert_eq!(picker.read(cx).matches_for_query("   ", Some(HOME)), list);
+
+            picker.update(cx, |picker, cx| {
+                picker.step(3, cx);
+                assert_eq!(picker.active, 3);
+                picker
+                    .search
+                    .update(cx, |search, cx| search.set_text("des".into(), cx));
+            });
+            (picker, sub)
+        });
+        cx.update(|cx| {
+            picker.update(cx, |picker, cx| {
+                assert_eq!(picker.active, 0);
+                picker.pick(picker.active, cx);
+            });
+        });
+        assert_eq!(*picked.borrow(), vec![expected]);
+    }
+
+    #[gpui::test]
+    fn search_ranks_name_matches_and_preserves_recency_ties(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let list = projects(&[
+                "trade-station",
+                "rapsodo-research",
+                "my-search-app",
+                "search-ui",
+                "search-api",
+                "Search",
+                "design-tools",
+            ]);
+            let current = list[0].clone();
+            let picker = cx.new(|cx| ProjectPicker::new(&list, &current, cx));
+
+            let labels = |query: &str| -> Vec<String> {
+                picker
+                    .read(cx)
+                    .matches_for_query(query, Some(HOME))
+                    .into_iter()
+                    .map(|p| project_name(&p))
+                    .collect()
+            };
+
+            // Exact > prefix (preserving recency order) > word-start > substring.
+            assert_eq!(
+                labels("search"),
+                vec![
+                    "Search",
+                    "search-ui",
+                    "search-api",
+                    "my-search-app",
+                    "rapsodo-research"
+                ]
+            );
+            // Prefix matches preserve input/recency order on ties.
+            assert_eq!(
+                labels("sea"),
+                vec![
+                    "search-ui",
+                    "search-api",
+                    "Search",
+                    "my-search-app",
+                    "rapsodo-research"
+                ]
+            );
+            // Multi-word queries match across hyphenated names.
+            assert_eq!(labels("design tools"), vec!["design-tools"]);
+            assert_eq!(labels("rapsodo res"), vec!["rapsodo-research"]);
+        });
+    }
+
+    #[gpui::test]
+    fn search_matches_custom_labels_before_folder_basenames(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let renamed = format!("{HOME}/Desktop/personal-projects/core-app");
+            let exact = format!("{HOME}/Desktop/personal-projects/core-app-v2");
+            let list = vec![renamed.clone(), exact.clone()];
+            let mut appearance = HashMap::new();
+            appearance.insert(
+                renamed.clone(),
+                monocode_core::project_appearance::ProjectAppearance {
+                    name: "Dashboard".into(),
+                    ..Default::default()
+                },
+            );
+            let picker =
+                cx.new(|cx| ProjectPicker::new(&list, &renamed, cx).appearance(appearance));
+
+            assert_eq!(
+                picker.read(cx).matches_for_query("dash", Some(HOME)),
+                vec![renamed.clone()]
+            );
+            // Searching by folder name still finds a renamed project, while a
+            // project whose visible label matches ranks ahead of it.
+            assert_eq!(
+                picker.read(cx).matches_for_query("core-app", Some(HOME)),
+                vec![exact, renamed]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn search_falls_back_to_visible_path_only_when_no_name_matches(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let list = projects(&[
+                "trade-station",
+                "monocode",
+                "/Users/egeayyildiz/work/client-a/app",
+                "/Users/egeayyildiz/work/client-b/app",
+                "remote://prod-box/srv/api",
+                "~",
+            ]);
+            let current = list[0].clone();
+            let picker = cx.new(|cx| ProjectPicker::new(&list, &current, cx));
+
+            // Parent folder search works when no project name matches, excluding Chats (`~`).
+            assert_eq!(
+                picker.read(cx).matches_for_query("personal", Some(HOME)),
+                projects(&["trade-station", "monocode"])
+            );
+            // Disambiguating duplicate project names by parent directory.
+            assert_eq!(
+                picker
+                    .read(cx)
+                    .matches_for_query("app client-b", Some(HOME)),
+                vec![format!("{HOME}/work/client-b/app")]
+            );
+            assert_eq!(
+                picker
+                    .read(cx)
+                    .matches_for_query("client-a/app", Some(HOME)),
+                vec![format!("{HOME}/work/client-a/app")]
+            );
+            // Remote host fallback.
+            assert_eq!(
+                picker.read(cx).matches_for_query("prod-box", Some(HOME)),
+                vec!["remote://prod-box/srv/api".to_owned()]
+            );
+            // Hidden $HOME segments do not spuriously match regular queries.
+            assert!(
+                picker
+                    .read(cx)
+                    .matches_for_query("egeayyildiz", Some(HOME))
+                    .is_empty()
+            );
+            assert!(
+                picker
+                    .read(cx)
+                    .matches_for_query("users", Some(HOME))
+                    .is_empty()
+            );
+            // Explicit pasted absolute paths still match.
+            assert_eq!(
+                picker.read(cx).matches_for_query(
+                    "/Users/egeayyildiz/Desktop/personal-projects/mono",
+                    Some(HOME)
+                ),
+                projects(&["monocode"])
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn mono_search_ranks_name_matches(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let picker = cx.new(|cx| {
+                ProjectPicker::new(&[], "", cx).monos(
+                    vec![
+                        PickerMono {
+                            id: "m1".into(),
+                            name: "Research Bot".into(),
+                            mascot: "cat".into(),
+                            color: 0,
+                        },
+                        PickerMono {
+                            id: "m2".into(),
+                            name: "Bot Helper".into(),
+                            mascot: "cat".into(),
+                            color: 0,
+                        },
+                        PickerMono {
+                            id: "m3".into(),
+                            name: "Bot".into(),
+                            mascot: "cat".into(),
+                            color: 0,
+                        },
+                    ],
+                    None,
+                    cx,
+                )
+            });
+            picker.update(cx, |picker, cx| {
+                picker
+                    .search
+                    .update(cx, |search, cx| search.set_text("bot".into(), cx));
+            });
+            let ids: Vec<&str> = picker
+                .read(cx)
+                .matching_monos(cx)
+                .into_iter()
+                .map(|m| m.id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["m3", "m2", "m1"]);
+        });
+    }
+
+    #[test]
+    fn collapse_home_respects_path_boundaries() {
+        assert_eq!(collapse_home("/Users/ege", Some("/Users/ege")), "~");
+        assert_eq!(
+            collapse_home("/Users/ege/Desktop/app", Some("/Users/ege/")),
+            "~/Desktop/app"
+        );
+        assert_eq!(
+            collapse_home("/Users/ege2/Desktop/app", Some("/Users/ege")),
+            "/Users/ege2/Desktop/app"
+        );
     }
 }
