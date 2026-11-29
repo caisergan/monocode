@@ -88,6 +88,10 @@ pub(super) struct State {
     /// Where in its log the DSH turn last reported started.
     dsh_turn: Option<u64>,
     hermes: hermes::State,
+    /// Incremental reader for Antigravity's native `.system_generated/swarm/` state.
+    pub(super) antigravity_swarm: Option<crate::tool::swarm::SwarmReader>,
+    pub(super) antigravity_swarm_poll: Option<Instant>,
+    pub(super) antigravity_swarm_dirty: bool,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), String> {
@@ -1583,7 +1587,8 @@ impl Protocol {
                 // is spawned and runs its work in a separate session it never
                 // streams over ACP. Hold the row open and read the child's own
                 // log instead, so it is not shown finished the moment it starts.
-                let dsh_subagent = self.request.kind == Kind::Dsh && is_dsh_subagent_tool(&call.name);
+                let dsh_subagent =
+                    self.request.kind == Kind::Dsh && is_dsh_subagent_tool(&call.name);
                 if dsh_subagent {
                     call.state = ToolState::Running;
                     let _ = call.agent_mut();
@@ -1640,6 +1645,18 @@ impl Protocol {
                         self.fail_agy_subagent(id);
                     } else if agy_register {
                         self.register_agy_subagent(id, &snapshot.input);
+                    }
+                    if self.request.kind == Kind::Antigravity {
+                        let name_lower = snapshot.name.to_ascii_lowercase();
+                        if agy_name
+                            .as_deref()
+                            .is_some_and(|name| name.contains("swarm") || name == "post_message")
+                            || name_lower.contains("swarm")
+                            || snapshot.input.contains("plan.json")
+                            || snapshot.input.contains("board.jsonl")
+                        {
+                            self.acp.antigravity_swarm_dirty = true;
+                        }
                     }
                     events.push(Event::Tool(snapshot.clone()));
                     if self.request.kind == Kind::Antigravity
@@ -1743,6 +1760,9 @@ impl Protocol {
     pub(super) fn acp_turn_settled(&mut self, events: &mut Vec<Event>) {
         if self.request.kind == Kind::Antigravity && !self.activities.agy_children.is_empty() {
             self.settle_agy_children(events);
+        }
+        if self.request.kind == Kind::Antigravity && self.acp.antigravity_swarm.is_some() {
+            self.settle_antigravity_swarm(events);
         }
         if self.request.kind == Kind::Hermes
             && !self.acp.background.is_empty()
@@ -4621,9 +4641,7 @@ mod tests {
     }
     #[test]
     fn agy_names_its_conversation_only_through_live_session_info_updates() {
-        let info = |session: &str, title: &str| {
-            json!({"method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"session_info_update","title":title}}})
-        };
+        let info = |session: &str, title: &str| json!({"method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"session_info_update","title":title}}});
         let mut out = Vec::new();
         let mut p = protocol(Kind::Antigravity);
         p.acp.session = "s".into();
@@ -4636,12 +4654,18 @@ mod tests {
             vec![Event::Title("Debug Agent Freezing Issue".into())]
         );
         assert!(p.frame(info("s", "  "), &mut out).unwrap().is_empty());
-        assert!(p.frame(info("other", "Not ours"), &mut out).unwrap().is_empty());
+        assert!(p
+            .frame(info("other", "Not ours"), &mut out)
+            .unwrap()
+            .is_empty());
         // Other ACP harnesses keep their own naming.
         let mut devin = protocol(Kind::Devin);
         devin.acp.session = "s".into();
         devin.acp.stage = Stage::Prompt;
-        assert!(devin.frame(info("s", "Resume repo work"), &mut out).unwrap().is_empty());
+        assert!(devin
+            .frame(info("s", "Resume repo work"), &mut out)
+            .unwrap()
+            .is_empty());
     }
     #[test]
     fn antigravity_configure_applies_auto_compact_override_without_clobbering_explicit_env() {

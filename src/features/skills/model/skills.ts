@@ -12,6 +12,7 @@ import { isLocalProject, normalizeProjectPath } from "../../projects/model/recen
 import { isMarkdownBlockquotePosition } from "../../sessions/model/quoteDraft";
 import type { HarnessId } from "../../sessions/model/session";
 import { getHarness } from "../../../integrations/harness/core/registry";
+import { consumeSwarmCommand } from "../../sessions/model/swarmCommand";
 import type { NativeCommand } from "../../../integrations/harness/core/nativeCommands";
 import {
   CREATE_SKILL_BODY,
@@ -165,6 +166,9 @@ export function isNativeCommandPrompt(
   text: string,
   context: SkillCatalogContext,
 ): boolean {
+  if (context.harness === "antigravity" && consumeSwarmCommand(text).swarm) {
+    return true;
+  }
   const provider = getHarness(context.harness)?.commands;
   if (provider?.rawSlashCommands !== true) return false;
   const name = /^\s*\/([^\s/\\]+)(?=\s|$)/.exec(text)?.[1];

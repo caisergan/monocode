@@ -41,8 +41,16 @@ pub fn native_prompt(kind: Kind, text: &str) -> String {
     text.into()
 }
 
+/// Leading `/swarm` command for Antigravity (`agy acp`), which must reach `agy`
+/// unwrapped without MonoCode prepending context or expanding `@member` mentions.
+pub fn is_antigravity_swarm_command(text: &str) -> bool {
+    crate::composer::consume_command(text, "swarm").is_some()
+}
+
 /// OMP and Devin own slash arguments, including @file-like text. Expanding a
 /// local skill or mention ahead of them would turn a command into normal text.
+/// Antigravity owns `/swarm` arguments in the same way so `@worker` mentions
+/// and the leading `/swarm` command reach `agy acp` intact.
 pub fn prepare_prompt(
     kind: Kind,
     text: &str,
@@ -50,7 +58,9 @@ pub fn prepare_prompt(
     attachments: &[PathBuf],
 ) -> Result<String, String> {
     let text = native_prompt(kind, text);
-    if matches!(kind, Kind::Omp | Kind::Devin) && text.trim_start().starts_with('/') {
+    if (matches!(kind, Kind::Omp | Kind::Devin) && text.trim_start().starts_with('/'))
+        || (kind == Kind::Antigravity && is_antigravity_swarm_command(&text))
+    {
         crate::composer::validate_attachments(attachments)?;
         return Ok(text);
     }
@@ -263,6 +273,18 @@ mod tests {
             .unwrap(),
             "/custom @missing-file"
         );
+        assert_eq!(
+            prepare_prompt(
+                Kind::Antigravity,
+                "/swarm Refactor auth with @backend and @frontend",
+                "/missing-project",
+                &[]
+            )
+            .unwrap(),
+            "/swarm Refactor auth with @backend and @frontend"
+        );
+        assert!(is_antigravity_swarm_command("  /SWARM spawn workers"));
+        assert!(!is_antigravity_swarm_command("/swarming test"));
     }
     #[test]
     fn pi_command_probe_never_starts_or_resumes_a_user_prompt() {

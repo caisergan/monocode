@@ -33,6 +33,7 @@ fn update(status: impl Into<String>, finished: bool) -> Update {
         metrics: None,
         usage_limit: None,
         background: None,
+        swarm: None,
         approvals: vec![],
         approvals_resolved: vec![],
         questions: vec![],

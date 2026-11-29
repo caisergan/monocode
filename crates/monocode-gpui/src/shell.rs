@@ -116,6 +116,7 @@ actions!(
         VisitBack,
         VisitForward,
         DismissMenu,
+        ToggleSwarmBoard,
         NextTab,
         PreviousTab,
         ToggleSidebar,
@@ -238,6 +239,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-["), VisitBack, context),
         KeyBinding::new(&format!("{modifier}-]"), VisitForward, context),
         KeyBinding::new("escape", DismissMenu, context),
+        KeyBinding::new("alt-s", ToggleSwarmBoard, context),
         KeyBinding::new(&format!("{modifier}-b"), ToggleSidebar, context),
         KeyBinding::new(&format!("{modifier}-alt-a"), ToggleKeepAwake, context),
         KeyBinding::new(&format!("{modifier}-k"), FocusSearch, context),
@@ -1450,6 +1452,7 @@ impl Shell {
                     v.load(cx);
                 } else {
                     v.drop_subagent_sheet(cx);
+                    v.close_swarm_sheet(cx);
                 }
                 v.transcript
                     .update(cx, |t, cx| t.visible(shown.contains(&id), cx))

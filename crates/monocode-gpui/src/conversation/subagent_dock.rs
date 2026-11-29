@@ -171,15 +171,28 @@ impl Conversation {
     /// Tell the sidebar when something it shows about the runs has changed.
     pub(super) fn note_subagents_changed(&mut self, cx: &mut Context<Self>) {
         use std::hash::{Hash, Hasher};
-        let live = self.busy;
         let mut hasher = std::hash::DefaultHasher::new();
-        for agent in self.subagents(cx).iter() {
-            agent.id.hash(&mut hasher);
-            agent.run.display_name().hash(&mut hasher);
-            (agent.state(live) as u8).hash(&mut hasher);
+        if let Some((agents, swarm_live, open_member)) = self.swarm_sidebar_agents() {
+            1u8.hash(&mut hasher);
+            for agent in agents.iter() {
+                agent.id.hash(&mut hasher);
+                agent.run.display_name().hash(&mut hasher);
+                agent.running.hash(&mut hasher);
+                (agent.state(swarm_live) as u8).hash(&mut hasher);
+            }
+            open_member.hash(&mut hasher);
+            swarm_live.hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+            let live = self.busy;
+            for agent in self.subagents(cx).iter() {
+                agent.id.hash(&mut hasher);
+                agent.run.display_name().hash(&mut hasher);
+                (agent.state(live) as u8).hash(&mut hasher);
+            }
+            self.subagent_sheet_run().hash(&mut hasher);
+            live.hash(&mut hasher);
         }
-        self.subagent_sheet_run().hash(&mut hasher);
-        live.hash(&mut hasher);
         let signature = hasher.finish();
         if signature != self.subagent_dock.signature {
             self.subagent_dock.signature = signature;

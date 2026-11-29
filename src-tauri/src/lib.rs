@@ -2,11 +2,12 @@ use tauri::Manager;
 
 mod account_identity;
 mod agent_sessions;
+mod antigravity_swarm;
 mod artifacts;
 mod automations;
 mod azure_devops;
-mod browser_preview;
 mod background_work;
+mod browser_preview;
 mod chat_background;
 mod checkpoint;
 mod codex_mono_store;
@@ -520,6 +521,7 @@ pub fn run() {
             harness::harness_resolve_hermes,
             harness::harness_resolve_devin,
             harness::harness_resolve_antigravity,
+            antigravity_swarm::read_antigravity_swarm,
             harness::harness_free_port,
             harness::harness_spawn,
             codex_mono_store::codex_mono_store_prepare,

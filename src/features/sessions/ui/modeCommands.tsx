@@ -3,6 +3,7 @@ import {
   CircleDashed,
   CursorMagicSelection,
   ListEnd,
+  MessageMultiple,
   MessageSquare,
   Share,
   X,
@@ -13,6 +14,7 @@ import { OPERATOR_COMMAND } from "../model/operatorCommand";
 import { ORCHESTRATOR_COMMAND } from "../model/orchestratorCommand";
 import { PLAN_COMMAND } from "../model/plan";
 import { QUEUE_COMMAND } from "../model/queueCommand";
+import { SWARM_COMMAND } from "../model/swarmCommand";
 
 type ModeCommandStyle = {
   Icon: typeof AiIdea;
@@ -104,6 +106,21 @@ export const MODE_COMMAND_STYLES: Record<string, ModeCommandStyle> = {
   [BTW_COMMAND.name]: {
     Icon: MessageSquare,
     className: "text-emerald-700 dark:text-emerald-200/90",
+  },
+  [SWARM_COMMAND.name]: {
+    Icon: MessageMultiple,
+    className: "text-amber-700 dark:text-amber-200/90",
+    pill: {
+      label: "Swarm",
+      title: "Antigravity Swarm",
+      className:
+        "bg-amber-500/15 font-medium text-amber-700 hover:bg-amber-500/20 dark:bg-amber-400/12 dark:text-amber-200/90 dark:hover:bg-amber-400/18",
+    },
+    menu: {
+      label: "Swarm",
+      description: "Parallel Antigravity crew with a shared board",
+      iconClassName: "text-amber-400/80",
+    },
   },
 };
 
