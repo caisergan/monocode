@@ -210,6 +210,9 @@ impl Conversation {
             Delivery::Turn
         } else if steer && message.can_steer() && self.turn_takes_steer() {
             message.steer = true;
+            if self.follow_ups.state.paused {
+                self.request_continuation(message.id.clone());
+            }
             Delivery::Steer
         } else {
             Delivery::Queued

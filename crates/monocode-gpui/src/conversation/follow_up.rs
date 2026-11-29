@@ -131,6 +131,31 @@ impl Conversation {
     ) {
         self.enqueue_follow_up_as(prompt, mode, invert, false, cx);
     }
+    /// A pause holds unscheduled follow-ups; once none remain, clear it so the
+    /// next mid-turn message is not held behind an empty queue.
+    pub(super) fn clear_empty_pause(&mut self) -> bool {
+        !self.unscheduled_follow_ups() && std::mem::replace(&mut self.follow_ups.state.paused, false)
+    }
+    /// Deliver `id` ahead of paused messages, in FIFO order with any other
+    /// explicit continuations.
+    pub(super) fn request_continuation(&mut self, id: String) {
+        if !self
+            .follow_ups
+            .continuations
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            self.follow_ups.continuations.push_back(id);
+        }
+        if self.follow_ups.requested.is_none() {
+            self.follow_ups.requested = self.follow_ups.continuations.front().cloned();
+        }
+    }
+    fn blocks_steering(&self, cx: &gpui::App) -> bool {
+        self.questions
+            .iter()
+            .any(|(card, _)| card.read(cx).blocks_steering())
+    }
     /// `queued` holds the message until the running turn finishes, whatever
     /// the follow-up setting says, as `/queue` does.
     pub(super) fn enqueue_follow_up_as(
@@ -150,8 +175,12 @@ impl Conversation {
             Kind::from_id(&self.summary.provider) != Kind::Hermes || message.attachments.is_empty();
         message.steer =
             !queued && steerable && message.can_steer() && self.steers_follow_up(invert, cx);
-        if invert && self.busy && message.steer {
-            self.follow_ups.requested = Some(message.id.clone());
+        if self.busy && message.steer {
+            if invert {
+                self.follow_ups.requested = Some(message.id.clone());
+            } else if self.follow_ups.state.paused && !self.blocks_steering(cx) {
+                self.request_continuation(message.id.clone());
+            }
         }
         self.follow_ups.motion.insert(
             &message.id,
@@ -170,6 +199,9 @@ impl Conversation {
         let mut message = self.message(prompt, Vec::new(), Some("orchestrator".into()), cx);
         message.internal = true;
         message.steer = self.turn_takes_steer();
+        if self.busy && message.steer && self.follow_ups.state.paused && !self.blocks_steering(cx) {
+            self.request_continuation(message.id.clone());
+        }
         self.follow_ups.motion.insert(
             &message.id,
             self.follow_ups.state.messages.is_empty(),
@@ -274,6 +306,8 @@ impl Conversation {
                 && self.turn_takes_steer();
             if !self.busy {
                 self.follow_ups.requested = Some(message.id.clone());
+            } else if message.steer && self.follow_ups.state.paused && !self.blocks_steering(cx) {
+                self.request_continuation(message.id.clone());
             }
             self.follow_ups.motion.insert(
                 &message.id,
@@ -306,7 +340,8 @@ impl Conversation {
             .state
             .messages
             .retain(|message| message.id != id);
-        if before != self.follow_ups.state.messages.len() {
+        let unpaused = self.clear_empty_pause();
+        if before != self.follow_ups.state.messages.len() || unpaused {
             self.save_follow_ups(cx);
         }
     }
@@ -408,11 +443,7 @@ impl Conversation {
                 || !self.turn_takes_steer()
                 || !message.can_steer()
                 || !self.follow_ups.ready
-                || (!requested
-                    && self
-                        .questions
-                        .iter()
-                        .any(|(card, _)| card.read(cx).blocks_steering()))
+                || (!requested && self.blocks_steering(cx))
             {
                 return;
             }
@@ -661,6 +692,7 @@ impl Conversation {
                                     this.follow_ups.state.messages.retain(|m| m.id != remove);
                                     this.follow_ups.continuations.retain(|id| id != &remove);
                                     if this.follow_ups.requested.as_ref() == Some(&remove) { this.follow_ups.requested = this.follow_ups.continuations.front().cloned(); }
+                                    this.clear_empty_pause();
                                     this.save_follow_ups(cx);
                                 }
                             })))
@@ -1557,6 +1589,270 @@ mod tests {
                     Ok(agents::Delivery::Steer)
                 );
                 assert!(view.follow_ups.state.messages.last().unwrap().steer);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn emptying_a_paused_queue_clears_pause_so_future_steers_deliver_automatically(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        cx.update(|cx| {
+            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                prefs.follow_up = "steer".into()
+            });
+            cx.set_reduce_motion(true);
+        });
+        let (controls, received) = std::sync::mpsc::channel();
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "antigravity".into();
+                view.summary.has_messages = true;
+                view.busy = true;
+                view.input
+                    .update(cx, |i, cx| i.set_text("interrupted steer".into(), cx));
+                view.send(cx);
+                view.stop(cx);
+                assert!(view.follow_ups.state.paused);
+                // Delivering the only paused message clears the pause.
+                let id = view.follow_ups.state.messages[0].id.clone();
+                view.follow_up_delivered(&id, cx);
+                assert!(!view.follow_ups.state.paused);
+                assert!(view.follow_ups.state.messages.is_empty());
+
+                // A later mid-turn message now auto-steers without pressing Steer.
+                view.stopping = false;
+                view.busy = true;
+                view.follow_ups.ready = true;
+                view.controls = Some(controls);
+                view.input
+                    .update(cx, |i, cx| i.set_text("auto steer now".into(), cx));
+                view.send(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let control = received
+            .try_recv()
+            .expect("mid-turn message must auto-steer once the paused queue emptied");
+        let Decision::Steer(message) = control.decision else {
+            panic!("expected steering");
+        };
+        assert_eq!(message.text, "auto steer now");
+
+        // Removing the last paused message via trash also clears pause, while
+        // removing one of two keeps the remaining message paused.
+        let window = conversation(cx);
+        cx.update(|cx| {
+            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                prefs.follow_up = "queue".into()
+            });
+            cx.set_reduce_motion(true);
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "antigravity".into();
+                view.summary.has_messages = true;
+                view.busy = true;
+                view.input
+                    .update(cx, |i, cx| i.set_text("first held".into(), cx));
+                view.send(cx);
+                view.input
+                    .update(cx, |i, cx| i.set_text("second held".into(), cx));
+                view.send(cx);
+                view.stop(cx);
+                assert!(view.follow_ups.state.paused);
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let remove_bounds = visual
+            .debug_bounds("queue-remove")
+            .expect("remove button must be rendered");
+        visual.simulate_click(remove_bounds.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
+                assert!(
+                    view.follow_ups.state.paused,
+                    "pause must stay while another unscheduled message remains"
+                );
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let remove_bounds = visual
+            .debug_bounds("queue-remove")
+            .expect("remove button must still be rendered for the last row");
+        visual.simulate_click(remove_bounds.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert!(view.follow_ups.state.messages.is_empty());
+                assert!(
+                    !view.follow_ups.state.paused,
+                    "removing the last paused message must clear pause"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn plain_enter_steers_past_a_paused_queue_while_keeping_older_messages_held(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        cx.update(|cx| {
+            cx.update_global::<crate::settings::Preferences, _>(|prefs, _| {
+                prefs.follow_up = "steer".into()
+            });
+        });
+        let (controls, received) = std::sync::mpsc::channel();
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "antigravity".into();
+                view.busy = true;
+                view.input
+                    .update(cx, |i, cx| i.set_text("older paused steer".into(), cx));
+                view.send(cx);
+                view.stop(cx);
+                assert!(view.follow_ups.state.paused);
+
+                // Starting a new busy turn must not auto-send the older paused message.
+                view.stopping = false;
+                view.busy = true;
+                view.follow_ups.ready = true;
+                view.controls = Some(controls);
+                view.pump_follow_ups(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "older paused message must stay held"
+        );
+
+        // Fresh plain-Enter steers deliver in FIFO order right past the paused message.
+        window
+            .update(cx, |view, _, cx| {
+                view.input
+                    .update(cx, |i, cx| i.set_text("redirect one".into(), cx));
+                view.send(cx);
+                view.input
+                    .update(cx, |i, cx| i.set_text("redirect two".into(), cx));
+                view.send(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let first = match received
+            .try_recv()
+            .expect("first fresh steer must dispatch immediately")
+            .decision
+        {
+            Decision::Steer(message) => message,
+            _ => panic!("expected steer"),
+        };
+        assert_eq!(first.text, "redirect one");
+        assert!(
+            received.try_recv().is_err(),
+            "second steer waits until the first is accepted"
+        );
+
+        window
+            .update(cx, |view, _, cx| {
+                view.follow_up_delivered(&first.id, cx);
+                assert!(view.follow_ups.state.paused);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let second = match received
+            .try_recv()
+            .expect("second fresh steer must dispatch next")
+            .decision
+        {
+            Decision::Steer(message) => message,
+            _ => panic!("expected steer"),
+        };
+        assert_eq!(second.text, "redirect two");
+
+        window
+            .update(cx, |view, _, cx| {
+                view.follow_up_delivered(&second.id, cx);
+                assert!(view.follow_ups.state.paused);
+                assert_eq!(view.follow_ups.state.messages.len(), 1);
+                assert_eq!(view.follow_ups.state.messages[0].text, "older paused steer");
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "older paused message must still remain held after fresh steers finish"
+        );
+
+        // An open blocking question card still holds plain-Enter steers even when paused.
+        window
+            .update(cx, |view, _, cx| {
+                let card = cx.new(|cx| {
+                    crate::questions::QuestionCard::new(
+                        monocode_core::agent::Question {
+                            id: "q1".into(),
+                            title: "Choose".into(),
+                            auto_resolve_at: None,
+                            items: vec![monocode_core::agent::QuestionItem {
+                                id: "item".into(),
+                                prompt: "Which?".into(),
+                                multiple: false,
+                                allow_custom: false,
+                                options: vec![],
+                            }],
+                        },
+                        cx,
+                    )
+                });
+                view.questions.push_back((card, Vec::new()));
+                view.input
+                    .update(cx, |i, cx| i.set_text("blocked by question".into(), cx));
+                view.send(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "plain-Enter steer must not bypass a blocking question card"
+        );
+    }
+
+    #[gpui::test]
+    fn launch_prompt_clears_stale_pause_only_when_no_unscheduled_messages_wait(
+        cx: &mut TestAppContext,
+    ) {
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "fixture".into();
+                view.follow_ups.state.paused = true;
+                view.launch_prompt("fresh turn".into(), cx);
+                assert!(
+                    !view.follow_ups.state.paused,
+                    "stale pause on an empty queue must clear when starting a fresh turn"
+                );
+            })
+            .unwrap();
+
+        let window = conversation(cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.summary.provider = "fixture".into();
+                let held = view.message("keep paused".into(), Vec::new(), None, cx);
+                view.follow_ups.state.messages.push(held);
+                view.follow_ups.state.paused = true;
+                view.launch_prompt("fresh turn with held queue".into(), cx);
+                assert!(
+                    view.follow_ups.state.paused,
+                    "pause must stay when older unscheduled messages remain in the queue"
+                );
             })
             .unwrap();
     }
