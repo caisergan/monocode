@@ -234,7 +234,8 @@ impl Protocol {
         )
     }
 
-    /// ACP deadlines apply to individual requests, never to a quiet stream.
+    /// ACP deadlines apply to bounded setup, control, and compaction requests,
+    /// never to active prompt turns or a quiet stream.
     pub(super) fn acp_tick(&mut self, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
         if self
             .acp
@@ -331,11 +332,11 @@ impl Protocol {
                     Some(15)
                 }
                 (Kind::Devin, Stage::Configure) => Some(20),
-                // Hermes's gateway owns the turn and runs it whether this
-                // child lives or not: giving up on a long one would leave it
-                // running unseen, with every later prompt queued behind it.
-                (Kind::Hermes, Stage::Prompt) => None,
-                (_, Stage::Prompt) => Some(30 * 60),
+                // Compaction (`_x.ai/compact_conversation`) keeps a bounded
+                // timeout; normal `session/prompt` turns stay open for the
+                // entire multi-step run and have no wall-clock turn timeout.
+                (_, Stage::Prompt) if self.compact => Some(30 * 60),
+                (_, Stage::Prompt) => None,
                 (Kind::Devin, Stage::ThoughtProbe) => Some(5),
                 (Kind::Devin, Stage::DeleteProbe) => Some(30),
                 _ => None,
@@ -1820,7 +1821,7 @@ impl Protocol {
         }
         let trailing = !self.acp.trailing.is_empty();
         if self.request.kind == Kind::Antigravity {
-            self.acp.deadline = trailing.then(|| Instant::now() + Duration::from_secs(30 * 60));
+            self.acp.deadline = None;
         }
         trailing
     }
@@ -1876,9 +1877,6 @@ impl Protocol {
                     ));
                 }
                 self.acp_record_antigravity_usage(result, &mut events);
-            }
-            if !last {
-                self.acp.deadline = Some(Instant::now() + Duration::from_secs(30 * 60));
             }
         } else if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
             events.push(Event::Status(format!(
@@ -3998,7 +3996,8 @@ mod tests {
             .any(|event| matches!(event, Event::FollowUp(m) if m.id == "m1")));
         assert!(!events.contains(&Event::Done));
         assert!(!p.done);
-        assert!(p.acp.deadline.is_some());
+        assert!(p.acp.deadline.is_none());
+        assert!(p.acp_tick(&mut out).unwrap().is_empty());
         assert_eq!(p.acp.trailing, vec![steer["id"].as_str().unwrap()]);
 
         // Streaming continues after the steer.
@@ -4148,7 +4147,8 @@ mod tests {
             .unwrap();
         assert!(!mid.contains(&Event::Done));
         assert!(!p.done);
-        assert!(p.acp.deadline.is_some());
+        assert!(p.acp.deadline.is_none());
+        assert!(p.acp_tick(&mut out).unwrap().is_empty());
         let end = p
             .frame(
                 json!({"id":s2_id,"result":{"stopReason":"end_turn"}}),
@@ -4841,5 +4841,107 @@ mod tests {
         let events = mono.frame(permission("sessions.start"), &mut out).unwrap();
         assert!(events.is_empty());
         assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
+    }
+    #[test]
+    fn acp_normal_prompts_have_no_deadline_while_setup_configure_and_probe_stay_bounded() {
+        let kinds = [
+            Kind::Antigravity,
+            Kind::Grok,
+            Kind::Fx,
+            Kind::Devin,
+            Kind::Dsh,
+            Kind::Hermes,
+            Kind::Cursor,
+        ];
+        for kind in kinds {
+            assert!(kind.is_acp(), "{kind:?} should be ACP");
+            let bounded = kind != Kind::Cursor;
+            let mut p = protocol(kind);
+            p.request.settings.effort = Some("high".into());
+            let mut out = Vec::new();
+
+            p.acp_start(&mut out).unwrap();
+            assert_eq!(last(&mut out)["method"], "initialize");
+            assert_eq!(p.acp.deadline.is_some(), bounded, "{kind:?} initialize");
+
+            p.acp_session(&mut out).unwrap();
+            let new = last(&mut out);
+            assert_eq!(new["method"], "session/new");
+            assert_eq!(p.acp.deadline.is_some(), bounded, "{kind:?} session/new");
+
+            let setup = json!({
+                "sessionId": "s",
+                "models": {"currentModelId": "m"},
+                "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}, {"id": "auto"}]},
+                "configOptions": [
+                    {"id": "reasoning_effort", "category": "thought_level", "currentValue": "low", "options": [{"value": "low"}, {"value": "high"}]}
+                ]
+            });
+            p.frame(json!({"id": new["id"], "result": setup}), &mut out)
+                .unwrap();
+
+            let mut saw_configure = false;
+            loop {
+                let request = last(&mut out);
+                if request["method"] == "session/prompt" {
+                    assert!(
+                        p.acp.deadline.is_none(),
+                        "{kind:?} normal session/prompt must not have a wall-clock deadline"
+                    );
+                    assert!(p.acp_tick(&mut out).unwrap().is_empty());
+                    break;
+                }
+                saw_configure = true;
+                assert_eq!(p.acp.deadline.is_some(), bounded, "{kind:?} configure");
+                p.frame(json!({"id": request["id"], "result": {}}), &mut out)
+                    .unwrap();
+            }
+            assert!(
+                saw_configure,
+                "{kind:?} should have sent at least one configure RPC"
+            );
+        }
+
+        // Probe requests still retain bounded deadlines across ACP providers.
+        for kind in [
+            Kind::Cursor,
+            Kind::Grok,
+            Kind::Antigravity,
+            Kind::Hermes,
+            Kind::Dsh,
+            Kind::Devin,
+        ] {
+            let mut p = protocol(kind);
+            p.probe = true;
+            let mut out = Vec::new();
+            p.acp_start(&mut out).unwrap();
+            assert!(
+                p.acp.deadline.is_some(),
+                "{kind:?} probe initialize must stay bounded"
+            );
+        }
+    }
+    #[test]
+    fn grok_compaction_retains_a_bounded_deadline() {
+        let mut p = protocol(Kind::Grok);
+        p.compact = true;
+        let mut out = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        p.frame(
+            json!({"id": new["id"], "result": {"sessionId": "s"}}),
+            &mut out,
+        )
+        .unwrap();
+        let request = last(&mut out);
+        assert_eq!(request["method"], "_x.ai/compact_conversation");
+        assert!(p.acp.deadline.is_some());
+
+        p.acp.deadline = Some(Instant::now() - Duration::from_secs(1));
+        let err = p.acp_tick(&mut out).unwrap_err();
+        assert!(
+            err.contains("_x.ai/compact_conversation timed out"),
+            "unexpected error: {err}"
+        );
     }
 }

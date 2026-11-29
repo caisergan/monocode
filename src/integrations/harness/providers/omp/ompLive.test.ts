@@ -30,12 +30,18 @@ vi.mock("../../core/child", () => ({
 
 import {
   cancelOmpTurn,
+  compactOmpContext,
   rewindOmpLastTurn,
   sendOmpTurn,
   steerOmpTurn,
   forgetOmpSession,
 } from "./omp";
-import { sendPiTurn, steerPiTurn, forgetPiSession } from "../pi/pi";
+import {
+  compactPiContext,
+  sendPiTurn,
+  steerPiTurn,
+  forgetPiSession,
+} from "../pi/pi";
 import { ompCommandProvider, respondQuestion } from "../pi/piFamily";
 import { OMP_FLAVOR } from "../pi/piFlavor";
 import type { HarnessEvent, SendTurnInput } from "../../core/types";
@@ -833,5 +839,76 @@ describe("OMP workflow dialogs", () => {
       cancelled: true,
     });
     expect(events.some((e) => e.type === "question.resolved")).toBe(true);
+  });
+
+  it("keeps a long-running OMP prompt alive past 31 minutes while Pi prompt ack and compaction stay bounded", async () => {
+    transport.prompt = undefined;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      // OMP prompt RPC stays open across a 31+ minute turn without timing out.
+      const running = await started(input("omp-long", "long task"));
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      expect(running.settled()).toBe(false);
+      expect(events.some((e) => e.type === "session.error")).toBe(false);
+      frame("omp-long", { type: "agent_end" });
+      await running.turn;
+      expect(running.settled()).toBe(true);
+
+      // Pi prompt ack still retains its 15s deadline.
+      const piTurn = sendPiTurn({
+        ...input("pi-ack-timeout", "hello"),
+        model: "pi:default",
+      });
+      const piFailure = expect(piTurn).rejects.toThrow(/Pi prompt timed out/);
+      await vi.waitFor(() =>
+        expect(
+          transport.requests.some(
+            (r) =>
+              r.sessionId === "pi-ack-timeout" && r.command.type === "prompt",
+          ),
+        ).toBe(true),
+      );
+      await vi.advanceTimersByTimeAsync(16_000);
+      await piFailure;
+
+      // Compaction still retains its 30m deadline on both OMP and Pi.
+      const originalWrite = transport.writeChild.getMockImplementation()!;
+      transport.writeChild.mockImplementation(
+        async (sessionId: string, line: string) => {
+          const command = JSON.parse(line);
+          if (command.type === "compact") {
+            transport.requests.push({ sessionId, command });
+            return;
+          }
+          return originalWrite(sessionId, line);
+        },
+      );
+      for (const [id, compact, label] of [
+        ["omp-compact-timeout", compactOmpContext, "omp"],
+        ["pi-compact-timeout", compactPiContext, "Pi"],
+      ] as const) {
+        const pending = compact({
+          sessionId: id,
+          cwd: "/repo",
+          model: `${label.toLowerCase()}:default`,
+          runtimeMode: "supervised",
+          onEvent: () => undefined,
+        });
+        const failure = expect(pending).rejects.toThrow(
+          new RegExp(`${label} compact timed out`),
+        );
+        await vi.waitFor(() =>
+          expect(
+            transport.requests.some(
+              (r) => r.sessionId === id && r.command.type === "compact",
+            ),
+          ).toBe(true),
+        );
+        await vi.advanceTimersByTimeAsync(31 * 60_000);
+        await failure;
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

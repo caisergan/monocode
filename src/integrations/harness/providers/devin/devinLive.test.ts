@@ -795,4 +795,37 @@ describe("Devin live ACP sequence", () => {
     });
     expect(events.some((event) => event.type === "approval.requested")).toBe(false);
   });
+
+  it("keeps a long-running session/prompt alive past 31 minutes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const events: HarnessEvent[] = [];
+      let settled = false;
+      const turn = sendDevinTurn({
+        sessionId: "devin-thread",
+        cwd: "/repo",
+        model: "devin:glm-5-2",
+        runtimeMode: "auto",
+        text: "long task",
+        onEvent: (event) => events.push(event),
+      }).finally(() => {
+        settled = true;
+      });
+
+      await startSession();
+      await answer("session/set_mode", {});
+      await waitFor(() => !!request("session/prompt"), "session/prompt");
+
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      expect(settled).toBe(false);
+      expect(events.some((event) => event.type === "session.error")).toBe(false);
+
+      reply(request("session/prompt")!.id, { stopReason: "end_turn" });
+      await turn;
+      expect(settled).toBe(true);
+      expect(events).toContainEqual({ type: "message.completed" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

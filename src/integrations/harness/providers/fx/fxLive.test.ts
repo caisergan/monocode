@@ -257,4 +257,64 @@ describe("fx live turn sequence", () => {
     expect(turn1Events.some((e) => e.type === "session.ended")).toBe(false);
     await stopFxSession("t2");
   });
+
+  it("keeps a long-running session/prompt alive past 31 minutes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const events: HarnessEvent[] = [];
+      let settled = false;
+      const turn = sendFxTurn({
+        sessionId: "t-long",
+        cwd: "/repo",
+        model: "fx:zai/glm-5.2",
+        modelSettings: {},
+        runtimeMode: "supervised" as const,
+        text: "long task",
+        attachments: [],
+        onEvent: (e: HarnessEvent) => events.push(e),
+      } as never).finally(() => {
+        settled = true;
+      });
+
+      await waitFor(
+        () => parse().some((m) => m.method === "initialize"),
+        "initialize",
+      );
+      reply(parse().find((m) => m.method === "initialize")!.id, {
+        protocolVersion: 1,
+      });
+      await waitFor(
+        () => parse().some((m) => m.method === "session/new"),
+        "session/new",
+      );
+      reply(parse().find((m) => m.method === "session/new")!.id, {
+        sessionId: "S-long",
+        configOptions: [
+          { id: "model", category: "model", currentValue: "zai/glm-5.2" },
+        ],
+      });
+      await waitFor(
+        () => parse().some((m) => m.method === "session/set_mode"),
+        "set_mode",
+      );
+      reply(parse().find((m) => m.method === "session/set_mode")!.id, {});
+      await waitFor(
+        () => parse().some((m) => m.method === "session/prompt"),
+        "prompt",
+      );
+      const promptId = parse().find((m) => m.method === "session/prompt")!.id;
+
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      expect(settled).toBe(false);
+      expect(events.some((e) => e.type === "session.error")).toBe(false);
+
+      reply(promptId, { stopReason: "end_turn" });
+      await turn;
+      expect(settled).toBe(true);
+      expect(events).toContainEqual({ type: "message.completed" });
+    } finally {
+      vi.useRealTimers();
+      await stopFxSession("t-long");
+    }
+  });
 });

@@ -89,11 +89,10 @@ type Resume = {
   cwd: string;
 };
 
-// Bound startup and control requests; a prompt may legitimately run much longer.
+// Bound startup and control requests; active prompts have no wall-clock timeout.
 const INIT_TIMEOUT_MS = 12_000;
 const SESSION_TIMEOUT_MS = 45_000;
 const CONTROL_TIMEOUT_MS = 15_000;
-const PROMPT_TIMEOUT_MS = 30 * 60_000;
 // Antigravity answers session/prompt only after its post-turn work (trajectory
 // idle + external hooks) finishes, so a wedged server never resolves it. Silence
 // is ambiguous — a long quiet tool call is legitimate — so past this point we
@@ -234,14 +233,10 @@ export async function steerAntigravityTurn(
   const blocks = antigravityPromptBlocks(input.text, input.attachments);
   if (blocks.length === 0) return;
 
-  const response = live.acp.request(
-    "session/prompt",
-    {
-      sessionId: live.acpSessionId,
-      prompt: blocks,
-    },
-    PROMPT_TIMEOUT_MS,
-  );
+  const response = live.acp.request("session/prompt", {
+    sessionId: live.acpSessionId,
+    prompt: blocks,
+  });
   // Observe the raw RPC promise immediately so bulk cancellation/teardown
   // never leaves an unhandled rejection behind while queued for handoff.
   response.catch(() => undefined);
@@ -531,8 +526,8 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
     void handleRequest(live, id, method, params).catch((error) => {
       // A reply that could not be written is a transport failure: the provider
       // is still waiting for an answer that will never arrive. Fail the
-      // generation so the owning turn unwinds instead of hanging on the prompt
-      // deadline. Already-retired or cancelled generations stay quiet.
+      // generation so the owning turn unwinds instead of hanging indefinitely.
+      // Already-retired or cancelled generations stay quiet.
       if (liveByThread.get(live.threadId) !== live || live.cancelled) return;
       live.stale = true;
       acp.close(error instanceof Error ? error : new Error(String(error)));
@@ -866,14 +861,10 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
     if (blocks.length === 0) return;
     live.promptInFlight = true;
     noteActivity(live);
-    let currentPrompt: Promise<unknown> = live.acp.request(
-      "session/prompt",
-      {
-        sessionId: live.acpSessionId,
-        prompt: blocks,
-      },
-      PROMPT_TIMEOUT_MS,
-    );
+    let currentPrompt: Promise<unknown> = live.acp.request("session/prompt", {
+      sessionId: live.acpSessionId,
+      prompt: blocks,
+    });
     currentPrompt.catch(() => undefined);
     input.onAccepted?.();
 
