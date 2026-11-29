@@ -134,6 +134,11 @@ pub struct AgentRun {
     /// What the run handed back, or the latest thing it has said so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<String>,
+    /// True when `steps` carry the run's full conversation inline (e.g. a Pi
+    /// `--no-session` subagent streaming its `messages` array), so the Context
+    /// view can render it without a separate transcript file on disk.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inline_context: bool,
 }
 /// Tokens one delegated run spent in its own context window. `uncached` counts
 /// every prompt token not read from the cache, cache writes included.
@@ -292,14 +297,86 @@ impl AgentRun {
         Self {
             name: string(&input["name"])
                 .or_else(|| string(&input["agentName"]))
+                .or_else(|| string(&input["Role"]))
+                .or_else(|| string(&input["TaskName"]))
                 .or_else(|| agent_path_name(input)),
-            model: string(&input["model"]),
-            agent_type: string(&input["subagent_type"]),
+            model: string(&input["model"])
+                .or_else(|| string(&input["Model"]))
+                .filter(|model| !model.eq_ignore_ascii_case("inherit")),
+            agent_type: string(&input["subagent_type"])
+                .or_else(|| string(&input["TypeName"]))
+                .or_else(|| string(&input["agent"])),
             brief: string(&input["description"])
+                .or_else(|| string(&input["task"]))
                 .or_else(|| string(&input["prompt"]))
+                .or_else(|| string(&input["Prompt"]))
+                .or_else(|| string(&input["Task"]))
                 .unwrap_or_default(),
+            prompt: string(&input["prompt"])
+                .or_else(|| string(&input["Prompt"]))
+                .or_else(|| string(&input["task"]))
+                .or_else(|| string(&input["Task"])),
             ..Self::default()
         }
+    }
+    /// Render an inline-context run (`prompt` + `steps` + `response`) as
+    /// transcript rows for the sheet's Context view when no file exists on disk.
+    pub fn context_rows(&self, started_at: Option<u64>) -> Vec<crate::transcript::Row> {
+        let mut transcript = crate::transcript::Transcript::default();
+        let brief = self
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                let text = self.brief.trim();
+                (!text.is_empty()).then_some(text)
+            });
+        if let Some(brief) = brief {
+            transcript.begin("user");
+            transcript.append(brief);
+            if let Some(first) = transcript.rows.first_mut() {
+                first.sent_at = started_at;
+            }
+        }
+        let mut last_assistant: Option<&str> = None;
+        for step in &self.steps {
+            match step.kind.as_str() {
+                "reasoning" | "thinking" => {
+                    let text = step.text.trim();
+                    if !text.is_empty() {
+                        transcript.begin("reasoning");
+                        transcript.append(text);
+                    }
+                }
+                "message" => {
+                    let text = step.text.trim();
+                    if !text.is_empty() {
+                        transcript.begin("assistant");
+                        transcript.append(text);
+                        last_assistant = Some(text);
+                    }
+                }
+                "tool" => {
+                    let call = step.to_tool_call();
+                    transcript.begin("tool");
+                    transcript.append(&serde_json::to_string(&call).unwrap_or_default());
+                }
+                _ => {}
+            }
+        }
+        if let Some(response) = self
+            .response
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            if last_assistant != Some(response) {
+                transcript.begin("assistant");
+                transcript.append(response);
+            }
+        }
+        transcript.rows
     }
     pub fn title(&self) -> &str {
         self.name
@@ -611,14 +688,31 @@ impl ToolCall {
         let display = self.display.as_ref().unwrap_or(&input["__desktop"]);
         let title = display["title"].as_str().unwrap_or(&self.name);
         let kind = display["kind"].as_str();
-        let native_agent = matches!(
-            kind.unwrap_or("").trim().to_lowercase().as_str(),
-            "" | "other"
-        ) && matches!(
-            self.name.trim().to_lowercase().as_str(),
-            "agent" | "task" | "subagent"
-        );
-        if is_agent_tool(kind, title) || native_agent {
+        let batch_wrapper = input
+            .get("tasks")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+            || input
+                .get("chain")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty());
+        let native_agent = !batch_wrapper
+            && matches!(
+                kind.unwrap_or("").trim().to_lowercase().as_str(),
+                "" | "other"
+            )
+            && matches!(
+                self.name.trim().to_lowercase().as_str(),
+                "agent"
+                    | "task"
+                    | "subagent"
+                    | "invoke_subagent"
+                    | "run invoke_subagent"
+                    | "browser_subagent"
+                    | "run browser_subagent"
+            );
+        if (is_agent_tool(kind, title) && !(batch_wrapper && kind != Some("agent"))) || native_agent
+        {
             let mut run = AgentRun::from_input(&input);
             if run.name.is_none() && run.brief.is_empty() {
                 run.brief = title.into();
@@ -642,6 +736,9 @@ impl ToolCall {
                 }
                 if !input.brief.is_empty() {
                     run.brief = input.brief;
+                }
+                if input.prompt.is_some() {
+                    run.prompt = input.prompt;
                 }
             }
         }
@@ -711,6 +808,7 @@ pub fn from_desktop(block: &Value) -> Option<Panel> {
         started_at: agent.get("startedAt").and_then(Value::as_u64),
         ended_at: agent.get("endedAt").and_then(Value::as_u64),
         stopped: agent["stopped"] == true,
+        inline_context: agent["inlineContext"] == true,
         usage: agent
             .get("usage")
             .filter(|usage| usage.is_object())
@@ -806,6 +904,9 @@ pub fn desktop_agent(run: &AgentRun) -> Value {
     }
     if run.stopped {
         agent["stopped"] = Value::Bool(true);
+    }
+    if run.inline_context {
+        agent["inlineContext"] = Value::Bool(true);
     }
     if let Some(usage) = &run.usage {
         agent["usage"] = serde_json::json!({

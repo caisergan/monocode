@@ -45,7 +45,7 @@ pub(super) struct State {
     pending_method: &'static str,
     pending_params: Value,
     deadline: Option<Instant>,
-    cancelling: bool,
+    pub(super) cancelling: bool,
     background: HashMap<String, BackgroundDispatch>,
     background_poll: Option<Instant>,
     spent_effort: bool,
@@ -82,6 +82,9 @@ pub(super) struct State {
     /// Whether any usage object in this Antigravity turn reported cache fields,
     /// so `cache_hit_percent` is recomputed across accumulated prompt parts.
     usage_cache_reported: bool,
+    /// Latest context window reported by `usage_update` (e.g. Antigravity's
+    /// `size` field), reused as a fallback for subagent context rings.
+    pub(super) context_window: Option<u64>,
     /// Where in its log the DSH turn last reported started.
     dsh_turn: Option<u64>,
     hermes: hermes::State,
@@ -1397,7 +1400,7 @@ impl Protocol {
         events.append(&mut self.acp.notices);
         Ok(events)
     }
-    fn acp_update(&mut self, update: &Value, events: &mut Vec<Event>) {
+    pub(super) fn acp_update(&mut self, update: &Value, events: &mut Vec<Event>) {
         if self.request.kind == Kind::Hermes {
             // The adapter cuts a long result, and a dispatch with long briefs
             // is one: its whole text is in Hermes's own record of the call.
@@ -1495,7 +1498,13 @@ impl Protocol {
                 }
                 // ACP titles are often prose; retain semantic kind/locations
                 // separately, so actual provider arguments stay unchanged.
-                if let Some(input) = tool.get("rawInput").or_else(|| tool.get("raw_input")) {
+                let mut had_input = false;
+                if let Some(input) = tool
+                    .get("rawInput")
+                    .or_else(|| tool.get("raw_input"))
+                    .or_else(|| tool.get("args"))
+                {
+                    had_input = true;
                     call.input = input
                         .as_str()
                         .map(str::to_owned)
@@ -1546,6 +1555,47 @@ impl Protocol {
                     call.state = ToolState::Running;
                     let _ = call.agent_mut();
                 }
+                // Antigravity (`agy acp`) completes `invoke_subagent` as soon as
+                // the child spawns and never streams child work over ACP. Hold
+                // the row open and follow the child's descriptor and
+                // `transcript.jsonl` on disk instead.
+                let agy_name =
+                    (self.request.kind == Kind::Antigravity).then(|| agy_tool_name(tool, &call.name));
+                let agy_subagent = agy_name.as_deref().is_some_and(is_agy_subagent_name)
+                    || (self.request.kind == Kind::Antigravity
+                        && self.activities.agy_children.contains_key(id));
+                let mut agy_register = false;
+                let mut agy_failed_spawn = false;
+                if agy_subagent {
+                    if let Some(display) = call.display.as_mut() {
+                        display["kind"] = json!("agent");
+                    }
+                    let prior_model = call.agent_mut().and_then(|run| run.model.clone());
+                    if is_new || had_input {
+                        call.refresh_agent_input();
+                    }
+                    if let Some(run) = call.agent_mut() {
+                        run.started_at.get_or_insert_with(crate::time::now_ms);
+                        if !is_new && self.activities.agy_child_has_transcript_model(id) {
+                            if let Some(prior) = prior_model {
+                                run.model = Some(prior);
+                            }
+                        }
+                    }
+                    let spawn_failed = matches!(
+                        tool["status"].as_str(),
+                        Some("failed" | "cancelled" | "canceled" | "aborted")
+                    );
+                    if spawn_failed {
+                        agy_failed_spawn = true;
+                        if let Some(run) = call.agent_mut() {
+                            run.ended_at.get_or_insert_with(crate::time::now_ms);
+                        }
+                    } else if !self.activities.agy_child_done(id) {
+                        call.state = ToolState::Running;
+                        agy_register = true;
+                    }
+                }
                 if self.request.kind == Kind::Hermes {
                     self.hermes_tool(id, tool, events);
                 } else {
@@ -1553,13 +1603,44 @@ impl Protocol {
                     if dsh_subagent {
                         self.register_dsh_subagent(id, &snapshot.input);
                     }
-                    events.push(Event::Tool(snapshot));
+                    if agy_failed_spawn {
+                        self.fail_agy_subagent(id);
+                    } else if agy_register {
+                        self.register_agy_subagent(id, &snapshot.input);
+                    }
+                    events.push(Event::Tool(snapshot.clone()));
+                    if self.request.kind == Kind::Antigravity
+                        && tool["status"].as_str() == Some("completed")
+                    {
+                        match agy_name.as_deref() {
+                            Some("send_message") => {
+                                if let Some(recipient) = serde_json::from_str::<Value>(&snapshot.input)
+                                    .ok()
+                                    .and_then(|input| {
+                                        input["Recipient"]
+                                            .as_str()
+                                            .or_else(|| input["recipient"].as_str())
+                                            .map(str::to_owned)
+                                    })
+                                {
+                                    self.wake_agy_subagent(&recipient, events);
+                                }
+                            }
+                            Some("manage_subagents") => {
+                                self.nudge_agy_subagents();
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 if is_new {
                     self.acp.message += 1;
                 }
             }
             "usage_update" => {
+                if let Some(window) = usage_window(update) {
+                    self.acp.context_window = Some(window);
+                }
                 usage_events(update, events);
             }
             // agy names the conversation during its first turn, at no cost.
@@ -1627,6 +1708,9 @@ impl Protocol {
     }
     /// The prompt has its answer: detached work is waited for, or the run ends.
     pub(super) fn acp_turn_settled(&mut self, events: &mut Vec<Event>) {
+        if self.request.kind == Kind::Antigravity && !self.activities.agy_children.is_empty() {
+            self.settle_agy_children(events);
+        }
         if self.request.kind == Kind::Hermes
             && !self.acp.background.is_empty()
             && !self.acp.cancelling
@@ -1917,6 +2001,20 @@ fn is_dsh_subagent_tool(name: &str) -> bool {
     let name = name.trim().to_lowercase();
     name == "subagent" || name.starts_with("subagent_") || name.starts_with("subagent ")
 }
+/// Canonical tool name for an Antigravity ACP tool update, preferring the wire
+/// `name` and falling back to `title` with any `"Run "` prefix stripped.
+fn agy_tool_name(tool: &Value, title: &str) -> String {
+    let raw = tool["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(title)
+        .trim()
+        .to_lowercase();
+    raw.strip_prefix("run ").map_or(raw.clone(), str::to_owned)
+}
+fn is_agy_subagent_name(name: &str) -> bool {
+    matches!(name, "invoke_subagent" | "browser_subagent")
+}
 /// The ACP kind of a DSH tool, from the names its shipped tools register.
 /// Only `bash`/`pwsh` and the file tools ask leave; the rest are named so
 /// their rows read right.
@@ -2092,6 +2190,25 @@ fn background_stalled(dispatch: &BackgroundDispatch) -> bool {
         .filter_map(|path| touched(&path))
         .min()
         .is_none_or(|quiet| quiet >= BACKGROUND_STALL)
+}
+
+fn usage_window(update: &Value) -> Option<u64> {
+    let usage = update
+        .get("usage")
+        .or_else(|| update.get("tokenUsage"))
+        .or_else(|| update.get("token_usage"))
+        .unwrap_or(update);
+    [
+        "window",
+        "size",
+        "contextWindow",
+        "context_window",
+        "maxTokens",
+        "max_tokens",
+    ]
+    .iter()
+    .find_map(|key| usage[*key].as_u64())
+    .filter(|window| *window > 0)
 }
 
 fn usage_events(update: &Value, events: &mut Vec<Event>) {
