@@ -102,6 +102,15 @@ gpui-pre-linux = { path = "../../vendor/gpui-pre-linux" }
 gpui-pre-macos = { path = "../../vendor/gpui-pre-macos" }
 gpui-pre-windows = { path = "../../vendor/gpui-pre-windows" }
 
+# Keep accidental `dev` builds (without `--profile native-dev`) from creating a
+# multi-GB DWARF + incremental cache alongside `native-dev`.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.native-dev]
 inherits = "dev"
 debug = 0

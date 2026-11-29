@@ -9,6 +9,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:changed": "node scripts/test-changed.mjs",
     "test:watch": "vitest",
     "test:browser": "playwright test",
     "host:build": "tsc --noEmit -p host/tsconfig.json && node host/build.mjs",

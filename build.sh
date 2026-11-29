@@ -68,7 +68,8 @@ if [ ! -f node_modules/.package-lock.json ] ||
   npm ci
 fi
 
-bundle_dir="target/$target/release/bundle"
+cargo_target_dir="$(cargo metadata --no-deps --format-version 1 | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).target_directory)')"
+bundle_dir="$cargo_target_dir/$target/release/bundle"
 # Clear old disk images so the one reported below is from this build.
 rm -rf "$bundle_dir/dmg"
 
