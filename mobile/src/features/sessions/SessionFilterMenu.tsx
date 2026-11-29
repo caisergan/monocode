@@ -16,14 +16,18 @@ import { Icon } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
 import { useColors } from "@/ui/theme";
 
+import { isSessionLive, sessionNeedsYou } from "./agents";
+
+export type SessionStatusFilter = "all" | "working" | "needsYou";
+
 export type SessionFilter = {
-  /** Only the sessions working now. */
-  working: boolean;
+  /** Status filter: all sessions, working/live now, or needing user input. */
+  status: SessionStatusFilter;
   /** Only one agent's sessions. */
   harness: Harness | null;
 };
 
-export const NO_FILTER: SessionFilter = { working: false, harness: null };
+export const NO_FILTER: SessionFilter = { status: "all", harness: null };
 
 const HARNESS_NAMES: Record<Harness, string> = {
   claude: "Claude",
@@ -40,18 +44,21 @@ const HARNESS_NAMES: Record<Harness, string> = {
 };
 
 export function filterSessions(sessions: SessionSummary[], filter: SessionFilter) {
-  if (!filter.working && !filter.harness) return sessions;
+  if (filter.status === "all" && !filter.harness) return sessions;
   return sessions.filter(
     (session) =>
-      (!filter.working || session.busy) &&
+      (filter.status === "all" ||
+        (filter.status === "working"
+          ? isSessionLive(session)
+          : sessionNeedsYou(session))) &&
       (!filter.harness || session.harness === filter.harness),
   );
 }
 
 /**
  * The round button beside the Sessions page's search: a native menu to show
- * only the sessions working now, or one agent's, from those in the list.
- * Lit while a filter is on.
+ * only the sessions working now, needing you, or one agent's, from those in the
+ * list. Lit while a filter is on.
  */
 export function SessionFilterMenu({
   value,
@@ -64,13 +71,14 @@ export function SessionFilterMenu({
   harnesses: Harness[];
 }) {
   const colors = useColors();
-  const on = value.working || !!value.harness;
+  const on = value.status !== "all" || !!value.harness;
   // The SwiftUI menu has no Android view, so Android lists both groups in a sheet.
   if (Platform.OS === "android") return (
     <ChoiceMenu label={on ? "Filter sessions, on" : "Filter sessions"} title="Filter" sections={[
       [
-        { label: "All sessions", icon: "inbox", selected: !value.working, onPress: () => onChange({ ...value, working: false }) },
-        { label: "Working now", icon: "automation", selected: value.working, onPress: () => onChange({ ...value, working: true }) },
+        { label: "All sessions", icon: "inbox", selected: value.status === "all", onPress: () => onChange({ ...value, status: "all" }) },
+        { label: "Working now", icon: "automation", selected: value.status === "working", onPress: () => onChange({ ...value, status: "working" }) },
+        { label: "Needs you", icon: "notifications", selected: value.status === "needsYou", onPress: () => onChange({ ...value, status: "needsYou" }) },
       ],
       harnesses.length > 1 || value.harness ? [
         { label: "Any agent", selected: !value.harness, onPress: () => onChange({ ...value, harness: null }) },
@@ -108,12 +116,15 @@ export function SessionFilterMenu({
           }
         >
           <Picker
-            selection={value.working ? "working" : "all"}
-            onSelectionChange={(status) => onChange({ ...value, working: status === "working" })}
+            selection={value.status}
+            onSelectionChange={(status) =>
+              onChange({ ...value, status: status as SessionStatusFilter })
+            }
             modifiers={[pickerStyle("inline")]}
           >
             <Label title="All sessions" systemImage="tray.full" modifiers={[tag("all")]} />
             <Label title="Working now" systemImage="bolt" modifiers={[tag("working")]} />
+            <Label title="Needs you" systemImage="exclamationmark.circle" modifiers={[tag("needsYou")]} />
           </Picker>
           {harnesses.length > 1 || value.harness ? (
             <Picker

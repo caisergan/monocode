@@ -164,5 +164,27 @@ describe("approval card", () => {
     );
     expect(host.textContent).toContain("Reconnect to answer");
     expect(button("Allow")!.disabled).toBe(true);
+    expect(button("Allow for session")).toBeUndefined();
+  });
+
+  it("shows Allow for session only when canRemember is true and sends decision session", async () => {
+    workspace.command.mockResolvedValue({ sessionId: "session" });
+    await act(async () =>
+      root.render(
+        <WorkspaceProvider>
+          <ApprovalCard
+            conversationId="session"
+            approval={{ ...approval, canRemember: true }}
+          />
+        </WorkspaceProvider>,
+      ),
+    );
+    expect(button("Allow for session")).toBeTruthy();
+    await act(async () => button("Allow for session")!.click());
+    expect(workspace.command).toHaveBeenCalledWith(
+      "session.approve",
+      { conversationId: "session", requestId: 7, decision: "session" },
+      "command",
+    );
   });
 });

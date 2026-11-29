@@ -89,6 +89,58 @@ describe("session activity", () => {
     expect(sessionActivity().finished).toEqual([]);
     expect(ids(sessionActivity().working)).toEqual(["a"]);
   });
+
+  it("keeps child agents out of live/finished decks and keeps a lead live while agents work or block", () => {
+    const child = session("child-1", true, {
+      agentOf: { sessionId: "lead-1", name: "api" },
+    });
+    const leadActive = session("lead-1", false, {
+      orchestration: {
+        enabled: true,
+        live: true,
+        agents: [],
+        runningCount: 1,
+        blockedCount: 0,
+        failedCount: 0,
+      },
+    });
+    trackSessions([leadActive, child]);
+    expect(ids(sessionActivity().working)).toEqual(["lead-1"]);
+
+    // Lead stays live while an agent is blocked (does not move to Finished)
+    trackSessions([
+      session("lead-1", false, {
+        orchestration: {
+          enabled: true,
+          live: false,
+          agents: [],
+          runningCount: 0,
+          blockedCount: 1,
+          failedCount: 0,
+        },
+      }),
+      { ...child, busy: false },
+    ]);
+    expect(ids(sessionActivity().working)).toEqual(["lead-1"]);
+    expect(sessionActivity().finished).toEqual([]);
+
+    // Once all agents finish too, the lead moves to Finished (child still excluded)
+    trackSessions([
+      session("lead-1", false, {
+        orchestration: {
+          enabled: true,
+          live: false,
+          agents: [],
+          runningCount: 0,
+          blockedCount: 0,
+          failedCount: 0,
+        },
+      }),
+      { ...child, busy: false },
+    ]);
+    expect(ids(sessionActivity().working)).toEqual([]);
+    expect(sessionActivity().finished.map((e) => e.session.id)).toEqual(["lead-1"]);
+  });
 });
 
 describe("session activity, missing from the list", () => {

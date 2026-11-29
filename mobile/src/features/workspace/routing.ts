@@ -10,3 +10,53 @@ export function projectForRoute<T extends { id: string; path: string }>(
     projects.find((project) => project.path === projectId)
   );
 }
+
+/** Route target for opening a session or child agent, preserving lead context when present. */
+export function sessionRoute(
+  projectId: string,
+  sessionId: string,
+  leadId?: string,
+) {
+  return {
+    pathname: "/project/[projectId]/session/[sessionId]" as const,
+    params: {
+      projectId,
+      sessionId,
+      ...(leadId ? { leadId } : {}),
+    },
+  };
+}
+
+/** Route target for opening a lead's Agent Roster modal. */
+export function agentsRoute(projectId: string, sessionId: string) {
+  return {
+    pathname: "/agents" as const,
+    params: { projectId, sessionId },
+  };
+}
+
+export type NotificationRouteData = {
+  projectId?: string;
+  sessionId?: string;
+  monoId?: string;
+  leadId?: string;
+};
+
+/** Resolves a push or local notification payload into an Expo Router target. */
+export function notificationRoute(data: NotificationRouteData | undefined) {
+  if (!data) return null;
+  if (data.monoId && data.projectId && data.sessionId) {
+    return {
+      pathname: "/session" as const,
+      params: { projectId: data.projectId, sessionId: data.sessionId },
+    };
+  }
+  if (data.monoId) {
+    return {
+      pathname: "/mono/[monoId]" as const,
+      params: { monoId: data.monoId },
+    };
+  }
+  if (!data.projectId || !data.sessionId) return null;
+  return sessionRoute(data.projectId, data.sessionId, data.leadId);
+}

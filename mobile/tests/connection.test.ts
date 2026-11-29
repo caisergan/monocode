@@ -50,6 +50,22 @@ describe("mobile workspace choices", () => {
       ).projects,
     ).toEqual([{ id: "a" }, { id: "later" }]);
   });
+  it("applies project selection to agentSessions and stays compatible when omitted", () => {
+    expect(selectedWorkspace(catalog, { projectIds: ["a"], monoIds: [] })).not.toHaveProperty(
+      "agentSessions",
+    );
+    const withAgents = {
+      ...catalog,
+      agentSessions: [
+        { id: "ag1", projectId: "a" },
+        { id: "ag2", projectId: "b" },
+      ],
+    };
+    expect(
+      selectedWorkspace(withAgents, { projectIds: ["a"], monoIds: [] })
+        .agentSessions?.map((s) => s.id),
+    ).toEqual(["ag1"]);
+  });
 });
 const invitation = {
   version: 1,

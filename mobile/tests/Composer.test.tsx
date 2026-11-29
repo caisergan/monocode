@@ -63,15 +63,18 @@ vi.mock("react-native", () => {
       children,
       onPress,
       accessibilityLabel,
+      accessibilityHint,
       disabled,
     }: {
       children?: ReactNode;
       onPress?: () => void;
       accessibilityLabel?: string;
+      accessibilityHint?: string;
       disabled?: boolean;
     }) => (
       <button
         aria-label={accessibilityLabel}
+        data-hint={accessibilityHint}
         onClick={onPress}
         disabled={disabled}
       >
@@ -567,4 +570,39 @@ it("drops an image pasted meanwhile that would take the restored message past th
   await act(async () => fail(new Error("Desktop went away")));
   expect(held()).toEqual(["One.png", "Two.png"]);
   expect(Alert.alert).toHaveBeenCalledWith("Message not sent", expect.stringContaining("Three.png"));
+});
+
+it("uses useLinkNoun in the offline Send hint and shows queue placeholder when canSteer is false", () => {
+  runtime.offline = true;
+  runtime.noun = "machine";
+  render(true, { busy: false });
+  type("Draft while offline");
+  expect(button("Send").dataset.hint).toBe("Available once your machine reconnects");
+
+  runtime.offline = false;
+  render(true, { busy: true, canSteer: false });
+  expect(container.querySelector("textarea")!.placeholder).toBe("Queue a follow-up…");
+
+  render(true, { busy: true, canSteer: true });
+  expect(container.querySelector("textarea")!.placeholder).toBe("Send a follow-up…");
+});
+
+it("cycles composer modes via the mode chip and shows active Orchestrator pill on leads", () => {
+  const onModeChange = vi.fn();
+  render(true, { mode: "default", onModeChange });
+  act(() => button("Composer mode: Default").click());
+  expect(onModeChange).toHaveBeenCalledWith("orchestrator");
+
+  render(true, { mode: "orchestrator", onModeChange });
+  act(() => button("Composer mode: Orchestrator").click());
+  expect(onModeChange).toHaveBeenCalledWith("plan");
+
+  render(true, { mode: "plan", onModeChange });
+  act(() => button("Composer mode: Plan").click());
+  expect(onModeChange).toHaveBeenCalledWith("default");
+
+  const onOrchestratorPress = vi.fn();
+  render(true, { orchestratorActive: true, onOrchestratorPress });
+  act(() => button("Orchestrator active, open agents").click());
+  expect(onOrchestratorPress).toHaveBeenCalledOnce();
 });

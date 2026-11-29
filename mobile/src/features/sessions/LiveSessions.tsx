@@ -36,6 +36,11 @@ import { GLASS_MIN_OPACITY } from "@/ui/SceneFade";
 import { Ticker, type TickerHandle } from "@/ui/Ticker";
 import { radii, themedStyles, useColors, withAlpha } from "@/ui/theme";
 
+import {
+  leadAgentCountLabel,
+  leadBlockedLabel,
+  sessionNeedsYou,
+} from "./agents";
 import { FinishedSessions } from "./FinishedSessions";
 import { ProviderLogo } from "./ProviderLogo";
 import { TerminalSpinner } from "./TerminalSpinner";
@@ -386,11 +391,12 @@ function MiniPill({
 }) {
   const colors = useColors();
   const styles = useStyles();
-  const waiting = !!session.waiting;
+  const waiting = sessionNeedsYou(session);
   const model = session.modelName || session.model;
+  const agents = leadAgentCountLabel(session.orchestration);
   const detail = waiting
     ? statusLabel(session)
-    : [model, session.branch].filter(Boolean).join(" · ") || "Working";
+    : [agents, model, session.branch].filter(Boolean).join(" · ") || "Working";
 
   const rise = useSharedValue(0);
   useEffect(() => {
@@ -469,6 +475,10 @@ function MiniPill({
 function statusLabel(session: SessionSummary) {
   if (session.waiting === "approval") return "Needs your approval";
   if (session.waiting === "question") return "Has a question for you";
+  const blocked = leadBlockedLabel(session.orchestration);
+  if (blocked) return blocked;
+  const agents = leadAgentCountLabel(session.orchestration);
+  if (agents) return `${agents} working`;
   return "Working";
 }
 
@@ -485,7 +495,7 @@ function Artwork({
 }) {
   const colors = useColors();
   const styles = useStyles();
-  const waiting = !!session.waiting;
+  const waiting = sessionNeedsYou(session);
   const tone = waiting ? colors.caution : colors.accent;
   const reduceMotion = useReducedMotion();
   const glow = useSharedValue(0.6);
@@ -575,10 +585,11 @@ function Subtitle({
   const colors = useColors();
   const styles = useStyles();
   const model = session.modelName || session.model;
-  const waiting = !!session.waiting;
+  const waiting = sessionNeedsYou(session);
+  const agents = leadAgentCountLabel(session.orchestration);
   const detail = waiting
     ? statusLabel(session)
-    : [arrived ? "From desktop" : null, model, session.branch]
+    : [arrived ? "From desktop" : null, agents, model, session.branch]
         .filter(Boolean)
         .join(" · ") || "Working";
   return (

@@ -13,7 +13,32 @@ const state = vi.hoisted(() => ({
   paired: true,
   enabled: true,
   push: false,
-  sessions: [] as { id: string; projectId: string; busy: boolean; waiting: string | null }[],
+  sessions: [] as {
+    id: string;
+    projectId: string;
+    busy: boolean;
+    waiting: string | null;
+    orchestration?: object;
+    agentOf?: { sessionId: string; name: string; title?: string };
+  }[],
+  agentSessions: [] as {
+    id: string;
+    projectId: string;
+    busy: boolean;
+    waiting: string | null;
+    agentOf?: { sessionId: string; name: string; title?: string };
+  }[],
+  lastResponse: null as {
+    actionIdentifier: string;
+    notification: {
+      request: {
+        identifier: string;
+        content: { data?: Record<string, unknown> };
+      };
+    };
+  } | null,
+  routerPush: vi.fn(),
+  clearLastResponse: vi.fn(),
   settings: { status: "undetermined", canAskAgain: true } as {
     status: string;
     canAskAgain: boolean;
@@ -46,12 +71,13 @@ vi.mock("expo-notifications", () => ({
   setNotificationChannelAsync: state.setChannel,
   scheduleNotificationAsync: state.schedule,
   getExpoPushTokenAsync: state.pushToken,
-  useLastNotificationResponse: () => null,
+  useLastNotificationResponse: () => state.lastResponse,
+  clearLastNotificationResponseAsync: state.clearLastResponse,
   DEFAULT_ACTION_IDENTIFIER: "default",
   AndroidImportance: { DEFAULT: 3 },
   IosAuthorizationStatus: { NOT_DETERMINED: 0 },
 }));
-vi.mock("expo-router", () => ({ router: { push: vi.fn() } }));
+vi.mock("expo-router", () => ({ router: { push: state.routerPush } }));
 vi.mock("expo-constants", () => ({
   default: { expoConfig: { extra: { eas: { projectId: "project-id" } } } },
 }));
@@ -59,7 +85,12 @@ vi.mock("@/features/connection/ConnectionProvider", () => ({
   useConnection: () => ({
     pairing: state.paired ? "desktop" : null,
     connected: state.paired,
-    catalog: { sessions: state.sessions, projects: [], push: state.push },
+    catalog: {
+      sessions: state.sessions,
+      agentSessions: state.agentSessions,
+      projects: [],
+      push: state.push,
+    },
     command: state.command,
   }),
 }));
@@ -83,6 +114,8 @@ beforeEach(() => {
   state.enabled = true;
   state.push = false;
   state.sessions = [];
+  state.agentSessions = [];
+  state.lastResponse = null;
   state.settings = { status: "undetermined", canAskAgain: true };
   state.getPermissions.mockImplementation(async () => state.settings);
   state.requestPermissions.mockResolvedValue({ status: "granted" });
@@ -234,4 +267,100 @@ it("retries a push token that failed to come, and posts its own alerts meanwhile
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("deep-links directly to a blocked child agent with leadId and avoids duplicate navigation", async () => {
+  state.lastResponse = {
+    actionIdentifier: "default",
+    notification: {
+      request: {
+        identifier: "notif-1",
+        content: {
+          data: {
+            projectId: "proj-1",
+            sessionId: "agent-api",
+            leadId: "lead-1",
+          },
+        },
+      },
+    },
+  };
+  await render();
+  expect(state.routerPush).toHaveBeenCalledTimes(1);
+  expect(state.routerPush).toHaveBeenCalledWith({
+    pathname: "/project/[projectId]/session/[sessionId]",
+    params: { projectId: "proj-1", sessionId: "agent-api", leadId: "lead-1" },
+  });
+  // Re-rendering with the same response identifier does not push twice.
+  await render();
+  expect(state.routerPush).toHaveBeenCalledTimes(1);
+});
+
+it("notifies once for a blocked child agent with leadId and does not finish a lead with live agents", async () => {
+  state.os = "android";
+  state.sessions = [
+    {
+      id: "lead-1",
+      projectId: "proj-1",
+      busy: true,
+      waiting: null,
+      orchestration: {
+        enabled: true,
+        live: true,
+        agents: [],
+        runningCount: 1,
+        blockedCount: 0,
+        failedCount: 0,
+      },
+    },
+  ];
+  state.agentSessions = [
+    {
+      id: "agent-api",
+      projectId: "proj-1",
+      busy: true,
+      waiting: null,
+      agentOf: { sessionId: "lead-1", name: "api", title: "Ship feature" },
+    },
+  ];
+  await render();
+
+  state.appState = "background";
+  state.sessions = [
+    {
+      ...state.sessions[0],
+      busy: false,
+      orchestration: {
+        enabled: true,
+        live: true,
+        agents: [],
+        runningCount: 0,
+        blockedCount: 1,
+        failedCount: 0,
+      },
+    },
+  ];
+  state.agentSessions = [
+    {
+      ...state.agentSessions[0],
+      busy: false,
+      waiting: "approval",
+    },
+  ];
+  await render();
+
+  expect(state.schedule).toHaveBeenCalledTimes(1);
+  expect(state.schedule).toHaveBeenCalledWith(
+    expect.objectContaining({
+      content: expect.objectContaining({
+        title: "Agent api",
+        body: "Needs your approval",
+        data: {
+          projectId: "proj-1",
+          sessionId: "agent-api",
+          leadId: "lead-1",
+        },
+      }),
+    }),
+  );
 });

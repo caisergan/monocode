@@ -5,9 +5,11 @@ import {
   ReconnectingStatus,
   useOffline,
 } from "@/features/connection/ConnectionNotice";
+import { useConnection } from "@/features/connection/ConnectionProvider";
 import { hasNativeTranscript } from "@/features/connection/nativeLink";
 import { useProjectChanges } from "@/features/connection/useProjectChanges";
 import { useProjectWorktrees } from "@/features/connection/useProjectWorktrees";
+import { agentsRoute, sessionRoute } from "@/features/workspace/routing";
 import type { Project, SessionSummary } from "@/features/workspace/types";
 import { use, useCallback, useEffect, useState, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet } from "react-native";
@@ -31,7 +33,9 @@ import { useModelCatalog } from "@/features/models/useModelCatalog";
 import { useOpenSessionAfterStarting } from "@/features/settings/newSessions";
 import type { Attachment } from "@/features/sessions/attachments";
 import { Composer } from "@/features/sessions/Composer";
+import { AgentRequestsBanner } from "@/features/sessions/AgentRequestsBanner";
 import { ApprovalCard } from "@/features/sessions/ApprovalCard";
+import { ChildAgentBanner } from "@/features/sessions/ChildAgentBanner";
 import { QuestionCard } from "@/features/sessions/QuestionCard";
 import { EmptySession } from "@/features/sessions/EmptySession";
 import {
@@ -93,16 +97,28 @@ import { usePushedIn, usePushStarted } from "@/ui/usePushedIn";
 export function ProjectScreen({
   project,
   sessionId,
+  leadId,
   sheet = false,
   title,
 }: {
   project: Project;
   sessionId: string | undefined;
+  /** Parent lead ID when opened via deep-link or Agent Roster for a child agent. */
+  leadId?: string;
   sheet?: boolean;
   /** Its title until the session is in the catalog, which may leave it out. */
   title?: string;
 }) {
-  const { startSession, sendMessage, stop } = useWorkspace();
+  const {
+    startSession,
+    sendMessage,
+    stop,
+    stopAgent,
+    closeAgent,
+    findSession,
+  } = useWorkspace();
+  const { catalog: connectionCatalog } = useConnection();
+  const orchestratorModes = connectionCatalog?.orchestratorModes === true;
   const [openAfterStarting] = useOpenSessionAfterStarting();
   const colors = useColors();
   const drawer = useDrawerActions();
@@ -113,7 +129,14 @@ export function ProjectScreen({
   useDrawerSwipe(!sessionId);
   const blurTarget = use(GlassBlurTarget);
   // What it runs with, as the model picker, a route over it, sets it.
-  const { session, chosen, startAccess, accounts } = useSessionChoice(project, sessionId);
+  const {
+    session,
+    chosen,
+    startAccess,
+    accounts,
+    mode: pickedMode,
+    pickMode,
+  } = useSessionChoice(project, sessionId);
   useForgetChoiceOnLeave(project.id, sessionId);
   // Open, however it was reached, a session is off the finished deck, and
   // stays off it as it finishes in front of the user.
@@ -122,6 +145,28 @@ export function ProjectScreen({
   // before, would hold the slide back.
   const pushStarted = usePushStarted(!!sessionId);
   const conversation = useConversation(sessionId ?? null, pushStarted);
+  const orchestration =
+    conversation.orchestration ?? session?.orchestration ?? null;
+  const rawAgentParent = conversation.agentOf ?? session?.agentOf ?? null;
+  const agentParent = rawAgentParent
+    ? rawAgentParent.title
+      ? rawAgentParent
+      : {
+          ...rawAgentParent,
+          title: findSession?.(rawAgentParent.sessionId)?.title,
+        }
+    : leadId
+      ? {
+          sessionId: leadId,
+          name: session?.title || "Agent",
+          title: findSession?.(leadId)?.title,
+        }
+      : null;
+  const agentRequests = conversation.agentRequests ?? [];
+  const orchestratorActive = !!orchestration?.enabled;
+  const activeMode = pickedMode ?? conversation.mode ?? "default";
+  const showModeToggle =
+    orchestratorModes && !agentParent && !orchestratorActive;
 
   // Where a new session works, shared by the header and expanded composer.
   const [workspace, setWorkspace] = useState<Workspace>({ mode: "current" });
@@ -251,6 +296,9 @@ export function ProjectScreen({
             ...(workspace.mode === "existing"
               ? { worktreePath: workspace.worktree.path }
               : {}),
+            ...(showModeToggle && activeMode !== "default"
+              ? { mode: activeMode }
+              : {}),
           },
           attachments,
         ),
@@ -266,11 +314,20 @@ export function ProjectScreen({
     }
   };
 
-  function openSession(id: string) {
-    router.push({
-      pathname: "/project/[projectId]/session/[sessionId]",
-      params: { projectId: project.id, sessionId: id },
-    });
+  function openSession(id: string, parentLeadId?: string) {
+    router.push(sessionRoute(project.id, id, parentLeadId));
+  }
+
+  function openAgents() {
+    if (!sessionId) return;
+    router.push(agentsRoute(project.id, sessionId));
+  }
+
+  function openParentLead() {
+    if (!agentParent) return;
+    const target = sessionRoute(project.id, agentParent.sessionId);
+    if (typeof router.navigate === "function") router.navigate(target);
+    else router.push(target);
   }
 
   const sessionNotice = useSessionErrorNotice(sessionId);
@@ -318,6 +375,12 @@ export function ProjectScreen({
       worktreePath={worktreePath}
       harness={harness}
       changed={changes.length}
+      orchestration={orchestration}
+      onOpenAgents={
+        orchestration && (orchestration.enabled || orchestration.agents.length > 0)
+          ? openAgents
+          : undefined
+      }
       onSettings={openSettings}
     />
   ) : null;
@@ -325,9 +388,31 @@ export function ProjectScreen({
   return (
     <SessionScreen
       // Where a new session will work, under the tabs and in view across its
-      // pages; a session's composer shows where it does.
+      // pages; a child agent shows its parent lead breadcrumb and controls here.
       below={
-        sessionId ? undefined : offline ? (
+        sessionId ? (
+          agentParent ? (
+            <ChildAgentBanner
+              parent={agentParent}
+              busy={conversation.busy || !!session?.busy}
+              offline={offline}
+              onOpenLead={openParentLead}
+              onStop={
+                stopAgent
+                  ? () => stopAgent(agentParent.sessionId, agentParent.name)
+                  : undefined
+              }
+              onClose={
+                closeAgent
+                  ? async () => {
+                      await closeAgent(agentParent.sessionId, agentParent.name);
+                      openParentLead();
+                    }
+                  : undefined
+              }
+            />
+          ) : undefined
+        ) : offline ? (
           // Nothing to pick from while the desktop can't be reached.
           <ReconnectingStatus />
         ) : (
@@ -358,6 +443,14 @@ export function ProjectScreen({
       dockStyle={sessionId ? undefined : pages.slide}
       composer={
         <>
+          {sessionId && agentRequests.length > 0 ? (
+            <AgentRequestsBanner
+              requests={agentRequests}
+              onOpenAgent={(agentSessionId) =>
+                openSession(agentSessionId, sessionId)
+              }
+            />
+          ) : null}
           {sessionId && conversation.approval ? (
             <ApprovalCard conversationId={sessionId} approval={conversation.approval} />
           ) : null}
@@ -376,6 +469,13 @@ export function ProjectScreen({
             model={model}
             effort={effort}
             harness={harness}
+            canSteer={sessionId ? conversation.canSteer : undefined}
+            orchestratorActive={sessionId ? orchestratorActive : false}
+            onOrchestratorPress={
+              sessionId && orchestratorActive ? openAgents : undefined
+            }
+            mode={showModeToggle ? activeMode : undefined}
+            onModeChange={showModeToggle ? pickMode : undefined}
             onModelPress={() =>
               router.push({
                 pathname: "/models",
@@ -391,7 +491,13 @@ export function ProjectScreen({
                   onStop: () => stop(sessionId),
                   onSend: (text: string, attachments: Attachment[]) => {
                     markStartedHere(sessionId);
-                    return sendMessage(sessionId, text, attachments);
+                    const sendOptions =
+                      showModeToggle && activeMode !== "default"
+                        ? { mode: activeMode }
+                        : undefined;
+                    return sendOptions
+                      ? sendMessage(sessionId, text, attachments, sendOptions)
+                      : sendMessage(sessionId, text, attachments);
                   },
                   workspace: (
                     <WorkspaceLine

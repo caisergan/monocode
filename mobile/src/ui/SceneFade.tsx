@@ -49,6 +49,7 @@ const MODAL_ROUTES = [
   "/file",
   "/diff",
   "/mono-new",
+  "/agents",
 ];
 export const isModalRoute = (pathname: string) =>
   MODAL_ROUTES.some((route) => pathname === route || pathname.startsWith(`${route}/`));

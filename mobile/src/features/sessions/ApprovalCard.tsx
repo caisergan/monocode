@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Alert, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { useConnection } from "@/features/connection/ConnectionProvider";
-import type { ApprovalPrompt } from "@/features/workspace/types";
+import type { ApprovalDecision, ApprovalPrompt } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { Icon, type IconName } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
@@ -54,14 +54,14 @@ function ApprovalForm({
   const colors = useColors();
   const { approve } = useWorkspace();
   const { connected } = useConnection();
-  const [sending, setSending] = useState<"allow" | "deny" | null>(null);
-  const decide = async (decision: "allow" | "deny") => {
+  const [sending, setSending] = useState<ApprovalDecision | null>(null);
+  const decide = async (decision: ApprovalDecision) => {
     setSending(decision);
     try {
       await approve(conversationId, approval.requestId, decision);
     } catch (reason) {
       Alert.alert(
-        decision === "allow" ? "Not allowed" : "Not denied",
+        decision === "deny" ? "Not denied" : "Not allowed",
         reason instanceof Error ? reason.message : String(reason),
       );
     } finally {
@@ -111,6 +111,23 @@ function ApprovalForm({
         >
           <Text style={styles.denyLabel}>{sending === "deny" ? "Denying…" : "Deny"}</Text>
         </Pressable>
+        {approval.canRemember ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ disabled }}
+            disabled={disabled}
+            onPress={() => void decide("session")}
+            style={({ pressed }) => [
+              styles.remember,
+              disabled && styles.disabled,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={styles.rememberLabel}>
+              {sending === "session" ? "Allowing…" : "Allow for session"}
+            </Text>
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ disabled }}
@@ -172,9 +189,10 @@ const useStyles = themedStyles((colors) => ({
   },
   footer: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "flex-end",
-    gap: 16,
+    gap: 10,
     marginTop: 6,
   },
   offline: {
@@ -184,10 +202,26 @@ const useStyles = themedStyles((colors) => ({
   },
   deny: {
     paddingVertical: 4,
+    paddingHorizontal: 4,
   },
   denyLabel: {
     color: colors.muted,
     fontSize: 14,
+  },
+  remember: {
+    height: 34,
+    paddingHorizontal: 14,
+    borderRadius: radii.pill,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.fill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+  },
+  rememberLabel: {
+    color: colors.content,
+    fontSize: 13.5,
+    fontWeight: "600",
   },
   allow: {
     height: 34,

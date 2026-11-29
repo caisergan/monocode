@@ -117,6 +117,60 @@ export type MonoSubsessions = {
 // The desktop's RuntimeMode (src/features/sessions/model/session.ts).
 export type RuntimeMode = "supervised" | "auto-accept-edits" | "auto" | "full-access";
 
+export type SessionMode = "default" | "plan" | "orchestrator";
+
+export type ApprovalDecision = "allow" | "deny" | "session";
+
+export type AgentStatus =
+  | "queued"
+  | "running"
+  | "blocked"
+  | "completed"
+  | "failed"
+  | "stopped"
+  | "closed";
+
+export type AgentEntry = {
+  sessionId?: string;
+  name: string;
+  title: string;
+  harness: Harness;
+  model?: string;
+  modelName?: string;
+  branch?: string;
+  status: AgentStatus;
+  outcome?: "completed" | "failed" | "stopped";
+  waiting?: "approval" | "question";
+  updatedAt?: number;
+};
+
+export type AgentRequest = {
+  sessionId: string;
+  name: string;
+  title: string;
+  kind: "approval" | "question";
+  approval?: ApprovalPrompt;
+  question?: QuestionPrompt;
+};
+
+export type OrchestrationDriver = "host" | "desktop" | "offline";
+
+export type OrchestrationInfo = {
+  enabled: boolean;
+  live: boolean;
+  driver?: OrchestrationDriver;
+  agents: AgentEntry[];
+  runningCount: number;
+  blockedCount: number;
+  failedCount: number;
+};
+
+export type AgentParentRef = {
+  sessionId: string;
+  name: string;
+  title?: string;
+};
+
 export type SessionSummary = {
   id: string;
   projectId: string;
@@ -135,6 +189,10 @@ export type SessionSummary = {
   busy?: boolean;
   /** What it waits on the user for; absent from an older desktop. */
   waiting?: "approval" | "question";
+  /** Orchestration roster and live rollup when this session is a lead. */
+  orchestration?: OrchestrationInfo;
+  /** Set when this session is a child agent spawned by an orchestrator lead. */
+  agentOf?: AgentParentRef;
 };
 
 // The desktop's UserQuestionPrompt (src/features/sessions/model/userQuestion.ts):
@@ -159,14 +217,15 @@ export type QuestionReply =
   | { kind: "answered"; answers: Record<string, string[]>; custom?: Record<string, string> }
   | { kind: "skipped" };
 
-/** What a machine's agent waits on the user to allow: a command to run, say.
- *  A desktop keeps its approvals to itself and sends none. */
+/** What an agent waits on the user to allow: a command to run, say. */
 export type ApprovalPrompt = {
   requestId: number;
   title: string;
   detail?: string;
   /** The tool's kind, such as "shell" or "edit". */
   kind?: string;
+  /** True when the backend supports remembering this approval for the session. */
+  canRemember?: boolean;
 };
 
 /** Phone-local identity for one showing, even when the desktop reuses an ID. */
@@ -216,7 +275,7 @@ export type TurnItem =
       entries: FoldEntry[];
     }
   | { type: "work"; id: string; live: boolean; phases: WorkPhase[] }
-  | { type: "notice"; id: string; text: string; error?: boolean }
+  | { type: "notice"; id: string; text: string; error?: boolean; kind?: string; detail?: string }
   /** Sessions a Mono started, as cards under the reply after the launch. */
   | { type: "sessions"; id: string; sessions: LaunchedSession[] }
   /** A Mono's suggested replies; `chosen` is the reply sent after them. */

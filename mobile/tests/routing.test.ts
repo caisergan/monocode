@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { projectForRoute } from "@/features/workspace/routing";
+import {
+  agentsRoute,
+  notificationRoute,
+  projectForRoute,
+  sessionRoute,
+} from "@/features/workspace/routing";
 
 describe("desktop project routes", () => {
   it.each([
@@ -21,5 +26,35 @@ describe("desktop project routes", () => {
     expect(projectForRoute(projects, "b")).toBe(projects[1]);
     expect(projectForRoute(projects, "missing")).toBeUndefined();
     expect(projectForRoute(projects, undefined)).toBeUndefined();
+  });
+
+  it("builds lead, child-agent, roster, and notification deep-link routes", () => {
+    expect(sessionRoute("p1", "s1")).toEqual({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: { projectId: "p1", sessionId: "s1" },
+    });
+    expect(sessionRoute("p1", "agent-1", "lead-1")).toEqual({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: { projectId: "p1", sessionId: "agent-1", leadId: "lead-1" },
+    });
+    expect(agentsRoute("p1", "lead-1")).toEqual({
+      pathname: "/agents",
+      params: { projectId: "p1", sessionId: "lead-1" },
+    });
+    expect(
+      notificationRoute({
+        projectId: "p1",
+        sessionId: "agent-1",
+        leadId: "lead-1",
+      }),
+    ).toEqual({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: { projectId: "p1", sessionId: "agent-1", leadId: "lead-1" },
+    });
+    expect(notificationRoute({ monoId: "m1" })).toEqual({
+      pathname: "/mono/[monoId]",
+      params: { monoId: "m1" },
+    });
+    expect(notificationRoute(undefined)).toBeNull();
   });
 });

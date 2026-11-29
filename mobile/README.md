@@ -20,7 +20,8 @@ The routes are in `src/app/`:
 
 - `_layout.tsx` gates the workspace behind pairing and keeps one navigation stack inside `WorkspaceLayout`. A projects/recent-sessions sidebar appears when the container has at least 740 points of usable width; narrower containers keep compact navigation. This width-based behavior also applies to tablets and wide Android windows.
 - `project/[projectId]/index.tsx` is the new session screen for a project.
-- `project/[projectId]/session/[sessionId].tsx` is a session transcript.
+- `project/[projectId]/session/[sessionId].tsx` is a session transcript (accepting an optional `leadId` param for child agent deep-links).
+- `agents.tsx` is a modal sheet showing an orchestrator lead's Agent Roster.
 - `mono/[monoId].tsx` is a mono's conversation.
 
 On iPhone Duo running iOS 27.1 or newer, folding in portrait to an opening of about 120° or less focuses the visible chat composer. A slight bend does not trigger it; opening past 150° rearms it. Dismissing the keyboard keeps it dismissed until you leave and re-enter that posture. Folding while the composer is unavailable or a sheet/menu is presented does not defer focus until later. Other devices keep manual keyboard focus. In Device Hub, disable **Device → Keyboard → Simulate Hardware Keyboard** to test the onscreen keyboard.
@@ -35,13 +36,23 @@ Pairing codes expire after 15 minutes and work once. The shared Rust module uses
 
 Remote connections go directly to the desktop. Automatic NAT-PMP/UPnP router mapping is enabled when mobile access is first enabled. A restrictive router or carrier NAT can require a reachable VPN address or manual UDP forwarding to port **38416**. Configure the remote address before generating a code. The desktop must remain awake and running.
 
-Workspace lists refresh while the phone is active. Opening a conversation reads its latest 200 user/assistant blocks from the desktop, with active conversation updates, text sending, starting sessions and stopping turns. The changes view reads real Git changes on demand. Agent approvals and questions still need attention on the desktop. The app retains the workspace list for offline navigation and keeps failed-send drafts; it does not queue commands offline.
+Workspace lists refresh while the phone is active. Opening a conversation reads its latest 200 user/assistant blocks from the desktop, with active conversation updates, text sending, starting sessions, stopping turns, and answering agent questions and approvals directly on the phone (including **Allow for session** when supported). The changes view reads real Git changes on demand. The app retains the workspace list for offline navigation and keeps failed-send drafts; it does not queue commands offline.
+
+## Orchestration & approvals on mobile
+
+When paired with a desktop or remote MonoCode host that advertises orchestration and approval capabilities:
+
+- **Orchestrator & Plan composer modes**: Tap the mode chip beside the model picker in the expanded composer to switch between **Default**, **Orchestrator**, and **Plan** modes (when `orchestratorModes` is supported). Draft mode is kept per draft/session and preserved if a send is retried. Active orchestrator leads display an **Orchestrator** indicator pill in the composer.
+- **Agent Roster (`agents.tsx`)**: Open a lead's roster from the toolbar chip, composer Orchestrator pill, or the orchestration badge on lead session cards. The roster shows who is driving the lead (**Autonomous on host**, **Driven by desktop**, or **Desktop offline**), live counts, active agents with **Stop** and **Close** controls, a collapsible **past agents** section with outcome badges, and a confirmed **Stop lead & all agents** action.
+- **Lead ↔ Agent navigation & blocked-agent attention**: Child agents stay out of top-level session lists, live/finished decks, and Recents while remaining searchable with parent lead context. Leads stay in the **Live** deck while any child agent is working or blocked. When viewing a lead with blocked child agents, an attention card appears above the composer to **Allow**, **Allow for session** (when `canRemember` is set), or **Deny** approvals inline, or **Open agent** for full context and questions. Child agent chats show a compact parent-lead breadcrumb (`← Lead · <agent>`) with quick Stop and Close actions, and push notifications deep-link directly to blocked child agents while preserving lead context.
+- **Collapsible agent updates**: Orchestration updates in a lead's transcript render as collapsible **Update from agents** rows that tap to expand full details.
+- **Filtering & waiting indicators**: Session cards show distinct **Needs approval** and **Needs answer** caution badges, and the session filter menu includes a **Needs you** filter covering waiting sessions and leads with blocked child agents.
 
 The transport is an Expo local native module in `modules/monocode-link`, built by `scripts/build-native-link.mjs`. **Expo Go cannot load it**; rebuild the development app after changing native code. `npm run native:ios` and `npm run native:android` build the library separately. Generated native libraries and platform folders are ignored by Git.
 
 ## Pair with a machine
 
-The app can also work with a MonoCode host on another machine without the desktop running. In desktop **Settings → Connections**, choose **Pair phone** on the machine and scan its code; the phone reaches the host through Tailscale Serve (see `docs/remote-access.md`). Requests go to the host's `/mobile` route over HTTPS, or HTTP inside the tailnet, through the same native module: `crates/mobile-link/src/machine.rs` carries them, and the host answers in `host/mobile.ts` with the same shapes a desktop sends. **Settings → Connections** on the phone switches between paired desktops and machines. A machine also sends the approval its agent waits on, which the phone answers from a card over the composer.
+The app can also work with a MonoCode host on another machine without the desktop running. In desktop **Settings → Connections**, choose **Pair phone** on the machine and scan its code; the phone reaches the host through Tailscale Serve (see `docs/remote-access.md`). Requests go to the host's `/mobile` route over HTTPS, or HTTP inside the tailnet, through the same native module: `crates/mobile-link/src/machine.rs` carries them, and the host answers in `host/mobile.ts` with the same shapes a desktop sends. **Settings → Connections** on the phone switches between paired desktops and machines. Both desktops and remote hosts use the same unified wire contract for approvals and orchestration.
 
 ## Switch provider accounts
 

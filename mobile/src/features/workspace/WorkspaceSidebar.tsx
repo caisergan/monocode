@@ -3,6 +3,14 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ProjectMascot } from "@/features/mascots/ProjectMascot";
+import {
+  filterTopLevelSessions,
+  isSessionLive,
+  leadAgentCountLabel,
+  leadBlockedLabel,
+  sessionNeedsYou,
+  waitingLabel,
+} from "@/features/sessions/agents";
 import { ProviderLogo } from "@/features/sessions/ProviderLogo";
 import { Icon } from "@/ui/Icon";
 import { themedStyles, useColors } from "@/ui/theme";
@@ -21,7 +29,7 @@ export function WorkspaceSidebar() {
   const { projects, sessions, monos } = useWorkspace();
   const params = useGlobalSearchParams<{ projectId?: string; sessionId?: string; monoId?: string }>();
   const selected = projectForRoute(projects, params.projectId);
-  const recent = sessions
+  const recent = filterTopLevelSessions(sessions)
     .filter((session) => projects.some((project) => project.id === session.projectId))
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, RECENT_LIMIT);
@@ -82,34 +90,60 @@ export function WorkspaceSidebar() {
         ))}
 
         <Text accessibilityRole="header" style={styles.section}>Recent sessions</Text>
-        {recent.map((session) => (
-          <Pressable
-            key={session.id}
-            accessibilityRole="button"
-            accessibilityLabel={`Open session ${session.title || "Untitled session"}`}
-            accessibilityState={{ selected: params.sessionId === session.id }}
-            onPress={() => {
-              if (params.sessionId === session.id) return;
-              router.navigate({
-                pathname: "/project/[projectId]/session/[sessionId]",
-                params: { projectId: session.projectId, sessionId: session.id },
-              });
-            }}
-            style={({ pressed }) => [styles.row, params.sessionId === session.id && styles.selected, pressed && styles.pressed]}
-          >
-            <ProviderLogo harness={session.harness} size={18} color={colors.muted} />
-            <View style={styles.session}>
-              <Text numberOfLines={2} style={styles.sessionTitle}>{session.title || "Untitled session"}</Text>
-              <Text numberOfLines={1} style={styles.meta}>
-                {projects.find((project) => project.id === session.projectId)?.name}
-                {" · "}{session.waiting ? "Needs attention" : session.busy ? "Working" : relativeTime(session.updatedAt)}
-              </Text>
-            </View>
-            {session.busy || session.waiting ? (
-              <View style={[styles.dot, { backgroundColor: session.waiting ? colors.caution : colors.accent }]} />
-            ) : null}
-          </Pressable>
-        ))}
+        {recent.map((session) => {
+          const live = isSessionLive(session);
+          const needsYou = sessionNeedsYou(session);
+          const waiting = waitingLabel(session.waiting);
+          const blocked = leadBlockedLabel(session.orchestration);
+          const agents = leadAgentCountLabel(session.orchestration);
+          const statusText =
+            waiting ??
+            blocked ??
+            (live ? "Working" : relativeTime(session.updatedAt));
+          return (
+            <Pressable
+              key={session.id}
+              accessibilityRole="button"
+              accessibilityLabel={`Open session ${session.title || "Untitled session"}`}
+              accessibilityState={{ selected: params.sessionId === session.id }}
+              onPress={() => {
+                if (params.sessionId === session.id) return;
+                router.navigate({
+                  pathname: "/project/[projectId]/session/[sessionId]",
+                  params: { projectId: session.projectId, sessionId: session.id },
+                });
+              }}
+              style={({ pressed }) => [styles.row, params.sessionId === session.id && styles.selected, pressed && styles.pressed]}
+            >
+              <ProviderLogo harness={session.harness} size={18} color={colors.muted} />
+              <View style={styles.session}>
+                <Text numberOfLines={2} style={styles.sessionTitle}>{session.title || "Untitled session"}</Text>
+                <Text numberOfLines={1} style={[styles.meta, needsYou && styles.metaCaution]}>
+                  {projects.find((project) => project.id === session.projectId)?.name}
+                  {" · "}{statusText}
+                </Text>
+                {agents || blocked ? (
+                  <View style={styles.badges}>
+                    {agents ? (
+                      <View style={styles.badge}>
+                        <Icon name="layers" size={10} color={colors.muted} />
+                        <Text style={styles.badgeText} numberOfLines={1}>{agents}</Text>
+                      </View>
+                    ) : null}
+                    {blocked ? (
+                      <View style={styles.cautionBadge}>
+                        <Text style={styles.cautionBadgeText} numberOfLines={1}>{blocked}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+              {live || needsYou ? (
+                <View style={[styles.dot, { backgroundColor: needsYou ? colors.caution : colors.accent }]} />
+              ) : null}
+            </Pressable>
+          );
+        })}
         {!recent.length ? <Text style={styles.empty}>No recent sessions.</Text> : null}
       </ScrollView>
     </View>
@@ -130,6 +164,27 @@ const useStyles = themedStyles((colors) => ({
   session: { flex: 1, gap: 4 },
   sessionTitle: { color: colors.content, fontSize: 14, lineHeight: 19 },
   meta: { color: colors.muted, fontSize: 11 },
+  metaCaution: { color: colors.caution, fontWeight: "600" },
+  badges: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4, marginTop: 2 },
+  badge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+    backgroundColor: colors.fill,
+  },
+  badgeText: { color: colors.muted, fontSize: 10.5, fontWeight: "500" },
+  cautionBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+    backgroundColor: colors.selection,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.caution,
+  },
+  cautionBadgeText: { color: colors.caution, fontSize: 10.5, fontWeight: "600" },
   dot: { width: 6, height: 6, borderRadius: 3 },
   empty: { color: colors.muted, fontSize: 13, marginHorizontal: 10, marginVertical: 12 },
 }));

@@ -14,13 +14,18 @@ import {
 import Svg, { Circle, Path } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import type { SessionSummary } from "@/features/workspace/types";
+import type {
+  OrchestrationInfo,
+  SessionSummary,
+} from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
+import { Icon } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
 import { ChoiceMenu } from "@/ui/ChoiceMenu";
 import { useContentWidth } from "@/ui/ContentPane";
 import { themedStyles, useColors } from "@/ui/theme";
 
+import { leadAgentCountLabel, leadBlockedLabel, leadRollup } from "./agents";
 import { useSessionActions } from "./useSessionActions";
 
 const failed = (title: string) => (reason: unknown) =>
@@ -108,6 +113,8 @@ export function SessionToolbar({
   worktreePath,
   harness,
   changed,
+  orchestration,
+  onOpenAgents,
   onSettings,
 }: {
   projectId: string;
@@ -119,6 +126,10 @@ export function SessionToolbar({
   harness?: string;
   /** Files changed in the session's working copy. */
   changed: number;
+  /** Orchestration info when this session is a lead; shows the Agents chip. */
+  orchestration?: OrchestrationInfo | null;
+  /** Opens the lead's Agent Roster modal. */
+  onOpenAgents?: () => void;
   onSettings: () => void;
 }) {
   const { archiveSession, deleteSession, renameSession } = useWorkspace();
@@ -127,6 +138,17 @@ export function SessionToolbar({
   const colors = useColors();
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState("");
+  const showAgents =
+    !!onOpenAgents &&
+    !!orchestration &&
+    (orchestration.enabled || orchestration.agents.length > 0);
+  const rollup = leadRollup(orchestration);
+  const agentCount = rollup.open > 0 ? rollup.open : rollup.total;
+  const agentsLabel = leadAgentCountLabel(orchestration) ?? "Agents";
+  const blockedLabel = leadBlockedLabel(orchestration);
+  const agentsA11y = blockedLabel
+    ? `Agents, ${agentsLabel}, ${blockedLabel}`
+    : `Agents, ${agentsLabel}`;
 
   const openChanges = () =>
     router.push({
@@ -181,6 +203,31 @@ export function SessionToolbar({
     return (
       <View style={styles.androidToolbar}>
         <LiquidView borderRadius={24} innerStyle={styles.androidActions}>
+          {showAgents ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={agentsA11y}
+              onPress={onOpenAgents}
+              style={styles.androidAgentsChip}
+            >
+              <Icon
+                name="layers"
+                size={16}
+                color={rollup.blocked > 0 ? colors.caution : colors.content}
+              />
+              {agentCount > 0 ? (
+                <Text
+                  style={[
+                    styles.androidAgentsCount,
+                    rollup.blocked > 0 && { color: colors.caution },
+                  ]}
+                >
+                  {agentCount}
+                </Text>
+              ) : null}
+              {rollup.blocked > 0 ? <View style={styles.cautionDot} /> : null}
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`Changes, ${changed} ${changed === 1 ? "file" : "files"}`}
@@ -304,6 +351,20 @@ export function SessionToolbar({
 
   return (
     <Stack.Toolbar placement="right">
+      {showAgents ? (
+        <Stack.Toolbar.Button
+          icon="square.stack.3d.up"
+          tintColor={rollup.blocked > 0 ? colors.caution : undefined}
+          accessibilityLabel={agentsA11y}
+          onPress={onOpenAgents}
+        >
+          {rollup.blocked > 0 ? (
+            <Stack.Toolbar.Badge>{String(rollup.blocked)}</Stack.Toolbar.Badge>
+          ) : agentCount > 0 ? (
+            <Stack.Toolbar.Badge>{String(agentCount)}</Stack.Toolbar.Badge>
+          ) : null}
+        </Stack.Toolbar.Button>
+      ) : null}
       <Stack.Toolbar.Button
         icon="plus.forwardslash.minus"
         accessibilityLabel={`Changes, ${changed} ${changed === 1 ? "file" : "files"}`}
@@ -371,6 +432,26 @@ const useStyles = themedStyles((colors) => ({
     height: 44,
     alignItems: "center",
     justifyContent: "center",
+  },
+  androidAgentsChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    height: 44,
+    paddingLeft: 12,
+    paddingRight: 8,
+  },
+  androidAgentsCount: {
+    color: colors.content,
+    fontSize: 13,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+  },
+  cautionDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: colors.caution,
   },
   badge: {
     position: "absolute",

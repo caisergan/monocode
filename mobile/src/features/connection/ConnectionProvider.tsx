@@ -14,9 +14,13 @@ import Constants from "expo-constants";
 import * as SecureStore from "expo-secure-store";
 import Storage from "expo-sqlite/kv-store";
 import type {
+  AgentParentRef,
+  AgentRequest,
   ApprovalPrompt,
+  OrchestrationInfo,
   Project,
   Mono,
+  SessionMode,
   SessionSummary,
   Message,
   QuestionPrompt,
@@ -38,6 +42,8 @@ export type Catalog = {
   projects: Project[];
   monos: Mono[];
   sessions: SessionSummary[];
+  /** Child agent sessions spawned by orchestrator leads; absent from older backends. */
+  agentSessions?: SessionSummary[];
   addresses?: Desktop["addresses"];
   /** The desktop answers Mono profiles, editing, reset, delete and create;
    *  the older desktop app sends no such flag. */
@@ -47,9 +53,12 @@ export type Catalog = {
   push?: boolean;
   /** The desktop reads and saves a Mono's soul and memory for the phone. */
   monoFiles?: boolean;
-  /** Sends the approval an agent waits on, for the phone to answer; a
-   *  machine's host does, a desktop leaves approvals to itself. */
+  /** Sends the approval an agent waits on, for the phone to answer. */
   approvals?: boolean;
+  /** Supports orchestration lead/agent rosters and agent controls. */
+  orchestration?: boolean;
+  /** Supports composer mode switching (Orchestrator / Plan). */
+  orchestratorModes?: boolean;
 };
 const EMPTY: Catalog = { projects: [], monos: [], sessions: [] };
 /** The connection in use, as older builds kept their one desktop. */
@@ -393,6 +402,14 @@ function withUnchanged(previous: Catalog, next: Catalog): Catalog {
     projects: sameItems(previous.projects, next.projects),
     monos: sameItems(previous.monos, next.monos),
     sessions: sameItems(previous.sessions, next.sessions),
+    ...(next.agentSessions !== undefined
+      ? {
+          agentSessions: sameItems(
+            previous.agentSessions ?? [],
+            next.agentSessions,
+          ),
+        }
+      : {}),
   };
 }
 function sameItems<T extends { id: string }>(previous: T[], next: T[]): T[] {
@@ -419,8 +436,18 @@ export type Conversation = {
   /** What the agent waits on the user to answer; absent from an older desktop. */
   question?: QuestionPrompt | null;
   usageLimit?: UsageLimitState | null;
-  /** What the agent waits on the user to allow; only a machine sends it. */
+  /** What the agent waits on the user to allow. */
   approval?: ApprovalPrompt | null;
+  /** Orchestration state when this conversation is a lead. */
+  orchestration?: OrchestrationInfo | null;
+  /** Parent lead reference when this conversation is a child agent. */
+  agentOf?: AgentParentRef | null;
+  /** Pending approval/question requests from blocked child agents. */
+  agentRequests?: AgentRequest[] | null;
+  /** Whether mid-turn messages steer immediately (false means queued). */
+  canSteer?: boolean;
+  /** Active composer/session mode reported by the backend. */
+  mode?: SessionMode;
 };
 
 /**
@@ -477,4 +504,19 @@ export function useMonoTools() {
 /** Whether the desktop lets the phone edit a Mono's soul and memory. */
 export function useMonoFiles() {
   return useConnection().catalog.monoFiles === true;
+}
+
+/** Whether the backend supports orchestration lead/agent rosters and controls. */
+export function useOrchestration() {
+  return useConnection().catalog.orchestration === true;
+}
+
+/** Whether the backend supports composer mode toggling (Orchestrator / Plan). */
+export function useOrchestratorModes() {
+  return useConnection().catalog.orchestratorModes === true;
+}
+
+/** Whether the backend forwards agent approvals to the phone. */
+export function useApprovals() {
+  return useConnection().catalog.approvals === true;
 }

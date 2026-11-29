@@ -6,10 +6,19 @@ import { AppState, Platform } from "react-native";
 
 import { useConnection } from "@/features/connection/ConnectionProvider";
 import {
+  collectAgentSessions,
+  filterTopLevelSessions,
+  isSessionLive,
+} from "@/features/sessions/agents";
+import {
   NOTIFICATION_CATEGORIES,
   useNotificationPreferences,
   type NotificationCategory,
 } from "@/features/settings/notifications";
+import {
+  notificationRoute,
+  type NotificationRouteData,
+} from "@/features/workspace/routing";
 import type { SessionSummary } from "@/features/workspace/types";
 
 // Only for when the app is out of view; one landing as it comes back stays
@@ -26,12 +35,10 @@ Notifications.setNotificationHandler({
   },
 });
 
-type Seen = Pick<SessionSummary, "busy" | "waiting">;
-type Data = { projectId: string; sessionId: string };
+type Seen = { live: boolean; waiting?: SessionSummary["waiting"] };
+type Data = { projectId: string; sessionId: string; leadId?: string };
 /** Further and further apart, for a push token that didn't come. */
 const RETRY_MS = [5_000, 15_000, 45_000];
-/** Where a pushed notification opens: a session, or a Mono's chat. */
-type Target = Partial<Data> & { monoId?: string };
 const SESSION_CHANNEL = "sessions";
 
 /**
@@ -53,9 +60,11 @@ export function SessionNotifications() {
   useEffect(() => {
     current.current = preferences;
   });
-  // Each session as last seen; null until a list from the desktop itself
-  // arrives, as the one cached from last time is no news.
+  // Each session (and child agent) as last seen; null until a list from the
+  // desktop itself arrives, as the one cached from last time is no news.
   const seen = useRef<Map<string, Seen> | null>(null);
+  // Avoid re-handling the same tapped notification response on re-renders.
+  const handledResponse = useRef<string | null>(null);
   const anyOn = NOTIFICATION_CATEGORIES.some(({ id }) =>
     preferences.enabled(id),
   );
@@ -155,12 +164,17 @@ export function SessionNotifications() {
       seen.current = null;
       return;
     }
-    const sessions = connection.catalog.sessions;
+    const topLevel = filterTopLevelSessions(connection.catalog.sessions);
+    const agents = collectAgentSessions(
+      connection.catalog.sessions,
+      connection.catalog.agentSessions,
+    );
+    const tracked = [...topLevel, ...agents];
     const before = seen.current;
     seen.current = new Map(
-      sessions.map((session) => [
+      tracked.map((session) => [
         session.id,
-        { busy: session.busy, waiting: session.waiting },
+        { live: isSessionLive(session), waiting: session.waiting },
       ]),
     );
     if (!before) return;
@@ -170,21 +184,33 @@ export function SessionNotifications() {
       return;
     const preferences = current.current;
     const projects = connection.catalog.projects;
-    for (const session of sessions) {
+    const notified = new Set<string>();
+    for (const session of tracked) {
+      if (notified.has(session.id)) continue;
       const last = before.get(session.id);
-      if (!last) continue;
-      const category: NotificationCategory | null =
-        session.waiting && session.waiting !== last.waiting
-          ? "agentInput"
-          : last.busy && !session.busy && !session.waiting
-            ? "agentFinished"
-            : null;
+      const isAgent = !!session.agentOf;
+      const liveNow = isSessionLive(session);
+      const needsInputNow = !!session.waiting && session.waiting !== last?.waiting;
+      const finishedNow =
+        !isAgent && !!last?.live && !liveNow && !session.waiting;
+      const category: NotificationCategory | null = needsInputNow
+        ? "agentInput"
+        : finishedNow
+          ? "agentFinished"
+          : null;
       if (!category || !preferences.enabled(category)) continue;
+      notified.add(session.id);
       const project = projects.find((entry) => entry.id === session.projectId);
+      const leadId = session.agentOf?.sessionId;
       void Notifications.scheduleNotificationAsync({
         content: {
-          title: session.title || "Session",
-          subtitle: project?.name,
+          title: isAgent
+            ? `Agent ${session.agentOf!.name}`
+            : session.title || "Session",
+          subtitle: isAgent
+            ? [project?.name, session.agentOf?.title].filter(Boolean).join(" · ") ||
+              undefined
+            : project?.name,
           body:
             category === "agentFinished"
               ? "Finished"
@@ -194,6 +220,7 @@ export function SessionNotifications() {
           data: {
             projectId: session.projectId,
             sessionId: session.id,
+            ...(leadId ? { leadId } : {}),
           } satisfies Data,
         },
         trigger: Platform.OS === "android" ? { channelId: SESSION_CHANNEL } : null,
@@ -201,32 +228,19 @@ export function SessionNotifications() {
     }
   }, [connection.connected, connection.catalog, push]);
 
-  // A tap opens the session or Mono, the app's last one too if it launched it.
+  // A tap opens the session, child agent, or Mono, the app's last one too if it launched it.
   const response = Notifications.useLastNotificationResponse();
   useEffect(() => {
     if (response?.actionIdentifier !== Notifications.DEFAULT_ACTION_IDENTIFIER)
       return;
+    const id = response.notification.request.identifier;
+    if (id && handledResponse.current === id) return;
+    if (id) handledResponse.current = id;
     const data = response.notification.request.content.data as
-      Target | undefined;
-    void Notifications.clearLastNotificationResponseAsync();
-    // A Mono's habit run names its session too: that opens as the sheet a
-    // Mono's sessions do, in whichever project, picked for the phone or not.
-    if (data?.monoId && data.projectId && data.sessionId) {
-      router.push({
-        pathname: "/session",
-        params: { projectId: data.projectId, sessionId: data.sessionId },
-      });
-      return;
-    }
-    if (data?.monoId) {
-      router.push({ pathname: "/mono/[monoId]", params: { monoId: data.monoId } });
-      return;
-    }
-    if (!data?.projectId || !data.sessionId) return;
-    router.push({
-      pathname: "/project/[projectId]/session/[sessionId]",
-      params: { projectId: data.projectId, sessionId: data.sessionId },
-    });
+      NotificationRouteData | undefined;
+    void Notifications.clearLastNotificationResponseAsync?.();
+    const target = notificationRoute(data);
+    if (target) router.push(target);
   }, [response]);
 
   return null;
