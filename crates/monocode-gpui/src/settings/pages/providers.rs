@@ -373,10 +373,57 @@ impl SettingsView {
                 },
             )],
         )];
+        let agy_compact_value = p
+            .antigravity_auto_compact
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let mut agy_compact_options = vec![
+            ("default".into(), SharedString::from("Server default"), None),
+            ("70%".into(), SharedString::from("70%"), None),
+            ("75%".into(), SharedString::from("75%"), None),
+            ("80%".into(), SharedString::from("80%"), None),
+            ("85%".into(), SharedString::from("85%"), None),
+            ("90%".into(), SharedString::from("90%"), None),
+            ("95%".into(), SharedString::from("95%"), None),
+            ("100%".into(), SharedString::from("100%"), None),
+        ];
+        if !agy_compact_options
+            .iter()
+            .any(|(value, _, _)| value == &agy_compact_value)
+        {
+            agy_compact_options.push((
+                agy_compact_value.clone(),
+                SharedString::from(agy_compact_value.clone()),
+                None,
+            ));
+        }
         let advanced=vec![
             self.row(Some("idle-agents"),true,"Keep idle agents ready",Some("Keep up to this many idle agents running for faster follow-ups. Uses additional memory.".into()),vec![self.segmented("idle-agents","Keep idle agents ready",&p.idle_agents.to_string(),&[("0","None"),("1","1"),("2","2"),("3","3"),("5","5")],cx,|this,value,cx|if let Ok(value)=value.parse(){this.update(cx,|p|p.idle_agents=value)})]),
             self.row(Some("claude-hooks"),false,"Claude Code hooks",Some("Run your configured Claude Code hooks. Changes apply on the next turn.".into()),vec![self.toggle("claude-hooks","Claude Code hooks",p.claude_hooks,false,cx,|this,on,cx|this.update(cx,|p|p.claude_hooks=on))]),
-            self.row(Some("claude-entrypoint"),false,"Identify as Monocode to Claude (experimental)",Some("Report Monocode as the client instead of the default sdk-cli, which community tests show uses the 5-hour limit up to ~2x faster. Anthropic hasn't confirmed this or whether relabeling is allowed. Applies to new sessions.".into()),vec![self.toggle("claude-entrypoint","Identify as Monocode to Claude",p.claude_entrypoint,false,cx,|this,on,cx|this.update(cx,|p|p.claude_entrypoint=on))])];
+            self.row(Some("claude-entrypoint"),false,"Identify as Monocode to Claude (experimental)",Some("Report Monocode as the client instead of the default sdk-cli, which community tests show uses the 5-hour limit up to ~2x faster. Anthropic hasn't confirmed this or whether relabeling is allowed. Applies to new sessions.".into()),vec![self.toggle("claude-entrypoint","Identify as Monocode to Claude",p.claude_entrypoint,false,cx,|this,on,cx|this.update(cx,|p|p.claude_entrypoint=on))]),
+            self.row(
+                Some("antigravity-auto-compact"),
+                false,
+                "Antigravity auto-compact threshold",
+                Some("Override when Antigravity (agy) compacts long conversations via AGY_CLI_AUTO_COMPACT_OVERRIDE. Changes apply on the next turn.".into()),
+                vec![self.select(
+                    "antigravity-auto-compact",
+                    "Antigravity auto-compact threshold",
+                    &agy_compact_value,
+                    agy_compact_options,
+                    Some(180.),
+                    cx,
+                    |this, value, cx| {
+                        this.update(cx, |p| {
+                            p.antigravity_auto_compact = (value != "default").then_some(value);
+                        })
+                    },
+                )],
+            ),
+        ];
         vec![
             self.group(
                 Some("provider-accounts"),

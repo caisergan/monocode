@@ -93,6 +93,14 @@ pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), 
         // The ACP server Antigravity documents for editors other than its own.
         Kind::Antigravity => {
             command.arg("acp");
+            if !settings
+                .environment
+                .contains_key("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+            {
+                if let Some(threshold) = super::antigravity_auto_compact() {
+                    command.env("AGY_CLI_AUTO_COMPACT_OVERRIDE", threshold);
+                }
+            }
         }
         Kind::Grok => {
             command.arg("--no-auto-update");
@@ -4458,5 +4466,47 @@ mod tests {
         devin.acp.session = "s".into();
         devin.acp.stage = Stage::Prompt;
         assert!(devin.frame(info("s", "Resume repo work"), &mut out).unwrap().is_empty());
+    }
+    #[test]
+    fn antigravity_configure_applies_auto_compact_override_without_clobbering_explicit_env() {
+        let _guard = super::lock_antigravity_auto_compact_test();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::set_antigravity_auto_compact(None);
+            }
+        }
+        let _reset = Reset;
+
+        let env_value = |kind: Kind, explicit: Option<&str>| -> Option<String> {
+            let mut p = protocol(kind);
+            if let Some(value) = explicit {
+                p.request
+                    .settings
+                    .environment
+                    .insert("AGY_CLI_AUTO_COMPACT_OVERRIDE".into(), value.into());
+            }
+            let mut command = Command::new("unused");
+            command.envs(&p.request.settings.environment);
+            configure(&mut command, &p.request).unwrap();
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+
+        super::set_antigravity_auto_compact(None);
+        assert_eq!(env_value(Kind::Antigravity, None), None);
+
+        super::set_antigravity_auto_compact(Some("  85% ".into()));
+        assert_eq!(env_value(Kind::Antigravity, None).as_deref(), Some("85%"));
+        assert_eq!(env_value(Kind::Cursor, None), None);
+        assert_eq!(
+            env_value(Kind::Antigravity, Some("95%")).as_deref(),
+            Some("95%")
+        );
+
+        super::set_antigravity_auto_compact(Some("   ".into()));
+        assert_eq!(env_value(Kind::Antigravity, None), None);
     }
 }
