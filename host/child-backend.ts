@@ -7,8 +7,8 @@ import { EventEmitter } from "node:events";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { mkdir, open, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
+import { chmod, mkdir, open, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import type { ChildBackend } from "../src/integrations/harness/core/child";
@@ -99,6 +99,49 @@ function loopbackUrl(value: unknown): string {
   return url.href;
 }
 
+/** Creates PATH-discoverable `monocode-host` shims so agents in PowerShell,
+ * cmd.exe, Git Bash, or POSIX shells can invoke `monocode-host app ...` without
+ * platform-specific quoting or `$` expansion hazards. */
+export async function ensureAppCliLauncher(
+  binDir: string,
+  node = process.execPath,
+  script = fileURLToPath(import.meta.url),
+  platform: NodeJS.Platform = process.platform,
+): Promise<string> {
+  await mkdir(binDir, { recursive: true, mode: 0o700 });
+  const shQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+  const shScript = `#!/bin/sh\nexec ${shQuote(platform === "win32" ? node.replaceAll("\\", "/") : node)} ${shQuote(platform === "win32" ? script.replaceAll("\\", "/") : script)} "$@"\n`;
+  const shPath = join(binDir, "monocode-host");
+  await writeFile(shPath, shScript, { mode: 0o755 });
+  if (platform !== "win32") await chmod(shPath, 0o755);
+  if (platform === "win32") {
+    const cmdEscape = (value: string) => value.replaceAll("%", "%%");
+    const cmdScript = `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${cmdEscape(node)}" "${cmdEscape(script)}" %*\r\nexit /b %errorlevel%\r\n`;
+    await writeFile(join(binDir, "monocode-host.cmd"), cmdScript, "utf8");
+  }
+  return binDir;
+}
+
+/** Prepend `dir` onto `env`'s PATH key (case-insensitively on Windows). */
+export function prependEnvPath(
+  env: NodeJS.ProcessEnv,
+  dir: string,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const sep = platform === "win32" ? ";" : delimiter;
+  const pathKey =
+    platform === "win32"
+      ? (Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "PATH")
+      : "PATH";
+  const existing = env[pathKey] ?? "";
+  const parts = existing.split(sep).filter(Boolean);
+  if (parts[0] === dir) return env;
+  return {
+    ...env,
+    [pathKey]: [dir, ...parts.filter((entry) => entry !== dir)].join(sep),
+  };
+}
+
 /** Native process implementation for the headless execution proof. */
 export class HostChildBackend implements ChildBackend {
   private events = new EventEmitter();
@@ -110,6 +153,8 @@ export class HostChildBackend implements ChildBackend {
     private readonly binaries: Partial<Record<RemoteProvider, string>> = {},
     /** Variables for a session's children, such as its app access. */
     private readonly environment: (id: string) => Record<string, string> = () => ({}),
+    /** Optional bin directory containing the `monocode-host` launcher shim. */
+    private readonly appLauncherDir?: string,
   ) {
     this.events.setMaxListeners(0);
   }
@@ -387,8 +432,9 @@ export class HostChildBackend implements ChildBackend {
   /** The host's own app access, if it was started from an app session, is
    * never handed on: a child reaches the desktop only for its own session. */
   private childEnvironment(id: string): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env, MONOCODE_HOST: "1" };
+    let env: NodeJS.ProcessEnv = { ...process.env, MONOCODE_HOST: "1" };
     for (const key of APP_ENVIRONMENT) delete env[key];
+    if (this.appLauncherDir) env = prependEnvPath(env, this.appLauncherDir);
     return { ...env, ...this.environment(id) };
   }
 

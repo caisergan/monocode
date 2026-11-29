@@ -11,12 +11,15 @@ import { fileURLToPath } from "node:url";
 import {
   HOST_APP_ACCESS_CAPABILITY,
   HOST_HANDOFF_CAPABILITY,
+  HOST_ORCHESTRATION_CAPABILITY,
   HOST_PROTOCOL_VERSION,
   type HostModelCatalog,
   type RemoteProvider,
+  type SessionSync,
 } from "../src/features/connections/model/protocol";
 import { HostEngine } from "./engine";
 import type { AppRelay, AppResponse } from "./app-relay";
+import { HostOrchestration } from "./orchestration";
 import { writeAttachmentChunk, readAttachmentChunk } from "./attachments";
 import type { LinkedWorkItem } from "../src/features/sessions/model/session";
 import { parseGithubWorkItemUrl } from "../src/features/sessions/model/sessionWorkItem";
@@ -82,16 +85,17 @@ import {
 const exec = promisify(execFile);
 
 /** How an agent on this host runs `monocode-host app`: this runtime's Node and
- * bundle, quoted for the shells agents use here (forward slashes work in Git
- * Bash and PowerShell alike). */
+ * bundle, safely quoted for the platform's shell without `$` variable expansion
+ * (PowerShell `& '...' '...'` on Windows; POSIX single quotes on Unix). */
 export function hostAppCli(
   node = process.execPath,
   script = fileURLToPath(import.meta.url),
   platform = process.platform,
 ): string {
   if (platform === "win32") {
-    const quote = (path: string) => `"${path.replaceAll("\\", "/")}"`;
-    return `${quote(node)} ${quote(script)}`;
+    const quote = (path: string) =>
+      `'${path.replaceAll("\\", "/").replaceAll("'", "''")}'`;
+    return `& ${quote(node)} ${quote(script)}`;
   }
   const quote = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
   return `${quote(node)} ${quote(script)}`;
@@ -187,7 +191,13 @@ export function createHostServer(
   providers: RemoteProvider[],
   lifecycle?: (request: IncomingMessage, response: ServerResponse) => void,
   /** The port the host listens on, which Tailscale Serve forwards phones to. */
-  options: { port?: number; pushEndpoint?: string; relay?: AppRelay } = {},
+  options: {
+    port?: number;
+    pushEndpoint?: string;
+    relay?: AppRelay;
+    appCli?: string;
+    orchestration?: HostOrchestration;
+  } = {},
 ) {
   const catalogs = new Map<
     string,
@@ -245,7 +255,26 @@ export function createHostServer(
     return catalog;
   };
   const port = options.port ?? 3774;
-  const phones = new PhoneLink(engine, providers, models, port, options.pushEndpoint);
+  const resolvedAppCli = () => options.appCli ?? hostAppCli();
+  const ownsOrchestration = !options.orchestration;
+  const orchestration =
+    options.orchestration ??
+    new HostOrchestration({
+      engine,
+      providers,
+      catalogs: models,
+      appCli: resolvedAppCli,
+      relay: options.relay,
+      onWorktreeChanged: () => workspace.invalidateRoots(),
+    });
+  const phones = new PhoneLink(
+    engine,
+    providers,
+    models,
+    port,
+    options.pushEndpoint,
+    orchestration,
+  );
   const server = createServer(
     // A phone's message can carry megabytes of attachments over a slow network.
     { requestTimeout: 120_000, headersTimeout: 10_000, maxHeaderSize: 8192 },
@@ -288,12 +317,42 @@ export function createHostServer(
           );
           return;
         }
+        const initialDevice = engine.store.device(token);
+        if (!initialDevice) {
+          response.writeHead(401).end(
+            JSON.stringify({
+              error: "Device credential is invalid or revoked",
+            }),
+          );
+          return;
+        }
+        if (initialDevice.kind === "mobile") {
+          response.writeHead(403).end(
+            JSON.stringify({
+              error: "Mobile device credentials cannot access desktop RPC",
+            }),
+          );
+          return;
+        }
         const input = await body(request);
         // Reading a request body yields: a device may have been revoked since
         // the headers arrived. Reject it before dispatching any operation.
         if (!engine.store.authenticated(token)) {
           response.writeHead(401).end(JSON.stringify({
             error: "Device credential is invalid or revoked",
+          }));
+          return;
+        }
+        const device = engine.store.device(token);
+        if (!device) {
+          response.writeHead(401).end(JSON.stringify({
+            error: "Device credential is invalid or revoked",
+          }));
+          return;
+        }
+        if (device.kind === "mobile") {
+          response.writeHead(403).end(JSON.stringify({
+            error: "Mobile device credentials cannot access desktop RPC",
           }));
           return;
         }
@@ -354,6 +413,7 @@ export function createHostServer(
                 "sessions.draft",
                 "sessions.plan",
                 HOST_HANDOFF_CAPABILITY,
+                HOST_ORCHESTRATION_CAPABILITY,
                 ...(options.relay?.available ? [HOST_APP_ACCESS_CAPABILITY] : []),
                 "sessions.steer",
                 "agentSessions.import",
@@ -362,7 +422,7 @@ export function createHostServer(
               steerProviders: providers.filter((provider) =>
                 engine.canSteer(provider),
               ),
-              ...(options.relay?.available ? { appCli: hostAppCli() } : {}),
+              ...(options.relay?.available ? { appCli: resolvedAppCli() } : {}),
               // Set by host/build.mjs; absent in hosts built elsewhere.
               ...(process.env.MONOCODE_HOST_COMMIT
                 ? { build: { commit: process.env.MONOCODE_HOST_COMMIT } }
@@ -392,13 +452,20 @@ export function createHostServer(
               }).then(({ stdout }) => stdout.trim()).catch(() => "");
               return [cwd, branch] as const;
             })));
-            result = summaries.map((session) => ({
-              ...session,
-              repo: project.name,
-              branch: branches.get(session.cwd ?? project.cwd) || undefined,
-              worktreeCwd: session.cwd && session.cwd !== project.cwd
-                ? session.cwd : undefined,
-            }));
+            result = summaries.map((session) => {
+              const orch = orchestration.info(session.id);
+              const agentOf =
+                orchestration.agentParentRef(session.id) ?? session.agentOf;
+              return {
+                ...session,
+                repo: project.name,
+                branch: branches.get(session.cwd ?? project.cwd) || undefined,
+                worktreeCwd: session.cwd && session.cwd !== project.cwd
+                  ? session.cwd : undefined,
+                ...(orch ? { orchestration: orch } : {}),
+                ...(agentOf ? { agentOf } : {}),
+              };
+            });
             break;
           }
           case "sessions.update": {
@@ -441,20 +508,46 @@ export function createHostServer(
             if (current.projectId !== params.projectId)
               throw new Error("Session does not belong to this project");
             engine.store.deleteSession(sessionId);
+            orchestration.onSessionDeleted(sessionId);
             result = { deleted: true };
             break;
           }
           case "sessions.sync": {
             const sessionId = String(params.sessionId ?? "");
-            result = transfers.respond(
+            const baseSync = engine.store.sync(
               sessionId,
-              engine.store.sync(
-                sessionId,
-                Number.isSafeInteger(params.revision)
-                  ? Number(params.revision)
-                  : undefined,
-              ),
+              Number.isSafeInteger(params.revision)
+                ? Number(params.revision)
+                : undefined,
             );
+            const pendingAppRequests = options.relay
+              ? options.relay.pendingCount(sessionId)
+              : undefined;
+            const orch = orchestration.info(sessionId);
+            const agentOf = orchestration.agentParentRef(sessionId);
+            let enriched: SessionSync;
+            if (baseSync.kind === "unchanged") {
+              enriched = {
+                ...baseSync,
+                ...(pendingAppRequests !== undefined
+                  ? { pendingAppRequests }
+                  : {}),
+                ...(orch ? { orchestration: orch } : {}),
+              };
+            } else {
+              enriched = {
+                ...baseSync,
+                value: {
+                  ...baseSync.value,
+                  ...(orch ? { orchestration: orch } : {}),
+                  ...(agentOf ? { agentOf } : {}),
+                },
+                ...(pendingAppRequests !== undefined
+                  ? { pendingAppRequests }
+                  : {}),
+              } as SessionSync;
+            }
+            result = transfers.respond(sessionId, enriched);
             break;
           }
           case "sessions.syncChunk":
@@ -467,20 +560,69 @@ export function createHostServer(
           case "app.pending": {
             const sessionId = String(params.sessionId ?? "");
             engine.store.session(sessionId);
-            result = { requests: options.relay?.take(sessionId) ?? [] };
+            const ownerDeviceId = engine.appAccessDeviceId(sessionId);
+            if (ownerDeviceId && ownerDeviceId !== device.id) {
+              response.writeHead(403).end(
+                JSON.stringify({
+                  error: "Another desktop owns this turn's app access",
+                }),
+              );
+              return;
+            }
+            result = {
+              requests: options.relay?.take(sessionId, device.id) ?? [],
+            };
             break;
           }
           case "app.reply": {
             if (!options.relay) throw new Error("App access is unavailable");
+            const sessionId = String(params.sessionId ?? "");
+            const ownerDeviceId = engine.appAccessDeviceId(sessionId);
+            if (ownerDeviceId && ownerDeviceId !== device.id) {
+              response.writeHead(403).end(
+                JSON.stringify({
+                  error: "Another desktop owns this turn's app access",
+                }),
+              );
+              return;
+            }
             result = {
               accepted: options.relay.reply(
-                String(params.sessionId ?? ""),
+                sessionId,
                 String(params.id ?? ""),
                 appResponse(params),
+                device.id,
               ),
             };
             break;
           }
+          case "orchestration.roster":
+            result = orchestration.roster(String(params.sessionId ?? ""));
+            break;
+          case "orchestration.enable": {
+            if (typeof params.enabled !== "boolean")
+              throw new Error("Provide enabled boolean");
+            result = orchestration.setEnabled(
+              String(params.sessionId ?? ""),
+              params.enabled,
+            );
+            break;
+          }
+          case "orchestration.stopAgent":
+            result = orchestration.stopAgent(
+              String(params.sessionId ?? ""),
+              String(params.name ?? ""),
+            );
+            break;
+          case "orchestration.closeAgent":
+            result = orchestration.closeAgent(
+              String(params.sessionId ?? ""),
+              String(params.name ?? ""),
+            ).info;
+            break;
+          case "orchestration.stopAll":
+            result = orchestration.stopAll(String(params.sessionId ?? ""));
+            break;
           case "sessions.get": {
             const value = engine.store.session(String(params.sessionId ?? ""));
             result = value.revision === params.revision ? null : value;
@@ -559,7 +701,7 @@ export function createHostServer(
             break;
           }
           case "commands.dispatch":
-            result = engine.command(params);
+            result = engine.command(params, { deviceId: device.id });
             break;
           case "attachments.upload":
             result = writeAttachmentChunk(engine.store, params);
@@ -796,7 +938,10 @@ export function createHostServer(
       }
     },
   );
-  // Long polls end with the server, rather than holding its close open.
-  server.once("close", () => phones.close());
+  // Long polls and orchestration waiters end with the server, rather than holding its close open.
+  server.once("close", () => {
+    phones.close();
+    if (ownsOrchestration) orchestration.close();
+  });
   return server;
 }

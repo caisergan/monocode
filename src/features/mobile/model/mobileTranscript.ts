@@ -96,7 +96,14 @@ export type MobileTurnItem =
     }
   /** Work left open in the turn: live, or after the last answer. */
   | { type: "work"; id: string; live: boolean; phases: MobilePhase[] }
-  | { type: "notice"; id: string; text: string; error?: boolean }
+  | {
+      type: "notice";
+      id: string;
+      text: string;
+      error?: boolean;
+      kind?: "orchestration-update";
+      detail?: string;
+    }
   /** Sessions the Mono started, as cards under the reply after the launch. */
   | { type: "sessions"; id: string; sessions: MobileLaunchedSession[] };
 
@@ -133,14 +140,61 @@ type Options = {
   range?: (turnIds: string[]) => [number, number];
 };
 
+const ORCHESTRATION_UPDATE_TAG = "[Orchestration update]";
+
+type ExtendedBlock = Block & {
+  origin?: string;
+  interrupted?: boolean;
+};
+
+function isOrchestrationUpdateBlock(block: Block): boolean {
+  if (block.role !== "user") return false;
+  const ext = block as ExtendedBlock;
+  return (
+    ext.origin === "orchestration" ||
+    (!!block.internal &&
+      block.text.trimStart().startsWith(ORCHESTRATION_UPDATE_TAG))
+  );
+}
+
+function orchestrationUpdateNotice(
+  block: Block,
+): Extract<MobileTurnItem, { type: "notice" }> {
+  const fullBody = block.text.trim();
+  const stripped = fullBody.startsWith(ORCHESTRATION_UPDATE_TAG)
+    ? fullBody.slice(ORCHESTRATION_UPDATE_TAG.length)
+    : fullBody;
+  const nl = stripped.indexOf("\n");
+  const firstLine = (nl >= 0 ? stripped.slice(0, nl) : stripped).trim();
+  const summaryLine = firstLine || "Update from agents";
+  return {
+    type: "notice",
+    id: block.id,
+    kind: "orchestration-update",
+    text: summaryLine,
+    detail: fullBody,
+  };
+}
+
 export function mobileTranscript(
   session: Session,
   options: Options,
 ): MobileTurn[] {
   const inlineWork = !!options.mono;
-  const blocks = inlineWork
+  const rawBlocks = inlineWork
     ? monoReactionBlocks(session.blocks)
     : session.blocks;
+  // Unwrap internal orchestration wake-up blocks for turn grouping so they
+  // start their own wake-up turns and project as structured notices instead of
+  // being dropped or shown as raw user bubbles.
+  const orchestrationUpdateIds = new Set<string>();
+  const blocks = rawBlocks.map((block) => {
+    if (!inlineWork && isOrchestrationUpdateBlock(block)) {
+      orchestrationUpdateIds.add(block.id);
+      return block.internal ? { ...block, internal: false } : block;
+    }
+    return block;
+  });
   const cache = new TranscriptTurnCache();
   const turns = cache.group(blocks, false, inlineWork);
   const activeTurnIndex = turns.reduce(
@@ -312,7 +366,7 @@ export function mobileTranscript(
             out.push({
               type: "notice",
               id: block.id,
-              text: `Waiting for approval on desktop: ${toolCallLabel(block, session.cwd)}`,
+              text: `Waiting for approval: ${toolCallLabel(block, session.cwd)}`,
             });
           return;
         }
@@ -325,7 +379,11 @@ export function mobileTranscript(
         });
         return;
       }
-      const converted = blockItem(item.block, session.cwd);
+      const converted = blockItem(
+        item.block,
+        session.cwd,
+        orchestrationUpdateIds,
+      );
       if (converted) out.push(converted);
       if (settled || itemIndex < items.length - 1 || !item.block.streaming)
         out.push(
@@ -379,7 +437,14 @@ export function mobileTranscript(
   });
 }
 
-function blockItem(block: Block, cwd: string): MobileTurnItem | null {
+function blockItem(
+  block: Block,
+  cwd: string,
+  orchestrationUpdateIds: ReadonlySet<string>,
+): MobileTurnItem | null {
+  if (orchestrationUpdateIds.has(block.id)) {
+    return orchestrationUpdateNotice(block);
+  }
   if (block.role === "user") {
     const text = visibleUserPrompt(
       isOperatorUserTurn(block) ? operatorUserPrompt(block) : block.text,
@@ -422,7 +487,7 @@ function blockItem(block: Block, cwd: string): MobileTurnItem | null {
       type: "notice",
       id: block.id,
       text: needsApproval(block)
-        ? `Waiting for approval on desktop: ${toolCallLabel(block, cwd)}`
+        ? `Waiting for approval: ${toolCallLabel(block, cwd)}`
         : toolCallLabel(block, cwd),
     };
   if (block.role === "handoff")
