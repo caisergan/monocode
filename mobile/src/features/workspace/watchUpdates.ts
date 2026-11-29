@@ -29,9 +29,9 @@ export type WatchFrame = {
   /** Pending requests from blocked child agents. */
   agentRequests?: AgentRequest[] | null;
   /** Whether mid-turn messages steer immediately (false = queued). */
-  canSteer?: boolean;
+  canSteer?: boolean | null;
   /** Active composer mode reported by the backend. */
-  mode?: SessionMode;
+  mode?: SessionMode | null;
   error?: string;
 };
 
@@ -105,8 +105,8 @@ export function applyFrames(
   orchestration?: OrchestrationInfo | null;
   agentOf?: AgentParentRef | null;
   agentRequests?: AgentRequest[] | null;
-  canSteer?: boolean;
-  mode?: SessionMode;
+  canSteer?: boolean | null;
+  mode?: SessionMode | null;
   busy?: boolean;
   older?: boolean;
   /** Ordered transitions: a clear allows a later question to reuse its ID. */
@@ -120,8 +120,8 @@ export function applyFrames(
   let orchestration: OrchestrationInfo | null | undefined;
   let agentOf: AgentParentRef | null | undefined;
   let agentRequests: AgentRequest[] | null | undefined;
-  let canSteer: boolean | undefined;
-  let mode: SessionMode | undefined;
+  let canSteer: boolean | null | undefined;
+  let mode: SessionMode | null | undefined;
   const questions: (QuestionPrompt | null)[] = [];
   let older: boolean | undefined;
   let error: string | undefined;

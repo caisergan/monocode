@@ -226,8 +226,8 @@ export type NativeTranscriptStatus = {
   orchestration?: OrchestrationInfo | null;
   agentOf?: AgentParentRef | null;
   agentRequests?: AgentRequest[] | null;
-  canSteer?: boolean;
-  mode?: SessionMode;
+  canSteer?: boolean | null;
+  mode?: SessionMode | null;
 };
 const EMPTY_AGENT_REQUESTS: AgentRequest[] = [];
 const WorkspaceContext = createContext<Workspace | null>(null);
@@ -357,13 +357,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     },
     [],
   );
-  const showCanSteer = useCallback((id: string, value: boolean | undefined) => {
+  const showCanSteer = useCallback((id: string, value: boolean | null | undefined) => {
     if (value === undefined) return;
-    setCanSteer((previous) => withValue(previous, id, value));
+    setCanSteer((previous) =>
+      value === null ? withoutKey(previous, id) : withValue(previous, id, value),
+    );
   }, []);
-  const showMode = useCallback((id: string, value: SessionMode | undefined) => {
+  const showMode = useCallback((id: string, value: SessionMode | null | undefined) => {
     if (value === undefined) return;
-    setModes((previous) => withValue(previous, id, value));
+    setModes((previous) =>
+      value === null ? withoutKey(previous, id) : withValue(previous, id, value),
+    );
   }, []);
   const [questions, setQuestions] = useState<Record<string, DisplayedQuestionPrompt>>({});
   // The question each conversation answered here last. A frame sent before
