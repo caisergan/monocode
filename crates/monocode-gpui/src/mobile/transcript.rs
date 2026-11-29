@@ -191,11 +191,42 @@ pub(crate) fn build(source: &Source, range: std::ops::Range<usize>) -> Vec<Value
         .collect()
 }
 
+/// Strip `<monocode_assignment>...</monocode_assignment>` blocks wrapped around
+/// delegated prompts so mobile transcripts show clean user prose.
+pub(crate) fn strip_assignment_wrapper(text: &str) -> String {
+    const OPEN: &str = "<monocode_assignment>";
+    const CLOSE: &str = "</monocode_assignment>";
+    let mut rest = text;
+    let mut out = String::with_capacity(text.len());
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + OPEN.len()..];
+        if let Some(end) = after_open.find(CLOSE) {
+            rest = &after_open[end + CLOSE.len()..];
+        } else {
+            // Unclosed tag: leave the remainder intact rather than dropping text.
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
+}
+
 /// mobileMessages: the last 200 user and assistant messages.
 pub(crate) fn messages(rows: &[Row]) -> Vec<Value> {
     let mut out: Vec<Value> = messages_in(rows, 0, rows.len())
         .filter(|&(at, _)| matches!(rows[at].role.as_str(), "user" | "assistant"))
-        .map(|(at, end)| json!({"id": format!("r{at}"), "role": rows[at].role, "text": joined(&rows[at..end])}))
+        .map(|(at, end)| {
+            let text = joined(&rows[at..end]);
+            let text = if rows[at].role == "user" {
+                strip_assignment_wrapper(&text)
+            } else {
+                text
+            };
+            json!({"id": format!("r{at}"), "role": rows[at].role, "text": text})
+        })
         .collect();
     out.drain(..out.len().saturating_sub(MAX_MESSAGES));
     out
@@ -213,15 +244,32 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Option<impl Into<Value>>)
     }
 }
 
-/// The user bubbles of a prompt block; `mono-system` prompts are the app's.
+/// The user bubbles and orchestration updates of a prompt block.
 fn user_items(rows: &[Row], run: Run, out: &mut Vec<Value>, by_row: &mut HashMap<usize, usize>) {
     for (at, end) in messages_in(rows, run.prompt, run.key) {
+        if rows[at].role == "mono-system" {
+            let raw = joined(&rows[at..end]);
+            if let Some((summary, detail)) = monocode_core::orchestration::update_parts(&raw) {
+                let mut item = object(json!({
+                    "type": "notice",
+                    "id": format!("r{at}"),
+                    "kind": "orchestration-update",
+                    "text": summary,
+                    "detail": detail,
+                }));
+                put(&mut item, "at", rows[at].sent_at);
+                out.push(Value::Object(item));
+            }
+            continue;
+        }
         if rows[at].role != "user" {
             continue;
         }
         let raw = joined(&rows[at..end]);
         let (shown, files) = attachments::message(rows, end, &raw);
-        let text = shown.unwrap_or(raw).trim_end().to_owned();
+        let text = strip_assignment_wrapper(shown.as_deref().unwrap_or(&raw))
+            .trim_end()
+            .to_owned();
         if text.trim().is_empty() && files.is_empty() {
             continue;
         }
@@ -1367,5 +1415,43 @@ mod tests {
         let mut open = source(&rows[..5], &infos, false);
         open.mono = Some("Ada");
         assert!(all(&open)[0]["items"][3].get("chosen").is_none());
+    }
+
+    #[test]
+    fn orchestration_updates_emit_structured_notices_and_assignments_strip_wrapper() {
+        let wakeup = "[Orchestration update] api finished · docs blocked\n\nAgent api finished with 3 passing tests.\nAgent docs needs approval.";
+        let assigned = "<monocode_assignment>\nWork in /repo-wt.\n</monocode_assignment>\n\nImplement the API endpoint";
+        let rows = [
+            sent("user", assigned, 1_000),
+            row("assistant", "Working on it."),
+            sent("mono-system", wakeup, 2_000),
+            row("assistant", "Reviewed the update."),
+        ];
+        let infos = HashMap::new();
+        let src = source(&rows, &infos, false);
+        let turns = all(&src);
+        assert_eq!(turns.len(), 2);
+        let first_user = turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "user")
+            .unwrap();
+        assert_eq!(first_user["text"], "Implement the API endpoint");
+        let update_notice = turns[1]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "notice")
+            .unwrap();
+        assert_eq!(update_notice["kind"], "orchestration-update");
+        assert_eq!(update_notice["text"], "api finished · docs blocked");
+        assert_eq!(
+            update_notice["detail"],
+            "Agent api finished with 3 passing tests.\nAgent docs needs approval."
+        );
+
+        let flat = messages(&rows);
+        assert_eq!(flat[0]["text"], "Implement the API endpoint");
     }
 }

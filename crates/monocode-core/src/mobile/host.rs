@@ -1,7 +1,7 @@
 //! A paired phone controls the workspace through the app that owns it. The
 //! host pairs devices, serves the link and checks every request; the app
 //! answers them from its own state. No arbitrary app commands are exposed.
-use super::catalog::{recent_sessions, session_page};
+use super::catalog::{recent_agent_sessions, recent_sessions, session_page_with_agents};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use monocode_mobile_link::{now, Address, Gate, Identity, WatchSink, PORT, VERSION};
 use serde::{Deserialize, Serialize};
@@ -38,10 +38,14 @@ const APP_METHODS: &[&str] = &[
     "session.resumeUsageAtReset",
     "session.answerQuestion",
     "session.keepQuestionOpen",
+    "session.approve",
     "session.cancel",
     "session.rename",
     "session.delete",
     "session.archive",
+    "agents.stop",
+    "agents.close",
+    "orchestration.enable",
     "mono.document",
     "mono.profile",
     "mono.update",
@@ -669,11 +673,21 @@ impl MobileHost {
                 }
                 "workspace.list" => {
                     let mut catalog = inner.catalog.clone();
-                    catalog["sessions"] = json!(recent_sessions(&catalog["sessions"]));
+                    let recent = recent_sessions(&catalog["sessions"]);
+                    if let Some(agents) = catalog.get("agentSessions") {
+                        catalog["agentSessions"] = json!(recent_agent_sessions(&recent, agents));
+                    }
+                    catalog["sessions"] = json!(recent);
                     catalog["addresses"] = json!(addresses(&inner));
                     return Ok(catalog);
                 }
-                "sessions.list" => return Ok(session_page(&inner.catalog["sessions"], &params)),
+                "sessions.list" => {
+                    return Ok(session_page_with_agents(
+                        &inner.catalog["sessions"],
+                        inner.catalog.get("agentSessions"),
+                        &params,
+                    ));
+                }
                 "device.push" => {
                     let push = push_registration(&params)?;
                     let mut config = inner.config.clone();

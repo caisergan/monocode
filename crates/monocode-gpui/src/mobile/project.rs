@@ -75,8 +75,12 @@ fn project_name(path: &str) -> String {
 // Files
 
 /// A path a phone named under a working copy, refused when it resolves outside
-/// it, through `..`, an absolute path or a symlink alike.
+/// it, through `..`, an absolute path or a symlink alike. Remote `remote://`
+/// roots are validated lexically before touching the local filesystem.
 pub(crate) fn inside_root(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    if files::remote::is_remote(root) {
+        return remote_inside_root(root, relative);
+    }
     let root = root
         .canonicalize()
         .map_err(|_| "Project folder is unavailable".to_string())?;
@@ -88,6 +92,48 @@ pub(crate) fn inside_root(root: &Path, relative: &str) -> Result<PathBuf, String
         return Err("That is outside the project".into());
     }
     Ok(path)
+}
+
+fn remote_inside_root(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let remote = monocode_core::remote::parse_remote_path(&root.to_string_lossy())
+        .ok_or_else(|| "Project folder is unavailable".to_string())?;
+    let trimmed = relative.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(root.to_path_buf());
+    }
+    if trimmed.contains('\0') {
+        return Err("That is outside the project".into());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/')
+        || (normalized.len() >= 2
+            && normalized.as_bytes()[0].is_ascii_alphabetic()
+            && normalized.as_bytes()[1] == b':')
+    {
+        return Err("That is outside the project".into());
+    }
+    let mut parts = Vec::new();
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => return Err("That is outside the project".into()),
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    let sep = if remote.host_path.contains('\\') && !remote.host_path.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let base = remote.host_path.trim_end_matches(['/', '\\']);
+    let joined = format!("{base}{sep}{}", parts.join(&sep.to_string()));
+    Ok(PathBuf::from(monocode_core::remote::remote_path(
+        &remote.environment_id,
+        &joined,
+    )))
 }
 
 /// One folder of a working copy, by its path relative to the root, without
@@ -154,6 +200,26 @@ pub(crate) fn file(root: &Path, relative: &str) -> Result<Value, String> {
 
 /// read_text_file_sync: a reasonably sized UTF-8 file, refusing binaries.
 fn read_text(path: &Path) -> Result<String, String> {
+    if files::remote::is_remote(path) {
+        let value = files::remote::run_remote_command(
+            "read_text_file",
+            json!({ "path": path.to_string_lossy() }),
+        )?;
+        let text = match value {
+            Value::String(text) => text,
+            Value::Object(ref map) => map
+                .get("content")
+                .or_else(|| map.get("text"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| "Invalid remote file response".to_string())?,
+            _ => return Err("Invalid remote file response".into()),
+        };
+        if text.as_bytes().contains(&0) {
+            return Err("Binary files cannot be edited.".into());
+        }
+        return Ok(text);
+    }
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err("Not a file".into());
@@ -195,6 +261,15 @@ fn openable_hint(root: &Path, href: &str) -> String {
         && let Some(rest) = value.strip_prefix(&format!("{base}/"))
     {
         return rest.to_string();
+    }
+    if let Some(remote) = monocode_core::remote::parse_remote_path(&base) {
+        let host_base = remote.host_path.replace('\\', "/");
+        let host_base = host_base.trim_end_matches('/');
+        if !host_base.is_empty()
+            && let Some(rest) = value.strip_prefix(&format!("{host_base}/"))
+        {
+            return rest.to_string();
+        }
     }
     value
         .trim_start_matches("./")
@@ -362,8 +437,7 @@ pub(crate) fn git(root: &Path) -> Result<Value, String> {
         "ahead": index.ahead,
         "behind": index.behind,
         "aheadOfDefault": index.ahead_of_default,
-        // The native app has no remote projects, so it can always generate.
-        "canGenerate": true,
+        "canGenerate": !files::remote::is_remote(root),
         "pr": pr,
     }))
 }
@@ -406,6 +480,9 @@ pub(crate) fn git_action(
         "stageAll" => scm::stage_all(root).map(|()| json!({})),
         "unstageAll" => scm::unstage_all(root).map(|()| json!({})),
         "generate" => {
+            if files::remote::is_remote(root) {
+                return Err("Commit message generation is not available for remote projects.".into());
+            }
             let harness =
                 harness().ok_or("No provider CLI is installed to write a commit message.")?;
             let message = crate::changes::generate_commit_message(
@@ -1054,5 +1131,38 @@ mod tests {
         assert_eq!(strip_location("src/app.ts:12:3"), "src/app.ts");
         assert_eq!(strip_location("src/app.ts#L4-L9"), "src/app.ts");
         assert_eq!(strip_location("src/app.ts"), "src/app.ts");
+    }
+
+    #[test]
+    fn remote_roots_validate_paths_lexically_and_reject_traversal_and_generate() {
+        let root = Path::new("remote://env-1/home/me/app");
+        assert_eq!(
+            inside_root(root, "").unwrap(),
+            PathBuf::from("remote://env-1/home/me/app")
+        );
+        assert_eq!(
+            inside_root(root, ".").unwrap(),
+            PathBuf::from("remote://env-1/home/me/app")
+        );
+        assert_eq!(
+            inside_root(root, "src/lib.rs").unwrap(),
+            PathBuf::from("remote://env-1/home/me/app/src/lib.rs")
+        );
+        assert_eq!(
+            inside_root(root, "./src/nested/mod.rs").unwrap(),
+            PathBuf::from("remote://env-1/home/me/app/src/nested/mod.rs")
+        );
+        for bad in ["../secret", "src/../../etc/passwd", "/etc/passwd", "C:\\Windows", "a\0b"] {
+            assert!(inside_root(root, bad).is_err(), "must reject {bad:?}");
+        }
+        assert_eq!(
+            openable_hint(root, "/home/me/app/src/lib.rs:42"),
+            "src/lib.rs"
+        );
+        assert!(
+            git_action(root, &json!({ "action": "generate" }), None)
+                .unwrap_err()
+                .contains("not available")
+        );
     }
 }

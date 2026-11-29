@@ -80,10 +80,14 @@ impl Conversation {
             }))
             .collect();
         // A failed turn ends on an error row; a stopped one does not.
+        // Fall back to index 0 when a remote launch failed before any prompt landed.
         let error = (!self.busy)
             .then(|| {
                 let rows = self.transcript.read(cx).source_rows();
-                let turn = rows.iter().rposition(|r| r.is_prompt() && r.first)?;
+                let turn = rows
+                    .iter()
+                    .rposition(|r| r.is_prompt() && r.first)
+                    .unwrap_or(0);
                 let at = rows[turn..]
                     .iter()
                     .rposition(|r| r.role == "error" && r.first)?;
@@ -100,6 +104,7 @@ impl Conversation {
             busy: self.busy
                 || self.stopping
                 || self.preparing_worktree
+                || self.remote_state.detached
                 || queued
                 || self.follow_ups.sending.is_some(),
             requests,

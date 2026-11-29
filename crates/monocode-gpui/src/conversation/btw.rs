@@ -1823,6 +1823,7 @@ impl Conversation {
         }
         let mut settings = self.settings.clone();
         settings.environment.extend(self.app_environment.clone());
+        settings.app_bridge_id = self.app_bridge_id;
         if provider != Kind::from_id(&self.summary.provider) {
             settings.account = crate::accounts::get(cx)
                 .map(|center| center.read(cx).selected(provider, self.execution_cwd()))

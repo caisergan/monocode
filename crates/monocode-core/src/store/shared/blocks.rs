@@ -111,7 +111,9 @@ fn tool(block: &Value) -> ToolCall {
     }
 }
 fn project_content(block: &Value) -> Result<Vec<Row>, String> {
-    if block["draft"] == true || (block["internal"] == true && block["role"] != "user") {
+    if block["draft"] == true
+        || (block["internal"] == true && !matches!(block["role"].as_str(), Some("user" | "mono-system")))
+    {
         return Ok(Vec::new());
     }
     if block["nativeRemotePlan"] == true && block["role"] == "plan" {
@@ -157,10 +159,15 @@ fn project_content(block: &Value) -> Result<Vec<Row>, String> {
         {
             return Ok(Vec::new());
         }
+        let internal_user = block["internal"] == true || block["origin"] == "orchestration";
+        let interrupted_notice = block["interrupted"] == true
+            || block["notice"] == "interrupted"
+            || block["notice"] == "error";
         t.begin(match role {
-            "user" if block["internal"] == true => "mono-system",
+            "user" if internal_user => "mono-system",
+            "mono-system" => "mono-system",
             "user" | "assistant" | "reasoning" | "error" | "mono-card" | "visual" => role,
-            "system" if block["notice"] == "error" => "error",
+            "system" if interrupted_notice => "error",
             "plan" | "tasks" => "assistant",
             _ => "system",
         });
@@ -182,7 +189,9 @@ fn metadata_row(role: &str, value: &Value) -> Row {
     }
 }
 fn project_block(block: &Value) -> Result<Vec<Row>, String> {
-    if block["draft"] == true || (block["internal"] == true && block["role"] != "user") {
+    if block["draft"] == true
+        || (block["internal"] == true && !matches!(block["role"].as_str(), Some("user" | "mono-system")))
+    {
         return Ok(Vec::new());
     }
     let mut rows = project_content(block)?;
@@ -806,5 +815,42 @@ mod tool_presentation_tests {
             reloaded.presentation_in(Some("/repo/feature")).target,
             "src/lib.rs"
         );
+    }
+
+    #[test]
+    fn remote_orchestration_wakeups_and_interrupted_notices_project_accurately() {
+        let blocks = vec![
+            json!({
+                "id": "w1",
+                "role": "user",
+                "internal": true,
+                "origin": "orchestration",
+                "text": "[Orchestration update] api finished"
+            }),
+            json!({
+                "id": "w2",
+                "role": "user",
+                "origin": "orchestration",
+                "text": "[Orchestration update] web finished"
+            }),
+            json!({
+                "id": "i1",
+                "role": "system",
+                "interrupted": true,
+                "text": "Host restarted. This turn was interrupted."
+            }),
+            json!({
+                "id": "n1",
+                "role": "system",
+                "text": "Ordinary status note"
+            }),
+        ];
+        let rows = project(&blocks).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].role, "mono-system");
+        assert_eq!(rows[1].role, "mono-system");
+        assert_eq!(rows[2].role, "error");
+        assert_eq!(rows[2].text, "Host restarted. This turn was interrupted.");
+        assert_eq!(rows[3].role, "system");
     }
 }

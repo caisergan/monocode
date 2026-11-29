@@ -1401,3 +1401,140 @@ fn a_remote_leads_capabilities_seed_a_started_remote_worker_for_turn_1_steering(
     assert_eq!(queued["delivered"], "queued");
     assert!(worker_b_controls.try_recv().is_err());
 }
+
+#[gpui::test]
+fn remote_help_mailbox_preservation_watch_seeding_and_host_orchestration_mirroring(
+    cx: &mut TestAppContext,
+) {
+    let (window, worker, lead) = lead(cx);
+    // F-13: remote caller gets REMOTE_HELP omitting local-only sessions.* actions.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&lead].update(cx, |v, _| {
+                v.summary.cwd = "remote://env-1/work/repo".into();
+                v.remote_state.online = false;
+            });
+            shell.session_summaries.get_mut(&lead).unwrap().cwd =
+                "remote://env-1/work/repo".into();
+            shell.sessions[&worker].update(cx, |v, _| {
+                v.summary.cwd = "remote://env-1/work/repo".into();
+            });
+            shell.session_summaries.get_mut(&worker).unwrap().cwd =
+                "remote://env-1/work/repo".into();
+        })
+        .unwrap();
+    let help = call(
+        window,
+        lead,
+        "help-remote",
+        "help",
+        json!({"topic": "agents"}),
+        cx,
+    )
+    .unwrap();
+    let help_text = help["help"].as_str().unwrap();
+    assert!(help_text.contains("agents.start"));
+    assert!(!help_text.contains("sessions.start"));
+
+    // B2-4: offline remote lead cannot accept managed runs; mailbox events stay intact.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.orchestrations.leads.entry(lead).or_default().mailbox.push(Event {
+                session: worker,
+                name: "api".into(),
+                kind: EventKind::Finished,
+                at: 1_000,
+                report: String::new(),
+                elapsed: None,
+            });
+            shell.deliver_agent_events(lead, cx);
+            assert_eq!(
+                shell.orchestrations.leads[&lead].mailbox.len(),
+                1,
+                "mailbox must not be drained while remote lead is offline"
+            );
+        })
+        .unwrap();
+
+    // B2-5: startup recovery seeds Watch state from persisted SummaryTask status.
+    window
+        .update(cx, |shell, _, _| {
+            shell.orchestration_summaries.insert(
+                lead,
+                Summary {
+                    live: true,
+                    tasks: vec![SummaryTask {
+                        session: Some(worker),
+                        name: "api".into(),
+                        title: "api: Fix bug".into(),
+                        provider: "codex".into(),
+                        model: None,
+                        status: "running".into(),
+                        outcome: None,
+                    }],
+                },
+            );
+            shell.orchestrations.watches.clear();
+            shell.seed_startup_orchestration_watches();
+            assert_eq!(
+                shell.orchestrations.watches[&worker].state,
+                State::Working
+            );
+        })
+        .unwrap();
+
+    // Part 2: mirroring host OrchestrationInfo updates rail summary, remote_marks,
+    // attached tabs, and suppresses desktop wake-ups for sessions.orchestration hosts.
+    window
+        .update(cx, |shell, w, cx| {
+            shell.open(lead, w, cx);
+            shell.remote_host_orchestration_envs.insert("env-1".into());
+            shell
+                .remote_host_ids
+                .insert(("env-1".into(), "host-worker-1".into()), worker);
+            assert!(shell.is_host_orchestrated_lead(lead, cx));
+            shell.mirror_host_orchestration(
+                lead,
+                &json!({
+                    "enabled": true,
+                    "live": true,
+                    "driver": "host",
+                    "agents": [{
+                        "sessionId": "host-worker-1",
+                        "name": "backend",
+                        "title": "backend: Ship API",
+                        "harness": "codex",
+                        "model": "codex:gpt-5.4",
+                        "status": "blocked",
+                        "waiting": "approval"
+                    }]
+                }),
+                cx,
+            );
+            let mirrored = &shell.orchestration_summaries[&lead];
+            assert!(mirrored.live);
+            assert_eq!(mirrored.tasks.len(), 1);
+            assert_eq!(mirrored.tasks[0].session, Some(worker));
+            assert_eq!(mirrored.tasks[0].name, "backend");
+            assert_eq!(mirrored.tasks[0].status, "blocked");
+            assert_eq!(shell.remote_marks.get(&worker), Some(&(false, true)));
+            assert!(shell.workspace.tab_of(worker).is_some());
+
+            // Desktop must not deliver duplicate wake-ups on host-orchestrated leads.
+            let before = shell.sessions[&lead]
+                .read(cx)
+                .transcript
+                .read(cx)
+                .source_rows()
+                .len();
+            shell.orchestration_session_changed(lead, cx);
+            let after = shell.sessions[&lead]
+                .read(cx)
+                .transcript
+                .read(cx)
+                .source_rows()
+                .len();
+            assert_eq!(before, after);
+        })
+        .unwrap();
+}

@@ -549,6 +549,7 @@ impl Shell {
                 );
             }
         }
+        self.sync_mobile_agent_notifications(&snapshots, cx);
         for (summary, body) in completed {
             self.deliver_session_notice(
                 &summary,

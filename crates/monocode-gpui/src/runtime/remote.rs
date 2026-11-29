@@ -38,6 +38,9 @@ fn update(status: impl Into<String>, finished: bool) -> Update {
         questions: vec![],
         questions_resolved: vec![],
         handoff: None,
+        detached: false,
+        error_row: None,
+        orchestration: None,
         status: status.into(),
         finished,
     }
@@ -472,10 +475,41 @@ fn reply(question: &Question, answers: Vec<Vec<String>>) -> Value {
     json!({"kind":"answered","answers":selected,"custom":custom})
 }
 /// Threads that may reach the app from their remote turn: leads, and threads
-/// that may still delegate. Agents and read-only turns may not.
+/// that may still delegate. Agents, background text-only jobs and read-only
+/// turns may not.
 fn remote_app_access(settings: &Settings) -> bool {
-    (settings.orchestrator_enabled && settings.mono.is_none() && !settings.master)
-        || super::may_delegate(settings)
+    !settings.text_only
+        && ((settings.orchestrator_enabled && settings.mono.is_none() && !settings.master)
+            || super::may_delegate(settings))
+}
+fn has_capability(descriptor: &Value, capability: &str) -> bool {
+    descriptor["capabilities"]
+        .as_array()
+        .is_some_and(|all| all.iter().any(|c| c == capability))
+}
+fn is_unsupported_method_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("unsupported host method")
+        || lower.contains("unknown method")
+        || lower.contains("method not found")
+}
+/// When the host provides `pendingAppRequests` on `sessions.sync`, only poll
+/// `app.pending` when requests are waiting. Older hosts omit the hint.
+fn should_poll_app_pending(snapshot: &Value) -> bool {
+    match snapshot.get("pendingAppRequests") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(count)) => count.as_u64().unwrap_or(0) > 0,
+        _ => true,
+    }
+}
+fn is_placeholder_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed == "New chat"
+        || trimmed.ends_with(" · New chat")
+        || trimmed == "Remote session"
+        || trimmed == "New remote session"
+        || (trimmed.starts_with("New ") && trimmed.ends_with(" session"))
 }
 /// The app instructions this turn's agent reads ahead of the prompt, as a
 /// local turn gets them, naming the host's own CLI. None when the host cannot
@@ -485,11 +519,17 @@ fn app_context(
     prompt: &str,
     descriptor: &Value,
 ) -> Result<Option<String>, String> {
+    if has_capability(
+        descriptor,
+        monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY,
+    ) {
+        return Ok(None);
+    }
     let cli = descriptor["appCli"].as_str().filter(|_| {
-        descriptor["capabilities"].as_array().is_some_and(|all| {
-            all.iter()
-                .any(|c| c == monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY)
-        })
+        has_capability(
+            descriptor,
+            monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY,
+        )
     });
     let Some(cli) = cli else {
         if settings.orchestrator {
@@ -518,6 +558,7 @@ fn relay_app_call(
     machine: &str,
     host_session: &str,
     session: i64,
+    bridge_id: Option<u64>,
     request: &Value,
 ) {
     let Some(call_id) = request["id"].as_str().map(str::to_owned) else {
@@ -535,13 +576,16 @@ fn relay_app_call(
             Err("Invalid app request".to_owned())
         } else {
             let (reply, result) = std::sync::mpsc::channel();
-            monocode_core::mono::bridge::relay_remote(monocode_core::mono::bridge::Call {
-                session,
-                request_id,
-                action,
-                input,
-                reply,
-            })
+            monocode_core::mono::bridge::relay_remote(
+                bridge_id,
+                monocode_core::mono::bridge::Call {
+                    session,
+                    request_id,
+                    action,
+                    input,
+                    reply,
+                },
+            )
             .and_then(|()| {
                 result
                     .recv_timeout(Duration::from_secs(60))
@@ -614,6 +658,7 @@ pub(crate) fn run_with_client(
             .unwrap_or_else(|| json!({"type":"send"}));
         let attaching = action["type"] == "attach";
         let retrying = action["type"] == "retry";
+        let bridge_id = settings.app_bridge_id;
         let mut handed_off = false;
         // Whether this turn's agent may call the app through its host. A
         // re-observed turn keeps the grant its send carried.
@@ -661,16 +706,20 @@ pub(crate) fn run_with_client(
                     }
                 }
             }
-            // An unreachable host fails below as before, after the command
-            // is journaled for Retry; it only costs this turn its app access.
+            // Fetch environment capabilities once. If the host is unreachable,
+            // journal the command for Retry and recompute context/appAccess
+            // once `environment.describe` succeeds during retry (no duplicate call).
             let described = client.request(&machine.id, "environment.describe", json!({}));
+            let host_orchestration = described.as_ref().is_ok_and(|descriptor| {
+                has_capability(
+                    descriptor,
+                    monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY,
+                )
+            });
             let context = match &described {
+                Ok(_) if host_orchestration => None,
                 Ok(descriptor) => app_context(&settings, &prompt, descriptor)?,
                 Err(_) => None,
-            };
-            let describe = || match &described {
-                Ok(descriptor) => Ok(descriptor.clone()),
-                Err(_) => client.request(&machine.id, "environment.describe", json!({})),
             };
             if binding.session_id.is_none() {
                 let mut create = command("create", None);
@@ -679,6 +728,12 @@ pub(crate) fn run_with_client(
                 create["model"] = json!(host_model(&summary.provider, settings.model.as_deref())?);
                 create["modelSettings"] = json!(model_settings(&summary.provider, &settings));
                 create["runtimeMode"] = json!(settings.access.id());
+                if !is_placeholder_title(&binding.summary.title) {
+                    create["title"] = json!(binding.summary.title);
+                }
+                if let Some(agent_of) = &binding.agent_of {
+                    create["agentOf"] = json!(agent_of);
+                }
                 if let Some(path) = &settings.worktree_cwd {
                     let remote = monocode_core::remote::parse_remote_path(path)
                         .ok_or("Invalid remote worktree")?;
@@ -705,6 +760,10 @@ pub(crate) fn run_with_client(
             let mut send = command(operation, binding.session_id.as_deref());
             if matches!(operation, "send" | "draft") {
                 send["text"] = json!(prompt);
+                if settings.internal_message && operation == "send" {
+                    send["internal"] = json!(true);
+                    send["origin"] = json!("orchestration");
+                }
                 let (references, uploads) = prepare_for_session(
                     &client,
                     &machine.id,
@@ -718,6 +777,13 @@ pub(crate) fn run_with_client(
                 binding.uploads.extend(uploads);
                 if settings.plan {
                     send["intent"] = json!("plan");
+                }
+                if host_orchestration && operation == "send" {
+                    if settings.orchestrator || settings.orchestrator_enabled {
+                        send["mode"] = json!("orchestrator");
+                    } else if settings.plan {
+                        send["mode"] = json!("plan");
+                    }
                 }
                 // The agent reads the app instructions; the transcript keeps
                 // only what the user wrote, as in local turns.
@@ -734,11 +800,8 @@ pub(crate) fn run_with_client(
                     .filter(|_| operation == "send")
                     .and_then(|handoff| Some((handoff, handoff.continued.as_ref()?)))
                 {
-                    let descriptor = describe()?;
-                    if !descriptor["capabilities"]
-                        .as_array()
-                        .is_some_and(|all| all.iter().any(|c| c == "sessions.handoff"))
-                    {
+                    let descriptor = described.as_ref().map_err(Clone::clone)?;
+                    if !has_capability(descriptor, "sessions.handoff") {
                         return Err("Update MonoCode Host in Connections settings to continue a chat on this machine.".into());
                     }
                     let mut value = json!({
@@ -755,7 +818,7 @@ pub(crate) fn run_with_client(
                     send["handoff"] = value;
                     handed_off = true;
                 }
-                for key in ["draftBlockId", "planBlockId", "intent"] {
+                for key in ["draftBlockId", "planBlockId", "intent", "mode"] {
                     if let Some(value) = action.get(key) {
                         send[key] = value.clone();
                     }
@@ -763,13 +826,15 @@ pub(crate) fn run_with_client(
             } else if operation == "removeDraft" {
                 send["draftBlockId"] = action["draftBlockId"].clone();
             }
-            relay = send["appAccess"] == true;
+            relay = send["appAccess"] == true
+                || (host_orchestration && remote_app_access(&settings));
             binding.outbox.push(send);
             binding.rejected = None;
             binding.summary.has_messages = true;
             binding.summary.updated_at = monocode_core::time::now_ms();
             journal(&store, &binding)?;
-            if !describe()?["providers"]
+            let descriptor = described?;
+            if !descriptor["providers"]
                 .as_array()
                 .is_some_and(|providers| {
                     providers
@@ -781,6 +846,55 @@ pub(crate) fn run_with_client(
                     "{} is not installed on this machine",
                     summary.provider
                 ));
+            }
+        } else if retrying {
+            // Recompute context/appAccess (or host orchestration mode) once
+            // `environment.describe` succeeds after a disconnect before dispatch.
+            let descriptor = client.request(&machine.id, "environment.describe", json!({}))?;
+            if !descriptor["providers"]
+                .as_array()
+                .is_some_and(|providers| {
+                    providers
+                        .iter()
+                        .any(|provider| provider.as_str() == Some(&summary.provider))
+                })
+            {
+                return Err(format!(
+                    "{} is not installed on this machine",
+                    summary.provider
+                ));
+            }
+            let host_orchestration = has_capability(
+                &descriptor,
+                monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY,
+            );
+            let mut updated_outbox = false;
+            for queued in &mut binding.outbox {
+                if queued["type"] != "send" {
+                    continue;
+                }
+                if host_orchestration {
+                    if (settings.orchestrator || settings.orchestrator_enabled)
+                        && queued.get("mode").is_none()
+                    {
+                        queued["mode"] = json!("orchestrator");
+                        updated_outbox = true;
+                    }
+                    relay = remote_app_access(&settings);
+                } else if queued.get("appAccess").is_none() {
+                    let text = queued["text"].as_str().unwrap_or("");
+                    if let Some(context) = app_context(&settings, text, &descriptor)? {
+                        queued["context"] = json!(context);
+                        queued["appAccess"] = json!(true);
+                        updated_outbox = true;
+                    }
+                    relay = queued["appAccess"] == true;
+                } else {
+                    relay = queued["appAccess"] == true;
+                }
+            }
+            if updated_outbox {
+                journal(&store, &binding)?;
             }
         }
         if !attaching {
@@ -812,14 +926,43 @@ pub(crate) fn run_with_client(
         let mut steered = Vec::<String>::new();
         let mut steer_errors = Vec::<(String, String)>::new();
         let mut steering = Vec::<(String, Value)>::new();
-        let mut relay_failures = 0;
+        let backoff_ms: &[u64] = if cfg!(test) {
+            &[10, 10, 10, 10]
+        } else {
+            &[250, 500, 1000, 1500]
+        };
         loop {
             // Cancel is explicit Stop. Dropping the desktop receiver simply
             // ends observation, leaving the host process and run untouched.
             if tx.is_closed() {
                 return Ok(());
             }
-            let snapshot = client.load_session(&machine.id, &id, known.as_ref())?;
+            let snapshot = {
+                let mut attempt = 0;
+                loop {
+                    match client.load_session(&machine.id, &id, known.as_ref()) {
+                        Ok(snapshot) => break snapshot,
+                        Err(error) => {
+                            if tx.is_closed() {
+                                return Ok(());
+                            }
+                            if attempt < backoff_ms.len() && !cancel.load(Ordering::Relaxed) {
+                                std::thread::sleep(Duration::from_millis(backoff_ms[attempt]));
+                                attempt += 1;
+                                continue;
+                            }
+                            // Emit a non-finished detached status update instead of
+                            // dropping straight to Idle (prevents false Finished wake-ups).
+                            let mut detached =
+                                update(format!("Disconnected from host: {error}"), true);
+                            detached.detached = true;
+                            detached.start = latest_rows.len();
+                            let _ = tx.send_blocking(detached);
+                            return Ok(());
+                        }
+                    }
+                }
+            };
             let revision = snapshot["revision"].as_u64();
             let running = snapshot["status"] == "running";
             let current_approvals = approvals(&snapshot);
@@ -830,6 +973,14 @@ pub(crate) fn run_with_client(
             next.start = latest_rows.len();
             next.follow_up_delivered = std::mem::take(&mut steered);
             next.follow_up_errors = std::mem::take(&mut steer_errors);
+            if let Some(orch) = snapshot
+                .get("orchestration")
+                .or_else(|| snapshot["session"].get("orchestration"))
+                .filter(|value| !value.is_null())
+            {
+                binding.orchestration = Some(orch.clone());
+                next.orchestration = Some(orch.clone());
+            }
             if revision != last_revision {
                 let mut projected = snapshot.clone();
                 monocode_core::remote::attachments::qualify_snapshot(
@@ -890,18 +1041,26 @@ pub(crate) fn run_with_client(
             if !running {
                 break;
             }
-            if relay {
+            if relay && should_poll_app_pending(&snapshot) {
                 match client.request(&machine.id, "app.pending", json!({"sessionId": id})) {
                     Ok(pending) => {
-                        relay_failures = 0;
                         for request in pending["requests"].as_array().into_iter().flatten() {
-                            relay_app_call(&client, &machine.id, &id, summary.id, request);
+                            relay_app_call(
+                                &client,
+                                &machine.id,
+                                &id,
+                                summary.id,
+                                bridge_id,
+                                request,
+                            );
                         }
                     }
-                    // Hosts before the relay do not know the method.
-                    Err(_) => {
-                        relay_failures += 1;
-                        relay = relay_failures < 3;
+                    // Disable polling only when the host explicitly reports
+                    // that `app.pending` is unsupported (never on transient errors).
+                    Err(error) => {
+                        if is_unsupported_method_error(&error) {
+                            relay = false;
+                        }
                     }
                 }
             }
@@ -922,6 +1081,10 @@ pub(crate) fn run_with_client(
                     let mut steer = command("steer", Some(&id));
                     steer["runId"] = snapshot["runId"].clone();
                     steer["text"] = json!(message.text);
+                    if message.internal {
+                        steer["internal"] = json!(true);
+                        steer["origin"] = json!("orchestration");
+                    }
                     match prepare_for_session(
                         &client,
                         &machine.id,
@@ -1007,10 +1170,11 @@ pub(crate) fn run_with_client(
         Ok(())
     })();
     if let Err(error) = result {
-        let mut next = update(error, true);
-        // Every valid snapshot was already published. An empty error patch
-        // preserves any optimistic prompt awaiting a host receipt.
+        let mut next = update(error.clone(), true);
+        // Preserve any prior or optimistic rows; Conversation appends `error_row`
+        // so desktop-side launch failures classify as Failed instead of Starting.
         next.start = latest_rows.len();
+        next.error_row = Some(error);
         let _ = tx.send_blocking(next);
     }
 }

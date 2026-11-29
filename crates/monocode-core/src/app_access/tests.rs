@@ -800,3 +800,114 @@ fn antigravity_models_list_and_orchestrator_launch_support_claude_and_gpt_oss() 
     );
     crate::catalog::invalidate(Kind::Antigravity, &profile);
 }
+
+#[test]
+fn host_prefixed_catalog_models_match_both_prefixed_and_stripped_ids() {
+    let make_model = |id: &str, name: &str| Model {
+        id: id.into(),
+        name: name.into(),
+        alias_target: None,
+        efforts: Vec::new(),
+        default_effort: None,
+        fast: false,
+        thinking: false,
+        default: true,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let pi_models = vec![make_model("pi:explabs/deepseek", "DeepSeek")];
+    let mut agy = make_model("antigravity:gemini-4-neon", "Gemini 4 Neon");
+    agy.efforts = vec!["low".into(), "high".into(), "xhigh".into()];
+    agy.default_effort = Some("high".into());
+    let agy_models = vec![agy];
+    let mut claude = make_model("claude:opus", "Opus");
+    claude.alias_target = Some("claude-opus-4-6".into());
+    claude.efforts = vec!["low".into(), "high".into(), "max".into()];
+    claude.default_effort = Some("high".into());
+    claude.fast = true;
+    let claude_models = vec![claude];
+    let mut codex = make_model("codex:gpt-5.4", "GPT-5.4");
+    codex.efforts = vec!["low".into(), "medium".into(), "high".into()];
+    codex.default_effort = Some("medium".into());
+    let codex_models = vec![codex];
+
+    // Pi & Antigravity accept both prefixed and bare IDs and keep host-prefixed IDs.
+    for input_model in ["pi:explabs/deepseek", "explabs/deepseek"] {
+        let s = launch_settings_for(
+            &json!({"prompt":"Run","harness":"pi","model":input_model}),
+            "pi",
+            Settings::default(),
+            Kind::Pi,
+            &pi_models,
+            true,
+        )
+        .unwrap();
+        assert_eq!(s.model.as_deref(), Some("pi:explabs/deepseek"));
+    }
+    for input_model in ["antigravity:gemini-4-neon", "gemini-4-neon"] {
+        let s = launch_settings_for(
+            &json!({"prompt":"Run","harness":"antigravity","model":input_model,"effort":"xhigh"}),
+            "antigravity",
+            Settings::default(),
+            Kind::Antigravity,
+            &agy_models,
+            true,
+        )
+        .unwrap();
+        assert_eq!(s.model.as_deref(), Some("antigravity:gemini-4-neon"));
+        assert_eq!(s.effort.as_deref(), Some("xhigh"));
+    }
+
+    // Claude & Codex match listed host entries (keeping default_effort & modelSettings) AND direct concrete IDs.
+    for input_model in ["claude:opus", "opus"] {
+        let s = launch_settings_for(
+            &json!({"prompt":"Run","harness":"claude","model":input_model,"modelSettings":{"fast":"true"}}),
+            "claude",
+            Settings::default(),
+            Kind::Claude,
+            &claude_models,
+            true,
+        )
+        .unwrap();
+        assert_eq!(s.model.as_deref(), Some("claude:opus"));
+        assert_eq!(s.effort.as_deref(), Some("high"));
+        assert!(s.fast);
+    }
+    let pinned = launch_settings_for(
+        &json!({"prompt":"Run","harness":"claude","model":"claude:claude-opus-4-6"}),
+        "claude",
+        Settings::default(),
+        Kind::Claude,
+        &claude_models,
+        true,
+    )
+    .unwrap();
+    assert_eq!(pinned.model.as_deref(), Some("claude:claude-opus-4-6"));
+    assert_eq!(pinned.effort.as_deref(), Some("high"));
+
+    let unlisted = launch_settings_for(
+        &json!({"prompt":"Run","harness":"claude","model":"claude:claude-haiku-4-5","effort":"low"}),
+        "claude",
+        Settings::default(),
+        Kind::Claude,
+        &claude_models,
+        true,
+    )
+    .unwrap();
+    assert_eq!(unlisted.model.as_deref(), Some("claude:claude-haiku-4-5"));
+    assert_eq!(unlisted.effort.as_deref(), Some("low"));
+
+    for input_model in ["codex:gpt-5.4", "gpt-5.4"] {
+        let s = launch_settings_for(
+            &json!({"prompt":"Run","harness":"codex","model":input_model}),
+            "codex",
+            Settings::default(),
+            Kind::Codex,
+            &codex_models,
+            true,
+        )
+        .unwrap();
+        assert_eq!(s.model.as_deref(), Some("codex:gpt-5.4"));
+        assert_eq!(s.effort.as_deref(), Some("medium"));
+    }
+}

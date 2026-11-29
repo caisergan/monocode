@@ -54,7 +54,8 @@ use gpui::{
 };
 use live_speed::LiveSpeed;
 pub(crate) use mobile::{
-    Waiting as MobileWaiting, mobile_access_modes, usage_state as mobile_usage_state,
+    Waiting as MobileWaiting, mobile_access_modes, mobile_mode_for,
+    usage_state as mobile_usage_state,
 };
 pub(crate) use mono::QueueChanged as MonoQueueChanged;
 pub(crate) use mono::Submitted as MonoSubmitted;
@@ -154,7 +155,7 @@ pub(crate) struct Conversation {
     btw_home: (AnchorSlot, f32),
     _btw_observer: Option<Subscription>,
     pub(crate) summary: Session,
-    remote_state: remote::State,
+    pub(crate) remote_state: remote::State,
     remote_plans: remote_plans::State,
     store: Database,
     pub(crate) transcript: Entity<TranscriptView>,
@@ -182,6 +183,7 @@ pub(crate) struct Conversation {
     file_drag: bool,
     attachment_error: Option<String>,
     app_environment: std::collections::HashMap<String, String>,
+    app_bridge_id: Option<u64>,
     /// The running turn's policy, independent of the next composer's mode.
     pub(crate) app_read_only: bool,
     status: String,
@@ -189,7 +191,7 @@ pub(crate) struct Conversation {
     history_unloaded: bool,
     history_actions: std::collections::VecDeque<history::HistoryAction>,
     pending_search: Option<(usize, String)>,
-    loading: bool,
+    pub(crate) loading: bool,
     pub(crate) busy: bool,
     /// Who sent the message the latest turn started with, when not the user
     /// (Master's `master:<task>:<step>`); Master steers only its own turns.
@@ -662,6 +664,7 @@ impl Conversation {
             file_drag: false,
             attachment_error: None,
             app_environment: Default::default(),
+            app_bridge_id: None,
             app_read_only: false,
             status: "Loading conversation…".into(),
             loaded: false,
@@ -1254,6 +1257,7 @@ impl Conversation {
             .is_some_and(|p| !p.claude_hooks);
         settings.model = self.model.clone();
         settings.environment.extend(self.app_environment.clone());
+        settings.app_bridge_id = self.app_bridge_id;
         if settings.remote_action.as_ref().is_none_or(|action| {
             (action["type"] == "send"
                 && action["draftBlockId"].is_null()
@@ -1372,8 +1376,31 @@ impl Conversation {
                                 || update.delivered.is_some()
                                 || !update.follow_up_delivered.is_empty()
                                 || !update.follow_up_errors.is_empty());
+                        let orchestration_changed = if let Some(orch) = update.orchestration {
+                            let changed = this.remote_state.orchestration.as_ref() != Some(&orch);
+                            if orch["enabled"] == true && !this.settings.orchestrator_enabled {
+                                this.settings.orchestrator_enabled = true;
+                            }
+                            this.remote_state.orchestration = Some(orch);
+                            changed
+                        } else {
+                            false
+                        };
                         this.transcript.update(cx, |v, cx| {
                             v.patch(update.start, update.rows, cx);
+                            if let Some(error_text) = update.error_row {
+                                let end = v.source_rows().len();
+                                v.patch(
+                                    end,
+                                    vec![monocode_core::transcript::Row {
+                                        role: "error".into(),
+                                        text: error_text,
+                                        first: true,
+                                        sent_at: Some(monocode_core::time::now_ms()),
+                                    }],
+                                    cx,
+                                );
+                            }
                             if stopping {
                                 v.stop_streaming(cx);
                             }
@@ -1532,15 +1559,23 @@ impl Conversation {
                             this.status = "Waiting for your answer".into();
                         }
                         if finished {
+                            let remote_detached = this.is_remote() && update.detached;
                             if this.is_remote() {
                                 this.settings.remote_action = None;
                                 this.remote_state.refreshing = false;
+                                if remote_detached {
+                                    this.remote_state.detached = true;
+                                    this.remote_state.online = false;
+                                    this.remote_state.error = Some(this.status.clone());
+                                } else {
+                                    this.remote_state.detached = false;
+                                }
                             }
                             this.summary.updated_at = monocode_core::time::now_ms();
                             this.busy = false;
                             this.stopping = false;
                             this.clear_background();
-                            if this.is_remote() {
+                            if this.is_remote() && !remote_detached {
                                 this.refresh_remote_snapshot(cx);
                             }
                             this.preparing_worktree = false;
@@ -1601,6 +1636,7 @@ impl Conversation {
                             cx.emit(SessionChanged);
                         } else if incoming_notification_input
                             || mono_queue_changed
+                            || orchestration_changed
                             || needed_approval != this.needs_approval()
                         {
                             cx.emit(SessionChanged);
@@ -2063,7 +2099,7 @@ impl Conversation {
         self.settings = settings;
         cx.notify();
     }
-    fn save_settings(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
         self.settings.revision = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2904,10 +2940,17 @@ impl Conversation {
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         if !self.busy || self.stopping {
+            if self.remote_state.detached {
+                self.remote_state.detached = false;
+                self.notification_cancelled = true;
+                cx.emit(SessionChanged);
+                cx.notify();
+            }
             return;
         }
         self.stopping = true;
         self.busy = false;
+        self.remote_state.detached = false;
         self.follow_ups.resuming = false;
         self.follow_ups.continuations.clear();
         self.notification_cancelled = true;

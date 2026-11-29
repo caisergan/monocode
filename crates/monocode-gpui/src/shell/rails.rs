@@ -921,11 +921,13 @@ impl Shell {
             .session
             .filter(|s| !past || self.session_summaries.contains_key(s));
         let needs_input = !past
-            && task.session.is_some_and(|s| {
-                self.sessions
-                    .get(&s)
-                    .is_some_and(|v| v.read(cx).needs_approval())
-            });
+            && (task.status == "blocked"
+                || task.session.is_some_and(|s| {
+                    self.sessions
+                        .get(&s)
+                        .is_some_and(|v| v.read(cx).needs_approval())
+                        || self.remote_marks.get(&s).is_some_and(|m| m.1)
+                }));
         let open = self.rails.open_tasks.contains(&(lead, ix)) || needs_input;
         let label = if !past {
             task.label(summary, needs_input)
@@ -1074,14 +1076,19 @@ impl Shell {
                 }
                 this.notify_sidebar(cx);
             }));
+        let host_orchestrated = self.is_host_orchestrated_lead(lead, cx);
         let running = !past
-            && worker.is_some_and(|s| {
-                summary.live
-                    && self
-                        .sessions
-                        .get(&s)
-                        .is_some_and(|v| v.read(cx).responding())
-            });
+            && summary.live
+            && (worker.is_some_and(|s| {
+                self.sessions
+                    .get(&s)
+                    .is_some_and(|v| v.read(cx).responding())
+                    || self.remote_marks.get(&s).is_some_and(|m| m.0)
+            }) || (host_orchestrated
+                && matches!(task.status.as_str(), "running" | "queued" | "blocked")));
+        let task_name = task.name.clone();
+        let stop_name = task_name.clone();
+        let close_name = task_name.clone();
         let solid = |id: &'static str, label: &'static str| {
             div()
                 .id((id, (lead as usize) << 8 | ix))
@@ -1117,7 +1124,7 @@ impl Shell {
                     .child(provider_icon(&task.provider, 14.))
                     .child(div().min_w_0().truncate().child(model)),
             )
-            .when(worker.is_some() || running, |d| {
+            .when(worker.is_some() || running || (!past && host_orchestrated), |d| {
                 d.child(
                     div()
                         .flex()
@@ -1131,12 +1138,28 @@ impl Shell {
                                 )),
                             )
                         })
-                        .when_some(worker.filter(|_| running), |d, worker| {
+                        .when(running && (worker.is_some() || host_orchestrated), |d| {
                             d.child(solid("rail-agent-stop", "Stop").on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    if let Some(view) = this.sessions.get(&worker) {
-                                        view.update(cx, |v, cx| v.stop_if_busy(cx));
-                                    }
+                                    this.stop_orchestration_agent(
+                                        lead,
+                                        stop_name.clone(),
+                                        worker,
+                                        cx,
+                                    );
+                                },
+                            )))
+                        })
+                        .when(!past && host_orchestrated && !close_name.is_empty(), |d| {
+                            d.child(solid("rail-agent-close", "Close").on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.close_orchestration_agent(
+                                        lead,
+                                        close_name.clone(),
+                                        worker,
+                                        Some(window),
+                                        cx,
+                                    );
                                 },
                             )))
                         }),

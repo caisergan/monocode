@@ -703,6 +703,12 @@ pub(crate) struct Shell {
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
     remote_marks: HashMap<i64, (bool, bool)>,
+    /// Remote environment IDs whose host advertises `sessions.orchestration`.
+    remote_host_orchestration_envs: HashSet<String>,
+    /// Remote environment IDs whose capabilities have been probed once.
+    remote_checked_envs: HashSet<String>,
+    /// Lookup from `(environment_id, host_session_id)` to desktop handle `i64`.
+    remote_host_ids: HashMap<(String, String), i64>,
     _remote_clock: gpui::Task<()>,
     sessions: HashMap<i64, Entity<Conversation>>,
     /// Lightweight history index; only opened or previewed chats own GPUI entities.
@@ -1057,6 +1063,11 @@ impl Shell {
             .get(&workspace.project)
             .map(|id| classic_sidebar::ClassicSidebarTab::from_id(id))
             .unwrap_or_default();
+        let remote_session_ids: HashSet<i64> = summaries
+            .iter()
+            .filter(|s| s.cwd.starts_with("remote://"))
+            .map(|s| s.id)
+            .collect();
         let master = master::Master::load(&store);
         let mut this = Self {
             master,
@@ -1071,7 +1082,13 @@ impl Shell {
             orchestration_summaries: sidebar_metadata
                 .orchestrations
                 .into_iter()
-                .map(|(lead, summary)| (lead, summary.after_restart()))
+                .map(|(lead, summary)| {
+                    if remote_session_ids.contains(&lead) {
+                        (lead, summary)
+                    } else {
+                        (lead, summary.after_restart())
+                    }
+                })
                 .collect(),
             started_by: sidebar_metadata.started_by,
             continued_from: sidebar_metadata.continued_from,
@@ -1116,6 +1133,9 @@ impl Shell {
             remote_project_picker: None,
             remote_refreshing: false,
             remote_marks: HashMap::new(),
+            remote_host_orchestration_envs: HashSet::new(),
+            remote_checked_envs: HashSet::new(),
+            remote_host_ids: HashMap::new(),
             _remote_clock: remote_clock,
             sessions: HashMap::new(),
             session_summaries: HashMap::new(),
@@ -1378,6 +1398,7 @@ impl Shell {
             this.session_summaries.insert(summary.id, summary);
         }
         this.init_mobile_host(cx);
+        this.recover_orchestration_sessions(cx);
         if let Some(id) = this.workspace.active {
             this.ensure_session(this.workspace.session_for_pane(id), cx);
             this.record_worktree_session(id, cx);
@@ -1486,6 +1507,7 @@ impl Shell {
                 && !self.orchestration_worker(id)
             {
                 view.set_app_environment(bridge.environment(id));
+                view.set_app_bridge_id(Some(bridge.id()));
             }
             view.set_project_appearance(appearance, cx);
             view.transcript.update(cx, |transcript, cx| {
@@ -1510,6 +1532,16 @@ impl Shell {
                 let Some(view) = this.sessions.get(&id) else {
                     return;
                 };
+                if view.read(cx).has_host_orchestration()
+                    && let Some(env) = view
+                        .read(cx)
+                        .summary
+                        .cwd
+                        .strip_prefix("remote://")
+                        .and_then(|rest| rest.split('/').next())
+                {
+                    this.remote_host_orchestration_envs.insert(env.to_owned());
+                }
                 this.session_worktrees
                     .insert(id, view.read(cx).settings.worktree_cwd.clone());
                 // A finished turn may have edited files or moved to a worktree.
@@ -1654,6 +1686,20 @@ impl Shell {
         }
         self.close_preview(cx);
         let archived = !self.session_metadata(id, cx).summary.archived;
+        if archived
+            && let Some((lead, ix)) = self.agent_of(id)
+            && self.is_host_orchestrated_lead(lead, cx)
+            && let Some(name) = self
+                .orchestration_summaries
+                .get(&lead)
+                .and_then(|s| s.tasks.get(ix))
+                .map(|t| t.name.clone())
+            && !name.is_empty()
+        {
+            self.archiving.remove(&id);
+            self.close_orchestration_agent(lead, name, Some(id), None, cx);
+            return;
+        }
         let store = self.store.clone();
         let work = cx
             .background_executor()

@@ -66,7 +66,7 @@ impl Shell {
                     .map(|ix| (*lead, ix))
             })
     }
-    fn agent_named(&self, lead: i64, name: &str) -> Result<(usize, i64), String> {
+    pub(super) fn agent_named(&self, lead: i64, name: &str) -> Result<(usize, i64), String> {
         self.orchestration_summaries
             .get(&lead)
             .and_then(|summary| {
@@ -142,7 +142,7 @@ impl Shell {
         summary.live = summary
             .tasks
             .iter()
-            .any(|t| t.open() && matches!(t.status.as_str(), "running" | "queued"));
+            .any(|t| t.open() && matches!(t.status.as_str(), "running" | "queued" | "blocked"));
         if self.orchestration_summaries.get(&lead) == Some(&summary) {
             return;
         }
@@ -155,6 +155,424 @@ impl Shell {
             .detach();
         self.orchestration_summaries.insert(lead, summary);
         self.invalidate_chrome(cx);
+        self.schedule_mobile_push(cx);
+    }
+
+    /// Mirror a host-published `OrchestrationInfo` payload into Desktop GPUI's
+    /// sidebar rail (`orchestration_summaries`), `remote_marks`, and attached
+    /// agent tabs so host-orchestrated remote leads render identically to local leads.
+    pub(super) fn mirror_host_orchestration(
+        &mut self,
+        lead: i64,
+        orch: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = orch["enabled"] == true;
+        let agents = orch["agents"].as_array();
+        if !enabled && agents.is_none_or(|a| a.is_empty()) {
+            return;
+        }
+        let env_id = self
+            .session_summaries
+            .get(&lead)
+            .and_then(|s| s.cwd.strip_prefix("remote://"))
+            .and_then(|rest| rest.split('/').next())
+            .map(str::to_owned);
+        let prev_open: HashSet<i64> = self
+            .orchestration_summaries
+            .get(&lead)
+            .into_iter()
+            .flat_map(|s| s.tasks.iter())
+            .filter(|t| t.open())
+            .filter_map(|t| t.session)
+            .collect();
+        let mut tasks = Vec::new();
+        let mut newly_opened = Vec::new();
+        for entry in agents.into_iter().flatten() {
+            let host_session_id = entry["sessionId"].as_str();
+            let desktop_id = host_session_id.and_then(|hid| {
+                env_id.as_ref().and_then(|env| {
+                    self.remote_host_ids
+                        .get(&(env.clone(), hid.to_owned()))
+                        .copied()
+                        .or_else(|| {
+                            locked(&self.store)
+                                .ok()?
+                                .remote_session_by_host_id(env, hid)
+                                .ok()?
+                                .map(|r| r.summary.id)
+                        })
+                })
+            });
+            let name = entry["name"].as_str().unwrap_or_default().to_owned();
+            let title = entry["title"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| name.clone());
+            let provider = entry["harness"].as_str().unwrap_or("codex").to_owned();
+            let model = entry["model"].as_str().map(str::to_owned);
+            let status = entry["status"].as_str().unwrap_or("queued").to_owned();
+            let outcome = entry["outcome"].as_str().map(str::to_owned);
+            let running = matches!(status.as_str(), "running" | "queued");
+            let waiting = status == "blocked" || entry["waiting"] == true;
+            if let Some(agent_id) = desktop_id {
+                self.remote_marks.insert(agent_id, (running, waiting));
+                if status != "closed" && !prev_open.contains(&agent_id) {
+                    newly_opened.push(agent_id);
+                }
+            }
+            tasks.push(SummaryTask {
+                session: desktop_id,
+                name,
+                title,
+                provider,
+                model,
+                status,
+                outcome,
+            });
+        }
+        let summary = Summary {
+            live: orch["live"] == true
+                || tasks
+                    .iter()
+                    .any(|t| t.open() && matches!(t.status.as_str(), "running" | "queued" | "blocked")),
+            tasks,
+        };
+        if enabled
+            && let Some(view) = self.sessions.get(&lead)
+        {
+            view.update(cx, |v, _| v.settings.orchestrator_enabled = true);
+        }
+        self.save_summary(lead, summary, cx);
+        self.sync_remote_blocked_agent_notifications(lead, cx);
+        if self.workspace.tab_of(lead).is_some() {
+            for agent_id in newly_opened {
+                if self.workspace.tab_of(agent_id).is_none()
+                    && self.session_summaries.contains_key(&agent_id)
+                {
+                    self.attach_agent_tab(lead, agent_id);
+                }
+            }
+        }
+    }
+
+    /// Fallback link when a child agent summary arrives with `agentOf` before
+    /// its lead's full `orchestration` array includes the child's session ID.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mirror_host_agent_link(
+        &mut self,
+        env_id: &str,
+        agent_id: i64,
+        summary: &Session,
+        running: bool,
+        waiting: bool,
+        parent: &monocode_core::store::RemoteAgentOf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(&lead_id) = self
+            .remote_host_ids
+            .get(&(env_id.to_owned(), parent.session_id.clone()))
+        else {
+            return;
+        };
+        let mut roster = self
+            .orchestration_summaries
+            .get(&lead_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(existing) = roster
+            .tasks
+            .iter_mut()
+            .find(|t| t.session == Some(agent_id) || (t.open() && t.name == parent.name))
+        {
+            if existing.session.is_none() {
+                existing.session = Some(agent_id);
+                self.save_summary(lead_id, roster, cx);
+                if self.workspace.tab_of(lead_id).is_some()
+                    && self.workspace.tab_of(agent_id).is_none()
+                {
+                    self.attach_agent_tab(lead_id, agent_id);
+                }
+            }
+            return;
+        }
+        let status = if summary.archived {
+            "closed"
+        } else if waiting {
+            "blocked"
+        } else if running {
+            "running"
+        } else {
+            "completed"
+        };
+        roster.tasks.push(SummaryTask {
+            session: Some(agent_id),
+            name: parent.name.clone(),
+            title: summary.title.clone(),
+            provider: summary.provider.clone(),
+            model: None,
+            status: status.into(),
+            outcome: summary.archived.then(|| "completed".into()),
+        });
+        self.save_summary(lead_id, roster, cx);
+        if !summary.archived
+            && self.workspace.tab_of(lead_id).is_some()
+            && self.workspace.tab_of(agent_id).is_none()
+        {
+            self.attach_agent_tab(lead_id, agent_id);
+        }
+    }
+
+    /// Route Desktop rail / UI "Stop" for an agent (host RPC for
+    /// `sessions.orchestration` leads; local/legacy stop otherwise).
+    pub(super) fn stop_orchestration_agent(
+        &mut self,
+        lead: i64,
+        name: String,
+        worker: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(worker_id) = worker
+            && let Some(view) = self.sessions.get(&worker_id)
+        {
+            view.update(cx, |v, cx| v.stop_if_busy(cx));
+        }
+        if self.is_host_orchestrated_lead(lead, cx) && !name.is_empty() {
+            let store = self.store.clone();
+            let work = cx.background_executor().spawn(async move {
+                let remote = locked(&store)?
+                    .remote_session(lead)?
+                    .ok_or("Remote session no longer exists")?;
+                let session_id = remote
+                    .session_id
+                    .clone()
+                    .ok_or("Remote lead has no host session")?;
+                let reply = remote.host_request(
+                    "orchestration.stopAgent",
+                    json!({
+                        "sessionId": session_id,
+                        "projectId": remote.project.project_id,
+                        "name": name,
+                    }),
+                )?;
+                Ok::<_, String>(reply.get("orchestration").cloned())
+            });
+            cx.spawn(async move |this, cx| {
+                let result = work.await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(Some(orch)) => this.mirror_host_orchestration(lead, &orch, cx),
+                    Ok(None) => this.refresh_remote_projects(cx),
+                    Err(error) => {
+                        this.error = Some(format!("Could not stop agent: {error}"));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        if let Some(worker_id) = worker
+            && self
+                .session_summaries
+                .get(&worker_id)
+                .is_some_and(|s| s.cwd.starts_with("remote://"))
+            && !self
+                .sessions
+                .get(&worker_id)
+                .is_some_and(|v| v.read(cx).busy)
+        {
+            let store = self.store.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Ok(Some(remote)) = locked(&store).and_then(|s| s.remote_session(worker_id))
+                    {
+                        let _ = remote.cancel_on_host(None);
+                    }
+                })
+                .detach();
+        }
+    }
+
+    /// Route Desktop UI "Close" for an agent (host RPC for
+    /// `sessions.orchestration` leads; local/legacy archive otherwise).
+    pub(super) fn close_orchestration_agent(
+        &mut self,
+        lead: i64,
+        name: String,
+        worker: Option<i64>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(worker_id) = worker
+            && let Some(view) = self.sessions.get(&worker_id)
+        {
+            view.update(cx, |v, cx| v.stop_if_busy(cx));
+        }
+        if self.is_host_orchestrated_lead(lead, cx) && !name.is_empty() {
+            let store = self.store.clone();
+            let work = cx.background_executor().spawn(async move {
+                let remote = locked(&store)?
+                    .remote_session(lead)?
+                    .ok_or("Remote session no longer exists")?;
+                let session_id = remote
+                    .session_id
+                    .clone()
+                    .ok_or("Remote lead has no host session")?;
+                let reply = remote.host_request(
+                    "orchestration.closeAgent",
+                    json!({
+                        "sessionId": session_id,
+                        "projectId": remote.project.project_id,
+                        "name": name,
+                    }),
+                )?;
+                Ok::<_, String>(reply.get("orchestration").cloned())
+            });
+            let _ = window;
+            cx.spawn(async move |this, cx| {
+                let result = work.await;
+                let _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(orch) => {
+                        if let Some(orch) = orch {
+                            this.mirror_host_orchestration(lead, &orch, cx);
+                        } else {
+                            this.refresh_remote_projects(cx);
+                        }
+                        if let Some(worker_id) = worker {
+                            if let Some(summary) = this.session_summaries.get_mut(&worker_id) {
+                                summary.archived = true;
+                            }
+                            if this.workspace.tab_of(worker_id).is_some() {
+                                this.close_pane_for_app(worker_id, window, cx);
+                            }
+                        }
+                        this.invalidate_chrome(cx);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Could not close agent: {error}"));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        if let Some(worker_id) = worker {
+            if let Some((l, ix)) = self.agent_of(worker_id)
+                && l == lead
+                && let Some(mut summary) = self.orchestration_summaries.get(&lead).cloned()
+            {
+                summary.tasks[ix].close();
+                self.save_summary(lead, summary, cx);
+            }
+            self.toggle_archive(worker_id, cx);
+        }
+    }
+
+    /// Stop a lead and all of its running agents (routes to `orchestration.stopAll`
+    /// on `sessions.orchestration` hosts, or stops lead + open agents + pauses
+    /// wake-ups locally / on legacy hosts).
+    pub(super) fn stop_all_orchestration(&mut self, lead: i64, cx: &mut Context<Self>) {
+        if let Some(view) = self.sessions.get(&lead) {
+            view.update(cx, |v, cx| v.stop_if_busy(cx));
+        }
+        if self.is_host_orchestrated_lead(lead, cx) {
+            if let Some(summary) = self.orchestration_summaries.get(&lead).cloned() {
+                for task in summary.tasks.iter().filter(|t| t.open()) {
+                    if let Some(agent_id) = task.session
+                        && let Some(view) = self.sessions.get(&agent_id)
+                    {
+                        view.update(cx, |v, cx| v.stop_if_busy(cx));
+                    }
+                }
+            }
+            let store = self.store.clone();
+            let work = cx.background_executor().spawn(async move {
+                let remote = locked(&store)?
+                    .remote_session(lead)?
+                    .ok_or("Remote session no longer exists")?;
+                let session_id = remote
+                    .session_id
+                    .clone()
+                    .ok_or("Remote lead has no host session")?;
+                let reply = remote.host_request(
+                    "orchestration.stopAll",
+                    json!({
+                        "sessionId": session_id,
+                        "projectId": remote.project.project_id,
+                    }),
+                )?;
+                Ok::<_, String>(reply.get("orchestration").cloned())
+            });
+            cx.spawn(async move |this, cx| {
+                let result = work.await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(Some(orch)) => this.mirror_host_orchestration(lead, &orch, cx),
+                    Ok(None) => this.refresh_remote_projects(cx),
+                    Err(error) => {
+                        this.error = Some(format!("Could not stop orchestration: {error}"));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        // Pause wake-ups on this lead by clearing pending mailbox and silencing stops.
+        if let Some(entry) = self.orchestrations.leads.get_mut(&lead) {
+            entry.mailbox.clear();
+        }
+        let open_agents: Vec<i64> = self
+            .orchestration_summaries
+            .get(&lead)
+            .into_iter()
+            .flat_map(|s| s.tasks.iter())
+            .filter(|t| t.open())
+            .filter_map(|t| t.session)
+            .collect();
+        let mut unattached_remote = Vec::new();
+        if self
+            .session_summaries
+            .get(&lead)
+            .is_some_and(|s| s.cwd.starts_with("remote://"))
+            && !self.sessions.get(&lead).is_some_and(|v| v.read(cx).busy)
+        {
+            unattached_remote.push(lead);
+        }
+        for agent_id in open_agents {
+            if let Some(watch) = self.orchestrations.watches.get_mut(&agent_id)
+                && !watch.state.settled()
+            {
+                watch.quiet_stop = true;
+            }
+            let attached_busy = self.sessions.get(&agent_id).is_some_and(|v| v.read(cx).busy);
+            if let Some(view) = self.sessions.get(&agent_id).cloned() {
+                view.update(cx, |v, cx| v.stop_app_session(cx));
+            }
+            if !attached_busy
+                && self
+                    .session_summaries
+                    .get(&agent_id)
+                    .is_some_and(|s| s.cwd.starts_with("remote://"))
+            {
+                unattached_remote.push(agent_id);
+            }
+        }
+        if !unattached_remote.is_empty() {
+            let store = self.store.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    for id in unattached_remote {
+                        if let Ok(Some(remote)) = locked(&store).and_then(|s| s.remote_session(id))
+                        {
+                            let _ = remote.cancel_on_host(None);
+                        }
+                    }
+                })
+                .detach();
+        }
     }
 
     /// A deleted agent leaves its lead's roster; a deleted lead's run ends.
@@ -177,19 +595,123 @@ impl Shell {
         self.orchestrations.leads.remove(&id);
     }
 
+    /// Seed in-memory watches from persisted `SummaryTask` statuses on startup
+    /// and return the sessions that should be loaded immediately (open agents
+    /// of leads and running remote leads).
+    pub(super) fn seed_startup_orchestration_watches(&mut self) -> Vec<i64> {
+        let now = monocode_core::time::now_ms();
+        let remote_sessions = locked(&self.store)
+            .ok()
+            .and_then(|store| store.remote_sessions().ok())
+            .unwrap_or_default();
+        let mut to_load = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |id: i64| {
+            if seen.insert(id) && self.session_summaries.contains_key(&id) {
+                to_load.push(id);
+            }
+        };
+        for (&lead, summary) in &self.orchestration_summaries {
+            let lead_archived = self
+                .session_summaries
+                .get(&lead)
+                .is_some_and(|s| s.archived);
+            if lead_archived {
+                continue;
+            }
+            let lead_is_remote = self
+                .session_summaries
+                .get(&lead)
+                .is_some_and(|s| s.cwd.starts_with("remote://"));
+            let mut has_open = false;
+            for task in &summary.tasks {
+                if !task.open() {
+                    continue;
+                }
+                let Some(agent_id) = task.session else {
+                    continue;
+                };
+                if !self.session_summaries.contains_key(&agent_id) {
+                    continue;
+                }
+                has_open = true;
+                let seeded = if lead_is_remote && task.status == "queued" {
+                    if remote_sessions
+                        .get(&agent_id)
+                        .is_some_and(|r| r.session_id.is_some())
+                    {
+                        State::Working
+                    } else {
+                        State::Starting
+                    }
+                } else {
+                    State::from_summary_status(&task.status)
+                };
+                self.orchestrations
+                    .watches
+                    .entry(agent_id)
+                    .or_insert_with(|| Watch::new(seeded, now));
+                push(agent_id);
+            }
+            if lead_is_remote && (has_open || remote_sessions.get(&lead).is_some_and(|r| r.running))
+            {
+                push(lead);
+            }
+        }
+        for (id, remote) in &remote_sessions {
+            if remote.running && !remote.summary.archived {
+                push(*id);
+            }
+        }
+        to_load
+    }
+
+    /// Whether `lead` is hosted on a machine advertising `sessions.orchestration`
+    /// (where the host itself owns wake-ups and execution).
+    pub(super) fn is_host_orchestrated_lead(&self, lead: i64, cx: &App) -> bool {
+        if let Some(view) = self.sessions.get(&lead) {
+            if view.read(cx).has_host_orchestration() {
+                return true;
+            }
+        }
+        if let Some(summary) = self.session_summaries.get(&lead)
+            && let Some(env) = summary
+                .cwd
+                .strip_prefix("remote://")
+                .and_then(|rest| rest.split('/').next())
+        {
+            return self.remote_host_orchestration_envs.contains(env);
+        }
+        false
+    }
+
     /// Every session change: advance a watched agent and tell its lead, or
     /// deliver a lead's waiting updates once it is free.
     pub(super) fn orchestration_session_changed(&mut self, id: i64, cx: &mut Context<Self>) {
-        if let Some((lead, ix)) = self.agent_of(id) {
+        // Mirror live host-published orchestration summary when a remote lead updates.
+        if let Some(orch) = self
+            .sessions
+            .get(&id)
+            .and_then(|v| v.read(cx).remote_state.orchestration.clone())
+        {
+            self.mirror_host_orchestration(id, &orch, cx);
+        }
+        if let Some((lead, ix)) = self.agent_of(id)
+            && !self.is_host_orchestrated_lead(lead, cx)
+        {
             self.observe_agent(lead, ix, id, cx);
         }
-        if self
-            .orchestrations
-            .leads
-            .get(&id)
-            .is_some_and(|lead| !lead.mailbox.is_empty())
+        if !self.is_host_orchestrated_lead(id, cx)
+            && self
+                .orchestrations
+                .leads
+                .get(&id)
+                .is_some_and(|lead| !lead.mailbox.is_empty())
         {
             self.deliver_agent_events(id, cx);
+        }
+        if self.agent_of(id).is_some() || self.orchestration_summaries.contains_key(&id) {
+            self.schedule_mobile_push(cx);
         }
     }
     fn observe_agent(&mut self, lead: i64, ix: usize, session: i64, cx: &mut Context<Self>) {
@@ -379,10 +901,30 @@ impl Shell {
             return;
         }
         let events = std::mem::take(&mut entry.mailbox);
+        let prev_wakeups = entry.wakeups;
         entry.wakeups += 1;
         let last = entry.wakeups >= MAX_WAKEUPS;
         let text = orch::wake_message(&events, &self.roster(lead, cx), last);
-        view.update(cx, |v, cx| v.send_coordinator_report(text, cx));
+        let accepted = view.update(cx, |v, cx| v.send_coordinator_report(text, cx));
+        if !accepted && let Some(entry) = self.orchestrations.leads.get_mut(&lead) {
+            let mut restored = events;
+            restored.extend(std::mem::take(&mut entry.mailbox));
+            entry.mailbox = restored;
+            entry.wakeups = prev_wakeups;
+            if !entry.retrying {
+                entry.retrying = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(entry) = this.orchestrations.leads.get_mut(&lead) {
+                            entry.retrying = false;
+                        }
+                        this.deliver_agent_events(lead, cx);
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     /// `agents.*`: only an Orchestrator thread drives agents, and only its own.
@@ -412,10 +954,25 @@ impl Shell {
                 }
                 Ok(json!({"name":name,"sessionId":id,"delivered":delivery.id()}))
             }),
-            "agents.open" => self.agent_named(lead, &name).map(|(_, id)| {
-                self.open(id, window, cx);
-                json!({"name":name,"sessionId":id,"opened":true})
-            }),
+            "agents.open" => {
+                let target = self.agent_named(lead, &name).map(|(_, id)| id).or_else(|err| {
+                    let host_id = input["sessionId"].as_str().ok_or(err.clone())?;
+                    let env = self
+                        .session_summaries
+                        .get(&lead)
+                        .and_then(|s| s.cwd.strip_prefix("remote://"))
+                        .and_then(|rest| rest.split('/').next())
+                        .ok_or(err.clone())?;
+                    self.remote_host_ids
+                        .get(&(env.to_owned(), host_id.to_owned()))
+                        .copied()
+                        .ok_or(err)
+                });
+                target.map(|id| {
+                    self.open(id, window, cx);
+                    json!({"name":name,"sessionId":id,"opened":true})
+                })
+            }
             "agents.stop" | "agents.close" => match self.agent_named(lead, &name) {
                 Err(e) => Err(e),
                 Ok((ix, id)) => {
@@ -424,11 +981,39 @@ impl Shell {
                     {
                         watch.quiet_stop = true;
                     }
-                    if let Some(view) = self.ensure_session(id, cx) {
+                    let attached_busy = self.sessions.get(&id).is_some_and(|v| v.read(cx).busy);
+                    let is_remote = self
+                        .session_summaries
+                        .get(&id)
+                        .is_some_and(|s| s.cwd.starts_with("remote://"));
+                    if let Some(view) = self.sessions.get(&id).cloned() {
+                        view.update(cx, |v, cx| v.stop_app_session(cx));
+                    } else if !is_remote
+                        && let Some(view) = self.ensure_session(id, cx)
+                    {
                         view.update(cx, |v, cx| v.stop_app_session(cx));
                     }
                     if call.action == "agents.close" {
-                        return self.close_agent(call, lead, ix, id, window, cx);
+                        return self.close_agent(call, lead, ix, id, attached_busy, window, cx);
+                    }
+                    if is_remote && !attached_busy {
+                        let store = self.store.clone();
+                        let name_reply = name.clone();
+                        let work = cx.background_executor().spawn(async move {
+                            let remote = locked(&store)?.remote_session(id)?;
+                            if let Some(remote) = remote {
+                                remote.cancel_on_host(None)?;
+                            }
+                            Ok::<_, String>(json!({"name":name_reply,"sessionId":id,"stopped":true}))
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let result = work.await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.finish_app_call(call, result, cx);
+                            });
+                        })
+                        .detach();
+                        return;
                     }
                     Ok(json!({"name":name,"sessionId":id,"stopped":true}))
                 }
@@ -658,6 +1243,10 @@ impl Shell {
         let mode = head["view"].as_str().unwrap_or("last").to_owned();
         let store = self.store.clone();
         cx.background_executor().spawn(async move {
+            // Never hold the global store mutex across remote host RPCs: read
+            // the binding under lock, release the lock, fetch the snapshot,
+            // then project off-lock.
+            let remote = locked(&store)?.remote_session(id)?;
             if mode == "history" {
                 let mut page = json!({});
                 for key in ["before", "limit", "maxChars"] {
@@ -665,7 +1254,28 @@ impl Shell {
                         page[key] = value.clone();
                     }
                 }
-                let mut value = locked(&store)?.app_conversation(id, &page, busy, draft)?;
+                let mut value = if let Some(remote) = remote {
+                    let blocks = match &remote.session_id {
+                        Some(session_id) => {
+                            let snapshot = remote.fetch_snapshot(session_id)?;
+                            snapshot["session"]["blocks"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default()
+                        }
+                        None => Vec::new(),
+                    };
+                    monocode_core::store::Store::app_conversation_from_blocks(
+                        id,
+                        Some(&remote.summary.title),
+                        &blocks,
+                        &page,
+                        busy,
+                        draft,
+                    )?
+                } else {
+                    locked(&store)?.app_conversation(id, &page, busy, draft)?
+                };
                 for (key, field) in head.as_object().unwrap() {
                     value[key] = field.clone();
                 }
@@ -674,10 +1284,25 @@ impl Shell {
             let (steers, rows) = match live {
                 Some(live) => live,
                 None => {
-                    let store = locked(&store)?;
-                    let rows = store.load(id)?.rows;
-                    let turns = store.agent_settings(id)?.unwrap_or_default().turns;
-                    (orch::steer_prompts(&rows, &turns), rows)
+                    if let Some(remote) = remote {
+                        match &remote.session_id {
+                            Some(session_id) => {
+                                let snapshot = remote.fetch_snapshot(session_id)?;
+                                let (transcript, turns) =
+                                    monocode_core::store::Store::project_remote_history(&snapshot)?;
+                                (
+                                    orch::steer_prompts(&transcript.rows, &turns),
+                                    transcript.rows,
+                                )
+                            }
+                            None => (Vec::new(), Vec::new()),
+                        }
+                    } else {
+                        let store = locked(&store)?;
+                        let rows = store.load(id)?.rows;
+                        let turns = store.agent_settings(id)?.unwrap_or_default().turns;
+                        (orch::steer_prompts(&rows, &turns), rows)
+                    }
                 }
             };
             let mut value = head;
@@ -772,16 +1397,17 @@ impl Shell {
         self.deliver_agent_events(lead, cx);
     }
 
-    fn close_agent(
+    pub(super) fn mark_agent_closed_locally(
         &mut self,
-        call: Call,
         lead: i64,
         ix: usize,
         id: i64,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(mut summary) = self.orchestration_summaries.get(&lead).cloned() {
+        if let Some(mut summary) = self.orchestration_summaries.get(&lead).cloned()
+            && ix < summary.tasks.len()
+        {
             summary.tasks[ix].close();
             self.save_summary(lead, summary, cx);
         }
@@ -796,23 +1422,53 @@ impl Shell {
             view.update(cx, |v, _| v.summary.archived = true);
         }
         self.refresh_session_mark(id, cx);
-        if self.workspace.tab_of(id).is_some() {
+        if let Some(window) = window
+            && self.workspace.tab_of(id).is_some()
+        {
             self.close_pane_for_app(id, window, cx);
         }
+        self.invalidate_chrome(cx);
+    }
+
+    fn close_agent(
+        &mut self,
+        call: Call,
+        lead: i64,
+        ix: usize,
+        id: i64,
+        attached_busy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = call.input["name"].clone();
         let store = self.store.clone();
+        // Never hold the store mutex across remote host RPCs, and archive on
+        // the host BEFORE marking closed locally so failures propagate cleanly.
         let work = cx.background_executor().spawn(async move {
-            locked(&store)?.set_archived(id, true)?;
-            Ok(json!({"name":name,"sessionId":id,"closed":true}))
+            let remote = locked(&store)?.remote_session(id)?;
+            if let Some(remote) = remote {
+                if !attached_busy {
+                    remote.cancel_on_host(None)?;
+                }
+                let patch = json!({"archived": true});
+                remote.patch_on_host(patch.clone())?;
+                locked(&store)?.apply_local_remote_patch(id, &patch)?;
+            } else {
+                locked(&store)?.set_archived(id, true)?;
+            }
+            Ok::<_, String>(json!({"name":name,"sessionId":id,"closed":true}))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.invalidate_chrome(cx);
+            let _ = this.update_in(cx, |this, window, cx| {
+                if result.is_ok() {
+                    this.mark_agent_closed_locally(lead, ix, id, Some(window), cx);
+                }
                 this.finish_app_call(call, result, cx)
             });
         })
         .detach();
+        let _ = window;
     }
 
     fn start_agent(&mut self, call: Call, window: &mut Window, cx: &mut Context<Self>) {
@@ -989,7 +1645,7 @@ impl Shell {
                     Ok(())
                 })();
                 if let Err(error) = checkout {
-                    let _ = store.delete(summary.id);
+                    let _ = store.release_app_session(lead, &request, summary.id);
                     return Err(error);
                 }
                 let checkout = settings
@@ -1005,6 +1661,21 @@ impl Shell {
                     &orch::worker_prompt(&name, &checkout, branch.as_deref(), &prompt),
                 )?;
                 summary.has_messages = true;
+            } else {
+                settings = store.agent_settings(summary.id)?.unwrap_or(settings);
+                if let Some(cwd) = settings.worktree_cwd.as_deref() {
+                    branch = monocode_core::git::worktrees(std::path::Path::new(&project))
+                        .ok()
+                        .and_then(|trees| {
+                            trees
+                                .into_iter()
+                                .find(|w| {
+                                    monocode_core::files::path_key(&w.path)
+                                        == monocode_core::files::path_key(cwd)
+                                })
+                                .and_then(|w| w.branch)
+                        });
+                }
             }
             Ok((summary, settings, fresh, branch, title, None))
         });

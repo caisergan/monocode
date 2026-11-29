@@ -1141,12 +1141,14 @@ fn a_remote_turns_app_calls_reach_the_app_and_their_answers_the_host() {
     let (_controls_tx, controls) = std::sync::mpsc::channel();
     let client = host.client.clone();
     let summary = binding.summary.clone();
+    let mut settings = app_settings();
+    settings.app_bridge_id = Some(bridge.id());
     let worker = thread::spawn(move || {
         run_with_client(
             client,
             summary,
             "Hand this to two agents".into(),
-            app_settings(),
+            settings,
             controls,
             store,
             Arc::new(AtomicBool::new(false)),
@@ -1177,4 +1179,48 @@ fn a_remote_turns_app_calls_reach_the_app_and_their_answers_the_host() {
         replies[0],
         json!({"sessionId":"host-session","id":"call-1","ok":true,"result":{"agents":[]}})
     );
+}
+
+#[test]
+fn remote_orchestration_guards_pending_hint_and_unsupported_error_detection() {
+    // F-13: text_only background jobs never get remote app access.
+    let mut text_only = app_settings();
+    text_only.text_only = true;
+    assert!(!remote_app_access(&text_only));
+    assert!(remote_app_access(&app_settings()));
+
+    // Part 2: autonomous sessions.orchestration hosts skip desktop-built app context.
+    let autonomous_host = json!({
+        "protocolVersion": 1,
+        "environmentId": "env",
+        "capabilities": [
+            "sessions",
+            monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY,
+            monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY,
+        ],
+        "appCli": "node host.mjs",
+    });
+    let lead = Settings {
+        orchestrator: true,
+        orchestrator_enabled: true,
+        ..app_settings()
+    };
+    assert_eq!(app_context(&lead, "Lead this", &autonomous_host).unwrap(), None);
+
+    // F-14: pendingAppRequests hint skips app.pending when explicitly 0, polls when >0 or absent.
+    assert!(!should_poll_app_pending(&json!({"pendingAppRequests": 0})));
+    assert!(should_poll_app_pending(&json!({"pendingAppRequests": 2})));
+    assert!(should_poll_app_pending(&json!({"status": "running"})));
+
+    // F-05: only explicit unsupported-method errors disable polling; transient network errors do not.
+    assert!(is_unsupported_method_error("Unsupported host method: app.pending"));
+    assert!(is_unsupported_method_error("Method not found"));
+    assert!(!is_unsupported_method_error("Connection reset by peer"));
+    assert!(!is_unsupported_method_error("SSH tunnel timed out"));
+
+    // F-08: placeholder titles are detected so host keeps explicit agent titles.
+    assert!(is_placeholder_title(""));
+    assert!(is_placeholder_title("New chat"));
+    assert!(is_placeholder_title("codex · New chat"));
+    assert!(!is_placeholder_title("api: Fix login"));
 }
