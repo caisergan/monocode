@@ -1134,8 +1134,10 @@ impl Protocol {
                     }
                     self.approvals
                         .insert(id.clone(), (v["id"].clone(), "acp".into(), permission));
-                    let read = matches!(kind, Some("read" | "search"))
-                        || app_action.as_deref().is_some_and(is_read_only_app_action);
+                    let app_read_only = app_action
+                        .as_deref()
+                        .is_some_and(crate::mono::bridge::is_read_only_app_action);
+                    let read = matches!(kind, Some("read" | "search")) || app_read_only;
                     let planning = self.probe
                         || self.request.settings.plan
                         || self.request.settings.access == AccessMode::ReadOnly;
@@ -1143,7 +1145,8 @@ impl Protocol {
                     let auto = self.request.kind == Kind::Fx
                         || access == AccessMode::FullAccess
                         || (is_app_tool
-                            && (access == AccessMode::Auto
+                            && (app_read_only
+                                || access == AccessMode::Auto
                                 || self.request.settings.mono.is_some()))
                         || (access == AccessMode::Auto
                             && self.request.kind != Kind::Antigravity
@@ -2174,32 +2177,6 @@ fn dispatch_from(id: &str, candidate: Value) -> Option<BackgroundDispatch> {
         transcripts,
         at: Instant::now(),
     })
-}
-/// App actions that only inspect state; allowed during planning / read-only
-/// turns (and checked again by `Shell::authorize_app_call`).
-fn is_read_only_app_action(action: &str) -> bool {
-    matches!(
-        action.trim(),
-        "help"
-            | "help agents"
-            | "agents.help"
-            | "models.list"
-            | "sessions.list"
-            | "sessions.read"
-            | "folders.list"
-            | "notes.list"
-            | "notes.read"
-            | "worktrees.list"
-            | "agents.list"
-            | "agents.read"
-            | "agents.wait"
-            | "artifacts.list"
-            | "artifacts.read"
-            | "memory.read"
-            | "memory.search"
-            | "soul.read"
-            | "habits.list"
-    )
 }
 /// Why a request failed. A server on the ACP SDK reports its own exceptions as
 /// "Internal error" and puts the reason, which is what a person can act on,
@@ -4784,13 +4761,17 @@ mod tests {
         let new = last(&mut out);
         assert_eq!(new["params"]["mcpServers"], json!([]));
 
-        // Ordinary read-only thread (not a lead or operator): skips monocode_app.
+        // Ordinary read-only threads still attach monocode_app for read-only
+        // project/session inspection (mutating actions are denied).
         let mut read_only = protocol(Kind::Antigravity);
         read_only.request.settings.environment = app_env.clone();
         read_only.request.settings.access = AccessMode::ReadOnly;
         read_only.acp_session(&mut out).unwrap();
         let new = last(&mut out);
-        assert_eq!(new["params"]["mcpServers"], json!([]));
+        let servers = new["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], crate::mono::bridge::MCP_SERVER);
+        assert_eq!(servers[0]["args"], json!(["app-mcp", "thread"]));
 
         // Probe runs skip all MCP servers even if env were present.
         let mut probe = protocol(Kind::Antigravity);
@@ -4833,16 +4814,33 @@ mod tests {
         assert!(events.is_empty());
         assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
 
-        // Supervised mode asks the user with a clean action-based title.
+        // Supervised mode auto-allows read-only inspection and asks for mutating actions.
         let mut supervised = protocol(Kind::Antigravity);
         supervised.acp.stage = Stage::Prompt;
         supervised.request.settings.access = AccessMode::Supervised;
         out.clear();
-        let events = supervised.frame(permission("agents.start"), &mut out).unwrap();
+        let events = supervised
+            .frame(permission("sessions.read"), &mut out)
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
+        out.clear();
+        let events = supervised
+            .frame(permission("agents.start"), &mut out)
+            .unwrap();
         assert!(out.is_empty());
         assert!(matches!(
             events.as_slice(),
             [Event::Approval(approval)] if approval.title == "Allow agents.start?"
+        ));
+        out.clear();
+        let events = supervised
+            .frame(permission("sessions.send"), &mut out)
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Approval(approval)] if approval.title == "Allow sessions.send?"
         ));
 
         // Planning mode allows read-only app actions and denies mutating ones.
@@ -4850,6 +4848,12 @@ mod tests {
         planning.acp.stage = Stage::Prompt;
         planning.request.settings.access = AccessMode::Auto;
         planning.request.settings.plan = true;
+        out.clear();
+        let events = planning
+            .frame(permission("projects.list"), &mut out)
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "allow");
         out.clear();
         let events = planning.frame(permission("agents.list"), &mut out).unwrap();
         assert!(events.is_empty());

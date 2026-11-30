@@ -524,8 +524,10 @@ pub fn app_activity(action: &str, running: bool) -> (&'static str, &'static str)
     let (doing, done, target) = match action {
         "memory.add" | "memory.replace" | "memory.remove" => ("Remembering", "Remembered", "that"),
         "memory.read" | "memory.search" => ("Checking", "Checked", "memory"),
+        "projects.list" => ("Checking", "Checked", "projects"),
         "sessions.start" => ("Starting", "Started", "a session"),
         "sessions.send" | "sessions.draft" => ("Messaging", "Messaged", "a session"),
+        "sessions.search" => ("Searching", "Searched", "sessions"),
         "sessions.list" | "sessions.read" => ("Checking", "Checked", "sessions"),
         "sessions.stop" | "sessions.archive" | "sessions.delete" => {
             ("Updating", "Updated", "a session")

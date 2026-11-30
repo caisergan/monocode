@@ -132,17 +132,51 @@ fn submitted_operator_access_survives_the_composer_reset(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn unsent_operator_selection_does_not_grant_app_access(cx: &mut TestAppContext) {
-    let (window, _, caller) = crate::shell::tests::window(cx);
+fn unsent_operator_selection_does_not_grant_mutating_app_access(cx: &mut TestAppContext) {
+    let (window, other, caller) = crate::shell::tests::window(cx);
     window
         .update(cx, |shell, _, cx| {
             shell.sessions[&caller].update(cx, |view, cx| view.enable_mode("operator", cx));
         })
         .unwrap();
-    assert_eq!(
-        call(window, caller, "unsent", "sessions.list", json!({}), cx).unwrap_err(),
-        "Operator is not enabled for this thread."
+    // Read-only inspection works without Operator enabled.
+    assert!(call(window, caller, "unsent-projects", "projects.list", json!({}), cx).is_ok());
+    assert!(call(window, caller, "unsent-list", "sessions.list", json!({}), cx).is_ok());
+    assert!(
+        call(
+            window,
+            caller,
+            "unsent-read",
+            "sessions.read",
+            json!({"sessionId":other}),
+            cx
+        )
+        .is_ok()
     );
+    // Mutating Operator actions stay blocked until /operator is submitted.
+    for (req, action, input) in [
+        (
+            "unsent-start",
+            "sessions.start",
+            json!({"prompt":"Need operator","draft":true}),
+        ),
+        (
+            "unsent-send",
+            "sessions.send",
+            json!({"sessionId":other,"prompt":"Hello"}),
+        ),
+        (
+            "unsent-note",
+            "notes.write",
+            json!({"title":"No","body":"Blocked"}),
+        ),
+    ] {
+        assert_eq!(
+            call(window, caller, req, action, input, cx).unwrap_err(),
+            "Operator is not enabled for this thread.",
+            "{action}"
+        );
+    }
 }
 
 #[gpui::test]
@@ -162,6 +196,7 @@ fn operator_planning_turns_keep_read_only_app_access_after_submission(cx: &mut T
             });
         })
         .unwrap();
+    assert!(call(window, caller, "plan-projects", "projects.list", json!({}), cx).is_ok());
     assert!(call(window, caller, "plan-read", "sessions.list", json!({}), cx).is_ok());
     assert!(
         call(
@@ -188,6 +223,7 @@ fn operator_scopes_sessions_and_preserves_an_unsent_draft(cx: &mut TestAppContex
             })
         })
         .unwrap();
+    // Default sessions.list scopes to the caller's current project.
     let list = call(window, caller, "list", "sessions.list", json!({}), cx).unwrap();
     assert!(
         list["sessions"]
@@ -203,13 +239,54 @@ fn operator_scopes_sessions_and_preserves_an_unsent_draft(cx: &mut TestAppContex
             .iter()
             .any(|s| s["id"] == other)
     );
+    // Explicit project or allProjects lists other known local projects.
+    let all = call(
+        window,
+        caller,
+        "list-all",
+        "sessions.list",
+        json!({"allProjects":true}),
+        cx,
+    )
+    .unwrap();
+    assert!(
+        all["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == other && s["project"] == "/work/another-project")
+    );
+    // Unknown projects outside MonoCode are rejected.
     assert!(
         call(
             window,
             caller,
-            "outside",
+            "unknown-project",
+            "sessions.list",
+            json!({"project":"/not-a-monocode-project"}),
+            cx
+        )
+        .is_err()
+    );
+    // Reading a session in another known local project works.
+    let other_read = call(
+        window,
+        caller,
+        "read-other",
+        "sessions.read",
+        json!({"sessionId":other}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(other_read["project"], "/work/another-project");
+    // Explicit mismatched project filter is rejected.
+    assert!(
+        call(
+            window,
+            caller,
+            "mismatched-project",
             "sessions.read",
-            json!({"sessionId":other}),
+            json!({"sessionId":other,"project":"/work/monocode"}),
             cx
         )
         .is_err()
@@ -248,6 +325,223 @@ fn operator_scopes_sessions_and_preserves_an_unsent_draft(cx: &mut TestAppContex
         .unwrap_err()
         .contains("read-only")
     );
+}
+
+#[gpui::test]
+fn cross_project_reads_harness_ids_and_operator_messaging_work(cx: &mut TestAppContext) {
+    let (window, other, caller) = crate::shell::tests::window(cx);
+    let harness_uuid = "8fcd2037-590a-403e-a5f9-b93e06519bd3";
+    window
+        .update(cx, |shell, _, cx| {
+            let mut store = locked(&shell.store).unwrap();
+            store.provider_id(other, harness_uuid).unwrap();
+            store
+                .write_rows(
+                    other,
+                    1,
+                    &[
+                        monocode_core::transcript::Row {
+                            role: "user".into(),
+                            text: "Design the cross-project MCP protocol".into(),
+                            first: true,
+                            sent_at: None,
+                        },
+                        monocode_core::transcript::Row {
+                            role: "assistant".into(),
+                            text: "Here is the final Gemini 4 Neon brief".into(),
+                            first: true,
+                            sent_at: None,
+                        },
+                    ],
+                )
+                .unwrap();
+            let loaded_rows = store.load(other).unwrap().rows;
+            if let Some(summary) = shell.session_summaries.get_mut(&other) {
+                summary.provider_id = Some(harness_uuid.into());
+            }
+            if let Some(view) = shell.sessions.get(&other) {
+                view.update(cx, |v, cx| {
+                    v.summary.provider_id = Some(harness_uuid.into());
+                    v.transcript
+                        .update(cx, |t, cx| t.replace_history(loaded_rows, cx));
+                });
+            }
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Ordinary thread (no /operator) discovers projects, lists sessions with
+    // providerSessionId, searches across projects, and reads by Harness UUID.
+    let projects = call(window, caller, "projects", "projects.list", json!({}), cx).unwrap();
+    let project_list = projects["projects"].as_array().unwrap();
+    assert!(
+        project_list
+            .iter()
+            .any(|p| p["project"] == "/work/monocode" && p["current"] == true)
+    );
+    assert!(
+        project_list
+            .iter()
+            .any(|p| p["project"] == "/work/another-project" && p["name"] == "another-project")
+    );
+
+    // Filter sessions.list by project folder name.
+    let by_name = call(
+        window,
+        caller,
+        "list-by-name",
+        "sessions.list",
+        json!({"project":"another-project"}),
+        cx,
+    )
+    .unwrap();
+    let other_entry = by_name["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == other)
+        .unwrap();
+    assert_eq!(other_entry["providerSessionId"], harness_uuid);
+    assert!(other_entry["monocodeSessionId"].is_string());
+
+    // Read the other project's session directly by its Claude/harness UUID.
+    let read_by_harness = call(
+        window,
+        caller,
+        "read-harness",
+        "sessions.read",
+        json!({"sessionId":harness_uuid}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(read_by_harness["sessionId"], other);
+    assert_eq!(read_by_harness["project"], "/work/another-project");
+    assert_eq!(read_by_harness["providerSessionId"], harness_uuid);
+    assert!(
+        read_by_harness["turns"][0]["assistant"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Gemini 4 Neon")
+    );
+
+    // Optional view:"last" returns finalMessage & state across projects.
+    let read_last = call(
+        window,
+        caller,
+        "read-last",
+        "sessions.read",
+        json!({"sessionId":harness_uuid,"view":"last"}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(read_last["view"], "last");
+    assert_eq!(read_last["project"], "/work/another-project");
+    assert!(
+        read_last["finalMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Gemini 4 Neon")
+    );
+
+    // Cross-project full-text search finds the message in another-project.
+    let searched = call(
+        window,
+        caller,
+        "search-all",
+        "sessions.search",
+        json!({"query":"Gemini 4 Neon"}),
+        cx,
+    )
+    .unwrap();
+    assert!(
+        searched["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["sessionId"] == other && r["project"] == "/work/another-project")
+    );
+
+    // Notes and folders are also readable without /operator.
+    assert!(call(window, caller, "folders-read", "folders.list", json!({"project":"another-project"}), cx).is_ok());
+    assert!(call(window, caller, "notes-read", "notes.list", json!({"allProjects":true}), cx).is_ok());
+
+    // Mutating send to another project still requires Operator.
+    assert_eq!(
+        call(
+            window,
+            caller,
+            "send-denied",
+            "sessions.send",
+            json!({"sessionId":harness_uuid,"prompt":"Follow up","mode":"queue"}),
+            cx
+        )
+        .unwrap_err(),
+        "Operator is not enabled for this thread."
+    );
+
+    // Enable Operator on caller, mark target busy with an unsent composer draft,
+    // and verify mode:"queue" queues cleanly without clobbering the draft.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&caller].update(cx, |v, _| v.settings.operator_enabled = true);
+            shell.sessions[&other].update(cx, |v, cx| {
+                v.busy = true;
+                v.input
+                    .update(cx, |i, cx| i.set_text("user unsent draft".into(), cx));
+            });
+        })
+        .unwrap();
+    // Without mode, busy target refuses and hints at mode:"queue"/"steer".
+    assert!(
+        call(
+            window,
+            caller,
+            "send-busy-no-mode",
+            "sessions.send",
+            json!({"sessionId":harness_uuid,"prompt":"Ping"}),
+            cx
+        )
+        .unwrap_err()
+        .contains("queue")
+    );
+    let queued = call(
+        window,
+        caller,
+        "send-queued",
+        "sessions.send",
+        json!({"sessionId":harness_uuid,"prompt":"Cross-project follow up","mode":"queue"}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(queued["sessionId"], other);
+    assert_eq!(queued["project"], "/work/another-project");
+    assert_eq!(queued["delivery"], "queued");
+    window
+        .update(cx, |shell, _, cx| {
+            assert_eq!(
+                shell.sessions[&other].read(cx).input.read(cx).content,
+                "user unsent draft"
+            );
+            let queue = locked(&shell.store).unwrap().follow_ups(other).unwrap();
+            assert_eq!(queue.messages.len(), 1);
+            assert_eq!(queue.messages[0].text, "Cross-project follow up");
+            shell.sessions[&other].update(cx, |v, _| v.busy = false);
+        })
+        .unwrap();
+
+    // Operator can also start a draft session in another project without
+    // inheriting the caller's worktree.
+    let started = call(
+        window,
+        caller,
+        "start-other-proj",
+        "sessions.start",
+        json!({"project":"another-project","prompt":"Audit backend","draft":true}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(started["cwd"], "/work/another-project");
+    assert_eq!(started["project"], "/work/another-project");
 }
 
 #[gpui::test]

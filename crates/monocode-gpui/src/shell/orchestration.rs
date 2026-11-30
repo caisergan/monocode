@@ -1511,7 +1511,7 @@ impl Shell {
             let remote = locked(&store)?.remote_session(id)?;
             if mode == "history" {
                 let mut page = json!({});
-                for key in ["before", "limit", "maxChars"] {
+                for key in ["before", "limit", "maxChars", "charOffset"] {
                     if let Some(value) = input.get(key) {
                         page[key] = value.clone();
                     }

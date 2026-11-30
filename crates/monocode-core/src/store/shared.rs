@@ -387,6 +387,16 @@ impl Store {
         }
     }
     pub fn resolve_session_id(&self, id: &str) -> Result<i64, String> {
+        self.resolve_session_id_for(id, None)
+    }
+    /// Resolve a MonoCode session ID (persisted string or numeric handle) or a
+    /// harness/provider session ID, preferring `preferred_cwd` when duplicates
+    /// exist (for example forked or imported sessions).
+    pub fn resolve_session_id_for(
+        &self,
+        id: &str,
+        preferred_cwd: Option<&str>,
+    ) -> Result<i64, String> {
         if let Some(shared) = &self.shared {
             if let Some((key, _)) = shared
                 .ids
@@ -404,7 +414,55 @@ impl Store {
                 return self.shared_register(id);
             }
         }
-        id.parse::<i64>().map_err(|_| "Unknown session ID".into())
+        if let Ok(parsed) = id.parse::<i64>() {
+            return Ok(parsed);
+        }
+        if self.shared.is_some() {
+            let mut stmt = sql(self.conn.prepare(
+                "SELECT id, cwd FROM sessions WHERE provider_session_id=?1 ORDER BY updated_at DESC, id",
+            ))?;
+            let rows = sql(stmt.query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }))?;
+            let mut matches = Vec::new();
+            for row in rows {
+                matches.push(sql(row)?);
+            }
+            if let Some((original, _)) = preferred_cwd
+                .and_then(|cwd| {
+                    let key = crate::files::path_key(cwd);
+                    matches
+                        .iter()
+                        .find(|(_, row_cwd)| crate::files::path_key(row_cwd) == key)
+                })
+                .or_else(|| matches.first())
+            {
+                return self.shared_register(original);
+            }
+        } else {
+            let mut stmt = sql(self.conn.prepare(
+                "SELECT id, cwd FROM native_sessions WHERE provider_id=?1 ORDER BY updated_at DESC, id",
+            ))?;
+            let rows = sql(stmt.query_map([id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            }))?;
+            let mut matches = Vec::new();
+            for row in rows {
+                matches.push(sql(row)?);
+            }
+            if let Some((found, _)) = preferred_cwd
+                .and_then(|cwd| {
+                    let key = crate::files::path_key(cwd);
+                    matches
+                        .iter()
+                        .find(|(_, row_cwd)| crate::files::path_key(row_cwd) == key)
+                })
+                .or_else(|| matches.first())
+            {
+                return Ok(*found);
+            }
+        }
+        Err("Unknown session ID".into())
     }
     pub(super) fn shared_register(&self, id: &str) -> Result<i64, String> {
         let key = handle(id);

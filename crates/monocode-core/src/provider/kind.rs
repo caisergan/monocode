@@ -94,10 +94,10 @@ impl Kind {
     pub fn is_acp(self) -> bool {
         !matches!(self, Self::Codex | Self::Claude | Self::Pi | Self::Omp)
     }
-    /// Whether this provider runs over the native ACP transport and receives
-    /// MonoCode's `monocode_app` MCP server for project threads.
+    /// Whether this provider receives MonoCode's `monocode_app` MCP server for
+    /// local project threads.
     pub fn supports_thread_app_mcp(self) -> bool {
-        self.is_acp() && self != Self::OpenCode
+        matches!(self, Self::Claude | Self::Codex) || (self.is_acp() && self != Self::OpenCode)
     }
     pub fn is_pi(self) -> bool {
         matches!(self, Self::Pi | Self::Omp)
