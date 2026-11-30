@@ -3,6 +3,7 @@ import Archive01Icon from "@hugeicons/core-free-icons/Archive01Icon";
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
 import ArrowLeft01Icon from "@hugeicons/core-free-icons/ArrowLeft01Icon";
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
+import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon";
 import ArrowUp02Icon from "@hugeicons/core-free-icons/ArrowUp02Icon";
 import BotIcon from "@hugeicons/core-free-icons/BotIcon";
 import BubbleChatIcon from "@hugeicons/core-free-icons/BubbleChatIcon";
@@ -41,6 +42,7 @@ import Robot01Icon from "@hugeicons/core-free-icons/Robot01Icon";
 import Refresh01Icon from "@hugeicons/core-free-icons/Refresh01Icon";
 import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import Settings01Icon from "@hugeicons/core-free-icons/Settings01Icon";
+import Share02Icon from "@hugeicons/core-free-icons/Share02Icon";
 import Shield01Icon from "@hugeicons/core-free-icons/Shield01Icon";
 import Sun03Icon from "@hugeicons/core-free-icons/Sun03Icon";
 import SourceCodeIcon from "@hugeicons/core-free-icons/SourceCodeIcon";
@@ -74,6 +76,7 @@ const icons = {
   send: ArrowUp02Icon,
   mic: Mic01Icon,
   chevronDown: ArrowDown01Icon,
+  chevronUp: ArrowUp01Icon,
   chevronLeft: ArrowLeft01Icon,
   chevronUpDown: UnfoldMoreIcon,
   chevronRight: ArrowRight01Icon,
@@ -115,6 +118,8 @@ const icons = {
   archive: Archive01Icon,
   people: UserGroupIcon,
   layers: Layers01Icon,
+  /** Orchestrator mark (matches desktop Share02Icon / share.svg). */
+  share: Share02Icon,
   circle: CircleIcon,
 };
 
