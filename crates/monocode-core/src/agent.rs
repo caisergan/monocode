@@ -296,7 +296,7 @@ impl TurnMetrics {
             || self.cache_write_tokens > 0
             || self.cache_hit_percent.is_some()
             || self.reasoning_tokens > 0
-            || self.cost_usd.is_some_and(|c| c.is_finite() && c > 0.0)
+            || self.cost_usd.is_some_and(|c| c.is_finite() && c >= 0.0)
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -345,4 +345,39 @@ pub struct Question {
 pub struct Control {
     pub id: String,
     pub decision: Decision,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_metrics_reported_accepts_zero_cost_and_rejects_invalid_cost() {
+        assert!(!TurnMetrics::default().reported());
+        assert!(TurnMetrics {
+            cost_usd: Some(0.0),
+            ..Default::default()
+        }
+        .reported());
+        assert!(TurnMetrics {
+            cost_usd: Some(0.0125),
+            ..Default::default()
+        }
+        .reported());
+        assert!(!TurnMetrics {
+            cost_usd: Some(-0.01),
+            ..Default::default()
+        }
+        .reported());
+        assert!(!TurnMetrics {
+            cost_usd: Some(f64::NAN),
+            ..Default::default()
+        }
+        .reported());
+        assert!(!TurnMetrics {
+            cost_usd: Some(f64::INFINITY),
+            ..Default::default()
+        }
+        .reported());
+    }
 }

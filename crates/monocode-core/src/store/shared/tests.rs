@@ -1575,3 +1575,302 @@ fn indexed_mono_window_shift_over_ten_turns_never_collides_turn_receipts_on_rest
     assert_eq!(legacy_turn5.metrics.unwrap().reasoning_tokens, 0);
     assert_eq!(legacy_turn5.metrics.unwrap().cost_usd, None);
 }
+
+#[test]
+fn shared_save_turns_updates_authoritative_output_rate_idempotently_without_wiping() {
+    let mut store = Store::open_monocode(Path::new(":memory:")).unwrap();
+    let session = store.create("codex", "/project").unwrap();
+    let mut transcript = Transcript::default();
+    let prompt = transcript.begin("user");
+    transcript.rows[prompt].sent_at = Some(1000);
+    transcript.append("Benchmark output rate");
+    let turn = transcript.begin("assistant");
+    transcript.append("Fast answer");
+    store.write_rows(session.id, 0, &transcript.rows).unwrap();
+
+    // First save writes an initial valid UI estimate.
+    let mut turns = HashMap::from([(
+        turn,
+        crate::agent::TurnInfo {
+            provider: "codex".into(),
+            model: "GPT-5".into(),
+            started_at: Some(1000),
+            output_rate: Some(42.5),
+            ..Default::default()
+        },
+    )]);
+    let changes_before = store.conn.total_changes();
+    store.shared_save_turns(session.id, &turns).unwrap();
+    assert!(store.conn.total_changes() > changes_before);
+    assert_eq!(
+        store.shared_blocks(session.id).unwrap()[0]["outputRate"],
+        json!(42.5)
+    );
+
+    // Re-saving the identical valid outputRate is a no-op (idempotent).
+    let changes_before = store.conn.total_changes();
+    store.shared_save_turns(session.id, &turns).unwrap();
+    assert_eq!(store.conn.total_changes(), changes_before);
+
+    // A newer authoritative worker outputRate overwrites the earlier estimate.
+    turns.get_mut(&turn).unwrap().output_rate = Some(78.25);
+    let changes_before = store.conn.total_changes();
+    store.shared_save_turns(session.id, &turns).unwrap();
+    assert!(store.conn.total_changes() > changes_before);
+    assert_eq!(
+        store.shared_blocks(session.id).unwrap()[0]["outputRate"],
+        json!(78.25)
+    );
+    assert_eq!(
+        store.agent_settings(session.id).unwrap().unwrap().turns[&turn].output_rate,
+        Some(78.25)
+    );
+
+    // Re-saving the updated authoritative rate is also a no-op.
+    let changes_before = store.conn.total_changes();
+    store.shared_save_turns(session.id, &turns).unwrap();
+    assert_eq!(store.conn.total_changes(), changes_before);
+
+    // None, NaN, zero, and negative rates never wipe an existing valid outputRate.
+    for invalid in [None, Some(f64::NAN), Some(0.0), Some(-12.0)] {
+        turns.get_mut(&turn).unwrap().output_rate = invalid;
+        let changes_before = store.conn.total_changes();
+        store.shared_save_turns(session.id, &turns).unwrap();
+        assert_eq!(store.conn.total_changes(), changes_before);
+        assert_eq!(
+            store.shared_blocks(session.id).unwrap()[0]["outputRate"],
+            json!(78.25)
+        );
+    }
+}
+
+#[test]
+fn shared_save_turns_advances_partial_mid_turn_metrics_and_preserves_unknown_keys() {
+    let mut store = Store::open_monocode(Path::new(":memory:")).unwrap();
+    let session = store.create("codex", "/project").unwrap();
+    let mut transcript = Transcript::default();
+    let prompt = transcript.begin("user");
+    transcript.rows[prompt].sent_at = Some(1000);
+    transcript.append("Run a multi-step tool turn");
+    let turn = transcript.begin("assistant");
+    transcript.append("Completed");
+    store.write_rows(session.id, 0, &transcript.rows).unwrap();
+
+    // Seed blocks_json with partial non-zero mid-turn metrics plus an unknown desktop key.
+    let mut blocks = store.shared_blocks(session.id).unwrap();
+    blocks[0]["turnMetrics"] = json!({
+        "inputTokens": 1000,
+        "outputTokens": 200,
+        "cacheReadTokens": 1000,
+        "cacheWriteTokens": 0,
+        "cacheHitPercent": 50.0,
+        "futureDesktopField": "keep-me"
+    });
+    store.shared_store_blocks(session.id, &blocks).unwrap();
+    let _ = store.load(session.id).unwrap();
+
+    // Settled final totals advance non-zero token counts and recomputed cacheHitPercent.
+    let mut turns = HashMap::from([(
+        turn,
+        crate::agent::TurnInfo {
+            metrics: Some(crate::agent::TurnMetrics {
+                input_tokens: 3000,
+                output_tokens: 600,
+                cache_read_tokens: 9000,
+                cache_write_tokens: 0,
+                cache_hit_percent: Some(75.0),
+                cache_ttl_seconds: Some(300),
+                reasoning_tokens: 120,
+                cost_usd: Some(0.045),
+            }),
+            ..Default::default()
+        },
+    )]);
+    store.shared_save_turns(session.id, &turns).unwrap();
+
+    let saved_blocks = store.shared_blocks(session.id).unwrap();
+    let saved_metrics = &saved_blocks[0]["turnMetrics"];
+    assert_eq!(saved_metrics["inputTokens"], json!(3000));
+    assert_eq!(saved_metrics["outputTokens"], json!(600));
+    assert_eq!(saved_metrics["cacheReadTokens"], json!(9000));
+    assert_eq!(saved_metrics["cacheWriteTokens"], json!(0));
+    assert_eq!(saved_metrics["cacheHitPercent"], json!(75.0));
+    assert_eq!(saved_metrics["cacheTtlSeconds"], json!(300));
+    assert_eq!(saved_metrics["reasoningTokens"], json!(120));
+    assert_eq!(saved_metrics["costUsd"], json!(0.045));
+    assert_eq!(saved_metrics["futureDesktopField"], json!("keep-me"));
+
+    // Re-saving identical settled totals is a no-op.
+    let changes_before = store.conn.total_changes();
+    store.shared_save_turns(session.id, &turns).unwrap();
+    assert_eq!(store.conn.total_changes(), changes_before);
+
+    // Smaller stale metrics never regress settled totals or cacheHitPercent.
+    turns.get_mut(&turn).unwrap().metrics = Some(crate::agent::TurnMetrics {
+        input_tokens: 1500,
+        output_tokens: 300,
+        cache_read_tokens: 1500,
+        cache_write_tokens: 0,
+        cache_hit_percent: Some(50.0),
+        cache_ttl_seconds: Some(60),
+        reasoning_tokens: 10,
+        cost_usd: Some(0.01),
+    });
+    let changes_before = store.conn.total_changes();
+    store.shared_save_turns(session.id, &turns).unwrap();
+    assert_eq!(store.conn.total_changes(), changes_before);
+    let after_stale = store.shared_blocks(session.id).unwrap();
+    assert_eq!(after_stale[0]["turnMetrics"]["inputTokens"], json!(3000));
+    assert_eq!(after_stale[0]["turnMetrics"]["outputTokens"], json!(600));
+    assert_eq!(
+        after_stale[0]["turnMetrics"]["cacheHitPercent"],
+        json!(75.0)
+    );
+    assert_eq!(after_stale[0]["turnMetrics"]["costUsd"], json!(0.045));
+    assert_eq!(
+        after_stale[0]["turnMetrics"]["futureDesktopField"],
+        json!("keep-me")
+    );
+}
+
+#[test]
+fn zero_cost_usd_is_reported_round_trips_and_survives_sidecar_merges() {
+    let free_only = crate::agent::TurnMetrics {
+        cost_usd: Some(0.0),
+        ..Default::default()
+    };
+    assert!(free_only.reported());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("monocode.db");
+    let session_id = {
+        let mut store = Store::open_monocode(&path).unwrap();
+        let session = store.create("codex", "/project").unwrap();
+        let mut transcript = Transcript::default();
+        let prompt = transcript.begin("user");
+        transcript.rows[prompt].sent_at = Some(1000);
+        transcript.append("Free tier prompt");
+        let turn = transcript.begin("assistant");
+        transcript.append("Free reply");
+        store.write_rows(session.id, 0, &transcript.rows).unwrap();
+
+        let mut settings = store.agent_settings(session.id).unwrap().unwrap();
+        settings.turns.insert(
+            turn,
+            crate::agent::TurnInfo {
+                provider: "codex".into(),
+                model: "Free Model".into(),
+                started_at: Some(1000),
+                duration_ms: 500,
+                duration_known: true,
+                metrics: Some(free_only),
+                ..Default::default()
+            },
+        );
+        store.save_agent_settings(session.id, &settings).unwrap();
+        assert_eq!(
+            store.shared_blocks(session.id).unwrap()[0]["turnMetrics"]["costUsd"],
+            json!(0.0)
+        );
+
+        // Re-saving identical costUsd: 0.0 is idempotent (changed == false).
+        let changes_before = store.conn.total_changes();
+        store
+            .shared_save_turns(session.id, &settings.turns)
+            .unwrap();
+        assert_eq!(store.conn.total_changes(), changes_before);
+
+        session.id
+    };
+
+    // Wipe sidecar and reopen from disk to verify blocks_json alone restores cost_usd == Some(0.0).
+    std::fs::remove_file(dir.path().join("monocode.db.gpui.sqlite3")).unwrap();
+    let reopened = Store::open_monocode(&path).unwrap();
+    let restored = reopened.agent_settings(session_id).unwrap().unwrap();
+    assert_eq!(restored.turns[&1].metrics.unwrap().cost_usd, Some(0.0));
+
+    // Sidecar merge preserves cost_usd: Some(0.0) when desktop turnMetrics omits costUsd.
+    let (legacy_id, _) = saved(
+        &reopened,
+        json!([
+            {"id":"f1","role":"user","text":"Legacy free","startedAt":500,"durationMs":1000,
+             "turnMetrics":{"inputTokens":200,"outputTokens":50}},
+            {"id":"f2","role":"assistant","text":"Done"}
+        ]),
+    );
+    let legacy_sidecar = crate::agent::Settings {
+        turns: HashMap::from([(
+            1,
+            crate::agent::TurnInfo {
+                started_at: Some(500),
+                metrics: Some(crate::agent::TurnMetrics {
+                    input_tokens: 200,
+                    output_tokens: 50,
+                    cost_usd: Some(0.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    reopened
+        .shared_save_setting(
+            &format!("agent:{legacy_id}"),
+            &encode(&legacy_sidecar).unwrap(),
+        )
+        .unwrap();
+    let merged_legacy = reopened.agent_settings(legacy_id).unwrap().unwrap();
+    assert_eq!(merged_legacy.turns[&1].metrics.unwrap().cost_usd, Some(0.0));
+
+    // Desktop blocks carrying costUsd: 0.0 also populate cost_usd when sidecar has None.
+    let mut source_blocks = reopened.shared_blocks(legacy_id).unwrap();
+    source_blocks[0]["turnMetrics"]["costUsd"] = json!(0.0);
+    reopened
+        .shared_store_blocks(legacy_id, &source_blocks)
+        .unwrap();
+    let sidecar_without_cost = crate::agent::Settings {
+        turns: HashMap::from([(
+            1,
+            crate::agent::TurnInfo {
+                started_at: Some(500),
+                metrics: Some(crate::agent::TurnMetrics {
+                    input_tokens: 200,
+                    output_tokens: 50,
+                    cost_usd: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    reopened
+        .shared_save_setting(
+            &format!("agent:{legacy_id}"),
+            &encode(&sidecar_without_cost).unwrap(),
+        )
+        .unwrap();
+    let merged_desktop = reopened.agent_settings(legacy_id).unwrap().unwrap();
+    assert_eq!(
+        merged_desktop.turns[&1].metrics.unwrap().cost_usd,
+        Some(0.0)
+    );
+
+    // Upgrading costUsd from 0.0 to a positive settled cost persists cleanly.
+    let mut upgraded_turns = merged_desktop.turns.clone();
+    upgraded_turns
+        .get_mut(&1)
+        .unwrap()
+        .metrics
+        .as_mut()
+        .unwrap()
+        .cost_usd = Some(0.02);
+    reopened
+        .shared_save_turns(legacy_id, &upgraded_turns)
+        .unwrap();
+    assert_eq!(
+        reopened.shared_blocks(legacy_id).unwrap()[0]["turnMetrics"]["costUsd"],
+        json!(0.02)
+    );
+}

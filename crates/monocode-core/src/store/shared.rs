@@ -241,7 +241,7 @@ fn merge_turn_metrics(
     if source.reasoning_tokens > 0 {
         existing.reasoning_tokens = source.reasoning_tokens;
     }
-    if source.cost_usd.is_some_and(|c| c.is_finite() && c > 0.0) {
+    if source.cost_usd.is_some_and(|c| c.is_finite() && c >= 0.0) {
         existing.cost_usd = source.cost_usd;
     }
 }
@@ -827,6 +827,7 @@ impl Store {
         ))
     }
     pub(super) fn shared_agent(&self, id: i64) -> Result<Option<Settings>, String> {
+        let original = self.persisted_session_id(id)?;
         let fields = ["harness", "model", "model_settings", "runtime_mode"]
             .into_iter()
             .map(str::to_owned)
@@ -849,7 +850,7 @@ impl Store {
             .conn
             .query_row(
                 &format!("SELECT {fields} FROM sessions WHERE id=?1"),
-                [self.persisted_session_id(id)?],
+                [&original],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -927,9 +928,8 @@ impl Store {
         // Desktop blocks are authoritative. Native-only legacy metadata remains
         // available, but cannot override a saved desktop turn's identity/time
         // and must never collide across a shifted indexed-Mono window.
-        let original = self.persisted_session_id(id)?;
         let window_from = self.shared_window(id, &original)?;
-        let blocks = self.shared_blocks(id)?;
+        let blocks = self.shared_blocks_for(&original, window_from)?;
         settings.operator_enabled |= blocks.iter().any(|block| {
             block["role"] == "user"
                 && block["draft"] != true
@@ -1158,25 +1158,27 @@ impl Store {
                     "outputTokens": metrics.output_tokens,
                     "cacheReadTokens": metrics.cache_read_tokens,
                     "cacheWriteTokens": metrics.cache_write_tokens,
-                    "cacheHitPercent": metrics.cache_hit_percent,
+                    "cacheHitPercent": metrics.cache_hit_percent.filter(|p| p.is_finite()),
                     "cacheTtlSeconds": metrics.cache_ttl_seconds,
                 });
                 if metrics.reasoning_tokens > 0 {
                     metrics_json["reasoningTokens"] = json!(metrics.reasoning_tokens);
                 }
-                if let Some(cost) = metrics.cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
-                    metrics_json["costUsd"] = json!(cost);
+                if let Some(cost) = metrics.cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+                    metrics_json["costUsd"] = json!(if cost == 0.0 { 0.0 } else { cost });
                 }
                 fields.push(("turnMetrics", metrics_json));
             }
             for (key, value) in fields {
-                if block[key].is_null()
-                    || (key == "outputRate"
-                        && block[key]
-                            .as_f64()
-                            .and_then(crate::speed::valid_rate)
-                            .is_none())
-                {
+                if key == "outputRate" {
+                    let saved = block[key].as_f64().and_then(crate::speed::valid_rate);
+                    if let Some(rate) = value.as_f64().and_then(crate::speed::valid_rate) {
+                        if saved.is_none_or(|old| (old - rate).abs() > 1e-9) {
+                            block[key] = value;
+                            changed = true;
+                        }
+                    }
+                } else if block[key].is_null() {
                     block[key] = value;
                     changed = true;
                 } else if key == "turnModel" {
@@ -1194,28 +1196,64 @@ impl Store {
                     if let (Some(saved), Some(incoming)) =
                         (block[key].as_object_mut(), value.as_object())
                     {
-                        for (name, value) in incoming {
-                            if value.is_null() {
+                        let mut tokens_advanced = false;
+                        for name in [
+                            "inputTokens",
+                            "outputTokens",
+                            "cacheReadTokens",
+                            "cacheWriteTokens",
+                            "reasoningTokens",
+                        ] {
+                            let Some(value) = incoming.get(name).filter(|v| !v.is_null()) else {
                                 continue;
-                            }
+                            };
                             let missing_or_null = saved.get(name).is_none_or(Value::is_null);
-                            let zero_token_field = matches!(
-                                name.as_str(),
-                                "inputTokens"
-                                    | "outputTokens"
-                                    | "cacheReadTokens"
-                                    | "cacheWriteTokens"
-                                    | "reasoningTokens"
-                            ) && saved.get(name).and_then(Value::as_u64) == Some(0)
-                                && value.as_u64().is_some_and(|n| n > 0);
-                            let non_positive_cost = name == "costUsd"
-                                && saved
-                                    .get(name)
+                            let saved_u64 = saved.get(name).and_then(Value::as_u64);
+                            let advanced =
+                                value.as_u64().is_some_and(|n| n > saved_u64.unwrap_or(0));
+                            if missing_or_null || advanced {
+                                saved.insert(name.to_owned(), value.clone());
+                                changed = true;
+                                tokens_advanced |= advanced;
+                            }
+                        }
+                        if let Some(value) =
+                            incoming.get("cacheHitPercent").filter(|v| !v.is_null())
+                        {
+                            if let Some(incoming_pct) = value.as_f64().filter(|p| p.is_finite()) {
+                                let saved_pct = saved
+                                    .get("cacheHitPercent")
                                     .and_then(Value::as_f64)
-                                    .is_none_or(|c| !c.is_finite() || c <= 0.0)
-                                && value.as_f64().is_some_and(|c| c.is_finite() && c > 0.0);
-                            if missing_or_null || zero_token_field || non_positive_cost {
-                                saved.insert(name.clone(), value.clone());
+                                    .filter(|p| p.is_finite());
+                                if saved_pct.is_none()
+                                    || (tokens_advanced
+                                        && saved_pct
+                                            .is_some_and(|old| (old - incoming_pct).abs() > 1e-9))
+                                {
+                                    saved.insert("cacheHitPercent".to_owned(), value.clone());
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if let Some(value) = incoming.get("costUsd").filter(|v| !v.is_null()) {
+                            if let Some(incoming_cost) =
+                                value.as_f64().filter(|c| c.is_finite() && *c >= 0.0)
+                            {
+                                let saved_cost = saved
+                                    .get("costUsd")
+                                    .and_then(Value::as_f64)
+                                    .filter(|c| c.is_finite() && *c >= 0.0);
+                                if saved_cost.is_none_or(|old| incoming_cost > old) {
+                                    saved.insert("costUsd".to_owned(), value.clone());
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if let Some(value) =
+                            incoming.get("cacheTtlSeconds").filter(|v| !v.is_null())
+                        {
+                            if saved.get("cacheTtlSeconds").is_none_or(Value::is_null) {
+                                saved.insert("cacheTtlSeconds".to_owned(), value.clone());
                                 changed = true;
                             }
                         }
@@ -1253,12 +1291,13 @@ impl Store {
             window: window.filter(|w| *w > 0).map(|w| w as u64),
         }))
     }
-    /// The blocks whose rows this store numbers: an indexed Mono's window, or
-    /// the whole history of one stored as a blob.
-    pub(super) fn shared_blocks(&self, id: i64) -> Result<Vec<Value>, String> {
-        let original = self.persisted_session_id(id)?;
-        if let Some(from) = self.shared_window(id, &original)? {
-            self.shared_indexed_blocks(&original, from, i64::MAX)
+    fn shared_blocks_for(
+        &self,
+        original: &str,
+        window_from: Option<i64>,
+    ) -> Result<Vec<Value>, String> {
+        if let Some(from) = window_from {
+            self.shared_indexed_blocks(original, from, i64::MAX)
         } else {
             let raw: String = sql(self.conn.query_row(
                 "SELECT blocks_json FROM sessions WHERE id=?1",
@@ -1267,6 +1306,13 @@ impl Store {
             ))?;
             parse(&raw)
         }
+    }
+    /// The blocks whose rows this store numbers: an indexed Mono's window, or
+    /// the whole history of one stored as a blob.
+    pub(super) fn shared_blocks(&self, id: i64) -> Result<Vec<Value>, String> {
+        let original = self.persisted_session_id(id)?;
+        let window_from = self.shared_window(id, &original)?;
+        self.shared_blocks_for(&original, window_from)
     }
     pub(super) fn shared_load(&self, id: i64) -> Result<Transcript, String> {
         let original = self.persisted_session_id(id)?;
@@ -1300,7 +1346,7 @@ impl Store {
                 .insert(id, HistoryRevision(digest.finalize().into()));
             return Ok(Transcript { rows });
         }
-        let blocks = self.shared_blocks(id)?;
+        let blocks = self.shared_blocks_for(&original, None)?;
         let rows = blocks::project(&blocks)?;
         self.shared
             .as_ref()
