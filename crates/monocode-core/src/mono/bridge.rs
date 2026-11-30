@@ -18,30 +18,34 @@ pub const HELP: &str = r#"MonoCode app access
 Usage: monocode-gpui app ACTION --json '{...}' [--request-id ID]
 Pass --input FILE or --input - to read a JSON object instead.
 Actions:
+projects.list {}
 models.list {}
-sessions.list {project?}
-sessions.read {sessionId,project?,before?,limit?,maxChars?,charOffset?}
+sessions.list {project?,allProjects?,query?,limit?,offset?}
+sessions.search {query,project?,limit?}
+sessions.read {sessionId,project?,view?,before?,limit?,maxChars?,charOffset?}
 sessions.start {prompt,project?,harness?,model?,modelSettings?,effort?,runtimeMode?,title?,draft?,reveal?,workspaceMode?,worktreeBase?,worktreeCwd?,placement?,besideSessionId?,notifyOnComplete?}
-sessions.send {sessionId,prompt,project?,notifyOnComplete?}
+sessions.send {sessionId,prompt,project?,mode?,notifyOnComplete?}
 sessions.draft {sessionId,prompt,project?}
 sessions.stop / sessions.archive / sessions.delete {sessionId,project?}
 worktrees.list {project?}
 worktrees.create {branch,base?,existing?,project?}
 folders.list {project?}
 folders.move {sessionId,folderId?,newFolderName?,project?}
-notes.list {limit?,offset?}; notes.read {id}; notes.write {id?,title?,body?,tags?}
+notes.list {project?,allProjects?,limit?,offset?}; notes.read {id,project?}; notes.write {id?,title?,body?,tags?,project?}
 artifacts.list {kind?,limit?,offset?}; artifacts.read {id}; artifacts.write {id?,kind:"document",title,body,summary?}
 soul.read {}; soul.update {text,expectedHash}
 memory.read {topic?}; memory.search {query,since?}; memory.add {fact,topic?,until?}; memory.replace {find,fact,topic?,until?}; memory.remove {find,topic?}
 habits.list {}; habits.add {name,instructions,schedule:{kind,time?,minute?,dayOfWeek?}}; habits.update {id,name?,instructions?,schedule?,enabled?}; habits.run {id}; habits.remove {id}
 chat.card {type:"pr",repo?,number,note?} / {type:"session",sessionId,note?} / {type:"choices",options:[text]} / {type:"habit",name,instructions,schedule}
 Ordinary Operator sessions are visible in project history. Mono launches follow its Show started sessions preference. reveal defaults to false and controls navigation, not history visibility. placement right/down explicitly opens a split beside besideSessionId (or the caller).
-sessions.read returns up to three prose exchanges and nextBefore for older turns; pass that turn ID as before. maxChars (200-6000) caps each message; a longer one has nextCharOffset, so read on by repeating the call with that value as charOffset (without limit, charOffset reads only the latest exchange).
+project accepts a local project path or unique folder name from projects.list (default: this thread's project). sessionId accepts a numeric ID, MonoCode session ID, or harness/provider session ID.
+sessions.read without view returns up to three prose exchanges and nextBefore for older turns; pass that turn ID as before. maxChars (200-6000) caps each message; a longer one has nextCharOffset, so read on by repeating the call with that value as charOffset (without limit, charOffset reads only the latest exchange). Pass view "auto", "activity", "last" or "history" for live turn activity or the final report.
+sessions.send defaults to idle sessions without an unsent draft; pass mode "queue" or "steer" to send to a busy session cleanly through its message queue without touching the user's draft.
 notes.write requires body for a new note; existing notes accept title, body or tags independently.
-Artifacts, memory, soul, habits, cards and notifyOnComplete:true require a Mono.
+Read-only project, session, folder, note, model and worktree inspection works on ordinary local threads; mutating session/folder/note/worktree actions require Operator or Orchestrator. Artifacts, memory, soul, habits, cards and notifyOnComplete:true require a Mono.
 Project threads, not Monos, also have agents.* to hand tasks to agents, separate sessions that report back to the thread; run app help agents.
 The CLI returns {ok,result,requestId}. Retry uncertain mutations with the same request ID and identical input.
-Assigned projects alone may be addressed. Credentials are provided in the environment; never print them.
+Credentials are provided in the environment; never print them.
 "#;
 /// The calling session's id; present exactly when a session has app access.
 pub const SESSION_ENV: &str = "MONOCODE_APP_SESSION";
@@ -365,21 +369,57 @@ pub enum McpMode {
     Thread,
 }
 
-const THREAD_TOOL_DESCRIPTION: &str = "Run a MonoCode app action for this project thread: delegate and manage agents (agents.start, agents.list, agents.read, agents.prompt, agents.wait, agents.approve, agents.answer, agents.stop, agents.open, agents.close), inspect models and worktrees (models.list, worktrees.list, worktrees.create), and—when Operator or Orchestrator is enabled—manage project sessions, folders and notes (sessions.*, folders.*, notes.*). Call action \"help\" with input {\"topic\":\"agents\"} for the full agents reference, or input {} for all project actions. Pass the action name and its JSON input. Retry an uncertain mutation with the same requestId and identical input.";
+const THREAD_TOOL_DESCRIPTION: &str = "Run a MonoCode app action: inspect local projects, sessions, notes, folders, models and worktrees across MonoCode (projects.list, sessions.list, sessions.search, sessions.read, folders.list, notes.list, notes.read, models.list, worktrees.list — sessionId accepts a numeric ID, MonoCode session ID, or harness/provider session ID), delegate and manage agents (agents.start, agents.list, agents.read, agents.prompt, agents.wait, agents.approve, agents.answer, agents.stop, agents.open, agents.close), and—when Operator or Orchestrator is enabled—start, message or manage sessions across local projects, write notes, move folders and create worktrees (sessions.start, sessions.send, sessions.draft, sessions.stop, sessions.archive, sessions.delete, folders.move, notes.write, worktrees.create). Call action \"help\" with input {\"topic\":\"agents\"} for the full agents reference, or input {} for all app actions. Pass the action name and its JSON input. Retry an uncertain mutation with the same requestId and identical input.";
+
+/// App actions that only inspect state; allowed without Operator on ordinary
+/// local threads and allowed during Plan / Read-only turns (and checked again
+/// by `Shell::authorize_app_call`).
+pub fn is_read_only_app_action(action: &str) -> bool {
+    matches!(
+        action.trim(),
+        "help"
+            | "help agents"
+            | "agents.help"
+            | "projects.list"
+            | "models.list"
+            | "sessions.list"
+            | "sessions.search"
+            | "sessions.read"
+            | "folders.list"
+            | "notes.list"
+            | "notes.read"
+            | "worktrees.list"
+            | "agents.list"
+            | "agents.read"
+            | "agents.wait"
+            | "artifacts.list"
+            | "artifacts.read"
+            | "memory.read"
+            | "memory.search"
+            | "soul.read"
+            | "habits.list"
+    )
+}
 
 /// Whether a non-Mono, non-Master local project thread should receive the
-/// `monocode_app` stdio MCP server. Ordinary read-only and plan turns skip it
-/// unless the thread is already an Operator or Orchestrator lead.
+/// `monocode_app` stdio MCP server. Worker agents carry no app credentials and
+/// text-only jobs are excluded; Plan and Read-only turns still receive it for
+/// read-only project/session inspection (enforced by provider permissions and
+/// `Shell::authorize_app_call`).
 pub fn thread_app_access(settings: &crate::agent::Settings) -> bool {
     settings.mono.is_none()
         && !settings.master
         && !settings.text_only
         && configured(&settings.environment)
-        && (settings.orchestrator_enabled
-            || settings.orchestrator
-            || settings.operator_enabled
-            || settings.operator
-            || (!settings.plan && settings.access != crate::agent::AccessMode::ReadOnly))
+}
+
+/// Claude's stdio server entry for an eligible local project thread.
+pub fn thread_mcp_server(settings: &crate::agent::Settings) -> Option<Value> {
+    if !thread_app_access(settings) {
+        return None;
+    }
+    let executable = std::env::current_exe().ok()?;
+    Some(json!({"type":"stdio","command":executable,"args":["app-mcp","thread"]}))
 }
 
 fn acp_stdio_server(mut server: Value, environment: &HashMap<String, String>) -> Option<Value> {
@@ -409,14 +449,7 @@ pub fn acp_server_for(settings: &crate::agent::Settings) -> Option<Value> {
     if settings.mono.is_some() {
         return acp_server(settings.mono.as_ref(), &settings.environment);
     }
-    if !thread_app_access(settings) {
-        return None;
-    }
-    let executable = std::env::current_exe().ok()?;
-    acp_stdio_server(
-        json!({"type":"stdio","command":executable,"args":["app-mcp","thread"]}),
-        &settings.environment,
-    )
+    acp_stdio_server(thread_mcp_server(settings)?, &settings.environment)
 }
 
 pub fn configure_codex(
@@ -427,15 +460,52 @@ pub fn configure_codex(
     let Some(server) = mcp_server(mono, environment) else {
         return;
     };
-    for (key, value) in [
+    configure_codex_server(command, &server, true);
+}
+
+/// Configure Codex's `monocode_app` MCP server for a Mono or an eligible local
+/// project thread.
+pub fn configure_codex_for(
+    command: &mut std::process::Command,
+    settings: &crate::agent::Settings,
+) {
+    if settings.text_only {
+        return;
+    }
+    if settings.mono.is_some() {
+        configure_codex(command, settings.mono.as_ref(), &settings.environment);
+        return;
+    }
+    let Some(server) = thread_mcp_server(settings) else {
+        return;
+    };
+    let approve = settings.plan
+        || matches!(
+            settings.access,
+            crate::agent::AccessMode::ReadOnly
+                | crate::agent::AccessMode::Auto
+                | crate::agent::AccessMode::FullAccess
+        );
+    configure_codex_server(command, &server, approve);
+}
+
+fn configure_codex_server(
+    command: &mut std::process::Command,
+    server: &Value,
+    auto_approve: bool,
+) {
+    let mut entries = vec![
         ("command", server["command"].clone()),
         ("args", server["args"].clone()),
         ("env_vars", json!(ENV_KEYS)),
-        // The app checks every call against the Mono's own capability and
-        // projects. Without this, Codex's auto-review spends a model call
-        // (~3s) approving each one.
-        ("default_tools_approval_mode", json!("approve")),
-    ] {
+    ];
+    if auto_approve {
+        // The app checks every call against the caller's capability and policy.
+        // Without this, Codex's auto-review spends a model call (~3s) approving
+        // each one.
+        entries.push(("default_tools_approval_mode", json!("approve")));
+    }
+    for (key, value) in entries {
         // JSON's strings and arrays are valid TOML literals for these values.
         command.args(["-c", &format!("mcp_servers.{MCP_SERVER}.{key}={value}")]);
     }
@@ -465,7 +535,7 @@ pub fn tool_definitions_for_mode(mode: McpMode) -> Vec<Value> {
         ),
         McpMode::Thread => (
             THREAD_TOOL_DESCRIPTION.to_owned(),
-            "For example agents.start, agents.list or models.list",
+            "For example projects.list, sessions.list, sessions.read or agents.start",
         ),
     };
     vec![json!({
@@ -672,7 +742,7 @@ mod capability_tests {
             .contains("master.plan"));
     }
     #[test]
-    fn thread_acp_server_covers_orchestrators_and_delegating_threads_only() {
+    fn thread_mcp_servers_cover_local_threads_and_exclude_workers_and_special_modes() {
         let (server, _rx) = Server::start().unwrap();
         let env = server.environment(7);
         let ordinary = crate::agent::Settings {
@@ -683,37 +753,71 @@ mod capability_tests {
         assert_eq!(acp["name"], MCP_SERVER);
         assert_eq!(acp["args"], json!(["app-mcp", "thread"]));
         assert_eq!(acp["env"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            thread_mcp_server(&ordinary).unwrap()["args"],
+            json!(["app-mcp", "thread"])
+        );
 
         // Worker agents carry no app credentials and never get the MCP server.
         assert!(acp_server_for(&crate::agent::Settings::default()).is_none());
-        // Ordinary read-only and plan turns do not offer delegation.
+        assert!(thread_mcp_server(&crate::agent::Settings::default()).is_none());
+
+        // Ordinary read-only and plan turns still receive monocode_app for
+        // read-only project/session inspection (mutating actions are blocked).
         let plan = crate::agent::Settings {
             plan: true,
             ..ordinary.clone()
         };
-        assert!(acp_server_for(&plan).is_none());
+        assert_eq!(
+            acp_server_for(&plan).unwrap()["args"],
+            json!(["app-mcp", "thread"])
+        );
         let read_only = crate::agent::Settings {
             access: crate::agent::AccessMode::ReadOnly,
             ..ordinary.clone()
         };
-        assert!(acp_server_for(&read_only).is_none());
-        // Leads and Operators keep read-only app access in plan/read-only turns.
-        let lead_plan = crate::agent::Settings {
-            orchestrator_enabled: true,
-            ..plan
-        };
         assert_eq!(
-            acp_server_for(&lead_plan).unwrap()["args"],
+            acp_server_for(&read_only).unwrap()["args"],
             json!(["app-mcp", "thread"])
         );
-        let op_read_only = crate::agent::Settings {
-            operator_enabled: true,
-            ..read_only
-        };
-        assert_eq!(
-            acp_server_for(&op_read_only).unwrap()["args"],
-            json!(["app-mcp", "thread"])
+
+        // Codex gets thread-mode monocode_app, auto-approving in Auto/ReadOnly
+        // and prompting in Supervised.
+        let mut codex_supervised = std::process::Command::new("codex");
+        configure_codex_for(
+            &mut codex_supervised,
+            &crate::agent::Settings {
+                access: crate::agent::AccessMode::Supervised,
+                ..ordinary.clone()
+            },
         );
+        let supervised_args: Vec<_> = codex_supervised
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(supervised_args
+            .iter()
+            .any(|a| a.contains(r#"mcp_servers.monocode_app.args=["app-mcp","thread"]"#)));
+        assert!(!supervised_args
+            .iter()
+            .any(|a| a.contains("default_tools_approval_mode")));
+
+        let mut codex_auto = std::process::Command::new("codex");
+        configure_codex_for(
+            &mut codex_auto,
+            &crate::agent::Settings {
+                access: crate::agent::AccessMode::Auto,
+                ..ordinary.clone()
+            },
+        );
+        let auto_args: Vec<_> = codex_auto
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(auto_args.contains(
+            &r#"mcp_servers.monocode_app.default_tools_approval_mode="approve""#.to_string()
+        ));
+
         // text_only and Master never get the thread MCP server.
         assert!(acp_server_for(&crate::agent::Settings {
             text_only: true,
@@ -747,9 +851,17 @@ mod capability_tests {
         assert_eq!(tools.as_array().unwrap().len(), 1);
         assert_eq!(tools[0]["name"], "app");
         let description = tools[0]["description"].as_str().unwrap();
+        assert!(description.contains("projects.list"));
+        assert!(description.contains("sessions.search"));
         assert!(description.contains("agents.start"));
         assert!(!description.contains("soul.update"));
         assert!(!description.contains("master.plan"));
+
+        assert!(is_read_only_app_action("projects.list"));
+        assert!(is_read_only_app_action("sessions.search"));
+        assert!(is_read_only_app_action("sessions.read"));
+        assert!(!is_read_only_app_action("sessions.send"));
+        assert!(!is_read_only_app_action("agents.start"));
 
         assert_eq!(
             normalize_mcp_call("help agents", json!({})),

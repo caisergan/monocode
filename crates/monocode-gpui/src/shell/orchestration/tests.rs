@@ -83,9 +83,19 @@ fn an_ordinary_thread_delegates_and_its_first_agent_makes_it_the_lead(cx: &mut T
         })
         .unwrap();
     cx.run_until_parked();
-    // Without Operator or Orchestrator a thread has only delegation.
+    // Without Operator or Orchestrator a thread has delegation and read-only
+    // project/session inspection, while mutating Operator actions stay blocked.
+    assert!(call(window, caller, "sessions-read-list", "sessions.list", json!({}), cx).is_ok());
     assert_eq!(
-        call(window, caller, "sessions", "sessions.list", json!({}), cx).unwrap_err(),
+        call(
+            window,
+            caller,
+            "sessions-write",
+            "sessions.start",
+            json!({"prompt":"Need operator","draft":true}),
+            cx
+        )
+        .unwrap_err(),
         "Operator is not enabled for this thread."
     );
     let list = call(window, caller, "list-1", "agents.list", json!({}), cx).unwrap();

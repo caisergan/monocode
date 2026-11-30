@@ -15,8 +15,10 @@ mod tests;
 pub fn validate_operator(action: &str, input: &Value) -> Result<(), String> {
     if !matches!(
         action,
-        "models.list"
+        "projects.list"
+            | "models.list"
             | "sessions.list"
+            | "sessions.search"
             | "sessions.read"
             | "sessions.start"
             | "sessions.send"

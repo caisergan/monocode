@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn resolve_session_id_matches_monocode_and_provider_session_ids() {
+    let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+    let first = store.create("claude", "/work/api").unwrap();
+    let second = store.create("claude", "/work/web").unwrap();
+    let first_uuid = store.persisted_session_id(first.id).unwrap();
+    let harness_uuid = "8fcd2037-590a-403e-a5f9-b93e06519bd3";
+    store.provider_id(first.id, harness_uuid).unwrap();
+    store.provider_id(second.id, harness_uuid).unwrap();
+
+    // MonoCode persisted UUID resolves directly.
+    assert_eq!(store.resolve_session_id(&first_uuid).unwrap(), first.id);
+    // Numeric handle string resolves directly.
+    assert_eq!(
+        store.resolve_session_id(&second.id.to_string()).unwrap(),
+        second.id
+    );
+    // Harness/provider UUID prefers the requested project when duplicated.
+    assert_eq!(
+        store
+            .resolve_session_id_for(harness_uuid, Some("/work/api"))
+            .unwrap(),
+        first.id
+    );
+    assert_eq!(
+        store
+            .resolve_session_id_for(harness_uuid, Some("/work/web"))
+            .unwrap(),
+        second.id
+    );
+    assert!(store.resolve_session_id("nonexistent-uuid").is_err());
+}
+
+#[test]
 fn desktop_operator_access_restores_only_from_submitted_user_messages() {
     for (block, enabled) in [
         (

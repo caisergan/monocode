@@ -2,16 +2,18 @@ use serde_json::Value;
 /// Reject misspelled fields and ambiguous types before any app mutation.
 pub fn validate(action: &str, input: &Value) -> Result<(), String> {
     let fields=match action{
-        "models.list"|"soul.read"|"habits.list"=>"",
-        "sessions.list"|"folders.list"|"worktrees.list"=>"project",
-        "sessions.read"=>"sessionId project before limit maxChars charOffset",
+        "models.list"|"projects.list"|"soul.read"|"habits.list"=>"",
+        "sessions.list"=>"project allProjects query limit offset",
+        "sessions.search"=>"query project limit",
+        "folders.list"|"worktrees.list"=>"project",
+        "sessions.read"=>"sessionId project view before limit maxChars charOffset",
         "sessions.start"=>"prompt project harness model modelSettings effort runtimeMode title draft reveal workspaceMode worktreeBase worktreeCwd placement besideSessionId notifyOnComplete",
-        "sessions.send"=>"sessionId prompt project notifyOnComplete",
+        "sessions.send"=>"sessionId prompt project mode notifyOnComplete",
         "sessions.draft"=>"sessionId prompt project",
         "sessions.stop"|"sessions.archive"|"sessions.delete"=>"sessionId project",
         "worktrees.create"=>"branch base existing project",
         "folders.move"=>"sessionId folderId newFolderName project",
-        "notes.list"=>"limit offset","notes.read"=>"id","notes.write"=>"id title body tags",
+        "notes.list"=>"project allProjects limit offset","notes.read"=>"id project","notes.write"=>"id title body tags project",
         "artifacts.list"=>"kind limit offset","artifacts.read"=>"id","artifacts.write"=>"id kind title body summary",
         "soul.update"=>"text expectedHash","memory.read"=>"topic","memory.search"=>"query since",
         "memory.add"=>"fact topic until","memory.replace"=>"find fact topic until","memory.remove"=>"find topic",
@@ -23,7 +25,15 @@ pub fn validate(action: &str, input: &Value) -> Result<(), String> {
         if !fields.split_whitespace().any(|f| f == key) {
             return Err(format!("{action} does not take {key}"));
         }
-        if ["draft", "reveal", "notifyOnComplete", "existing", "enabled"].contains(&key.as_str())
+        if [
+            "draft",
+            "reveal",
+            "notifyOnComplete",
+            "existing",
+            "enabled",
+            "allProjects",
+        ]
+        .contains(&key.as_str())
             && !value.is_boolean()
         {
             return Err(format!("{key} must be true or false"));
@@ -48,6 +58,7 @@ pub fn validate(action: &str, input: &Value) -> Result<(), String> {
             "notifyOnComplete",
             "existing",
             "enabled",
+            "allProjects",
             "before",
             "limit",
             "offset",
@@ -67,6 +78,20 @@ pub fn validate(action: &str, input: &Value) -> Result<(), String> {
         {
             return Err(format!("{key} must be text"));
         }
+    }
+    if action == "sessions.read"
+        && input.get("view").is_some_and(|v| {
+            !matches!(v.as_str(), Some("auto" | "activity" | "last" | "history"))
+        })
+    {
+        return Err("view must be auto, activity, last or history".into());
+    }
+    if action == "sessions.send"
+        && input
+            .get("mode")
+            .is_some_and(|v| !matches!(v.as_str(), Some("queue" | "steer")))
+    {
+        return Err("mode must be queue or steer".into());
     }
     if input.get("modelSettings").is_some_and(|value| {
         value
@@ -130,5 +155,26 @@ mod tests {
             &json!({"prompt":"x","project":"/code","draft":true})
         )
         .is_ok());
+        assert!(validate("projects.list", &json!({})).is_ok());
+        assert!(validate("projects.list", &json!({"extra":true})).is_err());
+        assert!(validate(
+            "sessions.list",
+            &json!({"allProjects":true,"query":"auth","limit":10,"offset":0})
+        )
+        .is_ok());
+        assert!(validate("sessions.list", &json!({"allProjects":"yes"})).is_err());
+        assert!(validate("sessions.search", &json!({"query":"neon","limit":5})).is_ok());
+        assert!(validate("sessions.read", &json!({"sessionId":"uuid","view":"last"})).is_ok());
+        assert!(validate("sessions.read", &json!({"sessionId":"uuid","view":"raw"})).is_err());
+        assert!(validate(
+            "sessions.send",
+            &json!({"sessionId":"uuid","prompt":"x","mode":"queue"})
+        )
+        .is_ok());
+        assert!(validate(
+            "sessions.send",
+            &json!({"sessionId":"uuid","prompt":"x","mode":"force"})
+        )
+        .is_err());
     }
 }

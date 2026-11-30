@@ -1146,7 +1146,22 @@ impl Protocol {
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
         let id = wire.to_string();
-        let title = if kind == "claude" {
+        let is_app_tool = kind == "claude"
+            && request["tool_name"]
+                .as_str()
+                .is_some_and(crate::tool::app_tool);
+        let app_action = is_app_tool
+            .then(|| request["input"]["action"].as_str().map(str::to_owned))
+            .flatten();
+        let app_read_only = app_action
+            .as_deref()
+            .is_some_and(crate::mono::bridge::is_read_only_app_action);
+        let title = if is_app_tool {
+            match app_action.as_deref() {
+                Some(action) if !action.trim().is_empty() => format!("Allow {}?", action.trim()),
+                _ => "Allow MonoCode app?".into(),
+            }
+        } else if kind == "claude" {
             format!("Allow {}?", request["tool_name"].as_str().unwrap_or("tool"))
         } else if kind.contains("fileChange") || kind == "applyPatchApproval" {
             "Allow file changes?".into()
@@ -1192,7 +1207,11 @@ impl Protocol {
             return self.respond(
                 Control {
                     id,
-                    decision: Decision::Deny,
+                    decision: if app_read_only {
+                        Decision::Allow
+                    } else {
+                        Decision::Deny
+                    },
                 },
                 stdin,
             );
@@ -1200,6 +1219,11 @@ impl Protocol {
         let file_change = kind.contains("fileChange") || kind == "applyPatchApproval";
         let permissions = kind.contains("permissions");
         if self.request.settings.access == AccessMode::FullAccess
+            || app_read_only
+            || (is_app_tool
+                && (self.request.settings.access == AccessMode::Auto
+                    || self.request.settings.mono.is_some()
+                    || self.request.settings.master))
             || (self.request.kind == Kind::Codex
                 && self.request.settings.access == AccessMode::AutoAcceptEdits
                 && file_change)
@@ -1556,11 +1580,7 @@ fn run_operation(
         Kind::Codex => {
             command.arg("app-server");
             crate::visual_bridge::configure_codex(&mut command, &request.settings.environment);
-            crate::mono::bridge::configure_codex(
-                &mut command,
-                request.settings.mono.as_ref(),
-                &request.settings.environment,
-            );
+            crate::mono::bridge::configure_codex_for(&mut command, &request.settings);
             if let Some(mono) = &request.settings.mono {
                 if let Some(home) =
                     crate::mono::codex_home(&mono.root, &request.settings.account.id)?
@@ -1626,18 +1646,33 @@ fn run_operation(
                 .then(|| {
                     if master {
                         crate::mono::bridge::master_mcp_server(&settings.environment)
-                    } else {
+                    } else if settings.mono.is_some() {
                         crate::mono::bridge::mcp_server(
                             settings.mono.as_ref(),
                             &settings.environment,
                         )
+                    } else {
+                        crate::mono::bridge::thread_mcp_server(settings)
                     }
                 })
                 .flatten();
             let mut servers = serde_json::Map::new();
             if let Some(server) = app_server {
                 servers.insert(crate::mono::bridge::MCP_SERVER.into(), server);
-                allowed.push(crate::mono::bridge::CLAUDE_ALLOWED_TOOLS);
+                // Monos, Master, Auto/FullAccess, and Plan/Read-only (where the
+                // app enforces read-only) pre-allow the tool; Supervised and
+                // AutoAcceptEdits route through `can_use_tool` so read-only
+                // actions auto-allow while mutating actions ask the user.
+                if master
+                    || settings.mono.is_some()
+                    || settings.plan
+                    || matches!(
+                        settings.access,
+                        AccessMode::ReadOnly | AccessMode::Auto | AccessMode::FullAccess
+                    )
+                {
+                    allowed.push(crate::mono::bridge::CLAUDE_ALLOWED_TOOLS);
+                }
             }
             let mut system = Vec::new();
             if let Some(mono) = settings.mono.as_ref().filter(|_| !settings.text_only) {
@@ -2756,6 +2791,105 @@ mod process_tests {
             .cloned()
             .unwrap_or_default();
         assert!(tools.split(',').any(|t| t == "ToolSearch"), "{tools}");
+    }
+    #[test]
+    fn claude_threads_attach_monocode_app_mcp_with_access_matched_approvals() {
+        let (server, _calls) = crate::mono::bridge::Server::start().unwrap();
+        let env = server.environment(7);
+
+        // Supervised Claude thread attaches thread-mode monocode_app without
+        // pre-allowing it so mutating calls prompt while reads auto-allow.
+        let (_tmp, mut request) = fixture("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MC_TEST_ARGS\"\n");
+        request.kind = Kind::Claude;
+        request.settings.access = AccessMode::Supervised;
+        request.settings.environment.extend(env.clone());
+        let args = launch_args(request).unwrap_or_else(|e| panic!("{e}"));
+        let after = |args: &[String], flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|ix| args.get(ix + 1))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let config: Value = serde_json::from_str(&after(&args, "--mcp-config")).unwrap();
+        assert_eq!(
+            config["mcpServers"]["monocode_app"]["args"],
+            json!(["app-mcp", "thread"])
+        );
+        assert!(!after(&args, "--allowedTools").contains("mcp__monocode_app"));
+
+        // Auto Claude thread pre-allows mcp__monocode_app.
+        let (_tmp, mut auto_req) = fixture("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MC_TEST_ARGS\"\n");
+        auto_req.kind = Kind::Claude;
+        auto_req.settings.access = AccessMode::Auto;
+        auto_req.settings.environment.extend(env);
+        let auto_args = launch_args(auto_req).unwrap_or_else(|e| panic!("{e}"));
+        assert!(after(&auto_args, "--allowedTools").contains("mcp__monocode_app"));
+
+        // Per-action can_use_tool handling on Supervised & Plan Claude threads.
+        let can_use = |id: &str, action: &str| {
+            json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "mcp__monocode_app__app",
+                    "input": {"action": action, "input": {}}
+                }
+            })
+        };
+        let make_protocol = |settings: Settings| {
+            Protocol::new(Request {
+                kind: Kind::Claude,
+                binary: "unused".into(),
+                cwd: "/tmp".into(),
+                prompt: "Hello".into(),
+                provider_id: None,
+                model: None,
+                settings,
+            })
+        };
+        let mut supervised = make_protocol(Settings {
+            access: AccessMode::Supervised,
+            ..Default::default()
+        });
+        let mut out = Vec::new();
+        let events = supervised
+            .frame(can_use("r1", "sessions.read"), &mut out)
+            .unwrap();
+        assert!(events.is_empty());
+        let reply: Value = serde_json::from_str(String::from_utf8_lossy(&out).trim()).unwrap();
+        assert_eq!(reply["response"]["response"]["behavior"], "allow");
+
+        out.clear();
+        let events = supervised
+            .frame(can_use("r2", "sessions.send"), &mut out)
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Approval(approval)] if approval.title == "Allow sessions.send?"
+        ));
+
+        let mut plan = make_protocol(Settings {
+            plan: true,
+            ..Default::default()
+        });
+        out.clear();
+        let events = plan
+            .frame(can_use("r3", "projects.list"), &mut out)
+            .unwrap();
+        assert!(events.is_empty());
+        let reply: Value = serde_json::from_str(String::from_utf8_lossy(&out).trim()).unwrap();
+        assert_eq!(reply["response"]["response"]["behavior"], "allow");
+
+        out.clear();
+        let events = plan
+            .frame(can_use("r4", "sessions.send"), &mut out)
+            .unwrap();
+        assert!(events.is_empty());
+        let reply: Value = serde_json::from_str(String::from_utf8_lossy(&out).trim()).unwrap();
+        assert_eq!(reply["response"]["response"]["behavior"], "deny");
     }
     #[test]
     fn master_on_claude_gets_read_tools_and_its_own_tool_only() {
