@@ -16,7 +16,9 @@ const WORKER_DISPLAY_CADENCE: Duration = Duration::from_millis(200);
 struct WorkerLive {
     shown_rate: f64,
     latest_rate: f64,
+    average: Option<f64>,
     actively_writing: bool,
+    tool_running: bool,
     shown_at: Instant,
     updated_at: Instant,
 }
@@ -58,8 +60,8 @@ pub(super) struct LiveSpeed {
     /// this turn, making worker readings primary over UI polling (which stays
     /// active for remote and synthetic-test turns).
     worker_driven: bool,
-    /// Latest worker-pushed `(rate, actively_writing)` reading with display
-    /// cadence smoothing for rate-only changes.
+    /// Latest worker-pushed `LiveSpeedSnapshot` with display cadence smoothing
+    /// for rate-only changes.
     worker_live: Option<WorkerLive>,
     /// Samples while a turn runs.
     timer: Option<gpui::Task<()>>,
@@ -84,20 +86,27 @@ impl LiveSpeed {
     /// Apply a live speed reading pushed by the local worker (`runtime.rs`).
     /// The first valid reading and `Writing <-> Paused` transitions show
     /// immediately; rate-only updates are smoothed at `WORKER_DISPLAY_CADENCE`.
-    pub(super) fn observe_worker(&mut self, reading: Option<(f64, bool)>, now: Instant) {
+    pub(super) fn observe_worker(
+        &mut self,
+        reading: Option<crate::runtime::LiveSpeedSnapshot>,
+        now: Instant,
+    ) {
         self.worker_driven = true;
-        let Some((rate, actively_writing)) = reading else {
+        let Some(snapshot) = reading else {
             self.worker_live = None;
             return;
         };
-        let Some(rate) = valid_rate(rate) else {
+        let Some(rate) = valid_rate(snapshot.reading) else {
             return;
         };
+        let average = snapshot.average.and_then(valid_rate);
         match &mut self.worker_live {
             Some(worker) => {
-                let state_changed = worker.actively_writing != actively_writing;
+                let state_changed = worker.actively_writing != snapshot.actively_writing;
                 worker.latest_rate = rate;
-                worker.actively_writing = actively_writing;
+                worker.average = average.or(worker.average);
+                worker.actively_writing = snapshot.actively_writing;
+                worker.tool_running = snapshot.tool_running;
                 worker.updated_at = now;
                 if state_changed
                     || now.saturating_duration_since(worker.shown_at) >= WORKER_DISPLAY_CADENCE
@@ -110,11 +119,42 @@ impl LiveSpeed {
                 self.worker_live = Some(WorkerLive {
                     shown_rate: rate,
                     latest_rate: rate,
-                    actively_writing,
+                    average,
+                    actively_writing: snapshot.actively_writing,
+                    tool_running: snapshot.tool_running,
                     shown_at: now,
                     updated_at: now,
                 });
             }
+        }
+    }
+    /// True once the local worker owns speed tracking for this turn.
+    pub(super) fn is_worker_driven(&self) -> bool {
+        self.worker_driven
+    }
+    /// O(1) timer tick for local `worker_driven` turns: advances tool/idle/user
+    /// pause timeouts and cadence flushes without touching `TranscriptView` or
+    /// running a duplicate UI `StreamSpeed`.
+    pub(super) fn tick_worker(&mut self, waiting_for_user: bool, now: Instant) {
+        let Some(worker) = &mut self.worker_live else {
+            return;
+        };
+        let stalled_tool = worker.actively_writing
+            && worker.tool_running
+            && now.saturating_duration_since(worker.updated_at) >= TICK;
+        let stalled_idle = worker.actively_writing
+            && now.saturating_duration_since(worker.updated_at) > monocode_core::speed::IDLE;
+        if (waiting_for_user && worker.actively_writing) || stalled_tool || stalled_idle {
+            let paused_rate = worker.average.unwrap_or(worker.latest_rate);
+            worker.actively_writing = false;
+            worker.shown_rate = paused_rate;
+            worker.latest_rate = paused_rate;
+            worker.shown_at = now;
+        } else if now.saturating_duration_since(worker.shown_at) >= WORKER_DISPLAY_CADENCE
+            && worker.shown_rate != worker.latest_rate
+        {
+            worker.shown_rate = worker.latest_rate;
+            worker.shown_at = now;
         }
     }
     /// Record the turn's cumulative estimated output tokens at `now`.
@@ -128,8 +168,10 @@ impl LiveSpeed {
     pub(super) fn pause(&mut self) {
         self.speed.pause();
         if let Some(worker) = &mut self.worker_live {
+            let paused_rate = worker.average.unwrap_or(worker.latest_rate);
             worker.actively_writing = false;
-            worker.shown_rate = worker.latest_rate;
+            worker.shown_rate = paused_rate;
+            worker.latest_rate = paused_rate;
         }
     }
     /// Fold in any just-arrived tokens at `now` and immediately pause.
@@ -137,8 +179,10 @@ impl LiveSpeed {
         self.sample(total_tokens, now);
         self.speed.pause();
         if let Some(worker) = &mut self.worker_live {
+            let paused_rate = worker.average.unwrap_or(worker.latest_rate);
             worker.actively_writing = false;
-            worker.shown_rate = worker.latest_rate;
+            worker.shown_rate = paused_rate;
+            worker.latest_rate = paused_rate;
             worker.shown_at = now;
         }
     }
@@ -152,23 +196,9 @@ impl LiveSpeed {
         waiting_for_user: bool,
         now: Instant,
     ) {
-        if let Some(worker) = &mut self.worker_live {
-            let stalled_tool = worker.actively_writing
-                && tool_running
-                && total_tokens <= self.last_tokens
-                && now.saturating_duration_since(worker.updated_at) >= TICK;
-            let stalled_idle = worker.actively_writing
-                && now.saturating_duration_since(worker.updated_at) > monocode_core::speed::IDLE;
-            if (waiting_for_user && worker.actively_writing) || stalled_tool || stalled_idle {
-                worker.actively_writing = false;
-                worker.shown_rate = worker.latest_rate;
-                worker.shown_at = now;
-            } else if now.saturating_duration_since(worker.shown_at) >= WORKER_DISPLAY_CADENCE
-                && worker.shown_rate != worker.latest_rate
-            {
-                worker.shown_rate = worker.latest_rate;
-                worker.shown_at = now;
-            }
+        if self.worker_driven {
+            self.tick_worker(waiting_for_user, now);
+            return;
         }
         if waiting_for_user {
             self.pause_epoch = pause_epoch;
@@ -240,15 +270,16 @@ impl LiveSpeed {
     /// Finalize the turn, optionally folding in `final_tokens` at `now` before
     /// computing the average and resetting.
     pub(super) fn finish(&mut self, final_tokens: Option<f64>, now: Instant) -> Option<f64> {
-        let worker_fallback = self
-            .worker_live
-            .take()
-            .and_then(|worker| valid_rate(worker.latest_rate));
+        let worker_driven = self.worker_driven;
+        let worker = self.worker_live.take();
         self.worker_driven = false;
-        let rate = self.speed.finish(final_tokens, now).and_then(valid_rate);
         self.pause_epoch = 0;
         self.last_tokens = 0.0;
-        rate.or(worker_fallback)
+        if worker_driven {
+            self.speed.clear();
+            return worker.and_then(|worker| worker.average).and_then(valid_rate);
+        }
+        self.speed.finish(final_tokens, now).and_then(valid_rate)
     }
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
@@ -311,22 +342,29 @@ impl Conversation {
                             this.live_speed.reading().map(speed_label),
                             this.live_speed.is_actively_writing(),
                         );
-                        let (tokens, pause_epoch, tool_running, visible) = {
-                            let transcript = this.transcript.read(cx);
-                            (
-                                transcript.live_output_tokens(),
-                                transcript.live_pause_epoch(),
-                                transcript.live_tool_running(),
-                                transcript.visible,
-                            )
+                        let visible = if this.live_speed.is_worker_driven() {
+                            this.live_speed
+                                .tick_worker(this.needs_approval(), Instant::now());
+                            this.transcript.read(cx).visible
+                        } else {
+                            let (tokens, pause_epoch, tool_running, visible) = {
+                                let transcript = this.transcript.read(cx);
+                                (
+                                    transcript.live_output_tokens(),
+                                    transcript.live_pause_epoch(),
+                                    transcript.live_tool_running(),
+                                    transcript.visible,
+                                )
+                            };
+                            this.live_speed.tick(
+                                tokens,
+                                pause_epoch,
+                                tool_running,
+                                this.needs_approval(),
+                                Instant::now(),
+                            );
+                            visible
                         };
-                        this.live_speed.tick(
-                            tokens,
-                            pause_epoch,
-                            tool_running,
-                            this.needs_approval(),
-                            Instant::now(),
-                        );
                         let after = (
                             this.live_speed.reading().map(speed_label),
                             this.live_speed.is_actively_writing(),
@@ -359,13 +397,16 @@ impl Conversation {
         final_tokens: Option<f64>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let pause_changed =
-            self.transcript.read(cx).live_pause_epoch() != self.live_speed.pause_epoch;
-        if pause_changed
-            && final_tokens
-                .is_none_or(|tokens| !tokens.is_finite() || tokens <= self.live_speed.last_tokens)
-        {
-            self.live_speed.pause();
+        if !self.live_speed.is_worker_driven() {
+            let pause_changed =
+                self.transcript.read(cx).live_pause_epoch() != self.live_speed.pause_epoch;
+            if pause_changed
+                && final_tokens.is_none_or(|tokens| {
+                    !tokens.is_finite() || tokens <= self.live_speed.last_tokens
+                })
+            {
+                self.live_speed.pause();
+            }
         }
         let ui_rate = self.end_live_speed(final_tokens).and_then(valid_rate);
         let Some(rate) = worker_rate.and_then(valid_rate).or(ui_rate) else {
@@ -962,6 +1003,16 @@ mod tests {
     fn worker_pushed_live_speed_updates_readout_with_cadence_smoothing(
         cx: &mut gpui::TestAppContext,
     ) {
+        use crate::runtime::LiveSpeedSnapshot;
+
+        let snap = |reading: f64, average: Option<f64>, actively_writing: bool, tool_running: bool| {
+            LiveSpeedSnapshot {
+                reading,
+                average,
+                actively_writing,
+                tool_running,
+            }
+        };
         let store = Arc::new(std::sync::Mutex::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
         ));
@@ -974,49 +1025,288 @@ mod tests {
 
             // Pre-reading worker update (`None`) marks turn worker-driven with no readout yet.
             v.live_speed.observe_worker(None, t0);
+            assert!(v.live_speed.is_worker_driven());
             assert_eq!(v.speed_read_out(cx), None);
 
             // First worker reading displays immediately without delay.
             let t1 = t0 + Duration::from_millis(260);
-            v.live_speed.observe_worker(Some((52.5, true)), t1);
+            v.live_speed
+                .observe_worker(Some(snap(52.5, Some(52.5), true, false)), t1);
             assert_eq!(v.speed_read_out(cx), Some((52.5, SpeedState::Writing)));
 
             // Rapid 30Hz chunks (< 200ms) while staying in Writing do not thrash the label.
-            v.live_speed
-                .observe_worker(Some((60.0, true)), t1 + Duration::from_millis(33));
-            v.live_speed
-                .observe_worker(Some((64.0, true)), t1 + Duration::from_millis(66));
-            v.live_speed
-                .observe_worker(Some((70.0, true)), t1 + Duration::from_millis(100));
+            v.live_speed.observe_worker(
+                Some(snap(60.0, Some(55.0), true, false)),
+                t1 + Duration::from_millis(33),
+            );
+            v.live_speed.observe_worker(
+                Some(snap(64.0, Some(57.0), true, false)),
+                t1 + Duration::from_millis(66),
+            );
+            v.live_speed.observe_worker(
+                Some(snap(70.0, Some(59.0), true, false)),
+                t1 + Duration::from_millis(100),
+            );
             assert_eq!(v.speed_read_out(cx), Some((52.5, SpeedState::Writing)));
 
             // Once >= 200ms elapses, the refreshed rate appears.
             let t2 = t1 + WORKER_DISPLAY_CADENCE;
-            v.live_speed.observe_worker(Some((75.0, true)), t2);
+            v.live_speed
+                .observe_worker(Some(snap(75.0, Some(61.0), true, false)), t2);
             assert_eq!(v.speed_read_out(cx), Some((75.0, SpeedState::Writing)));
 
             // State transition Writing -> Paused shows immediately (< 200ms), never delayed.
             let t3 = t2 + Duration::from_millis(33);
-            v.live_speed.observe_worker(Some((58.0, false)), t3);
+            v.live_speed
+                .observe_worker(Some(snap(58.0, Some(58.0), false, true)), t3);
             assert_eq!(v.speed_read_out(cx), Some((58.0, SpeedState::Paused)));
 
             // State transition Paused -> Writing also shows immediately (< 200ms).
             let t4 = t3 + Duration::from_millis(33);
-            v.live_speed.observe_worker(Some((82.0, true)), t4);
+            v.live_speed
+                .observe_worker(Some(snap(82.0, Some(64.0), true, false)), t4);
             assert_eq!(v.speed_read_out(cx), Some((82.0, SpeedState::Writing)));
 
-            // A throttled rate update flushes on the next timer tick once >= 200ms has passed.
+            // A throttled rate update flushes on tick_worker once >= 200ms has passed.
             let t5 = t4 + Duration::from_millis(50);
-            v.live_speed.observe_worker(Some((90.0, true)), t5);
+            v.live_speed
+                .observe_worker(Some(snap(90.0, Some(68.0), true, true)), t5);
             assert_eq!(v.speed_read_out(cx), Some((82.0, SpeedState::Writing)));
             v.live_speed
-                .tick(100.0, 0, false, false, t4 + WORKER_DISPLAY_CADENCE);
+                .tick_worker(false, t4 + WORKER_DISPLAY_CADENCE);
             assert_eq!(v.speed_read_out(cx), Some((90.0, SpeedState::Writing)));
 
-            // Stabilized running tool on timer tick transitions Writing -> Paused while keeping rate.
+            // Stabilized running tool on tick_worker transitions Writing -> Paused and falls back
+            // to the turn average (68.0), not the 3s sliding-window reading (90.0).
+            v.live_speed.tick_worker(false, t5 + TICK);
+            assert_eq!(v.speed_read_out(cx), Some((68.0, SpeedState::Paused)));
+        });
+    }
+
+    #[gpui::test]
+    fn worker_driven_tick_worker_and_finish_use_worker_average_without_ui_stream_speed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::runtime::LiveSpeedSnapshot;
+
+        let snap = |reading: f64, average: Option<f64>, actively_writing: bool, tool_running: bool| {
+            LiveSpeedSnapshot {
+                reading,
+                average,
+                actively_writing,
+                tool_running,
+            }
+        };
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.loaded = true;
+            v.busy = true;
+            let t0 = Instant::now();
+
+            // 1. stalled_tool pause switches to worker.average and stays there across later ticks.
             v.live_speed
-                .tick(100.0, 0, true, false, t5 + TICK);
-            assert_eq!(v.speed_read_out(cx), Some((90.0, SpeedState::Paused)));
+                .observe_worker(Some(snap(140.0, Some(72.0), true, true)), t0);
+            assert_eq!(v.speed_read_out(cx), Some((140.0, SpeedState::Writing)));
+            v.live_speed.tick_worker(false, t0 + TICK);
+            assert_eq!(v.speed_read_out(cx), Some((72.0, SpeedState::Paused)));
+            v.live_speed
+                .tick_worker(false, t0 + TICK + WORKER_DISPLAY_CADENCE);
+            assert_eq!(
+                v.speed_read_out(cx),
+                Some((72.0, SpeedState::Paused)),
+                "cadence flush while paused must not resurrect stale sliding-window spike"
+            );
+
+            // 2. waiting_for_user pause also displays worker.average (not latest_rate).
+            let t1 = t0 + Duration::from_secs(1);
+            v.live_speed
+                .observe_worker(Some(snap(150.0, Some(78.0), true, false)), t1);
+            assert_eq!(v.speed_read_out(cx), Some((150.0, SpeedState::Writing)));
+            v.live_speed
+                .tick_worker(true, t1 + Duration::from_millis(50));
+            assert_eq!(v.speed_read_out(cx), Some((78.0, SpeedState::Paused)));
+
+            // 3. stalled_idle pause (> IDLE) also displays worker.average.
+            let t2 = t1 + Duration::from_secs(1);
+            v.live_speed
+                .observe_worker(Some(snap(160.0, Some(80.0), true, false)), t2);
+            v.live_speed
+                .tick_worker(false, t2 + IDLE + Duration::from_millis(50));
+            assert_eq!(v.speed_read_out(cx), Some((80.0, SpeedState::Paused)));
+
+            // 4. UI StreamSpeed was never ticked, and finish() returns worker.average (not latest_rate).
+            let t3 = t2 + Duration::from_secs(3);
+            v.live_speed
+                .observe_worker(Some(snap(180.0, Some(84.5), true, false)), t3);
+            assert_eq!(v.live_speed.average(), None);
+            let finished = v.live_speed.finish(Some(9_999.0), t3 + TICK);
+            assert_eq!(finished, Some(84.5));
+            assert!(!v.live_speed.is_worker_driven());
+            assert_eq!(v.live_speed.average(), None);
+
+            // 5. Local Conversation::stop() on a worker_driven turn records worker.average (68.5),
+            //    never the sliding-window spike (145.0).
+            v.transcript.update(cx, |t, cx| {
+                t.streaming(true, cx);
+                t.patch(
+                    0,
+                    vec![
+                        text_row("user", "Stop mid-turn"),
+                        text_row("assistant", &"a".repeat(400)),
+                    ],
+                    cx,
+                );
+            });
+            v.busy = true;
+            v.stopping = false;
+            v.live_speed
+                .observe_worker(Some(snap(145.0, Some(68.5), true, false)), Instant::now());
+            v.stop(cx);
+            assert_eq!(v.speed_read_out(cx), Some((68.5, SpeedState::Finished)));
+        });
+    }
+
+    #[gpui::test]
+    fn incremental_live_stats_and_cached_turn_output_tokens_stay_exact(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let view = cx.new(|_| TranscriptView::new());
+        view.update(cx, |t, cx| {
+            t.streaming(true, cx);
+            assert_eq!(t.live_output_tokens(), 0.0);
+            assert!(!t.live_tool_running());
+
+            // Patch prompt + assistant + reasoning + two concurrent running tools.
+            let edit_input = r#"{"file_path":"a.rs","old":"x","new":"y"}"#;
+            let bash_input = r#"{"command":"cargo test"}"#;
+            t.patch(
+                0,
+                vec![
+                    text_row("user", "Run checks"),
+                    text_row("assistant", "Checking now."),
+                    text_row("reasoning", "Plan the edits."),
+                    tool_row("t1", "Edit", edit_input, "", ToolState::Running),
+                    tool_row("t2", "Bash", bash_input, "", ToolState::Running),
+                ],
+                cx,
+            );
+            let expected_live = monocode_core::speed::rows_output_tokens(t.history_rows());
+            assert!((t.live_output_tokens() - expected_live).abs() < 1e-9);
+            assert!(t.live_tool_running());
+            let epoch_before = t.live_pause_epoch();
+
+            // Complete tool 1 with 64 KB output: tool 2 still keeps live_tool_running true.
+            let huge_output = "z".repeat(65_536);
+            t.patch(
+                3,
+                vec![tool_row(
+                    "t1",
+                    "Edit",
+                    edit_input,
+                    &huge_output,
+                    ToolState::Completed,
+                )],
+                cx,
+            );
+            assert!((t.live_output_tokens() - expected_live).abs() < 1e-9);
+            assert!(t.live_tool_running());
+            assert!(t.live_pause_epoch() > epoch_before);
+
+            // Grow tool 2 input while running (must NOT advance pause epoch), then complete it.
+            let epoch_mid = t.live_pause_epoch();
+            let longer_bash = r#"{"command":"cargo test --profile native-dev"}"#;
+            t.patch(
+                4,
+                vec![tool_row("t2", "Bash", longer_bash, "", ToolState::Running)],
+                cx,
+            );
+            assert_eq!(t.live_pause_epoch(), epoch_mid);
+            assert!(t.live_tool_running());
+            let expected_grown = monocode_core::speed::rows_output_tokens(t.history_rows());
+            assert!((t.live_output_tokens() - expected_grown).abs() < 1e-9);
+
+            t.patch(
+                4,
+                vec![
+                    tool_row("t2", "Bash", longer_bash, "passed", ToolState::Completed),
+                    tool_row(
+                        "c1",
+                        "contextCompaction",
+                        "ignored",
+                        "ignored",
+                        ToolState::Completed,
+                    ),
+                ],
+                cx,
+            );
+            assert!(!t.live_tool_running());
+            assert!((t.live_output_tokens() - expected_grown).abs() < 1e-9);
+            assert!(t.live_pause_epoch() > epoch_mid);
+
+            // streaming(false) zeroes live stats.
+            t.streaming(false, cx);
+            assert_eq!(t.live_output_tokens(), 0.0);
+            assert!(!t.live_tool_running());
+
+            // Cached turn_output_tokens matches, stays cached, and invalidates on patch/set_turns.
+            let turn1_initial = t.turn_output_tokens(1);
+            assert!((turn1_initial - expected_grown).abs() < 1e-9);
+            assert!((t.turn_output_tokens(1) - expected_grown).abs() < 1e-9);
+
+            // Append a steered prompt + assistant row and link via set_turns -> cache invalidates.
+            t.patch(
+                6,
+                vec![
+                    text_row("user", "Follow up"),
+                    text_row("assistant", "abcd"), // +1.0 token
+                ],
+                cx,
+            );
+            assert!((t.turn_output_tokens(1) - expected_grown).abs() < 1e-9);
+            let mut turns = std::collections::HashMap::new();
+            turns.insert(1, TurnInfo::default());
+            turns.insert(
+                7,
+                TurnInfo {
+                    joined_turn: Some(1),
+                    ..Default::default()
+                },
+            );
+            t.set_turns(turns);
+            assert!((t.turn_output_tokens(1) - (expected_grown + 1.0)).abs() < 1e-9);
+
+            // attach_live_turn() on an already-in-progress turn recomputes live_output_tokens & live_tool_running.
+            t.patch(
+                8,
+                vec![
+                    text_row("user", "Mid-turn attach"),
+                    text_row("assistant", &"a".repeat(80)), // 20 tokens
+                    tool_row("t3", "Read", r#"{"path":"x"}"#, "", ToolState::Running),
+                ],
+                cx,
+            );
+            t.streaming(true, cx);
+            t.attach_live_turn();
+            let attach_expected = monocode_core::speed::rows_output_tokens(&t.history_rows()[8..]);
+            assert!((t.live_output_tokens() - attach_expected).abs() < 1e-9);
+            assert!(t.live_tool_running());
+            t.patch(
+                10,
+                vec![tool_row(
+                    "t3",
+                    "Read",
+                    r#"{"path":"x"}"#,
+                    "contents",
+                    ToolState::Completed,
+                )],
+                cx,
+            );
+            assert!(!t.live_tool_running());
+            assert!((t.live_output_tokens() - attach_expected).abs() < 1e-9);
         });
     }
 }

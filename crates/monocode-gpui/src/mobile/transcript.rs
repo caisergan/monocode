@@ -739,7 +739,7 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
                 "costUsd",
                 metrics
                     .cost_usd
-                    .filter(|cost| cost.is_finite() && *cost > 0.0),
+                    .filter(|cost| cost.is_finite() && *cost >= 0.0),
             );
             out.insert("metrics".into(), Value::Object(value));
         }
@@ -1484,8 +1484,12 @@ mod tests {
         let rows = [
             sent("user", "Explain speed", 1_000),
             row("assistant", "Measured during active writing."),
-            sent("user", "Bad numbers", 2_000),
-            row("assistant", "Invalid values omitted."),
+            sent("user", "Free model turn", 2_000),
+            row("assistant", "Zero cost is still emitted."),
+            sent("user", "Negative cost", 3_000),
+            row("assistant", "Negative cost omitted."),
+            sent("user", "NaN cost", 4_000),
+            row("assistant", "NaN cost omitted."),
         ];
         let mut infos = HashMap::new();
         infos.insert(
@@ -1523,9 +1527,37 @@ mod tests {
                 ..Default::default()
             },
         );
+        infos.insert(
+            5,
+            TurnInfo {
+                duration_ms: 2_000,
+                duration_known: true,
+                metrics: Some(TurnMetrics {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cost_usd: Some(-0.01),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        infos.insert(
+            7,
+            TurnInfo {
+                duration_ms: 2_000,
+                duration_known: true,
+                metrics: Some(TurnMetrics {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cost_usd: Some(f64::NAN),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
 
         let turns = all(&source(&rows, &infos, false));
-        assert_eq!(turns.len(), 2);
+        assert_eq!(turns.len(), 4);
         assert_eq!(turns[0]["outputRate"], json!(48.5));
         assert_eq!(turns[0]["metrics"]["reasoningTokens"], json!(180));
         assert_eq!(turns[0]["metrics"]["costUsd"], json!(0.0125));
@@ -1533,7 +1565,10 @@ mod tests {
 
         assert!(turns[1].get("outputRate").is_none());
         assert!(turns[1]["metrics"].get("reasoningTokens").is_none());
-        assert!(turns[1]["metrics"].get("costUsd").is_none());
+        assert_eq!(turns[1]["metrics"]["costUsd"], json!(0.0));
+
+        assert!(turns[2]["metrics"].get("costUsd").is_none());
+        assert!(turns[3]["metrics"].get("costUsd").is_none());
 
         // Mono turns omit outputRate and metrics, matching mobileTranscript.ts.
         let mut mono = source(&rows[..2], &infos, false);

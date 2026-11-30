@@ -1543,8 +1543,12 @@ impl Conversation {
                                     .observe_worker(update.live_speed, Instant::now());
                             }
                             if !update.approvals.is_empty() || !update.questions.is_empty() {
-                                let tokens = this.transcript.read(cx).live_output_tokens();
-                                this.live_speed.sample_and_pause(tokens, Instant::now());
+                                if this.live_speed.is_worker_driven() {
+                                    this.live_speed.pause();
+                                } else {
+                                    let tokens = this.transcript.read(cx).live_output_tokens();
+                                    this.live_speed.sample_and_pause(tokens, Instant::now());
+                                }
                             }
                         }
                         if !stopping {
@@ -1641,12 +1645,15 @@ impl Conversation {
                             this.approvals.clear();
                             this.questions.clear();
                             this.controls = None;
-                            let final_tokens = this.transcript.read(cx).live_output_tokens();
+                            let final_tokens = (!remote_detached
+                                && update.output_rate.is_none()
+                                && !this.live_speed.is_worker_driven())
+                            .then(|| this.transcript.read(cx).live_output_tokens());
                             this.transcript.update(cx, |v, cx| v.streaming(false, cx));
                             if remote_detached {
                                 let _ = this.end_live_speed(None);
                             } else {
-                                this.record_live_speed(update.output_rate, Some(final_tokens), cx);
+                                this.record_live_speed(update.output_rate, final_tokens, cx);
                             }
                             let model_id = turn_model_id.clone();
                             // The runtime saved the receipt's stop; settings save the
@@ -3019,10 +3026,11 @@ impl Conversation {
         self.questions.clear();
         self.controls = None;
         self.status = "Ready".into();
-        let final_tokens = self.transcript.read(cx).live_output_tokens();
+        let final_tokens = (!self.live_speed.is_worker_driven())
+            .then(|| self.transcript.read(cx).live_output_tokens());
         self.transcript
             .update(cx, |view, cx| view.stop_streaming(cx));
-        if self.record_live_speed(None, Some(final_tokens), cx) && !self.is_remote() {
+        if self.record_live_speed(None, final_tokens, cx) && !self.is_remote() {
             self.settings.turns = self.transcript.read(cx).window_turns();
             self.save_settings(cx);
         }

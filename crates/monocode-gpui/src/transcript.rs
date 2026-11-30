@@ -900,6 +900,13 @@ pub(crate) struct TranscriptView {
     reveals: HashMap<usize, PacedText>,
     live_start: usize,
     live_pause_epoch: u64,
+    /// Per-row `(tokens, is_running)` for `self.source[self.live_start..]`
+    /// while streaming, avoiding UTF-8 scans and JSON parses on UI speed ticks.
+    live_row_stats: Vec<(f64, bool)>,
+    live_running_tools: usize,
+    /// Lazy cache for `turn_output_tokens(turn)`, cleared whenever `source` or
+    /// `turns` changes so idle composer repaints never rescan rows or tools.
+    turn_tokens_cache: std::cell::RefCell<HashMap<usize, f64>>,
     motions: HashMap<(usize, usize), Motion>,
     reflow: crate::reflow_motion::ReflowMotion,
     frame_scheduled: bool,
@@ -2734,6 +2741,9 @@ impl TranscriptView {
             reveals: HashMap::new(),
             live_start: 0,
             live_pause_epoch: 0,
+            live_row_stats: Vec::new(),
+            live_running_tools: 0,
+            turn_tokens_cache: Default::default(),
             motions: HashMap::new(),
             reflow: Default::default(),
             frame_scheduled: false,
@@ -2806,6 +2816,29 @@ impl TranscriptView {
         self.rebuild(0, cx);
         cx.notify();
     }
+    fn row_live_stat(row: &Row) -> (f64, bool) {
+        match row.role.as_str() {
+            "assistant" | "reasoning" => (monocode_core::speed::estimate_tokens(&row.text), false),
+            "tool" => monocode_core::speed::parse_tool_speed_info(&row.text)
+                .map(|info| (info.tokens, info.running))
+                .unwrap_or((0.0, false)),
+            _ => (0.0, false),
+        }
+    }
+    pub(super) fn recompute_live_stats(&mut self) {
+        self.live_row_stats.clear();
+        self.live_running_tools = 0;
+        if !self.streaming {
+            return;
+        }
+        let start = self.live_start.min(self.source.len());
+        self.live_row_stats.reserve(self.source.len() - start);
+        for row in &self.source[start..] {
+            let (tokens, running) = Self::row_live_stat(row);
+            self.live_row_stats.push((tokens, running));
+            self.live_running_tools += usize::from(running);
+        }
+    }
     /// Estimated model-generated tokens written in the active streaming turn:
     /// assistant prose, reasoning, and tool-call input arguments (never tool
     /// output, panels, display metadata, or compaction milestones).
@@ -2813,9 +2846,7 @@ impl TranscriptView {
         if !self.streaming {
             return 0.0;
         }
-        monocode_core::speed::rows_output_tokens(
-            &self.source[self.live_start.min(self.source.len())..],
-        )
+        self.live_row_stats.iter().map(|(tokens, _)| *tokens).sum()
     }
     /// Monotonic counter incremented whenever a live turn patch observes tool
     /// execution output, tool completion/compaction, or a steer/interjection
@@ -2826,16 +2857,7 @@ impl TranscriptView {
     /// True while the active streaming turn has at least one `ToolState::Running`
     /// tool call, allowing the UI timer to pause once tool input stabilizes.
     pub(crate) fn live_tool_running(&self) -> bool {
-        if !self.streaming {
-            return false;
-        }
-        self.source[self.live_start.min(self.source.len())..]
-            .iter()
-            .filter(|row| row.role == "tool")
-            .any(|row| {
-                serde_json::from_str::<ToolCall>(&row.text)
-                    .is_ok_and(|tool| tool.state == ToolState::Running)
-            })
+        self.streaming && self.live_running_tools > 0
     }
     /// Point `live_start` at an already-in-progress turn's root prompt when
     /// attaching to a running remote session whose prompt and partial reply are
@@ -2875,10 +2897,14 @@ impl TranscriptView {
                 .unwrap_or(last_prompt)
         };
         self.live_start = root_prompt;
+        self.recompute_live_stats();
     }
     /// Estimated model-generated tokens belonging to `turn`, stopping at the
     /// next unrelated prompt or post-turn Mono row while keeping joined steers.
     pub(crate) fn turn_output_tokens(&self, turn: usize) -> f64 {
+        if let Some(&cached) = self.turn_tokens_cache.borrow().get(&turn) {
+            return cached;
+        }
         let mut tokens = 0.0;
         let mut i = turn.min(self.source.len());
         while i < self.source.len() {
@@ -2901,6 +2927,7 @@ impl TranscriptView {
             tokens += monocode_core::speed::row_output_tokens(row);
             i += 1;
         }
+        self.turn_tokens_cache.borrow_mut().insert(turn, tokens);
         tokens
     }
     /// Resolved output token rate for `turn`: prefers the validated measured
@@ -2978,6 +3005,9 @@ impl TranscriptView {
                     .saturating_add(row.text.len());
             }
         }
+        self.turn_tokens_cache.get_mut().clear();
+        self.live_row_stats.clear();
+        self.live_running_tools = 0;
         let now = Instant::now();
         for reveal in self.reveals.values_mut() {
             reveal.settle(now);
@@ -3010,6 +3040,7 @@ impl TranscriptView {
             self.active_provider_turn_id = None;
             self.live_start = self.source.len();
             self.live_pause_epoch = 0;
+            self.recompute_live_stats();
             *self.turn_subagents.borrow_mut() = None;
             // The provider starts before its prompt arrives. Keep an ordinary
             // chat's existing spacer and scroll position until patch accepts
@@ -3043,6 +3074,8 @@ impl TranscriptView {
             })
             .detach();
         } else {
+            self.live_row_stats.clear();
+            self.live_running_tools = 0;
             self.follow.until = Some(Instant::now() + std::time::Duration::from_millis(1200));
             if let Some(started) = self.started.take()
                 && let Some(turn) = self.active_turn()
@@ -3234,6 +3267,7 @@ impl TranscriptView {
         if rows.is_empty() {
             return;
         }
+        self.turn_tokens_cache.get_mut().clear();
         // Text streaming into a reply leaves the turn's runs as they were.
         let runs_of = |row: &Row| row.role == "tool" || row.is_prompt();
         if rows.iter().any(runs_of)
@@ -3248,36 +3282,56 @@ impl TranscriptView {
             start <= self.source.len(),
             "transcript patches must be contiguous"
         );
+        if self.streaming
+            && self.live_row_stats.len() != self.source.len().saturating_sub(self.live_start)
+        {
+            self.recompute_live_stats();
+        }
         let known = self.source.len();
         for (ix, row) in rows.into_iter().enumerate() {
             let ix = start + ix;
             if self.streaming && ix >= self.live_start {
+                let rel = ix - self.live_start;
+                let (old_tokens, old_running) = self
+                    .live_row_stats
+                    .get(rel)
+                    .copied()
+                    .unwrap_or((0.0, false));
                 let changed = self.source.get(ix).is_none_or(|old| old != &row);
                 if changed {
-                    if row.role == "tool" {
-                        let old_tokens = self
-                            .source
-                            .get(ix)
-                            .map(monocode_core::speed::row_output_tokens)
-                            .unwrap_or(0.0);
-                        let paused = match serde_json::from_str::<ToolCall>(&row.text) {
-                            Ok(tool) => {
-                                let new_tokens = monocode_core::speed::tool_input_tokens(&tool);
-                                tool.is_compaction()
-                                    || tool.state != ToolState::Running
-                                    || !tool.output.is_empty()
-                                    || new_tokens <= old_tokens
+                    let (new_tokens, new_running, paused) = match row.role.as_str() {
+                        "tool" => match monocode_core::speed::parse_tool_speed_info(&row.text) {
+                            Some(info) => {
+                                let paused = info.is_compaction
+                                    || !info.running
+                                    || info.has_output
+                                    || info.tokens <= old_tokens;
+                                (info.tokens, info.running, paused)
                             }
-                            Err(_) => true,
-                        };
-                        if paused {
-                            self.live_pause_epoch = self.live_pause_epoch.wrapping_add(1);
+                            None => (0.0, false, true),
+                        },
+                        "assistant" | "reasoning" => {
+                            (monocode_core::speed::estimate_tokens(&row.text), false, false)
                         }
-                    } else if row.role == "interjection"
-                        || (row.first && row.is_prompt() && ix > self.live_start)
-                    {
+                        "interjection" => (0.0, false, true),
+                        _ if row.first && row.is_prompt() && ix > self.live_start => {
+                            (0.0, false, true)
+                        }
+                        _ => (0.0, false, false),
+                    };
+                    if paused {
                         self.live_pause_epoch = self.live_pause_epoch.wrapping_add(1);
                     }
+                    if let Some(slot) = self.live_row_stats.get_mut(rel) {
+                        *slot = (new_tokens, new_running);
+                    } else {
+                        debug_assert_eq!(rel, self.live_row_stats.len());
+                        self.live_row_stats.push((new_tokens, new_running));
+                    }
+                    self.live_running_tools = self
+                        .live_running_tools
+                        .saturating_sub(usize::from(old_running))
+                        + usize::from(new_running);
                 }
             }
             let bytes = row.text.capacity().saturating_add(row.role.capacity());

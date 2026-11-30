@@ -81,8 +81,12 @@ impl TranscriptView {
             self.restore_prepared_history(history, cx);
             return;
         }
+        self.turn_tokens_cache.get_mut().clear();
         self.prepared_parsers = history.parsers;
         self.patch(0, history.rows, cx);
+        if self.streaming {
+            self.recompute_live_stats();
+        }
     }
 
     /// Where turns above the loaded rows come from. A paged Mono loads only
@@ -106,6 +110,7 @@ impl TranscriptView {
             info.joined_turn = info.joined_turn.map(|joined| joined + base);
             (turn + base, info)
         }));
+        self.turn_tokens_cache.get_mut().clear();
     }
     /// The window's turn receipts, keyed by store row, as settings save them.
     pub(crate) fn window_turns(&self) -> HashMap<usize, monocode_core::agent::TurnInfo> {
@@ -324,7 +329,15 @@ impl TranscriptView {
         self.phase_toggle = self.phase_toggle.and_then(f);
         self.anchor_turn = self.anchor_turn.and_then(row);
         self.introduced_prompt = self.introduced_prompt.and_then(f);
-        self.live_start = f(self.live_start).unwrap_or(0);
+        match f(self.live_start) {
+            Some(start) => self.live_start = start,
+            None => {
+                self.live_start = 0;
+                self.live_row_stats.clear();
+                self.live_running_tools = 0;
+            }
+        }
+        self.turn_tokens_cache.get_mut().clear();
         if let Some(burst) = &mut self.burst {
             match f(burst.prompt) {
                 Some(prompt) => burst.prompt = prompt,
@@ -367,6 +380,7 @@ impl TranscriptView {
         self.prompt_rise_pending = false;
         self.introduced_prompt = None;
         self.turns.retain(|&start, _| start < len);
+        self.turn_tokens_cache.get_mut().clear();
         // The rows a turn's edits were read from are replaced: read again.
         self.turn_changes.clear();
         self.elapsed.retain(|&start, _| start < len);
@@ -441,6 +455,9 @@ impl TranscriptView {
         });
         self.source = Vec::new();
         self.source_bytes = 0;
+        self.live_row_stats.clear();
+        self.live_running_tools = 0;
+        self.turn_tokens_cache.get_mut().clear();
         self.history_start = 0;
         self.history_loading = false;
         self.history_requested = false;
@@ -493,6 +510,9 @@ impl TranscriptView {
         // Reopening also handles a source that became empty in another window.
         self.source = Vec::new();
         self.source_bytes = 0;
+        self.live_row_stats.clear();
+        self.live_running_tools = 0;
+        self.turn_tokens_cache.get_mut().clear();
         self.messages = Vec::new();
         self.rows = Vec::new();
         self.history_start = 0;
@@ -888,6 +908,72 @@ mod tests {
             let saved = view.window_turns();
             assert_eq!(saved[&1].output_rate, Some(50.0));
             assert_eq!(saved[&3].joined_turn, Some(1));
+        });
+    }
+
+    #[gpui::test]
+    fn prepend_history_while_streaming_preserves_live_stats_and_invalidates_turn_tokens_cache(
+        cx: &mut TestAppContext,
+    ) {
+        let view = cx.new(|_| TranscriptView::new());
+        let row = |role: &str, text: &str| Row {
+            role: role.into(),
+            text: text.into(),
+            first: true,
+            sent_at: None,
+        };
+        let tool_row = |id: &str, name: &str, input: &str, state: ToolState| {
+            let mut call = ToolCall::new(id, name);
+            call.input = input.into();
+            call.state = state;
+            row("tool", &serde_json::to_string(&call).unwrap())
+        };
+        view.update(cx, |view, cx| {
+            // Settled turn 1 (4 ASCII chars = 1.0 token) + live streaming turn 2.
+            view.patch(0, vec![row("user", "Turn 1"), row("assistant", "abcd")], cx);
+            assert!((view.turn_output_tokens(1) - 1.0).abs() < 1e-9);
+
+            view.streaming(true, cx);
+            view.patch(
+                2,
+                vec![
+                    row("user", "Live prompt"),
+                    row("assistant", "abcdefgh"), // 2.0 tokens
+                    tool_row("run-1", "Bash", "ls", ToolState::Running),
+                ],
+                cx,
+            );
+            let live_before = view.live_output_tokens();
+            let expected_before = monocode_core::speed::rows_output_tokens(&view.source[2..]);
+            assert!((live_before - expected_before).abs() < 1e-9);
+            assert!(view.live_tool_running());
+
+            // Prepend an older 2-row page with 16 ASCII chars (4.0 tokens) while streaming.
+            let older = HistoryPage {
+                rows: vec![row("user", "Older"), row("assistant", &"x".repeat(16))],
+                turns: HashMap::new(),
+                before: None,
+            };
+            view.prepend_history(older, HashMap::new(), cx);
+
+            assert_eq!(view.live_start, 4);
+            assert!((view.live_output_tokens() - live_before).abs() < 1e-9);
+            assert!(view.live_tool_running());
+            // Cached turn_output_tokens(1) must be invalidated and reflect the prepended turn (4.0).
+            assert!((view.turn_output_tokens(1) - 4.0).abs() < 1e-9);
+            assert!((view.turn_output_tokens(3) - 1.0).abs() < 1e-9);
+
+            // Subsequent store-relative patch completes the running tool and appends more assistant text.
+            view.patch(
+                4,
+                vec![
+                    tool_row("run-1", "Bash", "ls", ToolState::Completed),
+                    row("assistant", "ijkl"), // +1.0 token
+                ],
+                cx,
+            );
+            assert!(!view.live_tool_running());
+            assert!((view.live_output_tokens() - (live_before + 1.0)).abs() < 1e-9);
         });
     }
 }
