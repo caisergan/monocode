@@ -34,7 +34,22 @@ fn tail(bytes: &[u8]) -> String {
     text[start..].to_string()
 }
 
-pub(super) fn run(job: Option<&Job>, mut command: Command, what: &str) -> Result<String, String> {
+const BUILD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const HEAD_TTL: Duration = Duration::from_secs(5 * 60);
+
+static HEAD: std::sync::Mutex<Option<(Instant, Option<String>)>> = std::sync::Mutex::new(None);
+
+pub(super) fn run(job: Option<&Job>, command: Command, what: &str) -> Result<String, String> {
+    run_with_timeout(job, command, what, BUILD_TIMEOUT)
+}
+
+fn run_with_timeout(
+    job: Option<&Job>,
+    mut command: Command,
+    what: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     // Keep a PATH the caller chose, such as one with portable build tools.
     let path = command
         .get_envs()
@@ -67,7 +82,7 @@ pub(super) fn run(job: Option<&Job>, mut command: Command, what: &str) -> Result
     };
     let stdout = read(Box::new(child.stdout.take().unwrap()));
     let stderr = read(Box::new(child.stderr.take().unwrap()));
-    let deadline = Instant::now() + Duration::from_secs(20 * 60);
+    let deadline = Instant::now() + timeout;
     let status = loop {
         let cancelled = job.is_some_and(|job| job.cancelled.load(Ordering::Relaxed));
         if cancelled || Instant::now() >= deadline {
@@ -119,15 +134,24 @@ pub fn latest_commit() -> Result<String, String> {
     }
     let mut command = git(Command::new("git"), None);
     command.args(["ls-remote", REPOSITORY, &format!("refs/heads/{BRANCH}")]);
-    parse_head(&run(None, command, "Checking the host source")?)
+    parse_head(&run_with_timeout(
+        None,
+        command,
+        "Checking the host source",
+        CHECK_TIMEOUT,
+    )?)
 }
 
 /// [`latest_commit`] without Git, which Windows does not ship: the refs Git's
 /// smart HTTP protocol lists before a clone.
 fn latest_commit_over_http() -> Result<String, String> {
-    let body = ureq::get(&format!("{REPOSITORY}/info/refs?service=git-upload-pack"))
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(CHECK_TIMEOUT)
+        .build();
+    let body = agent
+        .get(&format!("{REPOSITORY}/info/refs?service=git-upload-pack"))
         .set("User-Agent", "git/2 (MonoCode)")
-        .timeout(Duration::from_secs(20))
         .call()
         .map_err(|e| format!("Checking the host source failed: {e}"))?
         .into_string()
@@ -148,17 +172,36 @@ fn parse_advertised_head(body: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{BRANCH} was not found in {REPOSITORY}"))
 }
 
+/// Returns the cached source branch tip without performing network I/O.
+pub fn peek_latest_commit() -> Option<String> {
+    HEAD.lock()
+        .ok()
+        .and_then(|head| head.as_ref().and_then(|(_, commit)| commit.clone()))
+}
+
+/// Whether the cached source branch tip is still within its five-minute TTL.
+pub fn latest_commit_is_fresh() -> bool {
+    HEAD.lock()
+        .ok()
+        .and_then(|head| head.as_ref().map(|(at, _)| at.elapsed() < HEAD_TTL))
+        .unwrap_or(false)
+}
+
 /// [`latest_commit`], asked at most every five minutes; None when it failed.
+/// Does not hold the cache mutex while the network check runs.
 pub fn latest_commit_cached() -> Option<String> {
-    static HEAD: std::sync::Mutex<Option<(Instant, Option<String>)>> = std::sync::Mutex::new(None);
-    let mut head = HEAD.lock().ok()?;
-    if let Some((at, commit)) = head.as_ref() {
-        if at.elapsed() < Duration::from_secs(5 * 60) {
-            return commit.clone();
+    {
+        let head = HEAD.lock().ok()?;
+        if let Some((at, commit)) = head.as_ref() {
+            if at.elapsed() < HEAD_TTL {
+                return commit.clone();
+            }
         }
     }
     let commit = latest_commit().ok();
-    *head = Some((Instant::now(), commit.clone()));
+    if let Ok(mut head) = HEAD.lock() {
+        *head = Some((Instant::now(), commit.clone()));
+    }
     commit
 }
 
@@ -422,5 +465,24 @@ mod tests {
         );
         assert!(parse_head("").is_err());
         assert!(parse_head("not-a-commit\trefs/heads/dev").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_stops_slow_source_checks() {
+        // Warm up the login-shell PATH OnceLock so timing measures only the command timeout.
+        let _ = crate::scm::shell::resolve_gui_binary("sh");
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let started = Instant::now();
+        let error = run_with_timeout(
+            None,
+            command,
+            "Checking the host source",
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
