@@ -78,3 +78,14 @@ export function effortLabel(model: CatalogModel | undefined, choice: ModelPick) 
 export function settingValue(choice: ModelPick, setting: ModelSetting) {
   return choice.modelSettings[setting.id] ?? setting.value;
 }
+
+export type EffortWarmTone = "max" | "ultra" | null;
+
+/** Classifies effort values into MonoCode's thermal tiers (amber max, violet ultra). */
+export function effortWarmTone(value: string | undefined): EffortWarmTone {
+  if (!value) return null;
+  const normalized = value.toLowerCase();
+  if (/^(ultra|ultracode|ultrathink)$/.test(normalized)) return "ultra";
+  if (/^(xhigh|max)$/.test(normalized)) return "max";
+  return null;
+}

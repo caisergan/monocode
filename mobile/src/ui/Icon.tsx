@@ -1,6 +1,7 @@
 import Add01Icon from "@hugeicons/core-free-icons/Add01Icon";
 import Archive01Icon from "@hugeicons/core-free-icons/Archive01Icon";
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
+import ArrowLeft01Icon from "@hugeicons/core-free-icons/ArrowLeft01Icon";
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
 import ArrowUp02Icon from "@hugeicons/core-free-icons/ArrowUp02Icon";
 import BotIcon from "@hugeicons/core-free-icons/BotIcon";
@@ -44,6 +45,7 @@ import Shield01Icon from "@hugeicons/core-free-icons/Shield01Icon";
 import Sun03Icon from "@hugeicons/core-free-icons/Sun03Icon";
 import SourceCodeIcon from "@hugeicons/core-free-icons/SourceCodeIcon";
 import SparklesIcon from "@hugeicons/core-free-icons/SparklesIcon";
+import StarIcon from "@hugeicons/core-free-icons/StarIcon";
 import TextWrapIcon from "@hugeicons/core-free-icons/TextWrapIcon";
 import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
 import UserGroupIcon from "@hugeicons/core-free-icons/UserGroupIcon";
@@ -72,12 +74,14 @@ const icons = {
   send: ArrowUp02Icon,
   mic: Mic01Icon,
   chevronDown: ArrowDown01Icon,
+  chevronLeft: ArrowLeft01Icon,
   chevronUpDown: UnfoldMoreIcon,
   chevronRight: ArrowRight01Icon,
   branch: GitBranchIcon,
   computer: ComputerIcon,
   computerOff: ComputerRemoveIcon,
   sparkle: SparklesIcon,
+  star: StarIcon,
   terminal: ComputerTerminal01Icon,
   list: LeftToRightListBulletIcon,
   explorer: FileScriptIcon,

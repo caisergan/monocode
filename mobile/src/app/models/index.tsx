@@ -1,36 +1,24 @@
-import { router, Stack, useLocalSearchParams } from "expo-router";
-import { useState } from "react";
+import { router, useLocalSearchParams } from "expo-router";
 
 import { ModelList } from "@/features/models/ModelPicker";
 
-// The models of every provider for a session, or a new one in the project,
-// searched from the header.
+// Unified single-surface model picker with inline search, slidable multi-provider
+// usage deck, pinned active configuration deck, and horizontal provider rail.
 export default function ModelsScreen() {
   const params = useLocalSearchParams<{
     projectId: string;
     sessionId?: string;
   }>();
-  const [query, setQuery] = useState("");
   return (
-    <>
-      <Stack.Screen
-        options={{
-          headerSearchBarOptions: {
-            placeholder: "Find a model",
-            hideWhenScrolling: false,
-            autoCapitalize: "none",
-            onChangeText: (event) => setQuery(event.nativeEvent.text),
-          },
-        }}
-      />
-      <ModelList
-        projectId={params.projectId}
-        sessionId={params.sessionId}
-        query={query}
-        onOpenOptions={() =>
-          router.push({ pathname: "/models/options", params })
-        }
-      />
-    </>
+    <ModelList
+      projectId={params.projectId}
+      sessionId={params.sessionId}
+      query=""
+      showHeader
+      onClose={() => router.back()}
+      onOpenOptions={() =>
+        router.push({ pathname: "/models/options", params })
+      }
+    />
   );
 }

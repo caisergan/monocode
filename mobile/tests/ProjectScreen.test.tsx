@@ -172,6 +172,9 @@ vi.mock("@/features/models/sessionChoice", () => ({
 vi.mock("@/features/models/useModelCatalog", () => ({
   useModelCatalog: () => ({}),
 }));
+vi.mock("@/features/models/QuickModelTray", () => ({
+  QuickModelTray: () => null,
+}));
 vi.mock("@/features/settings/newSessions", () => ({
   useOpenSessionAfterStarting: () => [false],
 }));

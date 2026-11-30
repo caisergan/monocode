@@ -1,37 +1,74 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useAccountUsage } from "@/features/models/useAccountUsage";
+import { useModelBookmarks } from "@/features/models/modelFavorites";
+import {
+  reportsProviderUsage,
+  USAGE_CAPABLE_PROVIDERS,
+  useAccountUsage,
+  useMultiProviderUsage,
+  type AccountUsageSnapshot,
+} from "@/features/models/useAccountUsage";
+import type { Harness } from "@/features/workspace/types";
 
 const desktop = vi.hoisted(() => ({
   command: vi.fn(),
   fingerprint: "desktop",
+  deviceId: "desktop-id",
+}));
+const storage = vi.hoisted(() => ({
+  map: new Map<string, string>(),
+  fail: false,
 }));
 vi.mock("@/features/connection/ConnectionProvider", () => ({
   useConnection: () => ({
     command: desktop.command,
-    pairing: { desktop: { fingerprint: desktop.fingerprint } },
+    pairing: {
+      desktop: {
+        fingerprint: desktop.fingerprint,
+        deviceId: desktop.deviceId,
+      },
+    },
   }),
+}));
+vi.mock("expo-sqlite/kv-store", () => ({
+  default: {
+    getItemSync: (key: string) => {
+      if (storage.fail) throw new Error("sqlite unavailable");
+      return storage.map.get(key) ?? null;
+    },
+    setItem: (key: string, value: string) => {
+      if (storage.fail) return Promise.reject(new Error("sqlite unavailable"));
+      storage.map.set(key, value);
+      return Promise.resolve();
+    },
+  },
 }));
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
-const response = (label: string) => ({
+const response = (
+  label: string,
+  extra?: Partial<AccountUsageSnapshot>,
+) => ({
   accounts: {
     default: {
-      status: { tone: "ready", label, detail: null },
+      status: { tone: "ready" as const, label, detail: null },
       updatedAt: 1,
       stale: false,
       meters: [],
+      ...extra,
     },
   },
 });
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
     resolve = done;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 describe("mobile usage refresh", () => {
@@ -49,6 +86,7 @@ describe("mobile usage refresh", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     desktop.fingerprint = "desktop";
+    desktop.deviceId = "desktop-id";
     desktop.command.mockResolvedValue(response("Ready"));
     root = createRoot(document.createElement("div"));
   });
@@ -136,5 +174,280 @@ describe("mobile usage refresh", () => {
     await render("pi");
     expect(desktop.command).not.toHaveBeenCalled();
     expect(usage.refreshing).toBe(false);
+  });
+});
+
+describe("multi-provider usage", () => {
+  let root: ReturnType<typeof createRoot>;
+  let multi: ReturnType<typeof useMultiProviderUsage>;
+  function MultiProbe({
+    projectId = "project",
+    providers,
+  }: {
+    projectId?: string;
+    providers: readonly Harness[];
+  }) {
+    multi = useMultiProviderUsage(projectId, providers);
+    return null;
+  }
+  const renderMulti = (
+    providers: readonly Harness[],
+    projectId: string | undefined = "project",
+  ) =>
+    act(async () => {
+      root.render(<MultiProbe projectId={projectId} providers={providers} />);
+      await Promise.resolve();
+    });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    desktop.fingerprint = "desktop";
+    desktop.deviceId = "desktop-id";
+    root = createRoot(document.createElement("div"));
+  });
+  afterEach(() => act(() => root.unmount()));
+
+  it("reports all usage-capable providers and skips non-usage harnesses", async () => {
+    expect(USAGE_CAPABLE_PROVIDERS).toEqual([
+      "claude",
+      "antigravity",
+      "codex",
+      "pi",
+      "opencode",
+      "devin",
+      "hermes",
+    ]);
+    expect(reportsProviderUsage("antigravity")).toBe(true);
+    expect(reportsProviderUsage("cursor")).toBe(false);
+    expect(reportsProviderUsage(undefined)).toBe(false);
+
+    desktop.command.mockImplementation((_method: string, params: { provider: string }) => {
+      if (params.provider === "antigravity") {
+        return Promise.resolve(
+          response("Antigravity Ready", {
+            groups: [
+              {
+                name: "Gemini",
+                models: "Gemini 4 Carbon",
+                meters: [
+                  {
+                    title: "5h",
+                    usedPercent: 20,
+                    percent: 20,
+                    label: "20% used",
+                    reset: "Resets in 2h",
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+      }
+      return Promise.resolve(response(`${params.provider} Ready`));
+    });
+
+    await renderMulti(["claude", "antigravity", "codex", "cursor"]);
+    expect(desktop.command).toHaveBeenCalledTimes(3);
+    expect(multi.byProvider.claude?.accounts.default.status.label).toBe(
+      "claude Ready",
+    );
+    expect(multi.byProvider.antigravity?.accounts.default.status.label).toBe(
+      "Antigravity Ready",
+    );
+    expect(
+      multi.byProvider.antigravity?.accounts.default.groups?.[0]?.name,
+    ).toBe("Gemini");
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "codex Ready",
+    );
+    expect(multi.byProvider.cursor).toBeUndefined();
+  });
+
+  it("isolates older-desktop rejections on antigravity without affecting claude or codex", async () => {
+    desktop.command.mockImplementation((_method: string, params: { provider: string }) => {
+      if (params.provider === "antigravity") {
+        return Promise.reject(
+          new Error(
+            "Usage is only available for Claude Code and Codex accounts",
+          ),
+        );
+      }
+      return Promise.resolve(response(`${params.provider} OK`));
+    });
+
+    await renderMulti(["claude", "antigravity", "codex"]);
+
+    expect(multi.byProvider.claude?.error).toBeNull();
+    expect(multi.byProvider.claude?.accounts.default.status.label).toBe(
+      "claude OK",
+    );
+    expect(multi.byProvider.codex?.error).toBeNull();
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "codex OK",
+    );
+    expect(multi.byProvider.antigravity?.accounts).toEqual({});
+    expect(multi.byProvider.antigravity?.error).toBe(
+      "Update the desktop app to show usage for this provider.",
+    );
+    expect(multi.byProvider.antigravity?.refreshing).toBe(false);
+  });
+
+  it("refreshes a single provider without clobbering other providers", async () => {
+    desktop.command.mockImplementation((_method: string, params: { provider: string }) =>
+      Promise.resolve(response(`${params.provider} v1`)),
+    );
+    await renderMulti(["claude", "antigravity", "codex"]);
+
+    const freshClaude = deferred<ReturnType<typeof response>>();
+    desktop.command.mockImplementation((_method: string, params: { provider: string }) => {
+      if (params.provider === "claude") return freshClaude.promise;
+      return Promise.resolve(response(`${params.provider} v2`));
+    });
+
+    act(() => {
+      multi.refresh("claude");
+    });
+
+    expect(desktop.command).toHaveBeenCalledTimes(4);
+    expect(desktop.command).toHaveBeenLastCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "claude",
+      refresh: true,
+    });
+    expect(multi.byProvider.claude?.refreshing).toBe(true);
+    expect(multi.byProvider.claude?.accounts.default.status.label).toBe(
+      "claude v1",
+    );
+    expect(multi.byProvider.codex?.refreshing).toBe(false);
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "codex v1",
+    );
+    expect(multi.byProvider.antigravity?.accounts.default.status.label).toBe(
+      "antigravity v1",
+    );
+
+    await act(async () => {
+      freshClaude.resolve(response("claude v2"));
+    });
+    expect(multi.byProvider.claude?.refreshing).toBe(false);
+    expect(multi.byProvider.claude?.accounts.default.status.label).toBe(
+      "claude v2",
+    );
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "codex v1",
+    );
+    expect(multi.byProvider.antigravity?.accounts.default.status.label).toBe(
+      "antigravity v1",
+    );
+  });
+
+  it("resets cleanly and ignores late replies when the desktop fingerprint changes", async () => {
+    const slowClaude = deferred<ReturnType<typeof response>>();
+    desktop.command.mockImplementation((_method: string, params: { provider: string }) => {
+      if (params.provider === "claude") return slowClaude.promise;
+      return Promise.resolve(response("codex desktop-1"));
+    });
+
+    await renderMulti(["claude", "codex"]);
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "codex desktop-1",
+    );
+
+    desktop.fingerprint = "desktop-2";
+    const nextClaude = deferred<ReturnType<typeof response>>();
+    const nextCodex = deferred<ReturnType<typeof response>>();
+    desktop.command.mockImplementation((_method: string, params: { provider: string }) =>
+      params.provider === "claude" ? nextClaude.promise : nextCodex.promise,
+    );
+
+    await renderMulti(["claude", "codex"]);
+    expect(multi.byProvider.codex?.accounts).toEqual({});
+    expect(multi.byProvider.codex?.refreshing).toBe(true);
+    expect(multi.byProvider.claude?.accounts).toEqual({});
+    expect(multi.byProvider.claude?.refreshing).toBe(true);
+
+    // Late response from desktop-1 must be ignored.
+    await act(async () => {
+      slowClaude.resolve(response("stale desktop-1"));
+    });
+    expect(multi.byProvider.claude?.accounts).toEqual({});
+    expect(multi.byProvider.claude?.refreshing).toBe(true);
+
+    await act(async () => {
+      nextClaude.resolve(response("claude desktop-2"));
+      nextCodex.resolve(response("codex desktop-2"));
+    });
+    expect(multi.byProvider.claude?.accounts.default.status.label).toBe(
+      "claude desktop-2",
+    );
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "codex desktop-2",
+    );
+  });
+});
+
+describe("model bookmarks", () => {
+  let root: ReturnType<typeof createRoot>;
+  let bookmarks: ReturnType<typeof useModelBookmarks>;
+  function BookmarksProbe() {
+    bookmarks = useModelBookmarks();
+    return null;
+  }
+  const renderBookmarks = () =>
+    act(async () => {
+      root.render(<BookmarksProbe />);
+      await Promise.resolve();
+    });
+
+  beforeEach(() => {
+    storage.map.clear();
+    storage.fail = false;
+    desktop.deviceId = "bookmarks-desktop-a";
+    root = createRoot(document.createElement("div"));
+  });
+  afterEach(() => act(() => root.unmount()));
+
+  it("toggles favorites, caps deduplicated recents at 6, and isolates by desktop", async () => {
+    await renderBookmarks();
+    expect(bookmarks.favorites).toEqual([]);
+    expect(bookmarks.recents).toEqual([]);
+
+    act(() => {
+      bookmarks.toggleFavorite("claude:opus");
+      bookmarks.toggleFavorite("codex:gpt-5");
+    });
+    expect(bookmarks.isFavorite("claude:opus")).toBe(true);
+    expect(bookmarks.favorites).toEqual(["codex:gpt-5", "claude:opus"]);
+
+    act(() => {
+      bookmarks.toggleFavorite("claude:opus");
+    });
+    expect(bookmarks.isFavorite("claude:opus")).toBe(false);
+    expect(bookmarks.favorites).toEqual(["codex:gpt-5"]);
+
+    act(() => {
+      for (let i = 1; i <= 8; i += 1) {
+        bookmarks.recordRecent(`m:${i}`);
+      }
+      bookmarks.recordRecent("m:5");
+    });
+    expect(bookmarks.recents).toEqual([
+      "m:5",
+      "m:8",
+      "m:7",
+      "m:6",
+      "m:4",
+      "m:3",
+    ]);
+
+    desktop.deviceId = "bookmarks-desktop-b";
+    storage.fail = true;
+    await renderBookmarks();
+    expect(bookmarks.favorites).toEqual([]);
+    expect(bookmarks.recents).toEqual([]);
+    act(() => {
+      bookmarks.toggleFavorite("antigravity:neon");
+    });
+    expect(bookmarks.isFavorite("antigravity:neon")).toBe(true);
   });
 });
