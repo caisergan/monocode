@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  FAST_MEASURED_MS,
   IDLE_MS,
   MEASURED_MS,
   MIN_AVERAGE_MS,
@@ -74,6 +75,7 @@ describe("StreamSpeed", () => {
   it("exposes exact timing constants matching monocode_core::speed", () => {
     expect(WINDOW_MS).toBe(3000);
     expect(MEASURED_MS).toBe(500);
+    expect(FAST_MEASURED_MS).toBe(250);
     expect(MIN_AVERAGE_MS).toBe(200);
     expect(IDLE_MS).toBe(1500);
   });
@@ -175,6 +177,27 @@ describe("StreamSpeed", () => {
     const avg = speed.finish(14, 1240);
     // 12 tokens over 0.24s = 50 tok/s
     expect(avg).toBeCloseTo(50, 1);
+  });
+
+  it("shows live speed at FAST_MEASURED_MS (250ms) for >= 4 tokens while tiny dribbles wait for 500ms", () => {
+    const fast = new StreamSpeed();
+    fast.sample(10, 1000);
+    fast.sample(20, 1200); // 200ms < 250ms: average exists, live shown waits for 250ms
+    expect(fast.isActivelyWriting()).toBe(false);
+    expect(fast.average()).toBeCloseTo(50, 1);
+
+    fast.sample(25, 1250); // 250ms with 15 window tokens -> live reading immediately appears
+    expect(fast.isActivelyWriting()).toBe(true);
+    expect(fast.reading()).toBeCloseTo(60, 1);
+
+    const dribble = new StreamSpeed();
+    dribble.sample(1, 1000);
+    dribble.sample(4, 1300); // 3 tokens < 4 at 300ms -> stays hidden until MEASURED_MS (500ms)
+    expect(dribble.isActivelyWriting()).toBe(false);
+    expect(dribble.reading()).toBeUndefined();
+    dribble.sample(4.5, 1500); // 3.5 tokens over 500ms = 7 tok/s
+    expect(dribble.isActivelyWriting()).toBe(true);
+    expect(dribble.reading()).toBeCloseTo(7, 1);
   });
 
   it("returns undefined for a single burst or sub-MIN_AVERAGE_MS write", () => {

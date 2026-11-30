@@ -11,8 +11,12 @@ use std::{
 /// Sliding window for the live reading: long enough to smooth bursty arrivals,
 /// short enough that rate changes show promptly.
 pub const WINDOW: Duration = Duration::from_millis(3000);
-/// Minimum active writing span before the live sliding-window reading appears.
+/// Minimum active writing span before the live sliding-window reading appears
+/// for low-token streams.
 pub const MEASURED: Duration = Duration::from_millis(500);
+/// Shorter live sliding-window threshold once at least `MIN_AVERAGE_TOKENS`
+/// tokens have arrived, so fast 250–490ms thought/tool bursts show live speed.
+pub const FAST_MEASURED: Duration = Duration::from_millis(250);
 /// Minimum active writing span for a completed turn average when at least
 /// `MIN_AVERAGE_TOKENS` tokens were measured across multiple samples.
 pub const MIN_AVERAGE: Duration = Duration::from_millis(200);
@@ -268,7 +272,9 @@ impl StreamSpeed {
         let (first, start) = self.samples[0];
         let waited = now.duration_since(first);
         let window_tokens = total_tokens - start;
-        if waited >= MEASURED && window_tokens > 0.0 {
+        if (waited >= MEASURED && window_tokens > 0.0)
+            || (waited >= FAST_MEASURED && window_tokens >= MIN_AVERAGE_TOKENS)
+        {
             self.shown = valid_rate(window_tokens / waited.as_secs_f64());
         }
     }
@@ -278,6 +284,12 @@ impl StreamSpeed {
     pub fn pause(&mut self) {
         self.samples.clear();
         self.shown = None;
+    }
+
+    /// True while an active burst window is open (at least one sample recorded
+    /// since the turn started or the last `pause()`).
+    pub fn has_active_burst(&self) -> bool {
+        !self.samples.is_empty()
     }
 
     /// True while a live sliding-window speed is active (`"Writing X tok/s"`),
@@ -521,6 +533,33 @@ mod tests {
         let mut tiny = StreamSpeed::new();
         tiny.sample(1.0, t0);
         assert_eq!(tiny.finish(Some(3.0), t0 + Duration::from_millis(250)), None);
+    }
+
+    #[test]
+    fn fast_burst_shows_live_reading_at_250ms_while_tiny_dribble_waits_for_500ms() {
+        let mut speed = StreamSpeed::new();
+        let t0 = Instant::now();
+        speed.sample(10.0, t0);
+        // 200ms (< FAST_MEASURED = 250ms): not yet actively writing live `shown`,
+        // even though `average()` is already available for >= 4 tokens.
+        speed.sample(20.0, t0 + Duration::from_millis(200));
+        assert!(!speed.is_actively_writing());
+        assert!((speed.average().unwrap() - 50.0).abs() < 1e-6);
+
+        // 250ms (>= FAST_MEASURED) with >= 4 window tokens: live reading appears immediately.
+        speed.sample(25.0, t0 + Duration::from_millis(250));
+        assert!(speed.is_actively_writing());
+        assert!((speed.reading().unwrap() - 60.0).abs() < 1e-6);
+
+        // Tiny dribble (< 4 tokens) waits until MEASURED (500ms) before showing.
+        let mut dribble = StreamSpeed::new();
+        dribble.sample(1.0, t0);
+        dribble.sample(4.0, t0 + Duration::from_millis(300)); // 3 tokens < 4
+        assert!(!dribble.is_actively_writing());
+        assert_eq!(dribble.reading(), None);
+        dribble.sample(4.5, t0 + Duration::from_millis(500)); // 3.5 tokens over 500ms = 7 tok/s
+        assert!(dribble.is_actively_writing());
+        assert!((dribble.reading().unwrap() - 7.0).abs() < 1e-6);
     }
 
     #[test]

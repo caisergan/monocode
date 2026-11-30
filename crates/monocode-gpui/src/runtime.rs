@@ -52,6 +52,9 @@ pub(crate) struct Update {
     pub(crate) metrics: Option<monocode_core::agent::TurnMetrics>,
     /// Worker-measured active-writing token rate for the settled turn.
     pub(crate) output_rate: Option<f64>,
+    /// Live worker-measured `(tok/s, actively_writing)` during local streaming,
+    /// or `None` before the first reading and on remote updates.
+    pub(crate) live_speed: Option<(f64, bool)>,
     pub(crate) usage_limit: Option<monocode_core::usage::Limit>,
     /// The tasks a yielded turn still waits on, when that changed.
     pub(crate) background: Option<Vec<provider::BackgroundTask>>,
@@ -120,9 +123,8 @@ impl TurnSpeedTracker {
         if tokens > *prev {
             self.total_tokens += tokens - *prev;
             *prev = tokens;
-            if tool.state == monocode_core::tool::ToolState::Running && tool.output.is_empty() {
-                self.speed.sample(self.total_tokens, now);
-            } else {
+            self.speed.sample(self.total_tokens, now);
+            if tool.state != monocode_core::tool::ToolState::Running || !tool.output.is_empty() {
                 self.speed.pause();
             }
         } else {
@@ -132,6 +134,13 @@ impl TurnSpeedTracker {
 
     fn pause(&mut self) {
         self.speed.pause();
+    }
+
+    fn live_reading(&self) -> Option<(f64, bool)> {
+        self.speed
+            .reading()
+            .and_then(monocode_core::speed::valid_rate)
+            .map(|rate| (rate, self.speed.is_actively_writing()))
     }
 
     fn finish(&mut self, now: std::time::Instant) -> Option<f64> {
@@ -316,6 +325,7 @@ fn run_turn_using(
                 context: None,
                 metrics: None,
                 output_rate: None,
+                live_speed: None,
                 usage_limit: None,
                 background: None,
                 swarm: None,
@@ -378,6 +388,7 @@ fn run_turn_using(
                     context: None,
                     metrics: None,
                     output_rate: None,
+                    live_speed: None,
                     usage_limit: None,
                     background: None,
                     swarm: None,
@@ -433,6 +444,7 @@ fn run_turn_using(
                     context: None,
                     metrics: None,
                     output_rate: None,
+                    live_speed: None,
                     usage_limit: None,
                     background: None,
                     swarm: None,
@@ -500,6 +512,7 @@ fn run_turn_using(
                     context: None,
                     metrics: None,
                     output_rate: None,
+                    live_speed: None,
                     usage_limit: None,
                     background: None,
                     swarm: None,
@@ -1029,6 +1042,7 @@ fn run_turn_using(
                         }
                         Event::UsageLimited(limit) => usage_limit = Some(limit),
                         Event::Done => {
+                            turn_speed.pause();
                             status = "Ready".into();
                             boundary = true;
                         }
@@ -1071,6 +1085,7 @@ fn run_turn_using(
                             context: context_changed.then_some(context),
                             metrics,
                             output_rate: None,
+                            live_speed: turn_speed.live_reading(),
                             usage_limit: None,
                             background,
                             swarm,
@@ -1288,6 +1303,7 @@ fn run_turn_using(
         context: None,
         metrics: None,
         output_rate: worker_output_rate,
+        live_speed: None,
         usage_limit: if cancelled { None } else { usage_limit },
         background: None,
         swarm: final_swarm,
@@ -1553,5 +1569,73 @@ mod turn_speed_tests {
         tracker.on_text(&"a".repeat(48), t2); // +12 tok -> 12 / 0.25s = 48 tok/s
         let rate = tracker.finish(t2).expect("fast reply rate");
         assert!((rate - 48.0).abs() < 1e-6, "got {rate}");
+    }
+
+    #[test]
+    fn worker_live_reading_streams_during_chunks_and_pauses_immediately_on_tool_run() {
+        let mut tracker = TurnSpeedTracker::default();
+        let t0 = Instant::now();
+
+        // Single opening chunk has no rate yet.
+        tracker.on_text(&"a".repeat(32), t0); // 8 tok
+        assert_eq!(tracker.live_reading(), None);
+
+        // Fast 300ms burst (+18 tok -> 60 tok/s) emits live Writing reading long before finish().
+        let t1 = t0 + Duration::from_millis(150);
+        tracker.on_text(&"a".repeat(36), t1); // +9 tok
+        let t2 = t0 + Duration::from_millis(300);
+        tracker.on_text(&"a".repeat(36), t2); // +9 tok -> 18 / 0.30s = 60 tok/s
+        let (rate, writing) = tracker
+            .live_reading()
+            .expect("live reading during 300ms streaming burst");
+        assert!(writing, "must report actively writing during streaming");
+        assert!((rate - 60.0).abs() < 1e-6, "got {rate}");
+
+        // Tool call starts executing with output (or completes in a single shot):
+        // input tokens are credited BEFORE pausing, and live_reading immediately flips to Paused.
+        let t3 = t2 + Duration::from_millis(100);
+        let mut tool = ToolCall::new("tool-run-1", "Bash");
+        tool.input = "b".repeat(20); // "Bash" (1 tok) + 20 chars (5 tok) = 6 tok over 0.1s = 60 tok/s
+        tool.output = "running...".into();
+        tool.state = ToolState::Running;
+        tracker.on_tool(&tool, t3);
+        let (paused_rate, writing) = tracker
+            .live_reading()
+            .expect("live reading stays visible while tool runs");
+        assert!(
+            !writing,
+            "live_reading must immediately report paused when tool starts running"
+        );
+        assert!((paused_rate - 60.0).abs() < 1e-6, "got {paused_rate}");
+
+        // Single-shot completed tool call right after a single opening chunk must ALSO
+        // sample its input tokens before pausing instead of dropping the burst to None.
+        let mut single_shot = TurnSpeedTracker::default();
+        single_shot.on_text(&"a".repeat(32), t0); // 8 tok anchor
+        let mut completed = ToolCall::new("tool-done-1", "Read");
+        completed.input = "c".repeat(44); // "Read" (1 tok) + 44 chars (11 tok) = 12 tok over 0.25s = 48 tok/s
+        completed.output = "file contents".into();
+        completed.state = ToolState::Completed;
+        single_shot.on_tool(&completed, t0 + Duration::from_millis(250));
+        let (shot_rate, shot_writing) = single_shot
+            .live_reading()
+            .expect("single-shot completed tool call must credit tokens before pausing");
+        assert!(!shot_writing);
+        assert!((shot_rate - 48.0).abs() < 1e-6, "got {shot_rate}");
+
+        // Running tool whose input stabilizes on the next update also flips immediately to Paused.
+        let mut streaming_tool = TurnSpeedTracker::default();
+        streaming_tool.on_text(&"a".repeat(32), t0); // 8 tok
+        let mut edit = ToolCall::new("tool-edit-1", "Edit");
+        edit.input = "d".repeat(56); // "Edit" (1 tok) + 56 chars (14 tok) = 15 tok over 0.25s = 60 tok/s
+        streaming_tool.on_tool(&edit, t0 + Duration::from_millis(250));
+        let (edit_rate, edit_writing) = streaming_tool.live_reading().unwrap();
+        assert!(edit_writing);
+        assert!((edit_rate - 60.0).abs() < 1e-6, "got {edit_rate}");
+        // Same input on subsequent Running update -> input stabilized, tool is executing -> Paused.
+        streaming_tool.on_tool(&edit, t0 + Duration::from_millis(400));
+        let (edit_paused_rate, edit_paused_writing) = streaming_tool.live_reading().unwrap();
+        assert!(!edit_paused_writing);
+        assert!((edit_paused_rate - 60.0).abs() < 1e-6, "got {edit_paused_rate}");
     }
 }

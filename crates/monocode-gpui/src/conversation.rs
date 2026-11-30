@@ -1537,9 +1537,15 @@ impl Conversation {
                         if let Some(swarm) = update.swarm.filter(|_| !stopping || finished) {
                             this.apply_swarm_state(swarm, cx);
                         }
-                        if !finished && (!update.approvals.is_empty() || !update.questions.is_empty()) && !stopping {
-                            let tokens = this.transcript.read(cx).live_output_tokens();
-                            this.live_speed.sample_and_pause(tokens, Instant::now());
+                        if !finished && !stopping {
+                            if !this.is_remote() || update.live_speed.is_some() {
+                                this.live_speed
+                                    .observe_worker(update.live_speed, Instant::now());
+                            }
+                            if !update.approvals.is_empty() || !update.questions.is_empty() {
+                                let tokens = this.transcript.read(cx).live_output_tokens();
+                                this.live_speed.sample_and_pause(tokens, Instant::now());
+                            }
                         }
                         if !stopping {
                             this.approvals.extend(update.approvals);

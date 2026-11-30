@@ -3,12 +3,16 @@ import type { HarnessEvent } from "./types";
 
 /** Sliding window for live speed readings, long enough to smooth bursts. */
 export const WINDOW_MS = 3000;
-/** Minimum active writing window before a live reading is shown. */
+/** Minimum active writing window before a low-token live reading is shown. */
 export const MEASURED_MS = 500;
+/** Faster live-window threshold once at least `MIN_AVERAGE_TOKENS` tokens arrive. */
+export const FAST_MEASURED_MS = 250;
 /** Shorter multi-chunk turns still produce an average once enough tokens stream. */
 export const MIN_AVERAGE_MS = 200;
 /** Silence longer than this is a wait or tool call, not active writing. */
 export const IDLE_MS = 1500;
+
+const MIN_AVERAGE_TOKENS = 4;
 
 type SpeedSample = {
   atMs: number;
@@ -221,7 +225,10 @@ export class StreamSpeed {
     const first = this.samples[0];
     const waitedMs = nowMs - first.atMs;
     const windowTokens = totalTokens - first.tokens;
-    if (waitedMs >= MEASURED_MS && windowTokens > 0) {
+    if (
+      (waitedMs >= MEASURED_MS && windowTokens > 0) ||
+      (waitedMs >= FAST_MEASURED_MS && windowTokens >= MIN_AVERAGE_TOKENS)
+    ) {
       this.shown = validTokenRate(windowTokens / (waitedMs / 1000));
     }
   }
@@ -244,7 +251,7 @@ export class StreamSpeed {
   average(): number | undefined {
     if (
       (this.writingMs >= MEASURED_MS && this.written > 0) ||
-      (this.writingMs >= MIN_AVERAGE_MS && this.written >= 4)
+      (this.writingMs >= MIN_AVERAGE_MS && this.written >= MIN_AVERAGE_TOKENS)
     ) {
       return validTokenRate(this.written / (this.writingMs / 1000));
     }

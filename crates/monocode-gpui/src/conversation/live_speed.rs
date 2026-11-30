@@ -7,6 +7,19 @@ use std::time::{Duration, Instant};
 
 /// The read-out's beat: arrivals land on the spinners' 30 Hz, too fine to read.
 const TICK: Duration = Duration::from_millis(250);
+/// Minimum cadence between rate-only label updates from high-frequency local
+/// worker chunks (~30 Hz). First reading and `Writing <-> Paused` transitions
+/// display immediately without delay.
+const WORKER_DISPLAY_CADENCE: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, Debug)]
+struct WorkerLive {
+    shown_rate: f64,
+    latest_rate: f64,
+    actively_writing: bool,
+    shown_at: Instant,
+    updated_at: Instant,
+}
 
 /// Live/paused/settled state for the composer speed indicator's accessibility label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +54,13 @@ pub(super) struct LiveSpeed {
     /// Last observed cumulative output tokens, used to detect when a running
     /// tool's input arguments have stabilized and tool execution has begun.
     last_tokens: f64,
+    /// True once the local runtime worker has pushed live speed updates for
+    /// this turn, making worker readings primary over UI polling (which stays
+    /// active for remote and synthetic-test turns).
+    worker_driven: bool,
+    /// Latest worker-pushed `(rate, actively_writing)` reading with display
+    /// cadence smoothing for rate-only changes.
+    worker_live: Option<WorkerLive>,
     /// Samples while a turn runs.
     timer: Option<gpui::Task<()>>,
 }
@@ -53,10 +73,48 @@ impl LiveSpeed {
         self.speed.clear();
         self.pause_epoch = pause_epoch;
         self.last_tokens = 0.0;
+        self.worker_driven = false;
+        self.worker_live = None;
         if baseline_tokens.is_finite() && baseline_tokens > 0.0 {
             self.speed.sample(baseline_tokens, now);
             self.speed.pause();
             self.last_tokens = baseline_tokens;
+        }
+    }
+    /// Apply a live speed reading pushed by the local worker (`runtime.rs`).
+    /// The first valid reading and `Writing <-> Paused` transitions show
+    /// immediately; rate-only updates are smoothed at `WORKER_DISPLAY_CADENCE`.
+    pub(super) fn observe_worker(&mut self, reading: Option<(f64, bool)>, now: Instant) {
+        self.worker_driven = true;
+        let Some((rate, actively_writing)) = reading else {
+            self.worker_live = None;
+            return;
+        };
+        let Some(rate) = valid_rate(rate) else {
+            return;
+        };
+        match &mut self.worker_live {
+            Some(worker) => {
+                let state_changed = worker.actively_writing != actively_writing;
+                worker.latest_rate = rate;
+                worker.actively_writing = actively_writing;
+                worker.updated_at = now;
+                if state_changed
+                    || now.saturating_duration_since(worker.shown_at) >= WORKER_DISPLAY_CADENCE
+                {
+                    worker.shown_rate = rate;
+                    worker.shown_at = now;
+                }
+            }
+            None => {
+                self.worker_live = Some(WorkerLive {
+                    shown_rate: rate,
+                    latest_rate: rate,
+                    actively_writing,
+                    shown_at: now,
+                    updated_at: now,
+                });
+            }
         }
     }
     /// Record the turn's cumulative estimated output tokens at `now`.
@@ -69,11 +127,20 @@ impl LiveSpeed {
     /// Pause active writing immediately (tool execution, approval, or question).
     pub(super) fn pause(&mut self) {
         self.speed.pause();
+        if let Some(worker) = &mut self.worker_live {
+            worker.actively_writing = false;
+            worker.shown_rate = worker.latest_rate;
+        }
     }
     /// Fold in any just-arrived tokens at `now` and immediately pause.
     pub(super) fn sample_and_pause(&mut self, total_tokens: f64, now: Instant) {
         self.sample(total_tokens, now);
         self.speed.pause();
+        if let Some(worker) = &mut self.worker_live {
+            worker.actively_writing = false;
+            worker.shown_rate = worker.latest_rate;
+            worker.shown_at = now;
+        }
     }
     /// Advance the UI sampler by one tick, immediately pausing on pending user
     /// approvals/questions, tool completion/output epochs, or stabilized running tools.
@@ -85,21 +152,57 @@ impl LiveSpeed {
         waiting_for_user: bool,
         now: Instant,
     ) {
+        if let Some(worker) = &mut self.worker_live {
+            let stalled_tool = worker.actively_writing
+                && tool_running
+                && total_tokens <= self.last_tokens
+                && now.saturating_duration_since(worker.updated_at) >= TICK;
+            let stalled_idle = worker.actively_writing
+                && now.saturating_duration_since(worker.updated_at) > monocode_core::speed::IDLE;
+            if (waiting_for_user && worker.actively_writing) || stalled_tool || stalled_idle {
+                worker.actively_writing = false;
+                worker.shown_rate = worker.latest_rate;
+                worker.shown_at = now;
+            } else if now.saturating_duration_since(worker.shown_at) >= WORKER_DISPLAY_CADENCE
+                && worker.shown_rate != worker.latest_rate
+            {
+                worker.shown_rate = worker.latest_rate;
+                worker.shown_at = now;
+            }
+        }
         if waiting_for_user {
             self.pause_epoch = pause_epoch;
-            self.speed.pause();
-            if total_tokens.is_finite() && total_tokens >= 0.0 && total_tokens != self.last_tokens {
+            if total_tokens.is_finite() && total_tokens > self.last_tokens {
                 self.sample(total_tokens, now);
                 self.speed.pause();
+            } else {
+                self.speed.pause();
+                if total_tokens.is_finite()
+                    && total_tokens >= 0.0
+                    && total_tokens < self.last_tokens
+                {
+                    self.sample(total_tokens, now);
+                    self.speed.pause();
+                }
             }
             return;
         }
         if pause_epoch != self.pause_epoch {
-            self.speed.pause();
+            let was_in_burst = self.speed.has_active_burst();
             self.pause_epoch = pause_epoch;
-            self.sample(total_tokens, now);
-            if tool_running {
+            if total_tokens.is_finite() && total_tokens > self.last_tokens {
+                self.sample(total_tokens, now);
+                if was_in_burst || tool_running {
+                    self.speed.pause();
+                }
+            } else {
                 self.speed.pause();
+                if total_tokens.is_finite()
+                    && total_tokens >= 0.0
+                    && total_tokens < self.last_tokens
+                {
+                    self.sample(total_tokens, now);
+                }
             }
             return;
         }
@@ -114,6 +217,9 @@ impl LiveSpeed {
     }
     /// True while a live sliding-window speed is active (`"Writing ..."`).
     pub(super) fn is_actively_writing(&self) -> bool {
+        if self.worker_driven {
+            return self.worker_live.is_some_and(|worker| worker.actively_writing);
+        }
         self.speed.is_actively_writing()
     }
     /// The turn so far: what it wrote over the time it spent writing.
@@ -124,21 +230,33 @@ impl LiveSpeed {
     /// What the footer reads while the turn runs: the speed now, and the
     /// turn's average while a tool call or a wait holds the writing.
     pub(super) fn reading(&self) -> Option<f64> {
+        if self.worker_driven {
+            return self
+                .worker_live
+                .and_then(|worker| valid_rate(worker.shown_rate));
+        }
         self.speed.reading()
     }
     /// Finalize the turn, optionally folding in `final_tokens` at `now` before
     /// computing the average and resetting.
     pub(super) fn finish(&mut self, final_tokens: Option<f64>, now: Instant) -> Option<f64> {
-        let rate = self.speed.finish(final_tokens, now);
+        let worker_fallback = self
+            .worker_live
+            .take()
+            .and_then(|worker| valid_rate(worker.latest_rate));
+        self.worker_driven = false;
+        let rate = self.speed.finish(final_tokens, now).and_then(valid_rate);
         self.pause_epoch = 0;
         self.last_tokens = 0.0;
-        rate
+        rate.or(worker_fallback)
     }
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.speed.clear();
         self.pause_epoch = 0;
         self.last_tokens = 0.0;
+        self.worker_driven = false;
+        self.worker_live = None;
     }
 }
 
@@ -243,7 +361,10 @@ impl Conversation {
     ) -> bool {
         let pause_changed =
             self.transcript.read(cx).live_pause_epoch() != self.live_speed.pause_epoch;
-        if pause_changed {
+        if pause_changed
+            && final_tokens
+                .is_none_or(|tokens| !tokens.is_finite() || tokens <= self.live_speed.last_tokens)
+        {
             self.live_speed.pause();
         }
         let ui_rate = self.end_live_speed(final_tokens).and_then(valid_rate);
@@ -412,28 +533,75 @@ mod tests {
     fn pause_epoch_while_tool_still_running_does_not_open_burst_during_execution() {
         let mut speed = LiveSpeed::default();
         let mut at = Instant::now();
-        // Stream 100 tok/s for 1 second.
+        // Stream 100 tok/s for 1 second (75 tokens over 0.75s).
         stream(&mut speed, 0.0, 100.0, &mut at, 25.0);
         assert!((speed.average().unwrap() - 100.0).abs() < 1e-6);
 
-        // Tool adds +10 input tokens AND starts producing output (epoch -> 1) while
-        // still running. Tick must advance baseline without opening an active burst.
+        // Tool adds +10 input tokens over this 250ms tick AND starts producing output
+        // (epoch -> 1) while still running. Tick must fold the +10 tokens before pausing
+        // and must NOT leave an active burst open during the subsequent 800ms execution.
         at += TICK;
         speed.tick(110.0, 1, true, false, at);
         assert!(!speed.is_actively_writing());
 
-        // Tool runs for 800ms (< IDLE), then finishes and assistant streams at 100 tok/s.
+        // Tool runs for 800ms (< IDLE), then finishes and assistant streams at 100 tok/s
+        // (+75 tokens over 0.75s).
         at += Duration::from_millis(800);
         speed.tick(135.0, 2, false, false, at);
         for tokens in [160.0, 185.0, 210.0] {
             at += TICK;
             speed.tick(tokens, 2, false, false, at);
         }
+        // Expected: (75 + 10 + 75) / (0.75 + 0.25 + 0.75) = 160 / 1.75 (~91.43 tok/s).
+        // If the 800ms tool run had leaked, average would drop to ~72.55 tok/s.
+        let expected = 160.0 / 1.75;
         let avg = speed.average().unwrap();
         assert!(
-            (avg - 100.0).abs() < 1e-6,
-            "tool run after epoch leaked into average: got {avg}"
+            (avg - expected).abs() < 1e-6,
+            "tool run after epoch leaked into average: got {avg}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn burst_followed_by_pause_epoch_records_writing_and_exposes_paused_reading() {
+        let mut speed = LiveSpeed::default();
+        let mut at = Instant::now();
+        // Tick 1: thought/text burst starts (20 tokens), no tool yet.
+        at += TICK;
+        speed.tick(20.0, 0, false, false, at);
+        assert_eq!(speed.reading(), None, "single sample cannot divide yet");
+
+        // Tick 2: burst wrote +30 more tokens (50 total) and immediately entered a
+        // tool call (`pause_epoch` 0 -> 1). Must credit the 30 tokens over 250ms
+        // BEFORE pausing so `writing > 0` and `reading()` exposes 120 tok/s (Paused).
+        at += TICK;
+        speed.tick(50.0, 1, true, false, at);
+        assert!(!speed.is_actively_writing());
+        let paused_rate = speed
+            .reading()
+            .expect("burst before pause_epoch must expose paused live reading");
+        assert!((paused_rate - 120.0).abs() < 1e-6, "got {paused_rate}");
+
+        // During 3 seconds of silent tool execution, reading stays visible and Paused.
+        for _ in 0..12 {
+            at += TICK;
+            speed.tick(50.0, 1, true, false, at);
+            assert!(!speed.is_actively_writing());
+            assert!((speed.reading().unwrap() - 120.0).abs() < 1e-6);
+        }
+
+        // Same order invariant for `waiting_for_user` arriving right after a fresh burst.
+        let mut approval_speed = LiveSpeed::default();
+        let mut t = Instant::now();
+        t += TICK;
+        approval_speed.tick(10.0, 0, false, false, t);
+        t += TICK;
+        approval_speed.tick(35.0, 0, false, true, t);
+        assert!(!approval_speed.is_actively_writing());
+        let rate = approval_speed
+            .reading()
+            .expect("burst before waiting_for_user must be credited before pause");
+        assert!((rate - 100.0).abs() < 1e-6, "got {rate}");
     }
 
     #[test]
@@ -787,6 +955,68 @@ mod tests {
                 );
                 assert_eq!(t.turn_output_rate(7, &info_fallback), Some(10.0));
             });
+        });
+    }
+
+    #[gpui::test]
+    fn worker_pushed_live_speed_updates_readout_with_cadence_smoothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store).unwrap().create("antigravity", "/tmp").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.loaded = true;
+            v.busy = true;
+            let t0 = Instant::now();
+
+            // Pre-reading worker update (`None`) marks turn worker-driven with no readout yet.
+            v.live_speed.observe_worker(None, t0);
+            assert_eq!(v.speed_read_out(cx), None);
+
+            // First worker reading displays immediately without delay.
+            let t1 = t0 + Duration::from_millis(260);
+            v.live_speed.observe_worker(Some((52.5, true)), t1);
+            assert_eq!(v.speed_read_out(cx), Some((52.5, SpeedState::Writing)));
+
+            // Rapid 30Hz chunks (< 200ms) while staying in Writing do not thrash the label.
+            v.live_speed
+                .observe_worker(Some((60.0, true)), t1 + Duration::from_millis(33));
+            v.live_speed
+                .observe_worker(Some((64.0, true)), t1 + Duration::from_millis(66));
+            v.live_speed
+                .observe_worker(Some((70.0, true)), t1 + Duration::from_millis(100));
+            assert_eq!(v.speed_read_out(cx), Some((52.5, SpeedState::Writing)));
+
+            // Once >= 200ms elapses, the refreshed rate appears.
+            let t2 = t1 + WORKER_DISPLAY_CADENCE;
+            v.live_speed.observe_worker(Some((75.0, true)), t2);
+            assert_eq!(v.speed_read_out(cx), Some((75.0, SpeedState::Writing)));
+
+            // State transition Writing -> Paused shows immediately (< 200ms), never delayed.
+            let t3 = t2 + Duration::from_millis(33);
+            v.live_speed.observe_worker(Some((58.0, false)), t3);
+            assert_eq!(v.speed_read_out(cx), Some((58.0, SpeedState::Paused)));
+
+            // State transition Paused -> Writing also shows immediately (< 200ms).
+            let t4 = t3 + Duration::from_millis(33);
+            v.live_speed.observe_worker(Some((82.0, true)), t4);
+            assert_eq!(v.speed_read_out(cx), Some((82.0, SpeedState::Writing)));
+
+            // A throttled rate update flushes on the next timer tick once >= 200ms has passed.
+            let t5 = t4 + Duration::from_millis(50);
+            v.live_speed.observe_worker(Some((90.0, true)), t5);
+            assert_eq!(v.speed_read_out(cx), Some((82.0, SpeedState::Writing)));
+            v.live_speed
+                .tick(100.0, 0, false, false, t4 + WORKER_DISPLAY_CADENCE);
+            assert_eq!(v.speed_read_out(cx), Some((90.0, SpeedState::Writing)));
+
+            // Stabilized running tool on timer tick transitions Writing -> Paused while keeping rate.
+            v.live_speed
+                .tick(100.0, 0, true, false, t5 + TICK);
+            assert_eq!(v.speed_read_out(cx), Some((90.0, SpeedState::Paused)));
         });
     }
 }
