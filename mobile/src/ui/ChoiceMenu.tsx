@@ -15,6 +15,8 @@ import { themedStyles, useColors } from "./theme";
 
 export type MenuAction = {
   label: string;
+  /** Optional muted secondary line (Android counterpart of iOS MenuAction subtitle). */
+  subtitle?: string;
   onPress: () => void;
   icon?: IconName;
   selected?: boolean;
@@ -128,9 +130,16 @@ function MenuRow({ action, onPress }: { action: MenuAction; onPress: () => void 
       style={[styles.row, action.disabled && styles.disabled]}
     >
       {action.icon ? <Icon name={action.icon} size={22} color={tint} /> : null}
-      <Text numberOfLines={1} style={[styles.label, { color: tint }]}>
-        {action.label}
-      </Text>
+      <View style={styles.textWrap}>
+        <Text numberOfLines={1} style={[styles.label, { color: tint }]}>
+          {action.label}
+        </Text>
+        {action.subtitle ? (
+          <Text numberOfLines={1} style={styles.subtitle}>
+            {action.subtitle}
+          </Text>
+        ) : null}
+      </View>
       {action.selected ? <Icon name="check" size={20} color={colors.accent} /> : null}
     </Pressable>
   );
@@ -181,7 +190,9 @@ const useStyles = themedStyles((colors) => ({
     paddingHorizontal: 16,
     paddingVertical: 12,
   },
-  label: { flex: 1, minWidth: 0, fontSize: 17 },
+  textWrap: { flex: 1, minWidth: 0, gap: 2 },
+  label: { fontSize: 17 },
+  subtitle: { fontSize: 13, color: colors.muted },
   divider: {
     height: 0.5,
     backgroundColor: colors.stroke,

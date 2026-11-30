@@ -10,6 +10,7 @@ import {
   View,
 } from "react-native";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
+import { useConnection } from "@/features/connection/ConnectionProvider";
 import type { DisplayedQuestionPrompt, Question, QuestionReply } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { Icon } from "@/ui/Icon";
@@ -50,6 +51,7 @@ function QuestionForm({ conversationId, prompt }: {
   const colors = useColors();
   const { height } = useWindowDimensions();
   const { answerQuestion, keepQuestionOpen } = useWorkspace();
+  const { connected } = useConnection();
   const kept = useRef<{ conversationId: string; requestId: number } | null>(null);
   const [step, setStep] = useState(0);
   const [answers, setAnswers] = useState<Record<string, string[]>>({});
@@ -64,8 +66,11 @@ function QuestionForm({ conversationId, prompt }: {
   const last = index >= total - 1;
   if (!question) return null;
   const ready = isComplete(question, answers, custom);
+  const actionDisabled = sending || !connected;
+  const submitDisabled = !ready || actionDisabled;
 
   const finish = async (nextAnswers = answers, nextCustom = custom) => {
+    if (!connected) return;
     setSending(true);
     try {
       await answerQuestion(conversationId, prompt.requestId, buildReply(questions, nextAnswers, nextCustom));
@@ -76,6 +81,7 @@ function QuestionForm({ conversationId, prompt }: {
     }
   };
   const skip = () => {
+    if (actionDisabled) return;
     const nextAnswers = { ...answers };
     const nextCustom = { ...custom };
     delete nextAnswers[question.id];
@@ -86,7 +92,7 @@ function QuestionForm({ conversationId, prompt }: {
     else setStep(index + 1);
   };
   const next = () => {
-    if (!ready) return;
+    if (submitDisabled) return;
     if (last) void finish();
     else setStep(index + 1);
   };
@@ -118,7 +124,7 @@ function QuestionForm({ conversationId, prompt }: {
   );
 
   const interact = async () => {
-    if (prompt.autoResolveAt == null || (
+    if (!connected || prompt.autoResolveAt == null || (
       kept.current?.conversationId === conversationId && kept.current.requestId === prompt.requestId
     )) return;
     const attempt = { conversationId, requestId: prompt.requestId };
@@ -151,7 +157,7 @@ function QuestionForm({ conversationId, prompt }: {
             {index + 1} of {total}
           </Text>
         ) : null}
-        <TextButton label="Skip" onPress={skip} disabled={sending} />
+        <TextButton label="Skip" onPress={skip} disabled={actionDisabled} />
       </View>
       <ScrollView
         style={[styles.body, { maxHeight: Math.min(BODY_MAX, height * BODY_SHARE) }]}
@@ -202,7 +208,11 @@ function QuestionForm({ conversationId, prompt }: {
         )}
       </ScrollView>
       <View style={styles.footer}>
-        {prompt.autoResolveAt != null ? (
+        {!connected ? (
+          <Text style={styles.offline} numberOfLines={1}>
+            Reconnect to answer
+          </Text>
+        ) : prompt.autoResolveAt != null ? (
           <Text style={[styles.meta, styles.countdown]} numberOfLines={1}>
             {prompt.autoResolveAt - now > 60_000
               ? "Optional question"
@@ -214,12 +224,12 @@ function QuestionForm({ conversationId, prompt }: {
         ) : null}
         <Pressable
           accessibilityRole="button"
-          accessibilityState={{ disabled: !ready || sending }}
-          disabled={!ready || sending}
+          accessibilityState={{ disabled: submitDisabled }}
+          disabled={submitDisabled}
           onPress={next}
           style={({ pressed }) => [
             styles.continue,
-            (!ready || sending) && styles.disabled,
+            submitDisabled && styles.disabled,
             pressed && styles.pressed,
           ]}
         >
@@ -262,6 +272,7 @@ function TextButton({
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityState={{ disabled: !!disabled }}
       disabled={disabled}
       onPress={onPress}
       hitSlop={8}
@@ -445,6 +456,11 @@ const useStyles = themedStyles((colors) => ({
   },
   countdown: {
     flex: 1,
+  },
+  offline: {
+    flex: 1,
+    color: colors.muted,
+    fontSize: 12,
   },
   textButton: {
     paddingVertical: 4,

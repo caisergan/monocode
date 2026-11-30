@@ -19,6 +19,7 @@ import {
   isSessionLive,
   leadAgentCountLabel,
   leadBlockedLabel,
+  leadRollup,
   waitingLabel,
 } from "./agents";
 import { ProviderLogo } from "./ProviderLogo";
@@ -72,18 +73,25 @@ export function SessionCard({
   const styles = useStyles();
   const swipeable = useRef<SwipeableMethods>(null);
   const opened = useRef(false);
+  const rollup = leadRollup(session.orchestration);
   const waiting = waitingLabel(session.waiting);
   const blocked = leadBlockedLabel(session.orchestration);
+  const workingAgents = rollup.running > 0 ? `${rollup.running} working` : null;
+  const agentsLabel = leadAgentCountLabel(session.orchestration);
   const live = isSessionLive(session);
-  const accessibilityStatus = waiting ?? blocked ?? (live ? "working" : null);
+  const accessibilityStatus =
+    waiting ??
+    blocked ??
+    (session.busy ? "working" : workingAgents ?? (live ? "working" : null));
+  const accessibilityLabel = [session.title, agentsLabel, accessibilityStatus]
+    .filter(Boolean)
+    .join(", ");
 
   const row = (
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ selected: active, busy: live }}
-      accessibilityLabel={
-        accessibilityStatus ? `${session.title}, ${accessibilityStatus}` : session.title
-      }
+      accessibilityLabel={accessibilityLabel}
       // A tap on a row with its actions out puts them away instead.
       onPress={() => (opened.current ? swipeable.current?.close() : onPress())}
       onLongPress={onLongPress}
@@ -113,6 +121,7 @@ export function SessionCard({
           <Text style={styles.title} numberOfLines={1}>
             {session.title}
           </Text>
+          {agentsLabel ? <Icon name="share" size={13} color={colors.faint} /> : null}
         </>
       )}
     </Pressable>
@@ -168,23 +177,16 @@ function SessionDetails({
   const colors = useColors();
   const styles = useStyles();
   const model = session.modelName || session.model;
+  const rollup = leadRollup(session.orchestration);
   const waiting = waitingLabel(session.waiting);
-  const live = isSessionLive(session);
-  const agentsLabel = leadAgentCountLabel(session.orchestration);
   const blockedLabel = leadBlockedLabel(session.orchestration);
+  const workingAgentsLabel = rollup.running > 0 ? `${rollup.running} working` : null;
+  const agentsLabel = leadAgentCountLabel(session.orchestration);
   const parentLabel = session.agentOf
     ? session.agentOf.title
       ? `Agent ${session.agentOf.name} · ${session.agentOf.title}`
       : `Agent ${session.agentOf.name}`
     : null;
-  const agentsBadge = agentsLabel ? (
-    <View style={styles.orchPill}>
-      <Icon name="layers" size={12} color={colors.muted} />
-      <Text style={styles.orchPillLabel} numberOfLines={1}>
-        {agentsLabel}
-      </Text>
-    </View>
-  ) : null;
 
   return (
     <>
@@ -197,21 +199,62 @@ function SessionDetails({
             <View style={styles.statusDot} />
             <Text style={styles.cautionLabel}>{waiting}</Text>
           </View>
-        ) : live ? (
+        ) : blockedLabel ? (
+          <View style={styles.status}>
+            <View style={styles.statusDot} />
+            <Text style={styles.cautionLabel}>{blockedLabel}</Text>
+          </View>
+        ) : session.busy ? (
           <View style={styles.status}>
             <TerminalSpinner style={styles.statusLabel} />
             <Text style={styles.statusLabel}>Working...</Text>
+          </View>
+        ) : workingAgentsLabel ? (
+          <View style={styles.status}>
+            <TerminalSpinner style={styles.statusLabel} />
+            <Text style={styles.statusLabel}>{workingAgentsLabel}</Text>
           </View>
         ) : (
           <Text style={styles.time}>{relativeTime(session.updatedAt)}</Text>
         )}
       </View>
       <View style={styles.line}>
-        <View style={styles.branch}>
-          <Icon name="branch" size={13} color={colors.faint} />
-          <Text style={[styles.meta, !session.branch && styles.noBranch]} numberOfLines={1}>
-            {session.branch || "No branch"}
-          </Text>
+        <View style={styles.branchGroup}>
+          <View style={styles.branch}>
+            <Icon name="branch" size={13} color={colors.faint} />
+            <Text style={[styles.meta, !session.branch && styles.noBranch]} numberOfLines={1}>
+              {session.branch || "No branch"}
+            </Text>
+          </View>
+          {agentsLabel ? (
+            <>
+              <Text style={styles.metaDot}>·</Text>
+              {onOpenAgents ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Open agents for ${session.title}, ${agentsLabel}${blockedLabel ? `, ${blockedLabel}` : ""}`}
+                  hitSlop={6}
+                  onPress={(event) => {
+                    event?.stopPropagation?.();
+                    onOpenAgents();
+                  }}
+                  style={({ pressed }) => [styles.orchInline, pressed && styles.actionPressed]}
+                >
+                  <Icon name="share" size={13} color={colors.faint} />
+                  <Text style={styles.orchInlineLabel} numberOfLines={1}>
+                    {agentsLabel}
+                  </Text>
+                </Pressable>
+              ) : (
+                <View style={styles.orchInline}>
+                  <Icon name="share" size={13} color={colors.faint} />
+                  <Text style={styles.orchInlineLabel} numberOfLines={1}>
+                    {agentsLabel}
+                  </Text>
+                </View>
+              )}
+            </>
+          ) : null}
         </View>
         <View style={styles.model}>
           {model ? (
@@ -222,48 +265,12 @@ function SessionDetails({
           <ProviderLogo harness={session.harness} size={14} color={colors.muted} />
         </View>
       </View>
-      {agentsLabel || blockedLabel || parentLabel ? (
-        <View style={styles.badges}>
-          {agentsBadge && onOpenAgents ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Open agents for ${session.title}, ${agentsLabel}${blockedLabel ? `, ${blockedLabel}` : ""}`}
-              hitSlop={6}
-              onPress={(event) => {
-                event?.stopPropagation?.();
-                onOpenAgents();
-              }}
-              style={({ pressed }) => [styles.badges, pressed && styles.actionPressed]}
-            >
-              {agentsBadge}
-              {blockedLabel ? (
-                <View style={styles.cautionPill}>
-                  <Text style={styles.cautionPillLabel} numberOfLines={1}>
-                    {blockedLabel}
-                  </Text>
-                </View>
-              ) : null}
-            </Pressable>
-          ) : (
-            <>
-              {agentsBadge}
-              {blockedLabel ? (
-                <View style={styles.cautionPill}>
-                  <Text style={styles.cautionPillLabel} numberOfLines={1}>
-                    {blockedLabel}
-                  </Text>
-                </View>
-              ) : null}
-            </>
-          )}
-          {parentLabel ? (
-            <View style={styles.orchPill}>
-              <Icon name="branch" size={12} color={colors.muted} />
-              <Text style={styles.orchPillLabel} numberOfLines={1}>
-                {parentLabel}
-              </Text>
-            </View>
-          ) : null}
+      {parentLabel ? (
+        <View style={styles.parentRow}>
+          <Icon name="share" size={12} color={colors.muted} />
+          <Text style={styles.parentLabel} numberOfLines={1}>
+            {parentLabel}
+          </Text>
         </View>
       ) : null}
     </>
@@ -431,46 +438,44 @@ const useStyles = themedStyles((colors) => ({
     fontSize: 13,
     fontWeight: "600",
   },
-  badges: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  orchPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radii.pill,
-    backgroundColor: colors.fill,
-    maxWidth: "100%",
-  },
-  orchPillLabel: {
-    flexShrink: 1,
-    color: colors.muted,
-    fontSize: 12,
-    fontWeight: "500",
-  },
-  cautionPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radii.pill,
-    backgroundColor: withAlpha(colors.caution, 0.16),
-  },
-  cautionPillLabel: {
-    color: colors.caution,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  branch: {
+  branchGroup: {
     flex: 1,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
+  },
+  branch: {
+    flexShrink: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  metaDot: {
+    flexShrink: 0,
+    color: colors.faint,
+    fontSize: 13,
+  },
+  orchInline: {
+    flexShrink: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  orchInlineLabel: {
+    color: colors.muted,
+    fontSize: 13,
+  },
+  parentRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  parentLabel: {
+    flexShrink: 1,
+    color: colors.muted,
+    fontSize: 12,
   },
   model: {
     flexShrink: 1,

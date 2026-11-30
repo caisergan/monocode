@@ -37,6 +37,7 @@ import { useColors } from "@/ui/theme";
 import { usePushStarted } from "@/ui/usePushedIn";
 
 import { ChatScrollView } from "./ChatScrollView";
+import type { DelegatedBriefContext } from "./DelegatedBriefCard";
 import { SessionErrorSheet } from "./SessionErrorSheet";
 import { useJumpToEnd, useSessionLayout } from "./SessionScreen";
 import type { SessionErrorNotice } from "./sessionError";
@@ -77,6 +78,7 @@ const NO_TURNS: Turn[] = [];
 export function Transcript({
   turns: allTurns,
   agent,
+  delegatedFrom,
   hasOlder = false,
   loadOlder,
   pushed = false,
@@ -88,6 +90,8 @@ export function Transcript({
   /** On a screen pushed over another: wait for the push to start. */
   pushed?: boolean;
   agent?: TranscriptAgent;
+  /** Parent lead context for child agent chats; styles the opening prompt as a brief card. */
+  delegatedFrom?: DelegatedBriefContext;
   /** Whether there are turns before the first one here to page in. */
   hasOlder?: boolean;
   loadOlder?: () => Promise<void>;
@@ -410,7 +414,13 @@ export function Transcript({
               slack={!agent && index >= anchorIndex ? slack : null}
               onLayout={(event) => onRowLayout(item.id, event)}
             >
-              <TranscriptTurn turn={item} agent={agent} onError={showError} />
+              <TranscriptTurn
+                turn={item}
+                agent={agent}
+                delegatedFrom={delegatedFrom}
+                isFirstTurn={!hasOlder && index === 0}
+                onError={showError}
+              />
             </HeldRow>
           )}
         />

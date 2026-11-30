@@ -233,10 +233,84 @@ export function orchestrationDriverLabel(
     case "desktop":
       return "Driven by desktop";
     case "offline":
-      return "Desktop offline";
+      return "Host offline";
     default:
       return null;
   }
+}
+
+/** True when a lead has orchestration enabled or has spawned any agents. */
+export function isLeadOrchestrated(
+  orchestration?: OrchestrationInfo | null,
+): boolean {
+  return !!orchestration && (orchestration.enabled || orchestration.agents.length > 0);
+}
+
+/** Compact working-agent label for lead headers and summaries. */
+export function leadWorkingLabel(
+  orchestration?: OrchestrationInfo | null,
+): string | null {
+  const running = leadRollup(orchestration).running;
+  if (running <= 0) return null;
+  return `${running} working`;
+}
+
+/** True when an open agent is blocked or waiting on user input. */
+export function agentNeedsYou(agent: AgentEntry): boolean {
+  return agent.status !== "closed" && (agent.status === "blocked" || !!agent.waiting);
+}
+
+/** True when an agent is currently running or queued to run. */
+export function agentIsWorking(agent: AgentEntry): boolean {
+  return agent.status === "running" || agent.status === "queued";
+}
+
+/** True when an agent can be stopped from mobile (`running`, `queued`, or `blocked`). */
+export function agentCanStop(agent: AgentEntry): boolean {
+  return (
+    agent.status === "running" ||
+    agent.status === "queued" ||
+    agent.status === "blocked"
+  );
+}
+
+function agentPriorityRank(agent: AgentEntry): number {
+  if (agentNeedsYou(agent)) {
+    if (agent.waiting === "approval") return 0;
+    if (agent.waiting === "question") return 1;
+    return 2;
+  }
+  if (agent.status === "running") return 3;
+  if (agent.status === "queued") return 4;
+  if (agent.status === "failed") return 5;
+  if (agent.status === "stopped") return 6;
+  if (agent.status === "completed") return 7;
+  return 8;
+}
+
+/**
+ * Non-mutating priority sort for orchestrated agents:
+ * Needs you (approval → question → blocked) → Working (running → queued) →
+ * Settled open (failed → stopped → completed) → Closed.
+ * Ties break by newest `updatedAt`, then original order.
+ */
+export function sortAgentsByPriority(
+  agents: readonly AgentEntry[],
+): AgentEntry[] {
+  return agents
+    .map((agent, index) => ({
+      agent,
+      index,
+      rank: agentPriorityRank(agent),
+    }))
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      const aUpdated = a.agent.updatedAt ?? -Infinity;
+      const bUpdated = b.agent.updatedAt ?? -Infinity;
+      if (aUpdated !== bUpdated) return bUpdated - aUpdated;
+      return a.index - b.index;
+    })
+    .map(({ agent }) => agent);
 }
 
 /** Compact agent count pill label for lead cards and sidebar rows. */

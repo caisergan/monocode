@@ -9,10 +9,10 @@ import { useConnection } from "@/features/connection/ConnectionProvider";
 import { hasNativeTranscript } from "@/features/connection/nativeLink";
 import { useProjectChanges } from "@/features/connection/useProjectChanges";
 import { useProjectWorktrees } from "@/features/connection/useProjectWorktrees";
-import { agentsRoute, sessionRoute } from "@/features/workspace/routing";
+import { sessionRoute } from "@/features/workspace/routing";
 import type { Project, SessionSummary } from "@/features/workspace/types";
 import { use, useCallback, useEffect, useState, type ReactNode } from "react";
-import { Platform, Pressable, StyleSheet } from "react-native";
+import { Alert, Platform, Pressable, StyleSheet } from "react-native";
 import Animated, {
   Easing,
   useAnimatedStyle,
@@ -40,10 +40,16 @@ import { useModelCatalog } from "@/features/models/useModelCatalog";
 import { useOpenSessionAfterStarting } from "@/features/settings/newSessions";
 import type { Attachment } from "@/features/sessions/attachments";
 import { Composer } from "@/features/sessions/Composer";
-import { AgentRequestsBanner } from "@/features/sessions/AgentRequestsBanner";
+import {
+  agentNeedsYou,
+  agentStatusLabel,
+  isLeadOrchestrated,
+} from "@/features/sessions/agents";
+import { AgentsDock } from "@/features/sessions/AgentsDock";
 import { ApprovalCard } from "@/features/sessions/ApprovalCard";
-import { ChildAgentBanner } from "@/features/sessions/ChildAgentBanner";
+import type { DelegatedBriefContext } from "@/features/sessions/DelegatedBriefCard";
 import { QuestionCard } from "@/features/sessions/QuestionCard";
+import { SiblingSwitcherMenu } from "@/features/sessions/SiblingSwitcherMenu";
 import { EmptySession } from "@/features/sessions/EmptySession";
 import {
   latestSessionError,
@@ -105,13 +111,16 @@ export function ProjectScreen({
   project,
   sessionId,
   leadId,
+  initialOpenAgents = false,
   sheet = false,
   title,
 }: {
   project: Project;
   sessionId: string | undefined;
-  /** Parent lead ID when opened via deep-link or Agent Roster for a child agent. */
+  /** Parent lead ID when opened via deep-link or Agents panel for a child agent. */
   leadId?: string;
+  /** Opens the lead's floating Agents panel immediately on arrival. */
+  initialOpenAgents?: boolean;
   sheet?: boolean;
   /** Its title until the session is in the catalog, which may leave it out. */
   title?: string;
@@ -120,6 +129,7 @@ export function ProjectScreen({
     startSession,
     sendMessage,
     stop,
+    stopLeadAndAgents,
     stopAgent,
     closeAgent,
     findSession,
@@ -173,9 +183,32 @@ export function ProjectScreen({
       : null;
   const agentRequests = conversation.agentRequests ?? [];
   const orchestratorActive = !!orchestration?.enabled;
+  const isLead = !agentParent && isLeadOrchestrated(orchestration);
+  const parentLead = agentParent
+    ? findSession?.(agentParent.sessionId)
+    : undefined;
+  const leadTitle =
+    agentParent?.title || parentLead?.title || "Lead session";
+  const siblings = parentLead?.orchestration?.agents ?? [];
+  const hasOtherBlockedSibling =
+    !!agentParent &&
+    siblings.some(
+      (entry) => entry.sessionId !== sessionId && agentNeedsYou(entry),
+    );
+  const currentSiblingEntry = agentParent
+    ? siblings.find(
+        (entry) =>
+          (sessionId && entry.sessionId === sessionId) ||
+          entry.name === agentParent.name,
+      )
+    : undefined;
   const activeMode = pickedMode ?? conversation.mode ?? "default";
   const showModeToggle =
     orchestratorModes && !agentParent && !orchestratorActive;
+
+  // Floating Agents panel & child agent Sibling Switcher state.
+  const [agentsOpen, setAgentsOpen] = useState(Boolean(initialOpenAgents));
+  const [switcherOpen, setSwitcherOpen] = useState(false);
 
   // Where a new session works, shared by the header and expanded composer.
   const [workspace, setWorkspace] = useState<Workspace>({ mode: "current" });
@@ -183,9 +216,17 @@ export function ProjectScreen({
   // would on a screen of its own.
   const scope = `${project.id}\n${sessionId ?? ""}`;
   const [shownScope, setShownScope] = useState(scope);
+  const [shownInitialOpenAgents, setShownInitialOpenAgents] =
+    useState(initialOpenAgents);
   if (shownScope !== scope) {
     setShownScope(scope);
+    setShownInitialOpenAgents(initialOpenAgents);
     setWorkspace({ mode: "current" });
+    setAgentsOpen(Boolean(initialOpenAgents));
+    setSwitcherOpen(false);
+  } else if (shownInitialOpenAgents !== initialOpenAgents) {
+    setShownInitialOpenAgents(initialOpenAgents);
+    if (initialOpenAgents) setAgentsOpen(true);
   }
 
   // A session's reads from the desktop wait for its push, so their replies
@@ -345,9 +386,9 @@ export function ProjectScreen({
     router.push(sessionRoute(project.id, id, parentLeadId));
   }
 
-  function openAgents() {
+  function toggleAgentsPanel() {
     if (!sessionId) return;
-    router.push(agentsRoute(project.id, sessionId));
+    setAgentsOpen((was) => !was);
   }
 
   function openParentLead() {
@@ -356,6 +397,27 @@ export function ProjectScreen({
     if (typeof router.navigate === "function") router.navigate(target);
     else router.push(target);
   }
+
+  function selectSiblingAgent(targetSessionId: string) {
+    if (!agentParent) return;
+    const target = sessionRoute(
+      project.id,
+      targetSessionId,
+      agentParent.sessionId,
+    );
+    if (typeof router.replace === "function") router.replace(target);
+    else router.push(target);
+  }
+
+  const diffSummary = (() => {
+    if (changes.length === 0) return "No changes";
+    const additions = changes.reduce((sum, file) => sum + file.additions, 0);
+    const deletions = changes.reduce((sum, file) => sum + file.deletions, 0);
+    const filesLabel = `${changes.length} ${changes.length === 1 ? "file" : "files"}`;
+    return additions || deletions
+      ? `${filesLabel} · +${additions} -${deletions}`
+      : filesLabel;
+  })();
 
   const sessionNotice = useSessionErrorNotice(sessionId);
   const offline = useOffline();
@@ -389,8 +451,21 @@ export function ProjectScreen({
 
   const sessionTitle = sessionId ? (
     <SessionTitle
-      title={session?.title ?? title ?? "Session"}
+      title={
+        agentParent
+          ? agentParent.name || session?.title || title || "Agent"
+          : (session?.title ?? title ?? "Session")
+      }
       subtitle={[project.name, branch].filter(Boolean).join(" · ")}
+      lineage={
+        agentParent
+          ? {
+              leadTitle,
+              hasOtherBlocked: hasOtherBlockedSibling,
+              onPress: () => setSwitcherOpen(true),
+            }
+          : undefined
+      }
       onClose={sheet ? () => router.back() : undefined}
     />
   ) : null;
@@ -402,44 +477,85 @@ export function ProjectScreen({
       worktreePath={worktreePath}
       harness={harness}
       changed={changes.length}
+      diffSummary={diffSummary}
       orchestration={orchestration}
-      onOpenAgents={
-        orchestration && (orchestration.enabled || orchestration.agents.length > 0)
-          ? openAgents
+      agentsPanelOpen={isLead ? agentsOpen : undefined}
+      onOpenAgents={isLead ? toggleAgentsPanel : undefined}
+      onStopLeadAndAgents={
+        isLead && stopLeadAndAgents
+          ? () => {
+              void stopLeadAndAgents(sessionId).catch((reason) =>
+                Alert.alert(
+                  "Could not stop agents",
+                  reason instanceof Error ? reason.message : String(reason),
+                ),
+              );
+            }
+          : undefined
+      }
+      childAgent={
+        agentParent
+          ? {
+              name: agentParent.name,
+              leadTitle,
+              busy: conversation.busy || !!session?.busy,
+              offline,
+              onBackToLead: openParentLead,
+              onStop: stopAgent
+                ? () => {
+                    void stopAgent(
+                      agentParent.sessionId,
+                      agentParent.name,
+                    ).catch((reason) =>
+                      Alert.alert(
+                        `Could not stop ${agentParent.name}`,
+                        reason instanceof Error
+                          ? reason.message
+                          : String(reason),
+                      ),
+                    );
+                  }
+                : undefined,
+              onClose: closeAgent
+                ? () => {
+                    void closeAgent(agentParent.sessionId, agentParent.name)
+                      .then(() => openParentLead())
+                      .catch((reason) =>
+                        Alert.alert(
+                          `Could not close ${agentParent.name}`,
+                          reason instanceof Error
+                            ? reason.message
+                            : String(reason),
+                        ),
+                      );
+                  }
+                : undefined,
+            }
           : undefined
       }
       onSettings={openSettings}
     />
   ) : null;
 
+  const delegatedFrom: DelegatedBriefContext | undefined = agentParent
+    ? {
+        leadTitle,
+        model: model || undefined,
+        branch: branch || undefined,
+        statusLabel: currentSiblingEntry
+          ? agentStatusLabel(currentSiblingEntry)
+          : conversation.busy || session?.busy
+            ? "Working"
+            : undefined,
+        onOpenLead: openParentLead,
+      }
+    : undefined;
+
   return (
     <SessionScreen
-      // Where a new session will work, under the tabs and in view across its
-      // pages; a child agent shows its parent lead breadcrumb and controls here.
+      // Where a new session will work, under the tabs and in view across its pages.
       below={
-        sessionId ? (
-          agentParent ? (
-            <ChildAgentBanner
-              parent={agentParent}
-              busy={conversation.busy || !!session?.busy}
-              offline={offline}
-              onOpenLead={openParentLead}
-              onStop={
-                stopAgent
-                  ? () => stopAgent(agentParent.sessionId, agentParent.name)
-                  : undefined
-              }
-              onClose={
-                closeAgent
-                  ? async () => {
-                      await closeAgent(agentParent.sessionId, agentParent.name);
-                      openParentLead();
-                    }
-                  : undefined
-              }
-            />
-          ) : undefined
-        ) : offline ? (
+        sessionId ? undefined : offline ? (
           // Nothing to pick from while the desktop can't be reached.
           <ReconnectingStatus />
         ) : (
@@ -470,9 +586,16 @@ export function ProjectScreen({
       dockStyle={sessionId ? undefined : pages.slide}
       composer={
         <>
-          {sessionId && agentRequests.length > 0 ? (
-            <AgentRequestsBanner
+          {sessionId && isLead && orchestration ? (
+            <AgentsDock
+              leadId={sessionId}
+              orchestration={orchestration}
               requests={agentRequests}
+              hasLeadBlockingCard={Boolean(
+                conversation.approval || conversation.question,
+              )}
+              open={agentsOpen}
+              onOpenChange={setAgentsOpen}
               onOpenAgent={(agentSessionId) =>
                 openSession(agentSessionId, sessionId)
               }
@@ -502,7 +625,7 @@ export function ProjectScreen({
             canSteer={sessionId ? conversation.canSteer : undefined}
             orchestratorActive={sessionId ? orchestratorActive : false}
             onOrchestratorPress={
-              sessionId && orchestratorActive ? openAgents : undefined
+              sessionId && orchestratorActive ? toggleAgentsPanel : undefined
             }
             mode={showModeToggle ? activeMode : undefined}
             onModeChange={showModeToggle ? pickMode : undefined}
@@ -610,6 +733,7 @@ export function ProjectScreen({
             worktreePath={worktreePath}
             busy={conversation.busy}
             failed={!!conversation.error}
+            delegatedFrom={delegatedFrom}
           />
         ) : (
           <ProjectPages
@@ -641,6 +765,17 @@ export function ProjectScreen({
           />
         )}
       </SessionContent>
+      {sessionId && agentParent ? (
+        <SiblingSwitcherMenu
+          visible={switcherOpen}
+          onClose={() => setSwitcherOpen(false)}
+          leadTitle={leadTitle}
+          currentAgentId={sessionId}
+          siblings={siblings}
+          onBackToLead={openParentLead}
+          onSelectSibling={selectSiblingAgent}
+        />
+      ) : null}
       {/* After the content: iOS blurs under the header the scroll view it
           finds first, down each view's first child. */}
       <ConnectionNotice error={conversation.error} />
@@ -693,6 +828,7 @@ function SessionTranscript({
   worktreePath,
   busy,
   failed,
+  delegatedFrom,
 }: {
   sessionId: string;
   projectId: string;
@@ -700,6 +836,8 @@ function SessionTranscript({
   worktreePath?: string;
   busy: boolean;
   failed: boolean;
+  /** Parent lead context when viewing a child agent session. */
+  delegatedFrom?: DelegatedBriefContext;
 }) {
   const { turns, hasOlder, loadOlder } = useConversationTurns(sessionId);
   // The latest error, for the composer; the native transcript reports its own.
@@ -726,6 +864,7 @@ function SessionTranscript({
         pushed
         busy={busy}
         turns={turns}
+        delegatedFrom={delegatedFrom}
         hasOlder={hasOlder}
         loadOlder={loadOlder}
       />}

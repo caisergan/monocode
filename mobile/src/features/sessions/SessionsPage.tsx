@@ -13,6 +13,7 @@ import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSw
 import Animated, { FadeIn, FadeOut, LinearTransition } from "react-native-reanimated";
 
 import { FileSearchBar, SEARCH_BAR } from "@/features/files/FileSearchBar";
+import { sessionRoute } from "@/features/workspace/routing";
 import type { Harness, SessionSummary, Worktree } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { AnimationsPaused } from "@/ui/AnimationsPaused";
@@ -102,10 +103,11 @@ export function SessionsPage({
       },
       openAgents: (session) => {
         latest.current.rememberSession(session);
-        router.push({
-          pathname: "/agents",
-          params: { projectId: session.projectId, sessionId: session.id },
-        });
+        router.push(
+          sessionRoute(session.projectId, session.id, undefined, {
+            openAgents: true,
+          }),
+        );
       },
       showActions: (session) => latest.current.actions.showActions(session),
       rename: (session) => latest.current.actions.rename(session),

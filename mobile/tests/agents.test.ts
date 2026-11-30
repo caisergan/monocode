@@ -1,19 +1,25 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  agentCanStop,
+  agentIsWorking,
+  agentNeedsYou,
   agentStatusLabel,
   collectAgentSessions,
   filterTopLevelSessions,
   isChildAgent,
+  isLeadOrchestrated,
   isSessionLive,
   leadAgentCountLabel,
   leadBlockedLabel,
   leadRollup,
+  leadWorkingLabel,
   orchestrationDriverLabel,
   resolveSession,
   sameOrchestration,
   searchSessionsWithAgents,
   sessionNeedsYou,
+  sortAgentsByPriority,
   waitingLabel,
 } from "@/features/sessions/agents";
 import type {
@@ -212,7 +218,7 @@ describe("agents helpers", () => {
 
     expect(orchestrationDriverLabel("host")).toBe("Autonomous on host");
     expect(orchestrationDriverLabel("desktop")).toBe("Driven by desktop");
-    expect(orchestrationDriverLabel("offline")).toBe("Desktop offline");
+    expect(orchestrationDriverLabel("offline")).toBe("Host offline");
     expect(orchestrationDriverLabel(undefined)).toBeNull();
 
     expect(agentStatusLabel(makeAgent("a", "running"))).toBe("Working");
@@ -238,7 +244,123 @@ describe("agents helpers", () => {
     };
     expect(leadAgentCountLabel(orch)).toBe("2 agents");
     expect(leadBlockedLabel(orch)).toBe("1 needs you");
+    expect(leadWorkingLabel(orch)).toBe("1 working");
     expect(sameOrchestration(orch, { ...orch })).toBe(true);
     expect(sameOrchestration(orch, { ...orch, blockedCount: 2 })).toBe(false);
+  });
+
+  it("evaluates orchestration predicates and stop capabilities accurately", () => {
+    expect(isLeadOrchestrated(null)).toBe(false);
+    expect(isLeadOrchestrated(undefined)).toBe(false);
+    expect(
+      isLeadOrchestrated({
+        enabled: false,
+        live: false,
+        agents: [],
+        runningCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+      }),
+    ).toBe(false);
+    expect(
+      isLeadOrchestrated({
+        enabled: true,
+        live: false,
+        agents: [],
+        runningCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+      }),
+    ).toBe(true);
+    expect(
+      isLeadOrchestrated({
+        enabled: false,
+        live: false,
+        agents: [makeAgent("api", "completed")],
+        runningCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+      }),
+    ).toBe(true);
+
+    expect(leadWorkingLabel(null)).toBeNull();
+    expect(
+      leadWorkingLabel({
+        enabled: true,
+        live: false,
+        agents: [makeAgent("api", "completed")],
+        runningCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+      }),
+    ).toBeNull();
+    expect(
+      leadWorkingLabel({
+        enabled: true,
+        live: true,
+        agents: [makeAgent("a", "running"), makeAgent("b", "running")],
+        runningCount: 2,
+        blockedCount: 0,
+        failedCount: 0,
+      }),
+    ).toBe("2 working");
+
+    expect(agentNeedsYou(makeAgent("a", "blocked"))).toBe(true);
+    expect(agentNeedsYou(makeAgent("a", "running", { waiting: "approval" }))).toBe(true);
+    expect(agentNeedsYou(makeAgent("a", "closed", { waiting: "approval" }))).toBe(false);
+    expect(agentNeedsYou(makeAgent("a", "running"))).toBe(false);
+    expect(agentNeedsYou(makeAgent("a", "queued"))).toBe(false);
+
+    expect(agentIsWorking(makeAgent("a", "running"))).toBe(true);
+    expect(agentIsWorking(makeAgent("a", "queued"))).toBe(true);
+    expect(agentIsWorking(makeAgent("a", "blocked"))).toBe(false);
+    expect(agentIsWorking(makeAgent("a", "completed"))).toBe(false);
+
+    expect(agentCanStop(makeAgent("a", "running"))).toBe(true);
+    expect(agentCanStop(makeAgent("a", "queued"))).toBe(true);
+    expect(agentCanStop(makeAgent("a", "blocked"))).toBe(true);
+    expect(agentCanStop(makeAgent("a", "completed"))).toBe(false);
+    expect(agentCanStop(makeAgent("a", "failed"))).toBe(false);
+    expect(agentCanStop(makeAgent("a", "stopped"))).toBe(false);
+    expect(agentCanStop(makeAgent("a", "closed"))).toBe(false);
+  });
+
+  it("sorts agents by priority without mutating input and breaks ties by newest updatedAt then original order", () => {
+    const input: AgentEntry[] = [
+      makeAgent("past-1", "closed", { outcome: "completed", updatedAt: 500 }),
+      makeAgent("done-old", "completed", { updatedAt: 100 }),
+      makeAgent("done-new", "completed", { updatedAt: 300 }),
+      makeAgent("stopped-1", "stopped"),
+      makeAgent("failed-1", "failed"),
+      makeAgent("queued-1", "queued"),
+      makeAgent("run-first", "running"),
+      makeAgent("run-second", "running"),
+      makeAgent("run-newest", "running", { updatedAt: 900 }),
+      makeAgent("blocked-generic", "blocked"),
+      makeAgent("q-old", "blocked", { waiting: "question", updatedAt: 200 }),
+      makeAgent("q-new", "blocked", { waiting: "question", updatedAt: 400 }),
+      makeAgent("appr-1", "blocked", { waiting: "approval", updatedAt: 100 }),
+      makeAgent("appr-2", "blocked", { waiting: "approval", updatedAt: 600 }),
+    ];
+    const snapshot = [...input];
+
+    const sorted = sortAgentsByPriority(input);
+    expect(input).toEqual(snapshot);
+    expect(sorted.map((a) => a.name)).toEqual([
+      "appr-2",
+      "appr-1",
+      "q-new",
+      "q-old",
+      "blocked-generic",
+      "run-newest",
+      "run-first",
+      "run-second",
+      "queued-1",
+      "failed-1",
+      "stopped-1",
+      "done-new",
+      "done-old",
+      "past-1",
+    ]);
   });
 });

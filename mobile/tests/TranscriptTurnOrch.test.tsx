@@ -46,7 +46,9 @@ vi.mock("@/ui/Collapsible", () => ({
   Collapsible: ({ open, children }: { open: boolean; children?: ReactNode }) =>
     open ? <div data-collapsible-open>{children}</div> : null,
 }));
-vi.mock("@/ui/Icon", () => ({ Icon: () => null }));
+vi.mock("@/ui/Icon", () => ({
+  Icon: ({ name }: { name: string }) => <i data-icon={name} />,
+}));
 vi.mock("@/ui/Shimmer", () => ({
   Shimmer: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
 }));
@@ -110,6 +112,8 @@ describe("TranscriptTurn orchestration update marker", () => {
     expect(host.textContent).toContain("Update from agents");
     expect(host.textContent).toContain("api finished implementing RPC endpoints");
     expect(host.textContent).not.toContain("All 12 tests passed.");
+    expect(host.querySelector("[data-icon='share']")).not.toBeNull();
+    expect(host.querySelector("[data-icon='layers']")).toBeNull();
 
     const toggle = host.querySelector(
       "button[aria-label='Update from agents: api finished implementing RPC endpoints']",
@@ -136,5 +140,85 @@ describe("TranscriptTurn orchestration update marker", () => {
 
     expect(host.textContent).toContain("Session resumed from checkpoint");
     expect(host.textContent).not.toContain("Update from agents");
+  });
+
+  it("renders the opening user prompt as DelegatedBriefCard on the first turn only", () => {
+    const onOpenLead = vi.fn();
+    const delegatedFrom = {
+      leadTitle: "Auth refactor",
+      model: "Opus 4.6",
+      branch: "wt/tests-scout",
+      statusLabel: "Working",
+      onOpenLead,
+    };
+    const firstTurn: Turn = {
+      id: "t-first",
+      items: [
+        {
+          type: "user",
+          id: "u-brief",
+          text: "Run PKCE auth integration tests in isolated worktree.",
+        },
+        {
+          type: "user",
+          id: "u-followup",
+          text: "Also check token revocation.",
+        },
+      ],
+    };
+
+    act(() =>
+      root.render(
+        <TranscriptTurn
+          turn={firstTurn}
+          delegatedFrom={delegatedFrom}
+          isFirstTurn
+          onError={vi.fn()}
+        />,
+      ),
+    );
+
+    // First user item becomes DelegatedBriefCard with lead header & metadata pills
+    expect(host.textContent).toContain("From Auth refactor");
+    expect(host.textContent).toContain("Opus 4.6");
+    expect(host.textContent).toContain("wt/tests-scout");
+    expect(host.textContent).toContain(
+      "Run PKCE auth integration tests in isolated worktree.",
+    );
+    // Second user item in same turn still renders as normal user message text (only one "From Auth refactor")
+    expect(host.querySelectorAll("button[aria-label='From Auth refactor']").length).toBe(1);
+    expect(host.textContent).toContain("Also check token revocation.");
+
+    act(() =>
+      (
+        host.querySelector("button[aria-label='From Auth refactor']") as HTMLButtonElement
+      ).click(),
+    );
+    expect(onOpenLead).toHaveBeenCalledOnce();
+
+    // Subsequent turns (isFirstTurn=false) render standard UserMessage, NOT DelegatedBriefCard
+    const secondTurn: Turn = {
+      id: "t-second",
+      items: [
+        {
+          type: "user",
+          id: "u-steer",
+          text: "Focus on refresh-token race conditions.",
+        },
+      ],
+    };
+    act(() =>
+      root.render(
+        <TranscriptTurn
+          turn={secondTurn}
+          delegatedFrom={delegatedFrom}
+          isFirstTurn={false}
+          onError={vi.fn()}
+        />,
+      ),
+    );
+
+    expect(host.textContent).toContain("Focus on refresh-token race conditions.");
+    expect(host.textContent).not.toContain("From Auth refactor");
   });
 });

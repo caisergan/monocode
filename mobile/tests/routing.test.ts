@@ -37,9 +37,17 @@ describe("desktop project routes", () => {
       pathname: "/project/[projectId]/session/[sessionId]",
       params: { projectId: "p1", sessionId: "agent-1", leadId: "lead-1" },
     });
-    expect(agentsRoute("p1", "lead-1")).toEqual({
-      pathname: "/agents",
+    expect(sessionRoute("p1", "lead-1", undefined, { openAgents: true })).toEqual({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: { projectId: "p1", sessionId: "lead-1", openAgents: "1" },
+    });
+    expect(sessionRoute("p1", "lead-1", undefined, { openAgents: false })).toEqual({
+      pathname: "/project/[projectId]/session/[sessionId]",
       params: { projectId: "p1", sessionId: "lead-1" },
+    });
+    expect(agentsRoute("p1", "lead-1")).toEqual({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: { projectId: "p1", sessionId: "lead-1", openAgents: "1" },
     });
     expect(
       notificationRoute({

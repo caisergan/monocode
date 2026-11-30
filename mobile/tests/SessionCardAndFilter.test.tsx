@@ -30,14 +30,14 @@ vi.mock("react-native", () => ({
     accessibilityState,
   }: {
     children?: ReactNode;
-    onPress?: () => void;
+    onPress?: (event?: { stopPropagation?: () => void }) => void;
     accessibilityLabel?: string;
     accessibilityState?: { selected?: boolean };
   }) => (
     <button
       aria-label={accessibilityLabel}
       aria-selected={accessibilityState?.selected}
-      onClick={onPress}
+      onClick={(event) => onPress?.(event)}
     >
       {children}
     </button>
@@ -139,7 +139,9 @@ vi.mock("@/ui/GradualBlur", () => ({ GradualBlur: () => null }));
 vi.mock("@/ui/LiquidView", () => ({
   LiquidView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
-vi.mock("@/ui/Icon", () => ({ Icon: () => null }));
+vi.mock("@/ui/Icon", () => ({
+  Icon: ({ name }: { name: string }) => <span data-icon={name} />,
+}));
 vi.mock("@/ui/theme", () => {
   const colors = {
     content: "#fff",
@@ -226,9 +228,11 @@ describe("SessionCard waiting, lead badges, and sameRow", () => {
     );
   });
 
-  it("shows lead orchestration badges, triggers onOpenAgents, and shows parent context on child agents", () => {
+  it("shows inline orchestration indicator with share icon, triggers onOpenAgents without opening row, and shows parent context on child agents", () => {
+    const onPress = vi.fn();
     const onOpenAgents = vi.fn();
     const lead = baseSession({
+      busy: true,
       orchestration: {
         enabled: true,
         live: true,
@@ -259,18 +263,27 @@ describe("SessionCard waiting, lead badges, and sameRow", () => {
         <SessionCard
           detailed
           session={lead}
-          onPress={vi.fn()}
+          onPress={onPress}
           onOpenAgents={onOpenAgents}
         />,
       ),
     );
     expect(host.textContent).toContain("2 agents");
     expect(host.textContent).toContain("1 needs you");
+    // Child blocked state takes priority over lead busy ("Working...").
+    expect(host.textContent).not.toContain("Working...");
+    expect(host.querySelector('[data-icon="share"]')).not.toBeNull();
+    expect(host.querySelector('[data-icon="layers"]')).toBeNull();
+    expect(host.querySelector("button")?.getAttribute("aria-label")).toBe(
+      "Ship mobile orchestration, 2 agents, 1 needs you",
+    );
+
     const openAgentsBtn = [...host.querySelectorAll("button")].find((el) =>
       el.getAttribute("aria-label")?.startsWith("Open agents"),
     )!;
     act(() => openAgentsBtn.click());
     expect(onOpenAgents).toHaveBeenCalledOnce();
+    expect(onPress).not.toHaveBeenCalled();
 
     act(() =>
       root.render(
@@ -286,6 +299,163 @@ describe("SessionCard waiting, lead badges, and sameRow", () => {
       ),
     );
     expect(host.textContent).toContain("Agent api · Ship mobile orchestration");
+    expect(host.querySelector('[data-icon="share"]')).not.toBeNull();
+    expect(host.querySelector('[data-icon="layers"]')).toBeNull();
+  });
+
+  it("keeps persistent inline orchestration count on settled/closed leads and obeys top-right status priority", () => {
+    // 1) Lead waiting beats child blocked and lead busy
+    act(() =>
+      root.render(
+        <SessionCard
+          detailed
+          session={baseSession({
+            busy: true,
+            waiting: "question",
+            orchestration: {
+              enabled: true,
+              live: true,
+              agents: [
+                { sessionId: "a1", name: "api", title: "API", harness: "claude", status: "blocked", waiting: "approval" },
+              ],
+              runningCount: 0,
+              blockedCount: 1,
+              failedCount: 0,
+            },
+          })}
+          onPress={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("Needs answer");
+    expect(host.textContent).not.toContain("1 needs you");
+    expect(host.textContent).not.toContain("Working...");
+
+    // 2) Lead busy beats child running
+    act(() =>
+      root.render(
+        <SessionCard
+          detailed
+          session={baseSession({
+            busy: true,
+            orchestration: {
+              enabled: true,
+              live: true,
+              agents: [
+                { sessionId: "a1", name: "api", title: "API", harness: "claude", status: "running" },
+              ],
+              runningCount: 1,
+              blockedCount: 0,
+              failedCount: 0,
+            },
+          })}
+          onPress={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("Working...");
+    expect(host.textContent).not.toContain("1 working");
+
+    // 3) Lead idle with running child agents shows "N working"
+    act(() =>
+      root.render(
+        <SessionCard
+          detailed
+          session={baseSession({
+            busy: false,
+            orchestration: {
+              enabled: true,
+              live: true,
+              agents: [
+                { sessionId: "a1", name: "api", title: "API", harness: "claude", status: "running" },
+                { sessionId: "a2", name: "ui", title: "UI", harness: "claude", status: "running" },
+              ],
+              runningCount: 2,
+              blockedCount: 0,
+              failedCount: 0,
+            },
+          })}
+          onPress={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("2 working");
+    expect(host.textContent).not.toContain("Working...");
+    expect(host.querySelector("button")?.getAttribute("aria-label")).toBe(
+      "Ship mobile orchestration, 2 agents, 2 working",
+    );
+
+    // 4) Settled/closed historical orchestrated lead still shows branch + [share] 3 agents + relative time
+    act(() =>
+      root.render(
+        <SessionCard
+          detailed
+          session={baseSession({
+            busy: false,
+            branch: "feat/orchestration",
+            updatedAt: Date.now() - 5 * 60_000,
+            orchestration: {
+              enabled: true,
+              live: false,
+              agents: [
+                { sessionId: "a1", name: "a", title: "A", harness: "claude", status: "closed", outcome: "completed" },
+                { sessionId: "a2", name: "b", title: "B", harness: "claude", status: "closed", outcome: "completed" },
+                { sessionId: "a3", name: "c", title: "C", harness: "claude", status: "closed", outcome: "completed" },
+              ],
+              runningCount: 0,
+              blockedCount: 0,
+              failedCount: 0,
+            },
+          })}
+          onPress={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("feat/orchestration");
+    expect(host.textContent).toContain("3 agents");
+    expect(host.textContent).toContain("5m");
+    expect(host.textContent).not.toContain("Working...");
+    expect(host.querySelector('[data-icon="share"]')).not.toBeNull();
+    expect(host.querySelector("button")?.getAttribute("aria-label")).toBe(
+      "Ship mobile orchestration, 3 agents",
+    );
+  });
+
+  it("renders a trailing share icon on compact orchestrated rows", () => {
+    act(() =>
+      root.render(
+        <SessionCard
+          session={baseSession({
+            busy: false,
+            orchestration: {
+              enabled: true,
+              live: false,
+              agents: [
+                { sessionId: "a1", name: "a", title: "A", harness: "claude", status: "closed", outcome: "completed" },
+              ],
+              runningCount: 0,
+              blockedCount: 0,
+              failedCount: 0,
+            },
+          })}
+          onPress={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.querySelector('[data-icon="share"]')).not.toBeNull();
+    expect(host.querySelector("button")?.getAttribute("aria-label")).toBe(
+      "Ship mobile orchestration, 1 agent",
+    );
+
+    act(() =>
+      root.render(
+        <SessionCard
+          session={baseSession({ busy: false })}
+          onPress={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.querySelector('[data-icon="share"]')).toBeNull();
   });
 
   it("invalidates sameRow when only waiting or orchestration changes", () => {

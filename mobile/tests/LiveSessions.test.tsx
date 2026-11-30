@@ -13,6 +13,9 @@ const activity = vi.hoisted(() => ({
   arrivals: {} as Record<string, number>,
   hidden: false,
   activate: (_index: number) => {},
+  stop: vi.fn<(id: string, scope?: "turn" | "all") => Promise<void>>(() =>
+    Promise.resolve(),
+  ),
 }));
 
 vi.mock("react-native", () => ({
@@ -200,7 +203,7 @@ vi.mock("@/features/sessions/activityStore", () => ({
 vi.mock("@/features/workspace/WorkspaceProvider", () => ({
   useWorkspace: () => ({
     sessions: activity.working,
-    stop: vi.fn(),
+    stop: activity.stop,
     rememberSession: vi.fn(),
   }),
 }));
@@ -240,6 +243,7 @@ describe("working-to-finished pill handoff", () => {
     activity.finished = [];
     activity.arrivals = { "Build the app": 1 };
     activity.hidden = false;
+    activity.stop.mockClear();
     container = document.createElement("div");
     root = createRoot(container);
   });
@@ -377,5 +381,80 @@ describe("working-to-finished pill handoff", () => {
     expect(container.querySelector("[data-ticker]")?.textContent).toBe(
       original.title,
     );
+  });
+
+  it("stops orchestrated leads with live child agents using 'all' scope and normal sessions with default scope", () => {
+    // 1) Normal non-orchestrated session
+    activity.working = [session("normal-1")];
+    render();
+    const stopNormal = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop"]',
+    )!;
+    act(() => stopNormal.click());
+    expect(activity.stop).toHaveBeenCalledTimes(1);
+    expect(activity.stop).toHaveBeenLastCalledWith("normal-1");
+
+    // 2) Orchestrated lead with live child agents passes "all" scope
+    activity.stop.mockClear();
+    activity.working = [
+      {
+        ...session("lead-live"),
+        orchestration: {
+          enabled: true,
+          live: true,
+          agents: [
+            {
+              sessionId: "a1",
+              name: "worker",
+              title: "Worker",
+              harness: "claude",
+              status: "running",
+            },
+          ],
+          runningCount: 1,
+          blockedCount: 0,
+          failedCount: 0,
+        },
+      },
+    ];
+    render();
+    const stopLead = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop"]',
+    )!;
+    act(() => stopLead.click());
+    expect(activity.stop).toHaveBeenCalledTimes(1);
+    expect(activity.stop).toHaveBeenLastCalledWith("lead-live", "all");
+
+    // 3) Orchestrated lead with no live child agents calls stop(id)
+    activity.stop.mockClear();
+    activity.working = [
+      {
+        ...session("lead-solo"),
+        orchestration: {
+          enabled: true,
+          live: false,
+          agents: [
+            {
+              sessionId: "a2",
+              name: "done-worker",
+              title: "Done",
+              harness: "claude",
+              status: "closed",
+              outcome: "completed",
+            },
+          ],
+          runningCount: 0,
+          blockedCount: 0,
+          failedCount: 0,
+        },
+      },
+    ];
+    render();
+    const stopSolo = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop"]',
+    )!;
+    act(() => stopSolo.click());
+    expect(activity.stop).toHaveBeenCalledTimes(1);
+    expect(activity.stop).toHaveBeenLastCalledWith("lead-solo");
   });
 });
