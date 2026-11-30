@@ -1369,6 +1369,130 @@ describe("applyHarnessEvent turn metrics", () => {
     expect(session.blocks[0]?.turnMetrics).toBeUndefined();
     expect(session.blocks[1]?.turnMetrics).toEqual({ outputTokens: 42 });
   });
+
+  it("attaches turnMetrics, durationMs, and outputRate to a Mono new-turn user block carrying both sentAt and startedAt", () => {
+    let session = appendUser(newSession("codex", "/repo"), "Earlier turn");
+    const turn1EndedAt = (session.blocks[0].startedAt ?? 0) + 4_000;
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "First reply",
+    });
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      outputTokens: 100,
+    });
+    session = stopStreaming(session, turn1EndedAt, 50);
+
+    // Mono new-turn acknowledgement preserves the outbox sentAt while adding startedAt.
+    const turn2StartedAt = turn1EndedAt + 2_000;
+    session = {
+      ...session,
+      busy: true,
+      blocks: [
+        ...session.blocks,
+        {
+          id: "mono-new-turn",
+          role: "user",
+          text: "Second turn from Mono outbox",
+          sentAt: turn1EndedAt + 1_000,
+          startedAt: turn2StartedAt,
+        },
+      ],
+    };
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "Second reply",
+    });
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      inputTokens: 500,
+      outputTokens: 220,
+    });
+    session = stopStreaming(session, turn2StartedAt + 7_500, 92.4);
+
+    const turn1User = session.blocks[0];
+    const turn2User = session.blocks.find(
+      (block) => block.id === "mono-new-turn",
+    );
+    expect(turn1User.turnMetrics).toEqual({ outputTokens: 100 });
+    expect(turn1User.durationMs).toBe(4_000);
+    expect(turn1User.outputRate).toBe(50);
+
+    expect(turn2User?.turnMetrics).toEqual({
+      inputTokens: 500,
+      outputTokens: 220,
+    });
+    expect(turn2User?.durationMs).toBe(7_500);
+    expect(turn2User?.outputRate).toBe(92.4);
+  });
+
+  it("skips trailing draft and queued outbox user blocks for turnMetrics, durationMs, and outputRate", () => {
+    let session = appendUser(newSession("claude", "/repo"), "Active root turn");
+    const rootStartedAt = session.blocks[0].startedAt ?? 0;
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "Working on it",
+    });
+
+    // Trailing queued outbox user bubble + trailing unsent draft user bubble.
+    session = {
+      ...session,
+      blocks: [
+        ...session.blocks,
+        {
+          id: "queued-bubble",
+          role: "user",
+          text: "Queued next prompt",
+          sentAt: rootStartedAt + 1_000,
+          startedAt: rootStartedAt + 1_000,
+        },
+        {
+          id: "draft-bubble",
+          role: "user",
+          text: "Unsent draft prompt",
+          draft: true,
+        },
+      ],
+      queuedMessages: [
+        {
+          id: "queued-msg-1",
+          blockId: "queued-bubble",
+          text: "Queued next prompt",
+          attachments: [],
+        },
+      ],
+    };
+
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      inputTokens: 300,
+      outputTokens: 150,
+    });
+    session = stopStreaming(session, rootStartedAt + 9_000, 77.5);
+
+    const rootUser = session.blocks[0];
+    const queuedUser = session.blocks.find(
+      (block) => block.id === "queued-bubble",
+    );
+    const draftUser = session.blocks.find(
+      (block) => block.id === "draft-bubble",
+    );
+
+    expect(rootUser.turnMetrics).toEqual({
+      inputTokens: 300,
+      outputTokens: 150,
+    });
+    expect(rootUser.durationMs).toBe(9_000);
+    expect(rootUser.outputRate).toBe(77.5);
+
+    expect(queuedUser?.turnMetrics).toBeUndefined();
+    expect(queuedUser?.durationMs).toBeUndefined();
+    expect(queuedUser?.outputRate).toBeUndefined();
+
+    expect(draftUser?.turnMetrics).toBeUndefined();
+    expect(draftUser?.durationMs).toBeUndefined();
+    expect(draftUser?.outputRate).toBeUndefined();
+  });
 });
 
 describe("tool enrichment", () => {

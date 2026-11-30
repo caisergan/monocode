@@ -250,18 +250,29 @@ export function applyHarnessEvent(
 }
 
 /**
- * Locate the root user prompt block of the active turn, skipping mid-turn
- * steered user blocks (`sentAt != null`). Falls back to the last user block
- * only if every user block carries `sentAt != null`.
+ * Locate the root user prompt block of the active turn, skipping unsent drafts,
+ * queued outbox user bubbles, and mid-turn steered user blocks (`sentAt != null`
+ * without `startedAt`). Matches `upsertKeyedStatus` so Mono `"new-turn"` blocks
+ * (which carry both `sentAt` and `startedAt`) are treated as root turns.
+ * Falls back to the last non-draft, non-queued user block only if every eligible
+ * user block has `sentAt != null && startedAt == null`.
  */
-function findActiveTurnRootUserIndex(blocks: readonly Block[]): number {
+function findActiveTurnRootUserIndex(
+  blocks: readonly Block[],
+  queuedMessages?: Session["queuedMessages"],
+): number {
   let fallbackUserIndex = -1;
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
     const block = blocks[index];
     if (block.role !== "user") continue;
+    if (block.draft) continue;
+    if (queuedMessages?.some((message) => message.blockId === block.id)) {
+      continue;
+    }
     if (fallbackUserIndex < 0) fallbackUserIndex = index;
-    if (block.sentAt != null) continue;
-    return index;
+    if (block.sentAt == null || block.startedAt != null) {
+      return index;
+    }
   }
   return fallbackUserIndex;
 }
@@ -270,7 +281,10 @@ function mergeTurnMetrics(
   session: Session,
   event: Extract<HarnessEvent, { type: "turn.metrics" }>,
 ): Session {
-  const userIndex = findActiveTurnRootUserIndex(session.blocks);
+  const userIndex = findActiveTurnRootUserIndex(
+    session.blocks,
+    session.queuedMessages,
+  );
   if (userIndex < 0) return session;
 
   const current = session.blocks[userIndex];
@@ -580,6 +594,7 @@ export function stopStreaming(
         .map(stopBlockProgress),
       endedAt,
       outputRate,
+      settled.queuedMessages,
     ),
   };
 }
@@ -753,13 +768,14 @@ function stampTurnDuration(
   blocks: Block[],
   endedAt: number,
   outputRate?: number,
+  queuedMessages?: Session["queuedMessages"],
 ): Block[] {
-  const lastUser = findActiveTurnRootUserIndex(blocks);
+  const lastUser = findActiveTurnRootUserIndex(blocks, queuedMessages);
   if (lastUser < 0) return blocks;
   const user = blocks[lastUser];
   // A message sent mid-turn joined it; the turn is timed from its root start.
   const needsDuration =
-    user.sentAt == null && user.durationMs == null && user.startedAt != null;
+    user.durationMs == null && user.startedAt != null && !user.draft;
   const validRate = validTokenRate(outputRate);
   const needsOutputRate =
     validRate != null && validTokenRate(user.outputRate) == null;

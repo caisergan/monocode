@@ -25,8 +25,8 @@ type SpeedSample = {
  */
 export function estimateStreamTokens(text: string): number {
   let tokens = 0;
-  for (const ch of text) {
-    const code = ch.codePointAt(0)!;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
     if (
       (code >= 0x30 && code <= 0x39) ||
       (code >= 0x41 && code <= 0x5a) ||
@@ -42,6 +42,12 @@ export function estimateStreamTokens(text: string): number {
     } else if (code < 0x2e00) {
       tokens += 0.33;
     } else {
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+        }
+      }
       tokens += 0.85;
     }
   }
@@ -168,7 +174,11 @@ export class StreamSpeed {
 
     const delta = totalTokens - last.tokens;
     if (gap === 0) {
-      if (this.writingMs > 0 && totalTokens > this.highWater) {
+      if (
+        this.samples.length > 1 &&
+        this.writingMs > 0 &&
+        totalTokens > this.highWater
+      ) {
         const fresh =
           last.tokens >= this.highWater
             ? delta
@@ -298,6 +308,10 @@ function isSettledToolStatus(status?: string): boolean {
   );
 }
 
+function isCompactionTool(kind?: string, title?: string): boolean {
+  return kind === "compaction" || title === "contextCompaction";
+}
+
 function estimateToolInputTokens(
   title?: string,
   preview?: ToolPreview,
@@ -326,13 +340,15 @@ function estimateToolInputTokens(
 /**
  * Per-turn `HarnessEvent` adapter for `StreamSpeed` shared by Host and Web/Tauri
  * runners. Counts model-generated output (assistant text, reasoning, plans, and
- * tool call name/input arguments — never tool execution outputs) and pauses
- * immediately on tool runs, approvals, questions, and background waits.
+ * streaming tool call name/input arguments — never tool execution outputs or
+ * compaction milestones) and pauses immediately on tool outputs/completion,
+ * approvals, questions, interjections, and background waits.
  */
 export class TurnSpeedTracker {
   private readonly speed = new StreamSpeed();
   private totalTokens = 0;
   private readonly toolTokens = new Map<string, number>();
+  private readonly compactionCalls = new Set<string>();
   private readonly planTokens = new Map<string, number>();
 
   observe(event: HarnessEvent, nowMs = Date.now()): void {
@@ -362,32 +378,42 @@ export class TurnSpeedTracker {
         this.speed.sample(this.totalTokens, nowMs);
         return;
       }
-      case "tool.started": {
-        const next = estimateToolInputTokens(event.title, event.preview);
-        const prev = this.toolTokens.get(event.callId) ?? 0;
-        if (next > prev) {
-          this.toolTokens.set(event.callId, next);
-          this.totalTokens += next - prev;
-          this.speed.sample(this.totalTokens, nowMs);
-        }
-        this.speed.pause();
-        return;
-      }
+      case "tool.started":
       case "tool.updated": {
-        if (!isSettledToolStatus(event.status)) {
+        if (
+          isCompactionTool(event.kind, event.title) ||
+          this.compactionCalls.has(event.callId)
+        ) {
+          this.compactionCalls.add(event.callId);
+          this.speed.pause();
+          return;
+        }
+        const settled = isSettledToolStatus(event.status);
+        const hasOutput = Boolean(
+          (event.type === "tool.updated" && event.detail) ||
+            event.preview?.output,
+        );
+        if (!settled) {
           const next = estimateToolInputTokens(event.title, event.preview);
           const prev = this.toolTokens.get(event.callId) ?? 0;
           if (next > prev) {
             this.toolTokens.set(event.callId, next);
             this.totalTokens += next - prev;
             this.speed.sample(this.totalTokens, nowMs);
+            if (hasOutput) {
+              this.speed.pause();
+            }
+          } else {
+            this.speed.pause();
           }
+        } else {
+          this.speed.pause();
         }
-        this.speed.pause();
         return;
       }
       case "approval.requested":
-      case "question.asked": {
+      case "question.asked":
+      case "interjection": {
         this.speed.pause();
         return;
       }
@@ -420,6 +446,7 @@ export class TurnSpeedTracker {
     const rate = this.speed.finish(this.totalTokens, nowMs);
     this.totalTokens = 0;
     this.toolTokens.clear();
+    this.compactionCalls.clear();
     this.planTokens.clear();
     return rate;
   }
@@ -428,6 +455,7 @@ export class TurnSpeedTracker {
     this.speed.reset();
     this.totalTokens = 0;
     this.toolTokens.clear();
+    this.compactionCalls.clear();
     this.planTokens.clear();
   }
 }

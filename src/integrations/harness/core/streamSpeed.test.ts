@@ -30,6 +30,24 @@ describe("estimateStreamTokens", () => {
       6,
     );
   });
+
+  it("handles multi-byte emoji surrogate pairs and lone surrogates accurately", () => {
+    // Multi-codepoint emoji sequence: 👨‍👩‍👧‍👦 = 4 surrogate-pair emojis + 3 ZWJ (0x200d < 0x2e00)
+    expect(estimateStreamTokens("👨‍👩‍👧‍👦")).toBeCloseTo(
+      4 * 0.85 + 3 * 0.33,
+      6,
+    );
+    // Two adjacent surrogate pairs: 🚀🎉 = 2 code points (4 UTF-16 code units)
+    expect(estimateStreamTokens("🚀🎉")).toBeCloseTo(2 * 0.85, 6);
+    // Lone high surrogate at end of string
+    expect(estimateStreamTokens("\ud83d")).toBeCloseTo(0.85, 6);
+    // Lone high surrogate followed by ASCII 'a' (must not skip 'a')
+    expect(estimateStreamTokens("\ud83da")).toBeCloseTo(0.85 + 0.25, 6);
+    // Lone low surrogate followed by valid surrogate pair
+    expect(estimateStreamTokens("\ude80🚀")).toBeCloseTo(2 * 0.85, 6);
+    // Control chars (< 0x20, non-whitespace) weight 0.25; tab/newline weight 0.25
+    expect(estimateStreamTokens("\x00\t\n")).toBeCloseTo(3 * 0.25, 6);
+  });
 });
 
 describe("rate validation and formatting", () => {
@@ -235,6 +253,30 @@ describe("StreamSpeed", () => {
     burst.sample(130, 2000); // same-ms arrival adds 20 tokens at t=2000
     expect(burst.average()).toBeCloseTo(120, 1);
   });
+
+  it("does not inflate written or average when Burst 2 opens with same-ms chunks after pause()", () => {
+    const speed = new StreamSpeed();
+    // Burst 1: 100 tok/s over 1000ms (10 -> 110).
+    speed.sample(10, 1000);
+    speed.sample(60, 1500);
+    speed.sample(110, 2000);
+    expect(speed.average()).toBeCloseTo(100, 1);
+
+    // Pause, then open Burst 2 with two same-ms chunks at t=2600 (120 -> 220).
+    // Those opening tokens have no measured duration yet and must only advance
+    // the Burst 2 anchor without inflating Burst 1's written total.
+    speed.pause();
+    speed.sample(120, 2600);
+    speed.sample(220, 2600);
+    expect(speed.average()).toBeCloseTo(100, 1);
+    expect(speed.isActivelyWriting()).toBe(false);
+
+    // Subsequent timed writing in Burst 2 at 100 tok/s over 500ms (220 -> 270).
+    speed.sample(270, 3100);
+    expect(speed.isActivelyWriting()).toBe(true);
+    expect(speed.reading()).toBeCloseTo(100, 1);
+    expect(speed.average()).toBeCloseTo(100, 1);
+  });
 });
 
 describe("TurnSpeedTracker", () => {
@@ -332,5 +374,168 @@ describe("TurnSpeedTracker", () => {
     // ~102 tokens (title + path + 400 chars add/del) over 1.0s => ~102 tok/s
     expect(rate).toBeGreaterThan(95);
     expect(rate).toBeLessThan(110);
+  });
+
+  it("measures streaming Write/Edit tool-call arguments across tool.updated chunks and pauses on output or completion", () => {
+    const tracker = new TurnSpeedTracker();
+    // Stream Write tool inputs across 3 chunks over 1000ms (~100 tok/s):
+    // 200 ASCII chars per 500ms = 50 tokens per 500ms = 100 tok/s.
+    const line1 = "a".repeat(80);
+    const line2 = "b".repeat(200);
+    const line3 = "c".repeat(200);
+
+    tracker.observe(
+      {
+        type: "tool.started",
+        callId: "write-1",
+        title: "Write src/demo.ts",
+        kind: "edit",
+        status: "in_progress",
+        preview: {
+          kind: "write",
+          path: "src/demo.ts",
+          lines: [{ kind: "add", text: line1 }],
+        },
+      },
+      1000,
+    );
+    tracker.observe(
+      {
+        type: "tool.updated",
+        callId: "write-1",
+        title: "Write src/demo.ts",
+        kind: "edit",
+        status: "in_progress",
+        preview: {
+          kind: "write",
+          path: "src/demo.ts",
+          lines: [
+            { kind: "add", text: line1 },
+            { kind: "add", text: line2 },
+          ],
+        },
+      },
+      1500,
+    );
+    expect(tracker.isActivelyWriting()).toBe(true);
+    expect(tracker.reading()).toBeCloseTo(100, 1);
+
+    tracker.observe(
+      {
+        type: "tool.updated",
+        callId: "write-1",
+        title: "Write src/demo.ts",
+        kind: "edit",
+        status: "in_progress",
+        preview: {
+          kind: "write",
+          path: "src/demo.ts",
+          lines: [
+            { kind: "add", text: line1 },
+            { kind: "add", text: line2 },
+            { kind: "add", text: line3 },
+          ],
+        },
+      },
+      2000,
+    );
+    expect(tracker.isActivelyWriting()).toBe(true);
+    expect(tracker.average()).toBeCloseTo(100, 1);
+
+    // Tool starts emitting execution output while still in_progress -> pauses immediately.
+    tracker.observe(
+      {
+        type: "tool.updated",
+        callId: "write-1",
+        title: "Write src/demo.ts",
+        kind: "edit",
+        status: "in_progress",
+        detail: "Writing file...",
+        preview: {
+          kind: "write",
+          path: "src/demo.ts",
+          lines: [
+            { kind: "add", text: line1 },
+            { kind: "add", text: line2 },
+            { kind: "add", text: line3 },
+          ],
+          output: "ok",
+        },
+      },
+      2400,
+    );
+    expect(tracker.isActivelyWriting()).toBe(false);
+
+    // Settled completion 500ms later must not add wait time or output tokens.
+    tracker.observe(
+      {
+        type: "tool.updated",
+        callId: "write-1",
+        status: "completed",
+        detail: "Wrote 480 bytes ".repeat(200),
+      },
+      2900,
+    );
+    expect(tracker.isActivelyWriting()).toBe(false);
+
+    const rate = tracker.finish(3200);
+    expect(rate).toBeCloseTo(100, 1);
+  });
+
+  it("pauses on interjection and excludes compaction milestones without counting tokens", () => {
+    const tracker = new TurnSpeedTracker();
+    // Burst 1: 100 tok/s over 1000ms (20 -> 120).
+    tracker.observe({ type: "message.delta", text: "a".repeat(80) }, 1000);
+    tracker.observe({ type: "message.delta", text: "b".repeat(200) }, 1500);
+    tracker.observe({ type: "message.delta", text: "c".repeat(200) }, 2000);
+    expect(tracker.isActivelyWriting()).toBe(true);
+    expect(tracker.average()).toBeCloseTo(100, 1);
+
+    // Interjection pauses immediately so the 900ms gap (< IDLE_MS) is excluded.
+    tracker.observe(
+      {
+        type: "interjection",
+        text: "Advisor check failed",
+        customType: "advisor",
+        severity: "concern",
+      },
+      2000,
+    );
+    expect(tracker.isActivelyWriting()).toBe(false);
+
+    // Burst 2 resumes 900ms later at 100 tok/s over 1000ms.
+    tracker.observe({ type: "message.delta", text: "d".repeat(80) }, 2900);
+    tracker.observe({ type: "message.delta", text: "e".repeat(400) }, 3900);
+    expect(tracker.average()).toBeCloseTo(100, 1);
+
+    // Synthetic compaction tools (by kind or title) pause and add 0 tokens.
+    tracker.observe(
+      {
+        type: "tool.started",
+        callId: "compact-1",
+        title: "Compacting conversation context",
+        kind: "compaction",
+        status: "in_progress",
+      },
+      3950,
+    );
+    expect(tracker.isActivelyWriting()).toBe(false);
+    tracker.observe(
+      {
+        type: "tool.started",
+        callId: "compact-2",
+        title: "contextCompaction",
+        status: "in_progress",
+      },
+      4400,
+    );
+    expect(tracker.isActivelyWriting()).toBe(false);
+
+    // Burst 3 resumes 800ms after compaction at 100 tok/s over 1000ms.
+    tracker.observe({ type: "message.delta", text: "f".repeat(80) }, 5200);
+    tracker.observe({ type: "message.delta", text: "g".repeat(400) }, 6200);
+
+    const rate = tracker.finish(6500);
+    expect(rate).toBeCloseTo(100, 1);
   });
 });
