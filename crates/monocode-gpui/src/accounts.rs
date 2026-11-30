@@ -328,13 +328,15 @@ impl Accounts {
     }
     /// React's `accountStatus`: a tone, a word, and an optional detail.
     pub(crate) fn status(&self, kind: Kind, id: &str) -> Status {
-        let key = Key::new(kind, self.profile(id), None);
+        self.status_for(&Key::new(kind, self.profile(id), None))
+    }
+    pub(crate) fn status_for(&self, key: &Key) -> Status {
         let checking = Status {
             tone: Tone::Checking,
             label: "Checking…".into(),
             detail: None,
         };
-        let Some(state) = self.usage.get(&key) else {
+        let Some(state) = self.usage.get(key) else {
             return checking;
         };
         let now = usage::now_ms();

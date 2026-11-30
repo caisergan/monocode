@@ -3365,6 +3365,7 @@ impl Shell {
                     .collect::<Vec<_>>(),
                 "accounts": accounts,
                 "selectedAccounts": selected,
+                "usage": true,
                 "current": current,
             })
         });
@@ -3506,6 +3507,21 @@ impl Shell {
             return request.reply(Ok(json!({"accounts": {}})));
         };
         let refresh = request.params["refresh"] == true;
+        let project_cwd = string(&request.params, "projectId")
+            .and_then(|pid| self.mobile_project_path(&pid, cx).ok());
+        let model = request.params["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                project_cwd
+                    .as_deref()
+                    .and_then(|cwd| self.workspace.preferences.project_providers.get(cwd))
+                    .and_then(|p| p.models.get(kind.id()))
+                    .or_else(|| self.workspace.preferences.default_models.get(kind.id()))
+                    .cloned()
+            });
         let mut accounts: Vec<String> = center
             .read(cx)
             .book
@@ -3518,19 +3534,23 @@ impl Shell {
         }
         center.update(cx, |center, cx| {
             for id in &accounts {
-                let key = crate::accounts::Key::new(kind, center.profile(id), None);
+                let key = crate::accounts::Key::new(kind, center.profile(id), model.as_deref());
                 center.refresh(key, refresh, cx);
             }
         });
         let show_remaining = self.workspace.preferences.show_remaining_usage;
         cx.spawn(async move |_, cx| {
-            // Wait briefly for probes in flight, as the footer would.
-            for _ in 0..50 {
+            // Wait for probes in flight, covering CLI probes up to their 15s timeout.
+            for _ in 0..80 {
                 let fetching = cx
                     .update(|cx| {
                         let center = center.read(cx);
                         accounts.iter().any(|id| {
-                            let key = crate::accounts::Key::new(kind, center.profile(id), None);
+                            let key = crate::accounts::Key::new(
+                                kind,
+                                center.profile(id),
+                                model.as_deref(),
+                            );
                             center.usage.get(&key).is_some_and(|state| state.fetching)
                         })
                     });
@@ -3545,9 +3565,10 @@ impl Shell {
                 let snapshots: serde_json::Map<String, Value> = accounts
                     .iter()
                     .map(|id| {
-                        let key = crate::accounts::Key::new(kind, center.profile(id), None);
+                        let key =
+                            crate::accounts::Key::new(kind, center.profile(id), model.as_deref());
                         let state = center.usage.get(&key);
-                        let status = center.status(kind, id);
+                        let status = center.status_for(&key);
                         let snapshot = state.and_then(|s| s.snapshot.as_ref());
                         let meters = snapshot
                             .map(|s| serialize_usage_meters(&s.windows, now, show_remaining))
@@ -4644,5 +4665,48 @@ mod tests {
         assert!(serialized_groups[1]["models"].is_null());
         assert_eq!(serialized_groups[1]["meters"][0]["title"], "Daily");
         assert_eq!(serialized_groups[1]["meters"][0]["label"], "55% used");
+    }
+
+    #[gpui::test]
+    fn accounts_status_for_reads_model_scoped_usage_keys(cx: &mut gpui::TestAppContext) {
+        let store = Arc::new(Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| crate::accounts::install(store, cx));
+        let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let key = cx.update(|cx| {
+            let center = center.read(cx);
+            crate::accounts::Key::new(
+                Kind::Pi,
+                center.profile(monocode_core::accounts::DEFAULT),
+                Some("pi:anthropic/claude-sonnet"),
+            )
+        });
+        assert_eq!(key.billing, "anthropic");
+        center.update(cx, |center, _| {
+            let mut cached = crate::accounts::Cached::default();
+            cached.complete(Ok(monocode_core::usage::Snapshot {
+                windows: vec![monocode_core::usage::Window {
+                    used_percent: 35.,
+                    minutes: 300,
+                    resets_at: None,
+                }],
+                updated_at: monocode_core::usage::now_ms(),
+                ..Default::default()
+            }));
+            center.usage.insert(key.clone(), cached);
+        });
+        cx.update(|cx| {
+            let center = center.read(cx);
+            assert!(center.status_for(&key).tone == Tone::Ready);
+            assert_eq!(center.status_for(&key).label, "Ready");
+            // Unscoped default Pi key does not collide with the anthropic billing key.
+            let unscoped = crate::accounts::Key::new(
+                Kind::Pi,
+                center.profile(monocode_core::accounts::DEFAULT),
+                None,
+            );
+            assert!(center.status_for(&unscoped).tone == Tone::Checking);
+        });
     }
 }

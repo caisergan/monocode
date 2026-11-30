@@ -5,6 +5,7 @@ import {
   ActivityIndicator,
   Pressable,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from "react-native";
@@ -14,11 +15,12 @@ import { useModelCatalog } from "@/features/models/useModelCatalog";
 import { ProviderLogo } from "@/features/sessions/ProviderLogo";
 import { useDefaultModels } from "@/features/settings/defaultModel";
 import { SettingsPage, SettingsRow } from "@/features/settings/SettingsUI";
+import { useShowUsageBar } from "@/features/settings/usageBar";
 import { projectForRoute } from "@/features/workspace/routing";
 import type { Harness } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { Icon } from "@/ui/Icon";
-import { themedStyles, useColors } from "@/ui/theme";
+import { radii, themedStyles, useColors } from "@/ui/theme";
 
 // Providers, after the desktop's: which provider new sessions from this phone
 // start with, and its model, picked on the provider's own page. Left to the
@@ -33,6 +35,7 @@ export default function ProvidersScreen() {
   const project = projectForRoute(projects, projectId) ?? projects[0];
   const { catalog, error } = useModelCatalog(project?.id);
   const { defaults, setProvider } = useDefaultModels();
+  const [showUsageBar, setShowUsageBar] = useShowUsageBar();
 
   const countFor = (harness: Harness) =>
     catalog?.models.filter((model) => model.harness === harness).length ?? 0;
@@ -106,6 +109,29 @@ export default function ProvidersScreen() {
         </Pressable>
       ) : null}
 
+      <Text style={styles.heading}>Usage</Text>
+      <View style={styles.card}>
+        <SettingsRow
+          icon="metrics"
+          label="Show usage in model bar"
+          onPress={() => {
+            void Haptics.selectionAsync();
+            setShowUsageBar(!showUsageBar);
+          }}
+          accessory={
+            <Switch
+              accessibilityLabel="Show usage in model bar"
+              value={showUsageBar}
+              onValueChange={setShowUsageBar}
+              trackColor={{ true: colors.accent }}
+            />
+          }
+        />
+      </View>
+      <Text style={styles.note}>
+        Turn off to hide the quota pill and usage deck from the model picker bar.
+      </Text>
+
       {error ? <Text style={styles.error}>{error}</Text> : null}
     </SettingsPage>
   );
@@ -124,6 +150,13 @@ const useStyles = themedStyles((colors) => ({
   list: {
     marginLeft: -4,
     paddingRight: 4,
+  },
+  card: {
+    backgroundColor: colors.surface,
+    borderRadius: radii.card,
+    borderCurve: "continuous",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
   },
   divider: {
     height: StyleSheet.hairlineWidth,

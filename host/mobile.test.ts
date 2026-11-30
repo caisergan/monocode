@@ -47,7 +47,7 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function setup(options: { withRelay?: boolean; steerable?: boolean; existingDir?: string } = {}) {
+async function setup(options: { withRelay?: boolean; steerable?: boolean; existingDir?: string; usageFetcher?: Parameters<typeof createHostServer>[3] extends infer O ? O extends { usageFetcher?: infer U } ? U : never : never } = {}) {
   const directory = options.existingDir ?? mkdtempSync(join(tmpdir(), "monocode-phone-test-"));
   const store = new HostStore(join(directory, "host.db"));
   const turns: Array<{ input: SendTurnInput; finish: () => void }> = [];
@@ -93,6 +93,7 @@ async function setup(options: { withRelay?: boolean; steerable?: boolean; existi
     port: 3774,
     pushEndpoint: pushUrl,
     relay,
+    usageFetcher: options.usageFetcher,
   });
   const base = await listen(server);
   cleanups.push(async () => {
@@ -665,5 +666,50 @@ describe("direct mobile orchestration bridge", () => {
       }),
     ]);
     second.turns[0].finish();
+  });
+
+  it("advertises usage in models.list and answers accounts.usage for providers including antigravity", async () => {
+    const usageFetcher = vi.fn(async (provider: string) => ({
+      ok: true as const,
+      snapshot: {
+        updatedAt: 1_700_000_000_000,
+        windows: [{ usedPercent: 20, minutes: 300, resetsAt: null }],
+        groups:
+          provider === "antigravity"
+            ? [
+                {
+                  name: "Gemini Models",
+                  models: "Gemini 4 Neon",
+                  windows: [{ usedPercent: 20, minutes: 300, resetsAt: null }],
+                },
+              ]
+            : [],
+      },
+    }));
+    const { pair, project } = await setup({ usageFetcher });
+    const { call } = await pair();
+
+    const catalog = await call("models.list", { projectId: project.id });
+    expect(catalog.usage).toBe(true);
+
+    const antigravity = await call("accounts.usage", {
+      projectId: project.id,
+      provider: "antigravity",
+    });
+    expect(antigravity.accounts.default.status.tone).toBe("ready");
+    expect(antigravity.accounts.default.meters[0].label).toBe("20% used");
+    expect(antigravity.accounts.default.groups).toHaveLength(1);
+    expect(antigravity.accounts.default.groups[0].name).toBe("Gemini Models");
+
+    await call("accounts.usage", {
+      projectId: project.id,
+      provider: "antigravity",
+      refresh: true,
+    });
+    expect(usageFetcher).toHaveBeenCalledTimes(2);
+
+    await expect(
+      call("accounts.usage", { projectId: project.id, provider: "cursor" }),
+    ).rejects.toThrow("Usage is not available for this provider");
   });
 });

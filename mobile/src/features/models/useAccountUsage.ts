@@ -56,13 +56,23 @@ type UsageResponse = { accounts: Record<string, AccountUsageSnapshot> };
 
 const UNSUPPORTED_PROVIDER_PREFIX =
   "Usage is only available for Claude Code and Codex";
+const MACHINE_HOST_UNSUPPORTED = "Account usage shows on your desktop";
 
 function multiProviderError(reason: unknown): string {
   const message = reason instanceof Error ? reason.message : String(reason);
-  return message === "Unsupported mobile operation" ||
+  if (message === MACHINE_HOST_UNSUPPORTED) {
+    return "Update the machine host to show usage here.";
+  }
+  if (
+    message === "Unsupported mobile operation" ||
     message.startsWith(UNSUPPORTED_PROVIDER_PREFIX)
-    ? "Update the desktop app to show usage for this provider."
-    : "Could not refresh usage. Try again.";
+  ) {
+    return "Update the desktop app to show usage for this provider.";
+  }
+  if (message === "Usage is not available for this provider") {
+    return "Usage is not available for this provider.";
+  }
+  return "Could not refresh usage. Try again.";
 }
 
 /** Usage loads independently so the model picker and account choices stay available. */

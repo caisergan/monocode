@@ -9,6 +9,7 @@ import {
   useSessionChoice,
 } from "@/features/models/sessionChoice";
 import type { ModelCatalog } from "@/features/models/types";
+import { setShowUsageBar } from "@/features/settings/usageBar";
 import type { Project } from "@/features/workspace/types";
 
 const desktop = vi.hoisted(() => ({
@@ -377,6 +378,7 @@ describe("model picker command deck and multi-provider usage", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    setShowUsageBar(true);
     desktop.fingerprint = "model-picker-desktop";
     desktop.deviceId = `model-picker-device-${Math.random()}`;
     desktop.listModels.mockResolvedValue(catalog);
@@ -450,14 +452,110 @@ describe("model picker command deck and multi-provider usage", () => {
   });
 
   it("keeps model selection usable with an older desktop", async () => {
+    desktop.fingerprint = "older-desktop";
     desktop.listModels.mockResolvedValue({
       ...catalog,
+      harnesses: [
+        ...catalog.harnesses,
+        { id: "antigravity", label: "Antigravity" },
+        { id: "opencode", label: "OpenCode" },
+      ],
       accounts: undefined,
       selectedAccounts: undefined,
+      usage: undefined,
     });
     await render();
     expect(container.textContent).toContain("GPT");
     expect(container.querySelector('[aria-label^="Account:"]')).toBeNull();
+    expect(desktop.usage).not.toHaveBeenCalled();
+  });
+
+  it("loads all usage-capable providers including claude, codex, and antigravity on a direct machine host", async () => {
+    desktop.fingerprint = "direct-machine-host";
+    desktop.listModels.mockResolvedValue({
+      ...catalog,
+      harnesses: [
+        ...catalog.harnesses,
+        { id: "antigravity", label: "Antigravity" },
+      ],
+      accounts: undefined,
+      selectedAccounts: undefined,
+      usage: true,
+    });
+    desktop.usage.mockImplementation(
+      async (_op: string, params: { provider?: string }) => ({
+        accounts: {
+          default: {
+            status: { tone: "ready", label: "Ready", detail: null },
+            updatedAt: 1,
+            stale: false,
+            meters: [
+              {
+                title: "5h",
+                usedPercent: params.provider === "antigravity" ? 15 : 30,
+                percent: params.provider === "antigravity" ? 15 : 30,
+                label:
+                  params.provider === "antigravity" ? "15% used" : "30% used",
+                reset: "Resets in 2h",
+              },
+            ],
+            ...(params.provider === "antigravity"
+              ? {
+                  groups: [
+                    {
+                      name: "Gemini Models",
+                      models: "Gemini 4 Neon",
+                      meters: [
+                        {
+                          title: "5h",
+                          usedPercent: 15,
+                          percent: 15,
+                          label: "15% used",
+                          reset: "Resets in 2h",
+                        },
+                      ],
+                    },
+                  ],
+                }
+              : {}),
+          },
+        },
+      }),
+    );
+    await render(undefined, true);
+    expect(desktop.usage).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "codex",
+    });
+    expect(desktop.usage).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "claude",
+    });
+    expect(desktop.usage).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "antigravity",
+    });
+    click("Account: Codex");
+    click("Antigravity usage");
+    expect(container.textContent).toContain("Gemini Models");
+    expect(container.textContent).toContain("15% used");
+  });
+
+  it("hides usage pill, deck, and background probes when usage bar setting is disabled", async () => {
+    setShowUsageBar(false);
+    await render(undefined, true);
+    expect(container.querySelector('[aria-label^="Account:"]')).toBeNull();
+    expect(desktop.usage).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("GPT");
+    expect(container.querySelector('[aria-label="Find a model"]')).not.toBeNull();
+
+    // Turning the setting back on restores the usage pill and starts loading usage.
+    await act(async () => {
+      setShowUsageBar(true);
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[aria-label^="Account:"]')).not.toBeNull();
+    expect(desktop.usage).toHaveBeenCalled();
   });
 
   it("shows quota percent in the collapsed pill, opens the slidable usage deck, and refreshes per provider", async () => {

@@ -70,6 +70,7 @@ import {
   searchHostFiles,
 } from "./workspace";
 import { phoneReach, type PhoneReach } from "./tailscale";
+import { HostUsageCache, isUsageProvider, type UsageFetcher } from "./usage";
 
 // The phone app speaks to a paired desktop in requests shaped around what it
 // shows: a workspace, conversations as turns, a project's files and changes.
@@ -165,6 +166,7 @@ export class PhoneLink {
   private stopOrchestration?: () => void;
   private closed = false;
   private readonly name = hostname();
+  private readonly usageCache: HostUsageCache;
 
   constructor(
     private readonly engine: HostEngine,
@@ -173,7 +175,9 @@ export class PhoneLink {
     private readonly port: number,
     private readonly pushEndpoint = PUSH_ENDPOINT,
     private readonly orchestration?: HostOrchestration,
+    usageFetcher?: UsageFetcher,
   ) {
+    this.usageCache = new HostUsageCache(usageFetcher);
     for (const value of engine.store.sessions())
       this.seen.set(value.session.id, stance(value));
     this.stopListening = engine.store.onSessionChange((id) => {
@@ -304,6 +308,8 @@ export class PhoneLink {
       }
       case "models.list":
         return this.models(params);
+      case "accounts.usage":
+        return this.accountUsage(params);
       case "session.start":
         return this.start(params, commandId(id), deviceId);
       case "conversation.send":
@@ -405,8 +411,6 @@ export class PhoneLink {
         return this.worktrees(params);
       default:
         if (method.startsWith("mono.")) throw new Error("Monos live on your desktop");
-        if (method === "accounts.usage")
-          throw new Error("Account usage shows on your desktop");
         throw new Error("This machine can't do that from the phone yet");
     }
   }
@@ -850,6 +854,7 @@ export class PhoneLink {
         label: RUNTIME_MODE_LABEL[id],
         hint: RUNTIME_MODE_HINT[id],
       })),
+      usage: true,
       current: {
         harness: model.harness,
         model: model.id,
@@ -857,6 +862,37 @@ export class PhoneLink {
         runtimeMode: current?.session.runtimeMode ?? defaults.runtimeMode,
       },
     };
+  }
+
+  private async accountUsage(params: Params) {
+    if (!isUsageProvider(params.provider)) {
+      throw new Error("Usage is not available for this provider");
+    }
+    const provider = params.provider;
+    let model =
+      typeof params.model === "string" && params.model.trim()
+        ? params.model.trim()
+        : undefined;
+    if (!model && typeof params.projectId === "string" && params.projectId) {
+      try {
+        const latest = this.engine.store
+          .summaries(params.projectId)
+          .find(
+            (summary) =>
+              !summary.archived &&
+              summary.harness === provider &&
+              typeof summary.model === "string" &&
+              summary.model.trim().length > 0,
+          );
+        if (latest?.model) model = latest.model;
+      } catch {
+        /* ignore unknown projectId; provider usage still works globally */
+      }
+    }
+    return this.usageCache.read(provider, {
+      refresh: params.refresh === true,
+      model,
+    });
   }
 
   /** The model sheet's choice, keeping only what this host can run. */
