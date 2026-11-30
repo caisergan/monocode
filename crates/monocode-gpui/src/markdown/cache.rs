@@ -23,8 +23,9 @@ impl PreparedInline {
         let mut text = String::new();
         let mut prepared = Vec::new();
         let mut fonts = Vec::new();
-        let mut links = Vec::new();
-        let mut urls = Vec::new();
+        let mut links: Vec<Range<usize>> = Vec::new();
+        let mut urls: Vec<String> = Vec::new();
+        let mut last_link: Option<(&str, u32)> = None;
         let mut word = 0;
         for run in runs {
             let start = text.len();
@@ -52,9 +53,19 @@ impl PreparedInline {
             if style.code || style.math {
                 fonts.push((range.clone(), crate::fonts::mono().into()));
             }
-            if let Some(url) = &style.link {
-                links.push(range.clone());
-                urls.push(url.clone());
+            if let Some(url) = run.style.link.as_deref() {
+                if last_link == Some((url, style.link_id))
+                    && let Some(prev) = links.last_mut()
+                    && prev.end == range.start
+                {
+                    prev.end = range.end;
+                } else {
+                    links.push(range.clone());
+                    urls.push(url.to_owned());
+                }
+                last_link = Some((url, style.link_id));
+            } else {
+                last_link = None;
             }
             prepared.push(PreparedRun {
                 range,

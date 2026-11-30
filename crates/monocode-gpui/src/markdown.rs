@@ -548,187 +548,234 @@ fn rich_inline(
 ) -> AnyElement {
     let mut children = Vec::new();
     let mut offset = 0;
-    for (run_ix, run) in runs.iter().enumerate() {
-        let style = &run.style;
-        let file_link = is_file_link_chip(run);
-        if style.code || file_link {
-            let text = run.text.clone();
-            let file_code = style.code
-                && is_file_chip(&text)
-                && style.link.as_deref().is_none_or(is_file_link);
-            let show_file_icon = file_link || file_code;
-            let icon_source = file_chip_icon_source(&text, style.link.as_deref());
-            let target = style
-                .link
-                .clone()
-                .or_else(|| file_code.then(|| text.clone()));
-            let clickable = target.is_some();
-            let styled = StyledText::new(text.clone());
-            let layout = styled.layout().clone();
-            let selected = selection.as_ref().map(|s| {
-                let selected = s.offset(offset);
-                if clickable {
-                    selected.with_cursor(gpui::CursorStyle::PointingHand)
-                } else {
-                    selected
+    for group in inline_groups(runs) {
+        match group {
+            InlineGroup::Code {
+                start: run_ix,
+                runs: group,
+            }
+            | InlineGroup::FileLink {
+                start: run_ix,
+                runs: group,
+            } => {
+                let file_link = matches!(group.first(), Some(run) if !run.style.code);
+                let link = group.first().and_then(|run| run.style.link.as_deref());
+                let text: String = group.iter().map(|run| run.text.as_str()).collect();
+                let file_code = !file_link && is_file_chip(&text) && link.is_none_or(is_file_link);
+                let show_file_icon = file_link || file_code;
+                let icon_source = file_chip_icon_source(&text, link);
+                let target = link
+                    .map(str::to_owned)
+                    .or_else(|| file_code.then(|| text.clone()));
+                let clickable = target.is_some();
+                let full_search = group
+                    .first()
+                    .and_then(|run| run.style.search)
+                    .filter(|&current| group.iter().all(|run| run.style.search == Some(current)));
+                let mut highlights = Vec::new();
+                let mut at = 0;
+                for run in group {
+                    let end = at + run.text.len();
+                    let style = &run.style;
+                    let background_color = if full_search.is_none() {
+                        style.search.map(search::search_background)
+                    } else {
+                        None
+                    };
+                    if at < end
+                        && (background_color.is_some()
+                            || style.bold
+                            || style.italic
+                            || style.strikethrough)
+                    {
+                        highlights.push((
+                            at..end,
+                            HighlightStyle {
+                                background_color,
+                                font_weight: style.bold.then_some(FontWeight::SEMIBOLD),
+                                font_style: style.italic.then_some(FontStyle::Italic),
+                                strikethrough: style.strikethrough.then_some(StrikethroughStyle {
+                                    thickness: px(1.),
+                                    color: None,
+                                }),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    at = end;
                 }
-            });
-            let clicked_selection = selected.clone();
-            let child = styled.into_any_element();
-            let child = if let Some(selected) = selected {
-                selected.wrap(text.clone().into(), layout, child)
-            } else {
-                child
-            };
-            let chip_debug_id = id.clone();
-            let icon_debug_id = id.clone();
-            let text_debug_id = id.clone();
-            children.push(
-                div()
-                    .id(SharedString::from(format!("{id}-code-{run_ix}")))
-                    .debug_selector(move || format!("{chip_debug_id}-chip-{run_ix}"))
-                    .flex()
-                    .items_start()
-                    .gap_1()
-                    .min_h(px(24.))
-                    .min_w_0()
-                    .max_w_full()
-                    .px(px(6.))
-                    .rounded(px(6.))
-                    .bg(style
-                        .search
-                        .map(search::search_background)
-                        .unwrap_or_else(|| content(0.08)))
-                    .font_family(crate::fonts::mono())
-                    .text_size(px(font_size * 0.8))
-                    .line_height(px(24.))
-                    .text_color(content(1.))
-                    .when_some(target, |d, path| {
-                        let menu_path = path.clone();
-                        d.cursor(gpui::CursorStyle::PointingHand)
-                            .hover(|s| s.bg(content(0.13)))
-                            .on_click(move |event, window, cx| {
-                                if activate_link(event, clicked_selection.as_ref()) {
-                                    open_link(&path, window, cx)
-                                }
-                            })
-                            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                                link_menu(&menu_path, event.position, window, cx);
-                                cx.stop_propagation();
-                            })
-                    })
-                    .when(show_file_icon, |d| {
-                        d.child(
-                            div()
-                                .debug_selector(move || {
-                                    format!("{icon_debug_id}-file-icon-{run_ix}")
-                                })
-                                .flex_shrink_0()
-                                .h(px(24.))
-                                .flex()
-                                .items_center()
-                                .child(crate::activity::file_icon(icon_source, 14.)),
-                        )
-                    })
-                    .child(
-                        // GPUI measures a text leaf's min-content width unwrapped, so a
-                        // bare flex child cannot shrink below its single-line width and
-                        // overflows past max_w_full() instead of wrapping inside the chip.
-                        div()
-                            .debug_selector(move || format!("{text_debug_id}-chip-text-{run_ix}"))
-                            .min_w_0()
-                            .child(child),
-                    )
-                    .into_any_element(),
-            );
-            offset += run.text.len();
-            continue;
-        }
-        for (part_ix, part) in run.text.split_inclusive(char::is_whitespace).enumerate() {
-            let text = part.trim_end_matches(char::is_whitespace);
-            if !text.is_empty() {
-                let alpha = if style.link.is_some() || style.math {
-                    1.
+                let styled = if highlights.is_empty() {
+                    StyledText::new(text.clone())
                 } else {
-                    let value = fade.map_or(1., |fade| fade.opacity(word));
-                    word += 1;
-                    value
+                    StyledText::new(text.clone()).with_highlights(highlights)
                 };
-                let color = if style.link.is_some() {
-                    accent_color()
-                } else if style.bold || style.italic {
-                    content(tone.strong())
-                } else {
-                    content(tone.prose())
-                };
-                let base_opacity = color.a;
-                let mut opaque_color = color;
-                opaque_color.a = 1.;
-                let highlight = HighlightStyle {
-                    color: Some(opaque_color),
-                    background_color: style.search.map(search::search_background),
-                    fade_out: Some(1. - base_opacity),
-                    font_weight: style.bold.then_some(FontWeight::SEMIBOLD),
-                    font_style: style.italic.then_some(FontStyle::Italic),
-                    strikethrough: style.strikethrough.then_some(StrikethroughStyle {
-                        thickness: px(1.),
-                        color: None,
-                    }),
-                    ..Default::default()
-                };
-                let link = style.link.clone();
-                let menu_link = link.clone();
-                let styled =
-                    StyledText::new(text.to_owned()).with_highlights([(0..text.len(), highlight)]);
                 let layout = styled.layout().clone();
-                let child = styled.into_any_element();
                 let selected = selection.as_ref().map(|s| {
                     let selected = s.offset(offset);
-                    if link.is_some() {
+                    if clickable {
                         selected.with_cursor(gpui::CursorStyle::PointingHand)
                     } else {
                         selected
                     }
                 });
                 let clicked_selection = selected.clone();
+                let child = styled.into_any_element();
                 let child = if let Some(selected) = selected {
-                    selected.wrap(text.to_owned().into(), layout, child)
+                    selected.wrap(text.clone().into(), layout, child)
                 } else {
                     child
                 };
+                let chip_debug_id = id.clone();
+                let icon_debug_id = id.clone();
+                let text_debug_id = id.clone();
                 children.push(
                     div()
-                        .id(SharedString::from(format!("{id}-{run_ix}-{part_ix}")))
-                        .debug_selector(move || format!("rich-prose-{run_ix}-{part_ix}"))
+                        .id(SharedString::from(format!("{id}-code-{run_ix}")))
+                        .debug_selector(move || format!("{chip_debug_id}-chip-{run_ix}"))
+                        .flex()
+                        .items_start()
+                        .gap_1()
+                        .min_h(px(24.))
+                        .min_w_0()
                         .max_w_full()
-                        .text_size(px(font_size))
+                        .px(px(6.))
+                        .rounded(px(6.))
+                        .bg(full_search
+                            .map(search::search_background)
+                            .unwrap_or_else(|| content(0.08)))
+                        .font_family(crate::fonts::mono())
+                        .text_size(px(font_size * 0.8))
                         .line_height(px(24.))
-                        .opacity(alpha)
-                        .when(link.is_some(), |d| {
+                        .text_color(content(1.))
+                        .when_some(target, |d, path| {
+                            let menu_path = path.clone();
                             d.cursor(gpui::CursorStyle::PointingHand)
+                                .hover(|s| s.bg(content(0.13)))
+                                .on_click(move |event, window, cx| {
+                                    if activate_link(event, clicked_selection.as_ref()) {
+                                        open_link(&path, window, cx)
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                    link_menu(&menu_path, event.position, window, cx);
+                                    cx.stop_propagation();
+                                })
                         })
-                        .child(child)
-                        .on_click(move |event, window, cx| {
-                            if let Some(url) = &link
-                                && activate_link(event, clicked_selection.as_ref())
-                            {
-                                open_link(url, window, cx);
-                            }
+                        .when(show_file_icon, |d| {
+                            d.child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("{icon_debug_id}-file-icon-{run_ix}")
+                                    })
+                                    .flex_shrink_0()
+                                    .h(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .child(crate::activity::file_icon(icon_source, 14.)),
+                            )
                         })
-                        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                            if let Some(url) = &menu_link {
-                                link_menu(url, event.position, window, cx);
-                                cx.stop_propagation();
-                            }
-                        })
+                        .child(
+                            // GPUI measures a text leaf's min-content width unwrapped, so a
+                            // bare flex child cannot shrink below its single-line width and
+                            // overflows past max_w_full() instead of wrapping inside the chip.
+                            div()
+                                .debug_selector(move || format!("{text_debug_id}-chip-text-{run_ix}"))
+                                .min_w_0()
+                                .child(child),
+                        )
                         .into_any_element(),
                 );
+                offset += text.len();
             }
-            offset += part.len();
-            if part.ends_with('\n') {
-                children.push(div().w_full().h(px(0.)).into_any_element());
-            } else if part.len() > text.len() {
-                children.push(div().w(px(font_size * 0.25)).h(px(1.)).into_any_element());
+            InlineGroup::Prose { start: run_ix, run } => {
+                let style = &run.style;
+                for (part_ix, part) in run.text.split_inclusive(char::is_whitespace).enumerate() {
+                    let text = part.trim_end_matches(char::is_whitespace);
+                    if !text.is_empty() {
+                        let alpha = if style.link.is_some() || style.math {
+                            1.
+                        } else {
+                            let value = fade.map_or(1., |fade| fade.opacity(word));
+                            word += 1;
+                            value
+                        };
+                        let color = if style.link.is_some() {
+                            accent_color()
+                        } else if style.bold || style.italic {
+                            content(tone.strong())
+                        } else {
+                            content(tone.prose())
+                        };
+                        let base_opacity = color.a;
+                        let mut opaque_color = color;
+                        opaque_color.a = 1.;
+                        let highlight = HighlightStyle {
+                            color: Some(opaque_color),
+                            background_color: style.search.map(search::search_background),
+                            fade_out: Some(1. - base_opacity),
+                            font_weight: style.bold.then_some(FontWeight::SEMIBOLD),
+                            font_style: style.italic.then_some(FontStyle::Italic),
+                            strikethrough: style.strikethrough.then_some(StrikethroughStyle {
+                                thickness: px(1.),
+                                color: None,
+                            }),
+                            ..Default::default()
+                        };
+                        let link = style.link.clone();
+                        let menu_link = link.clone();
+                        let styled = StyledText::new(text.to_owned())
+                            .with_highlights([(0..text.len(), highlight)]);
+                        let layout = styled.layout().clone();
+                        let child = styled.into_any_element();
+                        let selected = selection.as_ref().map(|s| {
+                            let selected = s.offset(offset);
+                            if link.is_some() {
+                                selected.with_cursor(gpui::CursorStyle::PointingHand)
+                            } else {
+                                selected
+                            }
+                        });
+                        let clicked_selection = selected.clone();
+                        let child = if let Some(selected) = selected {
+                            selected.wrap(text.to_owned().into(), layout, child)
+                        } else {
+                            child
+                        };
+                        children.push(
+                            div()
+                                .id(SharedString::from(format!("{id}-{run_ix}-{part_ix}")))
+                                .debug_selector(move || format!("rich-prose-{run_ix}-{part_ix}"))
+                                .max_w_full()
+                                .text_size(px(font_size))
+                                .line_height(px(24.))
+                                .opacity(alpha)
+                                .when(link.is_some(), |d| {
+                                    d.cursor(gpui::CursorStyle::PointingHand)
+                                })
+                                .child(child)
+                                .on_click(move |event, window, cx| {
+                                    if let Some(url) = &link
+                                        && activate_link(event, clicked_selection.as_ref())
+                                    {
+                                        open_link(url, window, cx);
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                    if let Some(url) = &menu_link {
+                                        link_menu(url, event.position, window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .into_any_element(),
+                        );
+                    }
+                    offset += part.len();
+                    if part.ends_with('\n') {
+                        children.push(div().w_full().h(px(0.)).into_any_element());
+                    } else if part.len() > text.len() {
+                        children.push(div().w(px(font_size * 0.25)).h(px(1.)).into_any_element());
+                    }
+                }
             }
         }
     }
@@ -829,20 +876,14 @@ fn is_file_chip(text: &str) -> bool {
     is_file_name(name)
 }
 
-fn is_file_link_chip(run: &InlineRun) -> bool {
-    if run.style.code {
-        return false;
-    }
-    let Some(url) = run.style.link.as_deref() else {
-        return false;
-    };
+fn is_file_link_chip_text(text: &str, url: &str) -> bool {
     if !is_file_link(url) {
         return false;
     }
-    if is_file_chip(&run.text) {
+    if is_file_chip(text) {
         return true;
     }
-    let label = crate::activity::strip_file_location(run.text.trim());
+    let label = crate::activity::strip_file_location(text.trim());
     if label.is_empty() || label.ends_with(['/', '\\']) {
         return false;
     }
@@ -851,6 +892,105 @@ fn is_file_link_chip(run: &InlineRun) -> bool {
     label_name == target_name.as_ref()
         && (is_file_name(target_name.as_ref())
             || crate::file_icons::file_icon_name(target_name.as_ref()) != "file")
+}
+
+fn is_file_link_chip_runs(runs: &[InlineRun], url: &str) -> bool {
+    match runs {
+        [] => false,
+        [run] => is_file_link_chip_text(&run.text, url),
+        _ => {
+            let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+            is_file_link_chip_text(&text, url)
+        }
+    }
+}
+
+#[cfg(test)]
+fn is_file_link_chip(run: &InlineRun) -> bool {
+    if run.style.code {
+        return false;
+    }
+    let Some(url) = run.style.link.as_deref() else {
+        return false;
+    };
+    is_file_link_chip_text(&run.text, url)
+}
+
+enum InlineGroup<'a> {
+    Code { start: usize, runs: &'a [InlineRun] },
+    FileLink { start: usize, runs: &'a [InlineRun] },
+    Prose { start: usize, run: &'a InlineRun },
+}
+
+fn same_link_group(a: &InlineRun, b: &InlineRun) -> bool {
+    a.style.link.is_some() && a.style.link == b.style.link && a.style.link_id == b.style.link_id
+}
+
+fn same_code_group(a: &InlineRun, b: &InlineRun) -> bool {
+    a.style.code
+        && b.style.code
+        && a.style.code_id == b.style.code_id
+        && a.style.link == b.style.link
+        && a.style.link_id == b.style.link_id
+}
+
+fn inline_groups(runs: &[InlineRun]) -> Vec<InlineGroup<'_>> {
+    let mut groups = Vec::with_capacity(runs.len());
+    let mut i = 0;
+    while i < runs.len() {
+        let run = &runs[i];
+        if let Some(url) = run.style.link.as_deref() {
+            let mut j = i + 1;
+            while j < runs.len() && same_link_group(run, &runs[j]) {
+                j += 1;
+            }
+            let link_runs = &runs[i..j];
+            if !link_runs.iter().any(|r| r.style.code) && is_file_link_chip_runs(link_runs, url) {
+                groups.push(InlineGroup::FileLink {
+                    start: i,
+                    runs: link_runs,
+                });
+            } else {
+                let mut k = i;
+                while k < j {
+                    if runs[k].style.code {
+                        let mut end = k + 1;
+                        while end < j && same_code_group(&runs[k], &runs[end]) {
+                            end += 1;
+                        }
+                        groups.push(InlineGroup::Code {
+                            start: k,
+                            runs: &runs[k..end],
+                        });
+                        k = end;
+                    } else {
+                        groups.push(InlineGroup::Prose {
+                            start: k,
+                            run: &runs[k],
+                        });
+                        k += 1;
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        if run.style.code {
+            let mut j = i + 1;
+            while j < runs.len() && same_code_group(run, &runs[j]) {
+                j += 1;
+            }
+            groups.push(InlineGroup::Code {
+                start: i,
+                runs: &runs[i..j],
+            });
+            i = j;
+            continue;
+        }
+        groups.push(InlineGroup::Prose { start: i, run });
+        i += 1;
+    }
+    groups
 }
 
 fn file_chip_icon_source<'a>(text: &'a str, link: Option<&'a str>) -> &'a str {
@@ -866,7 +1006,9 @@ fn file_chip_icon_source<'a>(text: &'a str, link: Option<&'a str>) -> &'a str {
 }
 
 pub(super) fn uses_rich_inline(runs: &[InlineRun]) -> bool {
-    runs.iter().any(|run| run.style.code || is_file_link_chip(run))
+    inline_groups(runs)
+        .into_iter()
+        .any(|group| !matches!(group, InlineGroup::Prose { .. }))
 }
 
 /// Bind preview links to their document, independent of the focused pane.
@@ -1882,5 +2024,159 @@ mod rich_wrap_tests {
             chip_text.size.height > px(24.),
             "nested list inline code text did not wrap with selection: {chip_text:?}"
         );
+    }
+
+    #[gpui::test]
+    fn leading_underscore_and_escaped_file_links_render_as_single_chips(cx: &mut TestAppContext) {
+        let md = "- [models/_layout.tsx](file:///repo/mobile/app/models/_layout.tsx), [models/index.tsx](file:///repo/mobile/app/models/index.tsx), [_layout.tsx](file:///repo/mobile/app/_layout.tsx): Wired `ModalSheet`";
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| FileLinkFixture::new(md, window, cx))
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        // Each file link must stay a single chip (indices 0, 2, 4), with no split
+        // prose run rendered before `layout.tsx`.
+        let first = visual
+            .debug_bounds("agy-chip-0")
+            .expect("models/_layout.tsx must render as one file chip");
+        assert!(visual.debug_bounds("agy-file-icon-0").is_some());
+        assert!(visual.debug_bounds("rich-prose-0-0").is_none());
+
+        assert!(visual.debug_bounds("agy-chip-2").is_some());
+        assert!(visual.debug_bounds("agy-file-icon-2").is_some());
+
+        let third = visual
+            .debug_bounds("agy-chip-4")
+            .expect("_layout.tsx must render as one file chip");
+        assert!(visual.debug_bounds("agy-file-icon-4").is_some());
+        assert!(visual.debug_bounds("rich-prose-4-0").is_none());
+
+        visual.simulate_click(first.center(), gpui::Modifiers::none());
+        visual.simulate_click(third.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        let opened = window
+            .update(visual, |view, _, _| view.opened.borrow().clone())
+            .unwrap();
+        assert_eq!(
+            opened,
+            vec![
+                "/repo/mobile/app/models/_layout.tsx",
+                "/repo/mobile/app/_layout.tsx",
+            ]
+        );
+    }
+
+    #[test]
+    fn fragmented_and_styled_file_links_keep_chip_identity() {
+        // Unescaped and escaped leading underscores, brackets, and bold filename parts.
+        for (md, expected_text, expected_url) in [
+            (
+                "[models/_layout.tsx](file:///repo/models/_layout.tsx)",
+                "models/_layout.tsx",
+                "file:///repo/models/_layout.tsx",
+            ),
+            (
+                "[_layout.tsx](file:///repo/_layout.tsx)",
+                "_layout.tsx",
+                "file:///repo/_layout.tsx",
+            ),
+            (
+                r"[models/\_layout.tsx](file:///repo/models/_layout.tsx)",
+                "models/_layout.tsx",
+                "file:///repo/models/_layout.tsx",
+            ),
+            (
+                "[app/[id]/page.tsx](file:///repo/app/[id]/page.tsx)",
+                "app/[id]/page.tsx",
+                "file:///repo/app/[id]/page.tsx",
+            ),
+            (
+                r"[app/\[id\]/page.tsx](file:///repo/app/[id]/page.tsx)",
+                "app/[id]/page.tsx",
+                "file:///repo/app/[id]/page.tsx",
+            ),
+        ] {
+            let tree = crate::markdown_model::parse_full(md);
+            let Block::Paragraph { runs } = &tree.blocks[0].block else {
+                panic!("expected paragraph for {md}");
+            };
+            assert_eq!(
+                runs.len(),
+                1,
+                "expected one coalesced run for {md}: {runs:?}"
+            );
+            assert_eq!(runs[0].text, expected_text);
+            assert_eq!(runs[0].style.link.as_deref(), Some(expected_url));
+            assert!(is_file_link_chip(&runs[0]), "expected file chip for {md}");
+        }
+
+        // Prose link with bold filename must stay a plain prose link, not split into a chip.
+        let prose_tree = crate::markdown_model::parse_full(
+            "[See **ModelPicker.tsx**](file:///repo/ModelPicker.tsx)",
+        );
+        let Block::Paragraph { runs } = &prose_tree.blocks[0].block else {
+            panic!("expected paragraph");
+        };
+        assert!(
+            !uses_rich_inline(runs),
+            "prose link with bold filename should not become a partial file chip: {runs:?}"
+        );
+
+        // Two adjacent links sharing the same URL must remain separate runs.
+        let adjacent_tree =
+            crate::markdown_model::parse_full("[a.rs](file:///repo/a.rs)[b.rs](file:///repo/a.rs)");
+        let Block::Paragraph { runs } = &adjacent_tree.blocks[0].block else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(runs.len(), 2, "adjacent links must not merge: {runs:?}");
+        assert_eq!(runs[0].text, "a.rs");
+        assert_eq!(runs[1].text, "b.rs");
+
+        // Styled file link parts stay grouped into a single file-link chip.
+        let styled_tree = crate::markdown_model::parse_full(
+            "[models/**_layout.tsx**](file:///repo/models/_layout.tsx)",
+        );
+        let Block::Paragraph { runs } = &styled_tree.blocks[0].block else {
+            panic!("expected paragraph");
+        };
+        let groups = inline_groups(runs);
+        assert_eq!(groups.len(), 1);
+        assert!(matches!(groups[0], InlineGroup::FileLink { .. }));
+
+        // Mixed code and prose inside one link only chips the code span, never the prose.
+        let mixed_tree =
+            crate::markdown_model::parse_full("[`code` file.rs](file:///repo/file.rs)");
+        let Block::Paragraph { runs } = &mixed_tree.blocks[0].block else {
+            panic!("expected paragraph");
+        };
+        let groups = inline_groups(runs);
+        assert_eq!(groups.len(), 2);
+        assert!(matches!(groups[0], InlineGroup::Code { .. }));
+        assert!(matches!(groups[1], InlineGroup::Prose { .. }));
+
+        // Search highlighting must not split file link chips or inline code chips.
+        let search_tree = crate::markdown_model::parse_full(
+            "[models/_layout.tsx](file:///repo/models/_layout.tsx) and `models/_layout.tsx`",
+        );
+        let mut row = rows(&search_tree.blocks[0].block).remove(0);
+        resolve_file_links(&mut row, "/repo");
+        mark_row(&mut row, "layout", true);
+        let Part::Text { runs, .. } = &row.part else {
+            panic!("expected text row");
+        };
+        let groups = inline_groups(runs);
+        assert_eq!(
+            groups.len(),
+            3,
+            "search splits must stay grouped inside each chip"
+        );
+        assert!(matches!(groups[0], InlineGroup::FileLink { .. }));
+        assert!(matches!(groups[1], InlineGroup::Prose { .. }));
+        assert!(matches!(groups[2], InlineGroup::Code { .. }));
     }
 }
