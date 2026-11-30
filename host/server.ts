@@ -56,6 +56,7 @@ import {
 } from "./workspace";
 import { WorkspaceCommands } from "./workspace-commands";
 import { PHONE_CAPABILITY, PhoneLink } from "./mobile";
+import type { UsageFetcher } from "./usage";
 import { enablePhoneServe, phoneReach } from "./tailscale";
 import { discoverCodexModels } from "../src/integrations/harness/providers/codex/codexCatalog";
 import { discoverClaudeModels } from "../src/integrations/harness/providers/claude/claudeCatalog";
@@ -197,6 +198,7 @@ export function createHostServer(
     relay?: AppRelay;
     appCli?: string;
     orchestration?: HostOrchestration;
+    usageFetcher?: UsageFetcher;
   } = {},
 ) {
   const catalogs = new Map<
@@ -274,6 +276,7 @@ export function createHostServer(
     port,
     options.pushEndpoint,
     orchestration,
+    options.usageFetcher,
   );
   const server = createServer(
     // A phone's message can carry megabytes of attachments over a slow network.

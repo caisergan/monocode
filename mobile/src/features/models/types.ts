@@ -53,6 +53,8 @@ export type ModelCatalog = {
   /** Missing on desktops that predate mobile account switching. */
   accounts?: ModelAccount[];
   selectedAccounts?: Partial<Record<Harness, string>>;
+  /** True when the desktop or direct machine host serves `accounts.usage`. */
+  usage?: boolean;
   /** What the conversation, or a new session in the project, runs with now. */
   current: ModelChoice;
 };

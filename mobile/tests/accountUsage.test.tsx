@@ -292,6 +292,17 @@ describe("multi-provider usage", () => {
     expect(multi.byProvider.antigravity?.refreshing).toBe(false);
   });
 
+  it("explains when an older machine host does not yet serve accounts.usage", async () => {
+    desktop.command.mockRejectedValue(
+      new Error("Account usage shows on your desktop"),
+    );
+    await renderMulti(["antigravity"]);
+    expect(multi.byProvider.antigravity?.error).toBe(
+      "Update the machine host to show usage here.",
+    );
+    expect(multi.byProvider.antigravity?.refreshing).toBe(false);
+  });
+
   it("refreshes a single provider without clobbering other providers", async () => {
     desktop.command.mockImplementation((_method: string, params: { provider: string }) =>
       Promise.resolve(response(`${params.provider} v1`)),

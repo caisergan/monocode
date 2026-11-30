@@ -32,6 +32,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ProviderLogo } from "@/features/sessions/ProviderLogo";
 import { SettingsPage } from "@/features/settings/SettingsUI";
 import { useDefaultModel } from "@/features/settings/defaultModel";
+import { useShowUsageBar } from "@/features/settings/usageBar";
 import { projectForRoute } from "@/features/workspace/routing";
 import type { Harness } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
@@ -314,6 +315,7 @@ function useModelPicker(
     selectedAccountForProvider,
     selectAccountForProvider,
     resolvedProjectId: project?.id,
+    usageProjectId: project?.id ?? (mono ? (projects[0]?.id ?? sessionId) : undefined),
   };
 }
 
@@ -348,6 +350,7 @@ export function ModelList({
   const insets = useSafeAreaInsets();
   const reducedMotion = useReducedMotion();
   const defaultModel = useDefaultModel();
+  const [showUsageBar] = useShowUsageBar();
   const { favorites, recents, isFavorite, toggleFavorite, recordRecent } =
     useModelBookmarks();
 
@@ -367,7 +370,7 @@ export function ModelList({
     accountsForProvider,
     selectedAccountForProvider,
     selectAccountForProvider,
-    resolvedProjectId,
+    usageProjectId,
   } = useModelPicker(projectId, sessionId);
 
   // Local inline search when `showHeader` is enabled; falls back to `externalQuery`
@@ -410,27 +413,19 @@ export function ModelList({
 
   // Build ordered list of usage-capable providers present in the catalog.
   const usageProviders = useMemo<Harness[]>(() => {
-    if (!catalog) return [];
-    const available = catalog.harnesses
+    if (!showUsageBar || !catalog) return [];
+    // Older desktops and older direct hosts predate mobile usage and send
+    // neither `accounts` nor `usage: true`.
+    if (catalog.accounts === undefined && catalog.usage !== true) {
+      return [];
+    }
+    return catalog.harnesses
       .map((h) => h.id)
-      .filter((id) => {
-        if (!reportsProviderUsage(id)) return false;
-        // On older desktops without `accounts`, only include providers that
-        // actually report usage via desktop (hide accountless claude/codex if
-        // accounts field is absent, matching backwards-compat test!).
-        if (
-          (id === "claude" || id === "codex") &&
-          catalog.accounts === undefined
-        ) {
-          return false;
-        }
-        return true;
-      });
-    return available;
-  }, [catalog]);
+      .filter((id) => reportsProviderUsage(id));
+  }, [catalog, showUsageBar]);
 
   const multiUsage = useMultiProviderUsage(
-    usageProviders.length > 0 ? resolvedProjectId : undefined,
+    usageProviders.length > 0 ? usageProjectId : undefined,
     usageProviders,
   );
 
