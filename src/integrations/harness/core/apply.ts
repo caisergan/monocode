@@ -18,6 +18,7 @@ import {
   stubFilePreview,
 } from "./preview";
 import { joinStreamText } from "./streamText";
+import { validTokenRate } from "./streamSpeed";
 import { hasReadableText } from "../../../features/sessions/model/transcriptActivity";
 import { taskListText } from "../../../features/sessions/model/taskList";
 import { isReviewablePlan } from "../../../features/sessions/model/plan";
@@ -248,17 +249,28 @@ export function applyHarnessEvent(
   }
 }
 
+/**
+ * Locate the root user prompt block of the active turn, skipping mid-turn
+ * steered user blocks (`sentAt != null`). Falls back to the last user block
+ * only if every user block carries `sentAt != null`.
+ */
+function findActiveTurnRootUserIndex(blocks: readonly Block[]): number {
+  let fallbackUserIndex = -1;
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index];
+    if (block.role !== "user") continue;
+    if (fallbackUserIndex < 0) fallbackUserIndex = index;
+    if (block.sentAt != null) continue;
+    return index;
+  }
+  return fallbackUserIndex;
+}
+
 function mergeTurnMetrics(
   session: Session,
   event: Extract<HarnessEvent, { type: "turn.metrics" }>,
 ): Session {
-  let userIndex = -1;
-  for (let index = session.blocks.length - 1; index >= 0; index -= 1) {
-    if (session.blocks[index].role === "user") {
-      userIndex = index;
-      break;
-    }
-  }
+  const userIndex = findActiveTurnRootUserIndex(session.blocks);
   if (userIndex < 0) return session;
 
   const current = session.blocks[userIndex];
@@ -266,6 +278,9 @@ function mergeTurnMetrics(
     ...(current.turnMetrics ?? {}),
     ...(event.inputTokens != null ? { inputTokens: event.inputTokens } : {}),
     ...(event.outputTokens != null ? { outputTokens: event.outputTokens } : {}),
+    ...(event.reasoningTokens != null
+      ? { reasoningTokens: event.reasoningTokens }
+      : {}),
     ...(event.cacheReadTokens != null
       ? { cacheReadTokens: event.cacheReadTokens }
       : {}),
@@ -278,6 +293,7 @@ function mergeTurnMetrics(
     ...(event.cacheTtlSeconds != null
       ? { cacheTtlSeconds: event.cacheTtlSeconds }
       : {}),
+    ...(event.costUsd != null ? { costUsd: event.costUsd } : {}),
   };
   const blocks = session.blocks.slice();
   blocks[userIndex] = { ...current, turnMetrics: metrics };
@@ -546,7 +562,11 @@ export function appendSteerUser(
   };
 }
 
-export function stopStreaming(session: Session, endedAt = Date.now()): Session {
+export function stopStreaming(
+  session: Session,
+  endedAt = Date.now(),
+  outputRate?: number,
+): Session {
   const { backgroundTasks: _cleared, ...settled } =
     settlePendingApprovals(session);
   return {
@@ -559,6 +579,7 @@ export function stopStreaming(session: Session, endedAt = Date.now()): Session {
         .filter((block) => !isBareProseStream(block))
         .map(stopBlockProgress),
       endedAt,
+      outputRate,
     ),
   };
 }
@@ -728,24 +749,28 @@ function stopBlockProgress(block: Block): Block {
   };
 }
 
-function stampTurnDuration(blocks: Block[], endedAt: number): Block[] {
-  let lastUser = -1;
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const block = blocks[i];
-    // A message sent mid-turn joined it; the turn is timed from its start.
-    if (block.role === "user" && block.sentAt != null) continue;
-    if (block.role === "user") {
-      lastUser = i;
-      break;
-    }
-  }
+function stampTurnDuration(
+  blocks: Block[],
+  endedAt: number,
+  outputRate?: number,
+): Block[] {
+  const lastUser = findActiveTurnRootUserIndex(blocks);
   if (lastUser < 0) return blocks;
   const user = blocks[lastUser];
-  if (user.durationMs != null || user.startedAt == null) return blocks;
+  // A message sent mid-turn joined it; the turn is timed from its root start.
+  const needsDuration =
+    user.sentAt == null && user.durationMs == null && user.startedAt != null;
+  const validRate = validTokenRate(outputRate);
+  const needsOutputRate =
+    validRate != null && validTokenRate(user.outputRate) == null;
+  if (!needsDuration && !needsOutputRate) return blocks;
   const next = blocks.slice();
   next[lastUser] = {
     ...user,
-    durationMs: Math.max(0, endedAt - user.startedAt),
+    ...(needsDuration
+      ? { durationMs: Math.max(0, endedAt - user.startedAt!) }
+      : {}),
+    ...(needsOutputRate ? { outputRate: validRate } : {}),
   };
   return next;
 }

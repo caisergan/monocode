@@ -2,117 +2,164 @@
 //! the stream's own speed; once it ends the turn's average stays until the
 //! next prompt, which is measured afresh.
 use super::*;
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use monocode_core::speed::{StreamSpeed, format_tok_per_sec, valid_rate};
+use std::time::{Duration, Instant};
 
-/// Long enough to smooth a bursty stream, short enough that a pause shows. Three
-/// seconds across a stream that arrives in bursts reads steady instead of
-/// hopping with every chunk.
-const WINDOW: Duration = Duration::from_millis(3000);
-/// Below this the reading is one burst, not a speed.
-const MEASURED: Duration = Duration::from_millis(500);
-/// No bytes for this long is a tool call or a wait, not writing.
-const IDLE: Duration = Duration::from_millis(1500);
-/// Bytes per token, roughly: the provider counts tokens, the stream arrives in
-/// bytes, and four of them make a token of prose or code.
-const BYTES_PER_TOKEN: f64 = 4.;
 /// The read-out's beat: arrivals land on the spinners' 30 Hz, too fine to read.
 const TICK: Duration = Duration::from_millis(250);
+
+/// Live/paused/settled state for the composer speed indicator's accessibility label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpeedState {
+    /// Model is actively streaming output tokens right now.
+    Writing,
+    /// Turn is still running, but paused on a tool execution, approval,
+    /// question, or idle stall (showing the turn average so far).
+    Paused,
+    /// Turn has settled (showing the last turn's average).
+    Finished,
+}
+
+impl SpeedState {
+    pub(super) fn aria_label(self, shown: &str) -> String {
+        match self {
+            Self::Writing => format!("Writing {shown}"),
+            Self::Paused => format!("Average {shown}"),
+            Self::Finished => format!("Last turn {shown}"),
+        }
+    }
+}
 
 /// Sampled on its own beat while a turn runs, in view or not, so the average
 /// covers the whole reply and not only what was painted.
 #[derive(Default)]
 pub(super) struct LiveSpeed {
-    /// (arrival, bytes written so far), oldest first, inside the window. The
-    /// newest is the last time the reply grew.
-    samples: VecDeque<(Instant, usize)>,
-    /// The window's speed, or None while the reply is not writing.
-    shown: Option<f64>,
-    /// What the turn wrote while it was writing, and how long that took: tool
-    /// calls and waits are in neither, so the average is the model's own speed.
-    written: usize,
-    writing: Duration,
+    speed: StreamSpeed,
+    /// Last `live_pause_epoch` observed from `TranscriptView` so sub-`IDLE`
+    /// tool completions/outputs and steer boundaries pause immediately.
+    pause_epoch: u64,
+    /// Last observed cumulative output tokens, used to detect when a running
+    /// tool's input arguments have stabilized and tool execution has begun.
+    last_tokens: f64,
     /// Samples while a turn runs.
     timer: Option<gpui::Task<()>>,
 }
 
 impl LiveSpeed {
-    /// Takes the reply's size now. `bytes` is the model's whole output so far
-    /// in this turn.
-    fn sample(&mut self, bytes: usize, now: Instant) {
-        let Some(&(at, seen)) = self.samples.back() else {
-            // Nothing written yet is not a start: the wait for the first byte
-            // is not writing time.
-            if bytes > 0 {
-                self.samples.push_back((now, bytes));
-            }
-            return;
-        };
-        let gap = now.duration_since(at);
-        if bytes == seen {
-            if gap > IDLE {
-                // A pause is not writing: the figure goes until bytes arrive.
-                self.shown = None;
-            }
-            return;
-        }
-        if bytes < seen || gap > IDLE {
-            // A rewritten reply, or the first bytes after a pause: when they
-            // began is unknown, so they open a new window and count for nothing.
-            self.samples.clear();
-            self.shown = None;
-        } else {
-            self.writing += gap;
-            self.written += bytes - seen;
-        }
-        self.samples.push_back((now, bytes));
-        while self.samples.len() > 1 && now.duration_since(self.samples[1].0) > WINDOW {
-            self.samples.pop_front();
-        }
-        let (first, start) = self.samples[0];
-        let waited = now.duration_since(first);
-        // A fresh burst has no window yet: dividing a handful of bytes by a
-        // heartbeat is not a speed.
-        if waited >= MEASURED {
-            self.shown = Some((bytes - start) as f64 / BYTES_PER_TOKEN / waited.as_secs_f64());
+    /// Reset for a new turn, optionally seeding a pre-existing token baseline
+    /// (e.g. when attaching to an already-running remote turn) so existing text
+    /// is never counted as an instantaneous burst.
+    pub(super) fn start(&mut self, baseline_tokens: f64, pause_epoch: u64, now: Instant) {
+        self.speed.clear();
+        self.pause_epoch = pause_epoch;
+        self.last_tokens = 0.0;
+        if baseline_tokens.is_finite() && baseline_tokens > 0.0 {
+            self.speed.sample(baseline_tokens, now);
+            self.speed.pause();
+            self.last_tokens = baseline_tokens;
         }
     }
+    /// Record the turn's cumulative estimated output tokens at `now`.
+    pub(super) fn sample(&mut self, total_tokens: f64, now: Instant) {
+        self.speed.sample(total_tokens, now);
+        if total_tokens.is_finite() && total_tokens >= 0.0 {
+            self.last_tokens = total_tokens;
+        }
+    }
+    /// Pause active writing immediately (tool execution, approval, or question).
+    pub(super) fn pause(&mut self) {
+        self.speed.pause();
+    }
+    /// Fold in any just-arrived tokens at `now` and immediately pause.
+    pub(super) fn sample_and_pause(&mut self, total_tokens: f64, now: Instant) {
+        self.sample(total_tokens, now);
+        self.speed.pause();
+    }
+    /// Advance the UI sampler by one tick, immediately pausing on pending user
+    /// approvals/questions, tool completion/output epochs, or stabilized running tools.
+    pub(super) fn tick(
+        &mut self,
+        total_tokens: f64,
+        pause_epoch: u64,
+        tool_running: bool,
+        waiting_for_user: bool,
+        now: Instant,
+    ) {
+        if waiting_for_user {
+            self.pause_epoch = pause_epoch;
+            self.speed.pause();
+            if total_tokens.is_finite() && total_tokens >= 0.0 && total_tokens != self.last_tokens {
+                self.sample(total_tokens, now);
+                self.speed.pause();
+            }
+            return;
+        }
+        if pause_epoch != self.pause_epoch {
+            self.speed.pause();
+            self.pause_epoch = pause_epoch;
+            self.sample(total_tokens, now);
+            if tool_running {
+                self.speed.pause();
+            }
+            return;
+        }
+        if tool_running && total_tokens <= self.last_tokens {
+            self.speed.pause();
+            if total_tokens.is_finite() && total_tokens >= 0.0 && total_tokens < self.last_tokens {
+                self.sample(total_tokens, now);
+            }
+            return;
+        }
+        self.sample(total_tokens, now);
+    }
+    /// True while a live sliding-window speed is active (`"Writing ..."`).
+    pub(super) fn is_actively_writing(&self) -> bool {
+        self.speed.is_actively_writing()
+    }
     /// The turn so far: what it wrote over the time it spent writing.
-    fn average(&self) -> Option<f64> {
-        (self.writing >= MEASURED && self.written > 0)
-            .then(|| self.written as f64 / BYTES_PER_TOKEN / self.writing.as_secs_f64())
+    #[cfg(test)]
+    pub(super) fn average(&self) -> Option<f64> {
+        self.speed.average()
     }
     /// What the footer reads while the turn runs: the speed now, and the
     /// turn's average while a tool call or a wait holds the writing.
-    fn reading(&self) -> Option<f64> {
-        self.shown.or_else(|| self.average())
+    pub(super) fn reading(&self) -> Option<f64> {
+        self.speed.reading()
     }
-    fn clear(&mut self) {
-        self.samples.clear();
-        self.shown = None;
-        self.written = 0;
-        self.writing = Duration::ZERO;
+    /// Finalize the turn, optionally folding in `final_tokens` at `now` before
+    /// computing the average and resetting.
+    pub(super) fn finish(&mut self, final_tokens: Option<f64>, now: Instant) -> Option<f64> {
+        let rate = self.speed.finish(final_tokens, now);
+        self.pause_epoch = 0;
+        self.last_tokens = 0.0;
+        rate
+    }
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        self.speed.clear();
+        self.pause_epoch = 0;
+        self.last_tokens = 0.0;
     }
 }
 
 /// The figure as the footer writes it.
 pub(super) fn speed_label(rate: f64) -> String {
-    if rate < 10. {
-        format!("{rate:.1} tok/s")
-    } else {
-        format!("{rate:.0} tok/s")
-    }
+    format_tok_per_sec(rate).unwrap_or_default()
 }
 
 impl Conversation {
-    /// The figure the footer shows, and whether it is live: the running
-    /// reply's speed while a prompt is answered, that prompt's average once it
-    /// is, until the next prompt.
-    pub(super) fn speed_read_out(&self, cx: &Context<Self>) -> Option<(f64, bool)> {
+    /// The figure the footer shows, and its live/paused/finished state: the
+    /// running reply's speed while a prompt is answered, that prompt's average
+    /// once it is, until the next prompt.
+    pub(super) fn speed_read_out(&self, cx: &Context<Self>) -> Option<(f64, SpeedState)> {
         if self.responding() {
-            return self.live_speed.reading().map(|rate| (rate, true));
+            let rate = self.live_speed.reading().and_then(valid_rate)?;
+            let state = if self.live_speed.is_actively_writing() && !self.needs_approval() {
+                SpeedState::Writing
+            } else {
+                SpeedState::Paused
+            };
+            return Some((rate, state));
         }
         // A message steered into a turn has a receipt of its own with no
         // clock: the turn it joined is the one that was measured.
@@ -122,26 +169,18 @@ impl Conversation {
             .iter()
             .filter(|(_, turn)| turn.joined_turn.is_none())
             .max_by_key(|(at, _)| **at)?;
-        if let Some(rate) = turn.output_rate {
-            return Some((rate, false));
-        }
-        // A turn that was not measured as it streamed, an older one or a
-        // reply that came whole: its output over its run, tool time included,
-        // as its own tooltip counts it.
-        if turn.duration_ms == 0 {
-            return None;
-        }
-        let output = turn
-            .metrics
-            .map(|metrics| metrics.output_tokens)
-            .filter(|tokens| *tokens > 0)
-            .unwrap_or_else(|| (transcript.turn_output_bytes(*at) as u64).div_ceil(4));
-        (output > 0).then(|| (output as f64 / (turn.duration_ms as f64 / 1000.), false))
+        transcript
+            .turn_output_rate(*at, turn)
+            .map(|rate| (rate, SpeedState::Finished))
     }
-    /// A prompt went out: measure its reply from nothing, on the read-out's
-    /// own beat.
+    /// A prompt went out (or attached mid-turn): measure its reply on the
+    /// read-out's own beat, seeding any pre-existing partial output as baseline.
     pub(super) fn begin_live_speed(&mut self, cx: &mut Context<Self>) {
-        self.live_speed.clear();
+        let (baseline, pause_epoch) = {
+            let transcript = self.transcript.read(cx);
+            (transcript.live_output_tokens(), transcript.live_pause_epoch())
+        };
+        self.live_speed.start(baseline, pause_epoch, Instant::now());
         self.live_speed.timer = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -150,10 +189,31 @@ impl Conversation {
                         if !this.responding() {
                             return false;
                         }
-                        let before = this.live_speed.reading().map(speed_label);
-                        let bytes = this.transcript.read(cx).live_output_bytes();
-                        this.live_speed.sample(bytes, Instant::now());
-                        if this.live_speed.reading().map(speed_label) != before {
+                        let before = (
+                            this.live_speed.reading().map(speed_label),
+                            this.live_speed.is_actively_writing(),
+                        );
+                        let (tokens, pause_epoch, tool_running, visible) = {
+                            let transcript = this.transcript.read(cx);
+                            (
+                                transcript.live_output_tokens(),
+                                transcript.live_pause_epoch(),
+                                transcript.live_tool_running(),
+                                transcript.visible,
+                            )
+                        };
+                        this.live_speed.tick(
+                            tokens,
+                            pause_epoch,
+                            tool_running,
+                            this.needs_approval(),
+                            Instant::now(),
+                        );
+                        let after = (
+                            this.live_speed.reading().map(speed_label),
+                            this.live_speed.is_actively_writing(),
+                        );
+                        if after != before && visible {
                             cx.notify();
                         }
                         true
@@ -165,41 +225,83 @@ impl Conversation {
             }
         }));
     }
-    /// The turn ended: its average, for its receipt. None when nothing was
-    /// measured, which a second call after a stop always is.
-    pub(super) fn end_live_speed(&mut self) -> Option<f64> {
-        let average = self.live_speed.average();
-        self.live_speed.clear();
+    /// The turn ended: optionally fold in `final_tokens` sampled before
+    /// `streaming(false)`, return its average, and clear live state + timer.
+    pub(super) fn end_live_speed(&mut self, final_tokens: Option<f64>) -> Option<f64> {
+        let average = self.live_speed.finish(final_tokens, Instant::now());
         self.live_speed.timer = None;
         average
     }
-    /// Keeps the turn's measured average on its receipt, where the footer
-    /// reads it until the next prompt and after a restart.
-    pub(super) fn record_live_speed(&mut self, cx: &mut Context<Self>) {
-        let Some(rate) = self.end_live_speed() else {
-            return;
+    /// Keeps the turn's measured average on its receipt, preferring an exact
+    /// worker-measured `worker_rate` when available and otherwise using the UI
+    /// sampler's average. Returns `true` when a valid rate was recorded.
+    pub(super) fn record_live_speed(
+        &mut self,
+        worker_rate: Option<f64>,
+        final_tokens: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pause_changed =
+            self.transcript.read(cx).live_pause_epoch() != self.live_speed.pause_epoch;
+        if pause_changed {
+            self.live_speed.pause();
+        }
+        let ui_rate = self.end_live_speed(final_tokens).and_then(valid_rate);
+        let Some(rate) = worker_rate.and_then(valid_rate).or(ui_rate) else {
+            return false;
         };
+        let mut recorded = false;
         self.transcript.update(cx, |view, _| {
             if let Some(turn) = view.active_turn()
                 && let Some(info) = view.turns.get_mut(&turn)
             {
                 info.output_rate = Some(rate);
+                recorded = true;
             }
         });
+        recorded
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monocode_core::{
+        agent::{Approval, TurnInfo, TurnMetrics},
+        speed::{IDLE, estimate_tokens, tool_input_tokens},
+        tool::{ToolCall, ToolState},
+        transcript::Row,
+    };
 
-    /// Feeds bytes the way the sampler sees a stream: a little, every tick.
-    fn stream(speed: &mut LiveSpeed, from: usize, to: usize, at: &mut Instant, step: usize) {
-        let mut bytes = from;
-        while bytes < to {
-            bytes = (bytes + step).min(to);
+    /// Feeds tokens the way the sampler sees a stream: a little, every tick.
+    fn stream(speed: &mut LiveSpeed, from: f64, to: f64, at: &mut Instant, step: f64) {
+        let mut tokens = from;
+        while tokens < to {
+            tokens = (tokens + step).min(to);
             *at += TICK;
-            speed.sample(bytes, *at);
+            speed.sample(tokens, *at);
+        }
+    }
+
+    fn text_row(role: &str, text: &str) -> Row {
+        Row {
+            role: role.into(),
+            text: text.into(),
+            first: true,
+            sent_at: None,
+        }
+    }
+
+    fn tool_row(id: &str, name: &str, input: &str, output: &str, state: ToolState) -> Row {
+        let mut call = ToolCall::new(id, name);
+        call.input = input.into();
+        call.output = output.into();
+        call.state = state;
+        Row {
+            role: "tool".into(),
+            text: serde_json::to_string(&call).unwrap(),
+            first: true,
+            sent_at: None,
         }
     }
 
@@ -207,26 +309,32 @@ mod tests {
     fn the_rate_is_the_window_and_a_pause_hides_it() {
         let mut speed = LiveSpeed::default();
         let mut at = Instant::now();
-        // 1,000 bytes a second is 250 tokens a second.
-        stream(&mut speed, 0, 4_000, &mut at, 250);
-        let rate = speed.shown.expect("a window of arrivals");
+        // 250 tokens a second for 4 seconds (62.5 tokens per 250 ms tick).
+        stream(&mut speed, 0.0, 1_000.0, &mut at, 62.5);
+        assert!(speed.is_actively_writing());
+        let rate = speed.reading().expect("a window of arrivals");
         assert!((235. ..=265.).contains(&rate), "got {rate}");
-        // A tool call writes nothing, so the live figure goes and stays gone
-        // on every beat of the pause, not only the first.
+        let last_growth = at;
+        // A tool call writes nothing, so once IDLE passes the live figure clears
+        // and stays cleared on every beat of the pause.
         for _ in 0..12 {
             at += TICK;
-            speed.sample(4_000, at);
-            if at.duration_since(speed.samples.back().unwrap().0) > IDLE {
-                assert_eq!(speed.shown, None, "a stale speed came back in the pause");
+            speed.sample(1_000.0, at);
+            if at.duration_since(last_growth) > IDLE {
+                assert!(
+                    !speed.is_actively_writing(),
+                    "a stale live writing flag came back in the pause"
+                );
             }
         }
-        assert_eq!(speed.shown, None);
+        assert!(!speed.is_actively_writing());
         // The turn's average holds the footer meanwhile.
         let average = speed.reading().expect("the turn so far");
         assert!((235. ..=265.).contains(&average), "got {average}");
         // Writing again reads the new burst, not the pause before it.
-        stream(&mut speed, 4_000, 7_000, &mut at, 250);
-        let rate = speed.shown.expect("the second burst");
+        stream(&mut speed, 1_000.0, 1_750.0, &mut at, 62.5);
+        assert!(speed.is_actively_writing());
+        let rate = speed.reading().expect("the second burst");
         assert!((235. ..=265.).contains(&rate), "got {rate}");
     }
 
@@ -234,28 +342,26 @@ mod tests {
     fn the_average_is_writing_time_and_each_prompt_starts_over() {
         let mut speed = LiveSpeed::default();
         let mut at = Instant::now();
-        // Five seconds before the first byte, then 250 tok/s for four seconds.
+        // Five seconds before the first token, then 250 tok/s for four seconds.
         for _ in 0..20 {
             at += TICK;
-            speed.sample(0, at);
+            speed.sample(0.0, at);
         }
         assert_eq!(speed.reading(), None, "waiting is not a speed");
-        stream(&mut speed, 0, 4_000, &mut at, 250);
+        stream(&mut speed, 0.0, 1_000.0, &mut at, 62.5);
         // A thirty second tool call, then a slower stretch: 125 tok/s for four seconds.
         for _ in 0..120 {
             at += TICK;
-            speed.sample(4_000, at);
+            speed.sample(1_000.0, at);
         }
-        stream(&mut speed, 4_000, 6_000, &mut at, 125);
-        // 6,000 bytes less the two opening samples, over the writing alone:
-        // near 190 tok/s, where the whole 43 s run would say 35.
+        stream(&mut speed, 1_000.0, 1_500.0, &mut at, 31.25);
         let average = speed.average().expect("a measured turn");
         assert!((170. ..=200.).contains(&average), "got {average}");
         // The next prompt is measured from nothing.
         speed.clear();
         assert_eq!(speed.reading(), None);
         assert_eq!(speed.average(), None);
-        stream(&mut speed, 0, 2_000, &mut at, 125);
+        stream(&mut speed, 0.0, 500.0, &mut at, 31.25);
         let average = speed.average().expect("the new prompt's own figure");
         assert!((115. ..=135.).contains(&average), "got {average}");
     }
@@ -265,19 +371,91 @@ mod tests {
         let mut speed = LiveSpeed::default();
         let mut at = Instant::now();
         at += TICK;
-        speed.sample(0, at);
+        speed.sample(0.0, at);
         at += Duration::from_secs(8);
-        speed.sample(9_000, at);
+        speed.sample(2_250.0, at);
         at += TICK;
-        speed.sample(9_000, at);
+        speed.sample(2_250.0, at);
         assert_eq!(speed.reading(), None);
         assert_eq!(speed.average(), None);
     }
 
+    #[test]
+    fn sub_idle_tool_pause_and_epoch_exclude_tool_wait_from_average() {
+        let mut speed = LiveSpeed::default();
+        let mut at = Instant::now();
+        // Stream 100 tok/s for 1 second.
+        stream(&mut speed, 0.0, 100.0, &mut at, 25.0);
+        assert!(speed.is_actively_writing());
+        assert!((speed.average().unwrap() - 100.0).abs() < 1e-6);
+
+        // Tool begins running and input stabilizes; sub-1.5s wait (750ms) pauses
+        // immediately on the first stabilized tick instead of entering `writing`.
+        for _ in 0..3 {
+            at += TICK;
+            speed.tick(100.0, 0, true, false, at);
+            assert!(!speed.is_actively_writing());
+        }
+        // Tool completes (pause_epoch -> 1) and assistant resumes at 100 tok/s.
+        at += TICK;
+        speed.tick(125.0, 1, false, false, at);
+        for tokens in [150.0, 175.0, 200.0] {
+            at += TICK;
+            speed.tick(tokens, 1, false, false, at);
+        }
+        assert!(speed.is_actively_writing());
+        let avg = speed.average().unwrap();
+        assert!((avg - 100.0).abs() < 1e-6, "tool wait leaked: got {avg}");
+    }
+
+    #[test]
+    fn pause_epoch_while_tool_still_running_does_not_open_burst_during_execution() {
+        let mut speed = LiveSpeed::default();
+        let mut at = Instant::now();
+        // Stream 100 tok/s for 1 second.
+        stream(&mut speed, 0.0, 100.0, &mut at, 25.0);
+        assert!((speed.average().unwrap() - 100.0).abs() < 1e-6);
+
+        // Tool adds +10 input tokens AND starts producing output (epoch -> 1) while
+        // still running. Tick must advance baseline without opening an active burst.
+        at += TICK;
+        speed.tick(110.0, 1, true, false, at);
+        assert!(!speed.is_actively_writing());
+
+        // Tool runs for 800ms (< IDLE), then finishes and assistant streams at 100 tok/s.
+        at += Duration::from_millis(800);
+        speed.tick(135.0, 2, false, false, at);
+        for tokens in [160.0, 185.0, 210.0] {
+            at += TICK;
+            speed.tick(tokens, 2, false, false, at);
+        }
+        let avg = speed.average().unwrap();
+        assert!(
+            (avg - 100.0).abs() < 1e-6,
+            "tool run after epoch leaked into average: got {avg}"
+        );
+    }
+
+    #[test]
+    fn formatting_boundaries_and_non_finite_defense() {
+        assert_eq!(speed_label(9.96), "10 tok/s");
+        assert_eq!(speed_label(9.94), "9.9 tok/s");
+        assert_eq!(speed_label(0.4), "0.4 tok/s");
+        assert_eq!(speed_label(0.04), "0.1 tok/s");
+        assert_eq!(speed_label(f64::NAN), "");
+        assert_eq!(speed_label(f64::INFINITY), "");
+        assert_eq!(speed_label(0.0), "");
+        assert_eq!(speed_label(-4.0), "");
+        assert_eq!(SpeedState::Writing.aria_label("42 tok/s"), "Writing 42 tok/s");
+        assert_eq!(SpeedState::Paused.aria_label("42 tok/s"), "Average 42 tok/s");
+        assert_eq!(
+            SpeedState::Finished.aria_label("42 tok/s"),
+            "Last turn 42 tok/s"
+        );
+    }
+
     #[gpui::test]
     fn the_footer_keeps_a_prompts_average_until_the_next_prompt(cx: &mut gpui::TestAppContext) {
-        use monocode_core::agent::{TurnInfo, TurnMetrics};
-        use monocode_core::transcript::Row;
         let store = Arc::new(std::sync::Mutex::new(
             monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
         ));
@@ -300,12 +478,12 @@ mod tests {
             // A turn that just began has nothing to divide yet.
             assert!(v.speed_read_out(cx).is_none());
             let mut at = Instant::now();
-            for bytes in (500..=4_000).step_by(250) {
+            for step in 2..=16 {
                 at += TICK;
-                v.live_speed.sample(bytes, at);
+                v.live_speed.sample(step as f64 * 62.5, at);
             }
-            let (rate, live) = v.speed_read_out(cx).expect("a figure while it writes");
-            assert!(live, "the running reply's own speed");
+            let (rate, state) = v.speed_read_out(cx).expect("a figure while it writes");
+            assert_eq!(state, SpeedState::Writing, "the running reply's own speed");
             assert!((235. ..=265.).contains(&rate), "got {rate}");
             // The turn ends: its average goes on its receipt and stays.
             v.busy = false;
@@ -313,14 +491,14 @@ mod tests {
                 t.patch(1, vec![row("assistant", 4_000)], cx);
                 t.streaming(false, cx);
             });
-            v.record_live_speed(cx);
-            let (average, live) = v.speed_read_out(cx).expect("the finished prompt's average");
-            assert!(!live);
+            assert!(v.record_live_speed(None, None, cx));
+            let (average, state) = v.speed_read_out(cx).expect("the finished prompt's average");
+            assert_eq!(state, SpeedState::Finished);
             assert!((235. ..=265.).contains(&average), "got {average}");
             // Ending twice, as a stop and then the provider's own end do,
             // does not wipe it.
-            v.record_live_speed(cx);
-            assert_eq!(v.speed_read_out(cx), Some((average, false)));
+            assert!(!v.record_live_speed(None, None, cx));
+            assert_eq!(v.speed_read_out(cx), Some((average, SpeedState::Finished)));
             // A message steered into that turn has a clockless receipt after
             // it: the footer still reads the turn that was measured.
             v.transcript.update(cx, |t, _| {
@@ -333,7 +511,7 @@ mod tests {
                     },
                 );
             });
-            assert_eq!(v.speed_read_out(cx), Some((average, false)));
+            assert_eq!(v.speed_read_out(cx), Some((average, SpeedState::Finished)));
             // The next prompt starts from nothing, whatever the last one read.
             v.busy = true;
             v.begin_live_speed(cx);
@@ -355,8 +533,8 @@ mod tests {
                     },
                 );
             });
-            assert_eq!(v.speed_read_out(cx), Some((250., false)));
-            // And one with no metrics by the text it wrote: 4,000 bytes in 4 s.
+            assert_eq!(v.speed_read_out(cx), Some((250., SpeedState::Finished)));
+            // And one with no metrics by the text it wrote: 4,000 ASCII chars = 1,000 tokens in 4 s.
             v.transcript.update(cx, |t, _| {
                 t.turns.insert(
                     1,
@@ -366,7 +544,249 @@ mod tests {
                     },
                 );
             });
-            assert_eq!(v.speed_read_out(cx), Some((250., false)));
+            assert_eq!(v.speed_read_out(cx), Some((250., SpeedState::Finished)));
+        });
+    }
+
+    #[gpui::test]
+    fn final_tail_before_streaming_false_records_fast_reply_and_prefers_worker_rate(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.loaded = true;
+            v.busy = true;
+            v.transcript.update(cx, |t, cx| {
+                t.streaming(true, cx);
+                t.patch(
+                    0,
+                    vec![
+                        text_row("user", "Quick question"),
+                        text_row("assistant", &"a".repeat(32)),
+                    ],
+                    cx,
+                );
+            });
+            // Simulate an initial sample 250ms ago (8 tokens), then final tail arrives
+            // (< 500ms total writing, >= 200ms and >= 4 more tokens) right before finish.
+            let started = Instant::now() - Duration::from_millis(250);
+            let initial_tokens = v.transcript.read(cx).live_output_tokens();
+            assert!((initial_tokens - 8.0).abs() < 1e-6);
+            v.live_speed.sample(initial_tokens, started);
+
+            v.transcript.update(cx, |t, cx| {
+                t.patch(1, vec![text_row("assistant", &"a".repeat(80))], cx);
+            });
+            // Must sample final_tokens BEFORE streaming(false) zeroes live_output_tokens().
+            let final_tokens = v.transcript.read(cx).live_output_tokens();
+            assert!((final_tokens - 20.0).abs() < 1e-6);
+            v.busy = false;
+            v.transcript.update(cx, |t, cx| {
+                t.streaming(false, cx);
+                assert_eq!(t.live_output_tokens(), 0.0);
+                // Force a huge wall-clock duration to prove we recorded active rate, not wall-clock.
+                t.turns.get_mut(&1).unwrap().duration_ms = 60_000;
+            });
+            assert!(v.record_live_speed(None, Some(final_tokens), cx));
+            let (rate, state) = v.speed_read_out(cx).expect("fast reply rate recorded");
+            assert_eq!(state, SpeedState::Finished);
+            assert!(
+                rate > 20.0,
+                "expected active writing rate (~48 tok/s), not wall-clock: got {rate}"
+            );
+
+            // When worker_rate is present, worker_rate takes precedence over UI rate.
+            v.busy = true;
+            v.transcript.update(cx, |t, cx| {
+                t.streaming(true, cx);
+                t.patch(
+                    2,
+                    vec![
+                        text_row("user", "Second question"),
+                        text_row("assistant", &"a".repeat(80)),
+                    ],
+                    cx,
+                );
+            });
+            v.live_speed
+                .sample(8.0, Instant::now() - Duration::from_millis(600));
+            let tail = v.transcript.read(cx).live_output_tokens();
+            v.busy = false;
+            v.transcript.update(cx, |t, cx| t.streaming(false, cx));
+            assert!(v.record_live_speed(Some(91.5), Some(tail), cx));
+            assert_eq!(
+                v.speed_read_out(cx),
+                Some((91.5, SpeedState::Finished))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn pause_and_approval_flip_aria_state_to_average_and_invalid_rates_are_ignored(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.loaded = true;
+            v.busy = true;
+            let mut at = Instant::now();
+            stream(&mut v.live_speed, 0.0, 200.0, &mut at, 25.0);
+            let (_, state) = v.speed_read_out(cx).unwrap();
+            assert_eq!(state, SpeedState::Writing);
+
+            // Pending approval must report Paused ("Average ..."), never "Writing ...".
+            v.approvals.push_back(Approval {
+                id: "req-1".into(),
+                title: "Run cargo test".into(),
+                detail: String::new(),
+                can_remember: false,
+                remembers: Vec::new(),
+            });
+            let (_, state) = v.speed_read_out(cx).unwrap();
+            assert_eq!(state, SpeedState::Paused);
+            assert_eq!(state.aria_label("100 tok/s"), "Average 100 tok/s");
+            v.approvals.clear();
+
+            // Explicit pause (e.g. tool execution) also reports Paused ("Average ...").
+            v.live_speed.pause();
+            let (_, state) = v.speed_read_out(cx).unwrap();
+            assert_eq!(state, SpeedState::Paused);
+
+            // Non-finite / zero / negative persisted rates are rejected cleanly.
+            v.busy = false;
+            for bad in [f64::NAN, f64::INFINITY, 0.0, -12.0] {
+                v.transcript.update(cx, |t, _| {
+                    t.turns.clear();
+                    t.turns.insert(
+                        1,
+                        TurnInfo {
+                            output_rate: Some(bad),
+                            duration_ms: 0,
+                            ..Default::default()
+                        },
+                    );
+                });
+                assert_eq!(v.speed_read_out(cx), None, "bad rate {bad:?} leaked");
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn transcript_token_estimation_boundaries_tool_inputs_and_tooltip_parity(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store).unwrap().create("codex", "/tmp").unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store.clone(), cx));
+        view.update(cx, |v, cx| {
+            // 1. UTF-8 Turkish, CJK, emoji, code punctuation, and tool inputs (ignoring output/compaction).
+            let edit_input = r#"{"file_path":"src/lib.rs","old":"a","new":"b"}"#;
+            let huge_output = "z".repeat(40_000);
+            let mut edit_call = ToolCall::new("t1", "Edit");
+            edit_call.input = edit_input.into();
+            edit_call.output = huge_output.clone();
+            edit_call.state = ToolState::Completed;
+
+            v.transcript.update(cx, |t, cx| {
+                t.streaming(true, cx);
+                t.patch(
+                    0,
+                    vec![
+                        text_row("user", "Prompt one"),
+                        text_row("assistant", "şğüöçıİ 漢字かな한글🙂 {};="),
+                        tool_row("t1", "Edit", edit_input, &huge_output, ToolState::Completed),
+                        tool_row("t2", "contextCompaction", "ignored", "ignored", ToolState::Completed),
+                    ],
+                    cx,
+                );
+                let expected = estimate_tokens("şğüöçıİ 漢字かな한글🙂 {};=")
+                    + tool_input_tokens(&edit_call);
+                assert!((t.live_output_tokens() - expected).abs() < 1e-9);
+                assert!(
+                    t.live_pause_epoch() > 0,
+                    "completed tool / compaction must advance live_pause_epoch"
+                );
+                t.streaming(false, cx);
+
+                // 2. turn_output_tokens includes joined steer, stops at next user turn & mono_post.
+                t.patch(
+                    4,
+                    vec![
+                        text_row("user", "Steer inside turn 1"),
+                        text_row("assistant", "abcd"),
+                        text_row("user", "Turn 2 prompt"),
+                        text_row("assistant", &"w".repeat(400)),
+                        text_row("mono-system", "[Scheduled Mono report]"),
+                        text_row("assistant", &"m".repeat(400)),
+                    ],
+                    cx,
+                );
+                t.turns.insert(
+                    5,
+                    TurnInfo {
+                        joined_turn: Some(1),
+                        ..Default::default()
+                    },
+                );
+                t.turns.insert(7, TurnInfo::default());
+                let turn1_tokens = t.turn_output_tokens(1);
+                assert!(
+                    (turn1_tokens - (expected + 1.0)).abs() < 1e-9,
+                    "turn 1 must include steer output (1.0) and stop before turn 2 / mono_post: got {turn1_tokens}"
+                );
+                let turn2_tokens = t.turn_output_tokens(7);
+                assert!(
+                    (turn2_tokens - 100.0).abs() < 1e-9,
+                    "turn 2 must stop before mono_post: got {turn2_tokens}"
+                );
+
+                // 3. Tooltip headline & footer parity (0.4 -> "Output 0.4 tok/s", 9.96 -> "Output 10 tok/s",
+                //    and fallback to turn_output_tokens when metrics.output_tokens == 0).
+                let info_small = TurnInfo {
+                    output_rate: Some(0.4),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    t.turn_metrics_headline(1, &info_small, TurnMetrics::default()),
+                    "Output 0.4 tok/s"
+                );
+                let info_round = TurnInfo {
+                    output_rate: Some(9.96),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    t.turn_metrics_headline(
+                        1,
+                        &info_round,
+                        TurnMetrics {
+                            cache_hit_percent: Some(80.0),
+                            ..Default::default()
+                        }
+                    ),
+                    "Cache hit 80% · Output 10 tok/s"
+                );
+                // NaN output_rate falls back cleanly to turn_output_tokens / duration_ms.
+                let info_fallback = TurnInfo {
+                    output_rate: Some(f64::NAN),
+                    duration_ms: 10_000,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    t.turn_metrics_headline(7, &info_fallback, TurnMetrics::default()),
+                    "Output 10 tok/s"
+                );
+                assert_eq!(t.turn_output_rate(7, &info_fallback), Some(10.0));
+            });
         });
     }
 }

@@ -154,7 +154,14 @@ fn turn_start(block: &Value) -> Option<u64> {
 pub(super) fn project_turns(
     blocks: &[Value],
 ) -> Result<HashMap<usize, crate::agent::TurnInfo>, String> {
+    project_turns_with_offsets(blocks).map(|(turns, _)| turns)
+}
+
+fn project_turns_with_offsets(
+    blocks: &[Value],
+) -> Result<(HashMap<usize, crate::agent::TurnInfo>, HashSet<usize>), String> {
     let mut turns = HashMap::new();
+    let mut prompt_offsets = HashSet::new();
     let mut offset = 0;
     let mut root_turn = None;
     for block in blocks {
@@ -164,6 +171,7 @@ pub(super) fn project_turns(
             let duration = block["durationMs"].as_u64();
             let started_at = turn_start(block);
             let turn = offset + prompt + 1;
+            prompt_offsets.insert(turn);
             if started_at.is_some() {
                 root_turn = Some(turn);
             }
@@ -171,19 +179,26 @@ pub(super) fn project_turns(
                 (block["role"] == "user" && block["sentAt"].is_number() && started_at.is_none())
                     .then_some(root_turn)
                     .flatten();
-            let metrics = block
+            let metrics: Option<crate::agent::TurnMetrics> = block
                 .get("turnMetrics")
                 .filter(|value| value.is_object())
                 .and_then(|value| serde_json::from_value(value.clone()).ok());
+            let output_rate = block
+                .get("outputRate")
+                .and_then(|value| value.as_f64())
+                .and_then(crate::speed::valid_rate);
+            let stopped = block["nativeStopped"] == true;
             if model.is_object()
                 || duration.is_some()
                 || started_at.is_some()
                 || metrics.is_some()
+                || output_rate.is_some()
                 || block["providerTurnId"].is_string()
+                || stopped
                 || joined_turn.is_some()
             {
                 turns.insert(
-                    offset + prompt + 1,
+                    turn,
                     crate::agent::TurnInfo {
                         joined_turn,
                         provider_turn_id: block["providerTurnId"].as_str().map(str::to_owned),
@@ -196,18 +211,127 @@ pub(super) fn project_turns(
                         completed_at: started_at
                             .and_then(|at| at.checked_add(duration.unwrap_or(0))),
                         metrics,
-                        // The shared store has no stream to measure.
-                        output_rate: None,
-                        // Nor a record of who sent a turn's message.
+                        output_rate,
+                        // Shared blocks do not record who sent a turn's message.
                         sender: None,
-                        stopped: block["nativeStopped"] == true,
+                        stopped,
                     },
                 );
             }
         }
         offset += rows.len();
     }
-    Ok(turns)
+    Ok((turns, prompt_offsets))
+}
+
+fn merge_turn_metrics(
+    existing: &mut crate::agent::TurnMetrics,
+    source: crate::agent::TurnMetrics,
+) {
+    existing.input_tokens = source.input_tokens;
+    existing.output_tokens = source.output_tokens;
+    existing.cache_read_tokens = source.cache_read_tokens;
+    existing.cache_write_tokens = source.cache_write_tokens;
+    if source.cache_hit_percent.is_some() {
+        existing.cache_hit_percent = source.cache_hit_percent;
+    }
+    if source.cache_ttl_seconds.is_some() {
+        existing.cache_ttl_seconds = source.cache_ttl_seconds;
+    }
+    if source.reasoning_tokens > 0 {
+        existing.reasoning_tokens = source.reasoning_tokens;
+    }
+    if source.cost_usd.is_some_and(|c| c.is_finite() && c > 0.0) {
+        existing.cost_usd = source.cost_usd;
+    }
+}
+
+fn merge_turn_info(info: &mut crate::agent::TurnInfo, source: crate::agent::TurnInfo) {
+    if !source.provider.is_empty() {
+        info.provider = source.provider;
+    }
+    if !source.model.is_empty() {
+        info.model = source.model;
+    }
+    if source.model_id.is_some() {
+        info.model_id = source.model_id;
+    }
+    if source.provider_turn_id.is_some() {
+        info.provider_turn_id = source.provider_turn_id;
+    }
+    if source.joined_turn.is_some() {
+        info.joined_turn = source.joined_turn;
+    }
+    if source.duration_known {
+        info.duration_ms = source.duration_ms;
+        info.duration_known = true;
+    }
+    if source.started_at.is_some() {
+        info.started_at = source.started_at;
+        info.completed_at = source.completed_at;
+    }
+    if let Some(source_metrics) = source.metrics {
+        match info.metrics.as_mut() {
+            Some(existing) => merge_turn_metrics(existing, source_metrics),
+            None => info.metrics = Some(source_metrics),
+        }
+    }
+    info.output_rate = source
+        .output_rate
+        .and_then(crate::speed::valid_rate)
+        .or_else(|| info.output_rate.and_then(crate::speed::valid_rate));
+    if source.stopped {
+        info.stopped = true;
+    }
+}
+
+fn sidecar_matches_turn(
+    sidecar: &crate::agent::TurnInfo,
+    source: &crate::agent::TurnInfo,
+) -> bool {
+    if let (Some(a), Some(b)) = (&sidecar.provider_turn_id, &source.provider_turn_id) {
+        if a != b {
+            return false;
+        }
+    }
+    if let (Some(a), Some(b)) = (sidecar.started_at, source.started_at) {
+        if a != b {
+            return false;
+        }
+    }
+    if source.joined_turn.is_some()
+        && sidecar.joined_turn.is_none()
+        && sidecar.started_at.is_some()
+    {
+        return false;
+    }
+    true
+}
+
+fn take_shifted_sidecar_turn(
+    sidecar_turns: &mut HashMap<usize, crate::agent::TurnInfo>,
+    source: &crate::agent::TurnInfo,
+) -> Option<crate::agent::TurnInfo> {
+    if let Some(pid) = source.provider_turn_id.as_deref() {
+        let mut matches = sidecar_turns.iter().filter(|(_, candidate)| {
+            candidate.provider_turn_id.as_deref() == Some(pid)
+                && sidecar_matches_turn(candidate, source)
+        });
+        if let (Some((&key, _)), None) = (matches.next(), matches.next()) {
+            return sidecar_turns.remove(&key);
+        }
+    }
+    if let Some(at) = source.started_at {
+        let mut matches = sidecar_turns.iter().filter(|(_, candidate)| {
+            candidate.started_at == Some(at)
+                && candidate.joined_turn.is_none()
+                && sidecar_matches_turn(candidate, source)
+        });
+        if let (Some((&key, _)), None) = (matches.next(), matches.next()) {
+            return sidecar_turns.remove(&key);
+        }
+    }
+    None
 }
 
 impl Store {
@@ -801,7 +925,10 @@ impl Store {
         settings.worktree_removed = removed.unwrap_or(false);
         settings.account.id = account.unwrap_or_else(|| crate::accounts::DEFAULT.into());
         // Desktop blocks are authoritative. Native-only legacy metadata remains
-        // available, but cannot override a saved desktop turn's identity/time.
+        // available, but cannot override a saved desktop turn's identity/time
+        // and must never collide across a shifted indexed-Mono window.
+        let original = self.persisted_session_id(id)?;
+        let window_from = self.shared_window(id, &original)?;
         let blocks = self.shared_blocks(id)?;
         settings.operator_enabled |= blocks.iter().any(|block| {
             block["role"] == "user"
@@ -816,35 +943,51 @@ impl Store {
                         .is_some()
                     }))
         });
-        for (turn, source) in project_turns(&blocks)? {
-            let info = settings.turns.entry(turn).or_default();
-            if !source.provider.is_empty() {
-                info.provider = source.provider;
+        let same_window = match window_from {
+            None => true,
+            Some(from) => {
+                let current_anchor = blocks.first().and_then(|block| block["id"].as_str());
+                let saved_anchor = self.shared_setting(&format!("agent-window:{id}"))?;
+                match (saved_anchor.as_deref(), current_anchor) {
+                    (Some(saved), Some(current)) => saved == current,
+                    (Some(_), None) => false,
+                    (None, _) => !self.shared_window_has_older_blocks(&original, from)?,
+                }
             }
-            if !source.model.is_empty() {
-                info.model = source.model;
+        };
+        let (projected, prompt_offsets) = project_turns_with_offsets(&blocks)?;
+        let mut sidecar_turns = std::mem::take(&mut settings.turns);
+        let mut resolved = HashMap::with_capacity(projected.len());
+        if same_window {
+            for (turn, source) in projected {
+                let info = match sidecar_turns.remove(&turn) {
+                    Some(mut sidecar) if sidecar_matches_turn(&sidecar, &source) => {
+                        merge_turn_info(&mut sidecar, source);
+                        sidecar
+                    }
+                    _ => source,
+                };
+                resolved.insert(turn, info);
             }
-            if source.model_id.is_some() {
-                info.model_id = source.model_id;
+            for (turn, mut sidecar) in sidecar_turns {
+                if prompt_offsets.contains(&turn) {
+                    sidecar.output_rate = sidecar.output_rate.and_then(crate::speed::valid_rate);
+                    resolved.insert(turn, sidecar);
+                }
             }
-            if source.provider_turn_id.is_some() {
-                info.provider_turn_id = source.provider_turn_id;
-            }
-            if source.joined_turn.is_some() {
-                info.joined_turn = source.joined_turn;
-            }
-            if source.duration_known {
-                info.duration_ms = source.duration_ms;
-                info.duration_known = true;
-            }
-            if source.started_at.is_some() {
-                info.started_at = source.started_at;
-                info.completed_at = source.completed_at;
-            }
-            if source.metrics.is_some() {
-                info.metrics = source.metrics;
+        } else {
+            for (turn, source) in projected {
+                let info = match take_shifted_sidecar_turn(&mut sidecar_turns, &source) {
+                    Some(mut matched) => {
+                        merge_turn_info(&mut matched, source);
+                        matched
+                    }
+                    None => source,
+                };
+                resolved.insert(turn, info);
             }
         }
+        settings.turns = resolved;
         Ok(Some(settings))
     }
     pub(super) fn shared_save_agent(&self, id: i64, settings: &Settings) -> Result<(), String> {
@@ -887,9 +1030,10 @@ impl Store {
             ("worktree_removed", json!(settings.worktree_removed)),
             ("provider_account_id", json!(settings.account.id)),
         ];
+        let original = self.persisted_session_id(id)?;
         let (provider, saved_model): (String, String) = sql(self.conn.query_row(
             "SELECT harness,model FROM sessions WHERE id=?1",
-            [self.persisted_session_id(id)?],
+            [&original],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ))?;
         if settings.model != super::monocode_import::native_model(&saved_model, &provider) {
@@ -902,7 +1046,16 @@ impl Store {
             fields.push(("model", json!(format!("{provider}:{model}"))));
         }
         self.shared_patch(id, &fields)?;
-        self.shared_save_setting(&format!("agent:{id}"), &encode(settings)?)
+        self.shared_save_setting(&format!("agent:{id}"), &encode(settings)?)?;
+        if let Some(from) = self.shared_window(id, &original)? {
+            let key = format!("agent-window:{id}");
+            if let Some(first_id) = self.shared_window_first_block_id(&original, from)? {
+                self.shared_save_setting(&key, &first_id)?;
+            } else {
+                self.shared_delete_setting(&key)?;
+            }
+        }
+        Ok(())
     }
     /// Add native turn receipts to their original desktop prompt objects.
     /// Unknown rich fields and existing provenance are retained verbatim.
@@ -977,6 +1130,9 @@ impl Store {
             if info.stopped {
                 fields.push(("nativeStopped", json!(true)));
             }
+            if let Some(rate) = info.output_rate.and_then(crate::speed::valid_rate) {
+                fields.push(("outputRate", json!(rate)));
+            }
             if let Some(at) = info.started_at {
                 // A native root prompt is written with its send time before
                 // its turn receipt arrives; the desktop schema calls it startedAt.
@@ -997,13 +1153,30 @@ impl Store {
                 }
             }
             if let Some(metrics) = info.metrics.filter(|metrics| metrics.reported()) {
-                fields.push(("turnMetrics", json!({"inputTokens":metrics.input_tokens,
-                    "outputTokens":metrics.output_tokens,"cacheReadTokens":metrics.cache_read_tokens,
-                    "cacheWriteTokens":metrics.cache_write_tokens,"cacheHitPercent":metrics.cache_hit_percent,
-                    "cacheTtlSeconds":metrics.cache_ttl_seconds})));
+                let mut metrics_json = json!({
+                    "inputTokens": metrics.input_tokens,
+                    "outputTokens": metrics.output_tokens,
+                    "cacheReadTokens": metrics.cache_read_tokens,
+                    "cacheWriteTokens": metrics.cache_write_tokens,
+                    "cacheHitPercent": metrics.cache_hit_percent,
+                    "cacheTtlSeconds": metrics.cache_ttl_seconds,
+                });
+                if metrics.reasoning_tokens > 0 {
+                    metrics_json["reasoningTokens"] = json!(metrics.reasoning_tokens);
+                }
+                if let Some(cost) = metrics.cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
+                    metrics_json["costUsd"] = json!(cost);
+                }
+                fields.push(("turnMetrics", metrics_json));
             }
             for (key, value) in fields {
-                if block[key].is_null() {
+                if block[key].is_null()
+                    || (key == "outputRate"
+                        && block[key]
+                            .as_f64()
+                            .and_then(crate::speed::valid_rate)
+                            .is_none())
+                {
                     block[key] = value;
                     changed = true;
                 } else if key == "turnModel" {
@@ -1012,6 +1185,36 @@ impl Store {
                     {
                         for (name, value) in incoming {
                             if !saved.contains_key(name) {
+                                saved.insert(name.clone(), value.clone());
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if key == "turnMetrics" {
+                    if let (Some(saved), Some(incoming)) =
+                        (block[key].as_object_mut(), value.as_object())
+                    {
+                        for (name, value) in incoming {
+                            if value.is_null() {
+                                continue;
+                            }
+                            let missing_or_null = saved.get(name).is_none_or(Value::is_null);
+                            let zero_token_field = matches!(
+                                name.as_str(),
+                                "inputTokens"
+                                    | "outputTokens"
+                                    | "cacheReadTokens"
+                                    | "cacheWriteTokens"
+                                    | "reasoningTokens"
+                            ) && saved.get(name).and_then(Value::as_u64) == Some(0)
+                                && value.as_u64().is_some_and(|n| n > 0);
+                            let non_positive_cost = name == "costUsd"
+                                && saved
+                                    .get(name)
+                                    .and_then(Value::as_f64)
+                                    .is_none_or(|c| !c.is_finite() || c <= 0.0)
+                                && value.as_f64().is_some_and(|c| c.is_finite() && c > 0.0);
+                            if missing_or_null || zero_token_field || non_positive_cost {
                                 saved.insert(name.clone(), value.clone());
                                 changed = true;
                             }

@@ -711,6 +711,12 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
             monocode_core::response::prose(&rows[run.prompt..run.end]).into(),
         );
         put(&mut out, "durationMs", duration);
+        put(
+            &mut out,
+            "outputRate",
+            info.and_then(|info| info.output_rate)
+                .and_then(monocode_core::speed::valid_rate),
+        );
         if let Some(metrics) = info.and_then(|info| info.metrics).filter(|m| m.reported()) {
             let mut value = object(json!({
                 "inputTokens": metrics.input_tokens,
@@ -718,7 +724,23 @@ fn agent_turn(source: &Source, turn: &Turn, live: bool) -> Value {
                 "cacheReadTokens": metrics.cache_read_tokens,
                 "cacheWriteTokens": metrics.cache_write_tokens,
             }));
-            put(&mut value, "cacheHitPercent", metrics.cache_hit_percent);
+            put(
+                &mut value,
+                "cacheHitPercent",
+                metrics.cache_hit_percent.filter(|hit| hit.is_finite()),
+            );
+            put(
+                &mut value,
+                "reasoningTokens",
+                (metrics.reasoning_tokens > 0).then_some(metrics.reasoning_tokens),
+            );
+            put(
+                &mut value,
+                "costUsd",
+                metrics
+                    .cost_usd
+                    .filter(|cost| cost.is_finite() && *cost > 0.0),
+            );
             out.insert("metrics".into(), Value::Object(value));
         }
     }
@@ -1453,5 +1475,71 @@ mod tests {
 
         let flat = messages(&rows);
         assert_eq!(flat[0]["text"], "Implement the API endpoint");
+    }
+
+    #[test]
+    fn settled_non_mono_turns_emit_output_rate_reasoning_tokens_and_cost_usd() {
+        use monocode_core::agent::TurnMetrics;
+
+        let rows = [
+            sent("user", "Explain speed", 1_000),
+            row("assistant", "Measured during active writing."),
+            sent("user", "Bad numbers", 2_000),
+            row("assistant", "Invalid values omitted."),
+        ];
+        let mut infos = HashMap::new();
+        infos.insert(
+            1,
+            TurnInfo {
+                duration_ms: 4_000,
+                duration_known: true,
+                output_rate: Some(48.5),
+                metrics: Some(TurnMetrics {
+                    input_tokens: 1_200,
+                    output_tokens: 300,
+                    reasoning_tokens: 180,
+                    cache_read_tokens: 900,
+                    cache_write_tokens: 100,
+                    cache_hit_percent: Some(75.0),
+                    cost_usd: Some(0.0125),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        infos.insert(
+            3,
+            TurnInfo {
+                duration_ms: 2_000,
+                duration_known: true,
+                output_rate: Some(f64::NAN),
+                metrics: Some(TurnMetrics {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    reasoning_tokens: 0,
+                    cost_usd: Some(0.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+
+        let turns = all(&source(&rows, &infos, false));
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["outputRate"], json!(48.5));
+        assert_eq!(turns[0]["metrics"]["reasoningTokens"], json!(180));
+        assert_eq!(turns[0]["metrics"]["costUsd"], json!(0.0125));
+        assert_eq!(turns[0]["metrics"]["cacheHitPercent"], json!(75.0));
+
+        assert!(turns[1].get("outputRate").is_none());
+        assert!(turns[1]["metrics"].get("reasoningTokens").is_none());
+        assert!(turns[1]["metrics"].get("costUsd").is_none());
+
+        // Mono turns omit outputRate and metrics, matching mobileTranscript.ts.
+        let mut mono = source(&rows[..2], &infos, false);
+        mono.mono = Some("Ada");
+        let mono_turns = all(&mono);
+        assert!(mono_turns[0].get("outputRate").is_none());
+        assert!(mono_turns[0].get("metrics").is_none());
     }
 }

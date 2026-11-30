@@ -232,21 +232,22 @@ function TurnFooter({ turn }: { turn: Turn }) {
   const [showMetrics, setShowMetrics] = useState(false);
   // Mounted on first open and kept, so the sheet can animate closed.
   const [metricsOpened, setMetricsOpened] = useState(false);
-  const metrics = hasTurnMetrics(turn.metrics) ? turn.metrics : undefined;
+  const showMetricsButton = hasTurnMetrics(turn.metrics, turn.outputRate);
   return (
     <View style={styles.footer}>
-      {metricsOpened && metrics ? (
+      {metricsOpened && showMetricsButton ? (
         <TurnMetricsSheet
           isPresented={showMetrics}
           onDismiss={() => setShowMetrics(false)}
-          metrics={metrics}
+          metrics={turn.metrics}
           elapsedMs={turn.durationMs ?? null}
+          outputRate={turn.outputRate}
           completedAt={turn.completedAt}
         />
       ) : null}
       <View style={styles.footerActions}>
         {turn.copyText ? <CopyButton text={turn.copyText} /> : null}
-        {metrics ? (
+        {showMetricsButton ? (
           <Pressable
             onPress={() => {
               setMetricsOpened(true);
@@ -266,7 +267,7 @@ function TurnFooter({ turn }: { turn: Turn }) {
       </View>
       {turn.completedAt != null ? (
         <>
-          {turn.copyText || metrics ? <View style={styles.footerDot} /> : null}
+          {turn.copyText || showMetricsButton ? <View style={styles.footerDot} /> : null}
           <Text style={styles.footerTime}>{formatClockTime(turn.completedAt)}</Text>
         </>
       ) : null}

@@ -31,6 +31,7 @@ fn update(status: impl Into<String>, finished: bool) -> Update {
         provider_title: None,
         context: None,
         metrics: None,
+        output_rate: None,
         usage_limit: None,
         background: None,
         swarm: None,

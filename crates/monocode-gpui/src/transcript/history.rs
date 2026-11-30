@@ -24,6 +24,17 @@ impl PreparedHistory {
         let parsers = prepare_parsers(&rows[start..], start, mono);
         Self { rows, parsers }
     }
+    /// Whether `turn` names the first row after a prompt in this history.
+    pub(crate) fn has_turn(&self, turn: usize) -> bool {
+        turn > 0 && self.rows.get(turn - 1).is_some_and(Row::is_prompt)
+    }
+    /// Send timestamp recorded on the prompt row preceding `turn`, if any.
+    pub(crate) fn turn_prompt_sent_at(&self, turn: usize) -> Option<u64> {
+        turn.checked_sub(1)
+            .and_then(|ix| self.rows.get(ix))
+            .filter(|row| row.is_prompt())
+            .and_then(|row| row.sent_at)
+    }
 }
 
 pub(super) fn page_start(rows: &[Row], before: usize) -> usize {
@@ -91,15 +102,23 @@ impl TranscriptView {
     pub(crate) fn set_turns(&mut self, turns: HashMap<usize, monocode_core::agent::TurnInfo>) {
         let base = self.base;
         self.turns.retain(|&turn, _| turn <= base);
-        self.turns
-            .extend(turns.into_iter().map(|(turn, info)| (turn + base, info)));
+        self.turns.extend(turns.into_iter().map(|(turn, mut info)| {
+            info.joined_turn = info.joined_turn.map(|joined| joined + base);
+            (turn + base, info)
+        }));
     }
     /// The window's turn receipts, keyed by store row, as settings save them.
     pub(crate) fn window_turns(&self) -> HashMap<usize, monocode_core::agent::TurnInfo> {
         self.turns
             .iter()
             .filter(|(turn, _)| **turn > self.base)
-            .map(|(turn, info)| (turn - self.base, info.clone()))
+            .map(|(turn, info)| {
+                let mut shifted = info.clone();
+                shifted.joined_turn = shifted
+                    .joined_turn
+                    .and_then(|joined| joined.checked_sub(self.base));
+                (turn - self.base, shifted)
+            })
             .collect()
     }
     /// Reveal a saved search hit. Its row counts from the first turn, so read
@@ -266,6 +285,9 @@ impl TranscriptView {
         map(&mut self.reveals, f);
         map(&mut self.step_queue, f);
         map(&mut self.turns, f);
+        for info in self.turns.values_mut() {
+            info.joined_turn = info.joined_turn.and_then(f);
+        }
         map(&mut self.elapsed, f);
         map(&mut self.fold_targets, f);
         for target in self.fold_targets.values_mut() {
@@ -803,6 +825,69 @@ mod tests {
             view.restore_history(Vec::new(), cx);
             assert!(view.source.is_empty());
             assert!(view.history_position.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn prepend_history_remaps_joined_turn_for_turn_output_tokens_and_window_turns(
+        cx: &mut TestAppContext,
+    ) {
+        let view = cx.new(|_| TranscriptView::new());
+        let row = |role: &str, text: &str| Row {
+            role: role.into(),
+            text: text.into(),
+            first: true,
+            sent_at: None,
+        };
+        view.update(cx, |view, cx| {
+            // Window contains a root turn (key 1) + steered follow-up (key 3, joined_turn = Some(1)).
+            view.patch(
+                0,
+                vec![
+                    row("user", "Root"),
+                    row("assistant", "abcd"),
+                    row("user", "Steer"),
+                    row("assistant", "efgh"),
+                ],
+                cx,
+            );
+            view.turns.insert(
+                1,
+                monocode_core::agent::TurnInfo {
+                    output_rate: Some(50.0),
+                    ..Default::default()
+                },
+            );
+            view.turns.insert(
+                3,
+                monocode_core::agent::TurnInfo {
+                    joined_turn: Some(1),
+                    ..Default::default()
+                },
+            );
+            assert!((view.turn_output_tokens(1) - 2.0).abs() < 1e-9);
+
+            // Prepend an older 2-row page: row indices shift by +2.
+            let older = HistoryPage {
+                rows: vec![row("user", "Older"), row("assistant", "Older reply")],
+                turns: HashMap::from([(
+                    1,
+                    monocode_core::agent::TurnInfo {
+                        output_rate: Some(25.0),
+                        ..Default::default()
+                    },
+                )]),
+                before: None,
+            };
+            view.prepend_history(older, HashMap::new(), cx);
+
+            // Root turn is now at row 3; steer at row 5 must point to joined_turn = Some(3).
+            assert_eq!(view.turns[&5].joined_turn, Some(3));
+            assert!((view.turn_output_tokens(3) - 2.0).abs() < 1e-9);
+            // Saving window_turns strips base (2) back to window-relative offsets.
+            let saved = view.window_turns();
+            assert_eq!(saved[&1].output_rate, Some(50.0));
+            assert_eq!(saved[&3].joined_turn, Some(1));
         });
     }
 }

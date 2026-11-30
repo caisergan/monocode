@@ -399,6 +399,7 @@ import {
   configureHarnessIdlePark,
   stopHarnessTextPrompts,
   stopStreaming,
+  TurnSpeedTracker,
   pickTextHarness,
   type ApprovalDecision,
   type HarnessEvent,
@@ -1864,6 +1865,21 @@ function Workspace({
     canForward: false,
   });
   const turnGen = useRef(new Map<string, number>());
+  const turnSpeeds = useRef(
+    new Map<string, { gen: number; tracker: TurnSpeedTracker }>(),
+  );
+  const finishTurnSpeed = useCallback(
+    (sessionId: string, expectedGen?: number): number | undefined => {
+      const entry = turnSpeeds.current.get(sessionId);
+      if (!entry) return undefined;
+      if (expectedGen !== undefined && entry.gen !== expectedGen) {
+        return undefined;
+      }
+      turnSpeeds.current.delete(sessionId);
+      return entry.tracker.finish(Date.now());
+    },
+    [],
+  );
   const editedResends = useRef(createEditedResendCoordinator()).current;
   const lastPersisted = useRef(new Map<string, string>());
   const lastBoundProvider = useRef(new Map<string, string>());
@@ -1985,6 +2001,7 @@ function Workspace({
       }
       if (!open?.busy) return open;
 
+      turnSpeeds.current.delete(sessionId);
       turnGen.current.set(sessionId, (turnGen.current.get(sessionId) ?? 0) + 1);
       flushHarnessEvents();
       await Promise.all(
@@ -7011,6 +7028,7 @@ function Workspace({
         for (const session of projectSessions) {
           pendingPersist.current.delete(session.id);
           if (session.busy) {
+            turnSpeeds.current.delete(session.id);
             turnGen.current.set(
               session.id,
               (turnGen.current.get(session.id) ?? 0) + 1,
@@ -7948,8 +7966,9 @@ function Workspace({
               }),
             };
           },
-          steer: (prepared) =>
-            steerHarnessTurn({
+          steer: (prepared) => {
+            turnSpeeds.current.get(sessionId)?.tracker.pause();
+            return steerHarnessTurn({
               harness: current.harness,
               sessionId,
               cwd: initialWorkCwd,
@@ -7960,7 +7979,8 @@ function Workspace({
                 prepared.text,
               ),
               attachments: prepared.attachments,
-            }),
+            });
+          },
           delivered: () => {
             change((session) =>
               acknowledgeMonoMessage(session, message, {
@@ -8103,6 +8123,7 @@ function Workspace({
               sessionId,
               cwd: initialWorkCwd,
             });
+            turnSpeeds.current.get(sessionId)?.tracker.pause();
             await steerHarnessTurn({
               harness: current.harness,
               sessionId,
@@ -8205,6 +8226,8 @@ function Workspace({
 
       const gen = (turnGen.current.get(sessionId) ?? 0) + 1;
       turnGen.current.set(sessionId, gen);
+      const turnSpeed = new TurnSpeedTracker();
+      turnSpeeds.current.set(sessionId, { gen, tracker: turnSpeed });
       const proposalId =
         intent === "orchestrate" ? crypto.randomUUID() : undefined;
       let proposalDraft: OrchestrationProposal | undefined = proposalId
@@ -8658,6 +8681,7 @@ function Workspace({
 
         const pendingEditedEvents: HarnessEvent[] = [];
         const applyTurnEvent = (event: HarnessEvent) => {
+          turnSpeed.observe(event, Date.now());
           orchestrator.observe(sessionId, event);
           if (options?.onSettled && event.type === "message.delta")
             controlText = (controlText + event.text).slice(-20_000);
@@ -9026,10 +9050,13 @@ function Workspace({
             ...(usageLimitSeen ? { usageLimited: true } : {}),
           };
           await flushSessionCheckpoint(sessionId);
+          const outputRate = finishTurnSpeed(sessionId, gen);
           setSessions((prev) =>
             prev.map((s) => {
               if (s.id !== sessionId) return s;
-              const stopped = withCreatedPullRequests(stopStreaming(s));
+              const stopped = withCreatedPullRequests(
+                stopStreaming(s, Date.now(), outputRate),
+              );
               const providerFailed =
                 providerFailureSeen ||
                 isProviderFailureText(lastAssistantTextInTurn(stopped));
@@ -9112,11 +9139,12 @@ function Workspace({
               message: controlOutcome.error!,
             });
             flushHarnessEvents();
+            const outputRate = finishTurnSpeed(sessionId, gen);
             setSessions((prev) =>
               prev.map((session) => {
                 if (session.id !== sessionId) return session;
                 const stopped = {
-                  ...stopStreaming(session),
+                  ...stopStreaming(session, Date.now(), outputRate),
                   worktreePreparing: undefined,
                 };
                 return proposalId && proposalDraft
@@ -9135,6 +9163,7 @@ function Workspace({
           }
         })
         .finally(() => {
+          finishTurnSpeed(sessionId, gen);
           editedResend?.reject();
           if (editedResend) editedResends.finish(sessionId);
           options?.onSettled?.(
@@ -9149,6 +9178,7 @@ function Workspace({
       applyProjectLocationChange,
       dismissNoticesForContinuedSession,
       enqueueHarnessEvent,
+      finishTurnSpeed,
       flushHarnessEvents,
     ],
   );
@@ -11262,6 +11292,7 @@ function Workspace({
 
       const gen = (turnGen.current.get(sessionId) ?? 0) + 1;
       turnGen.current.set(sessionId, gen);
+      turnSpeeds.current.delete(sessionId);
       const workCwd = sessionWorkCwd(current);
       const started = sessionsRef.current.map((session) =>
         session.id === sessionId
@@ -11341,6 +11372,7 @@ function Workspace({
         }
       }
       const session = sessionsRef.current.find((s) => s.id === sessionId);
+      const outputRate = finishTurnSpeed(sessionId);
       turnGen.current.set(sessionId, (turnGen.current.get(sessionId) ?? 0) + 1);
       flushHarnessEvents();
       const cancelling = Promise.all(
@@ -11361,7 +11393,7 @@ function Workspace({
       setSessions((prev) =>
         prev.map((s) => {
           if (s.id !== sessionId) return s;
-          const stopped = stopStreaming(s);
+          const stopped = stopStreaming(s, Date.now(), outputRate);
           const completed = isPreparingHandoff(stopped)
             ? completeHandoff(stopped, buildDeterministicHandoff(stopped))
             : stopped;
@@ -11385,7 +11417,7 @@ function Workspace({
       }
       return Promise.all([cancelling, checkpointFinished]);
     },
-    [flushHarnessEvents],
+    [finishTurnSpeed, flushHarnessEvents],
   );
 
   const onStopSubagent = useCallback((sessionId: string, callId: string) => {
@@ -11565,6 +11597,7 @@ function Workspace({
       );
       sessionsRef.current = next;
       setSessions(next);
+      turnSpeeds.current.get(id)?.tracker.pause();
       await steerHarnessTurn({
         harness: session.harness,
         sessionId: id,

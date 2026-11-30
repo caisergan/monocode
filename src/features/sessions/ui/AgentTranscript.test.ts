@@ -409,6 +409,74 @@ describe("AgentTranscript collapsed work", () => {
     vi.useRealTimers();
   });
 
+  it("prefers measured outputRate over wall-clock rate and formats sub-10 tok/s with reasoning and cost", () => {
+    const blocks: Block[] = [
+      {
+        id: "u1",
+        role: "user",
+        text: "Analyze slow tool turn",
+        startedAt: 1_000,
+        durationMs: 25_000,
+        outputRate: 84.6,
+        turnMetrics: {
+          inputTokens: 1_200,
+          outputTokens: 100,
+          reasoningTokens: 240,
+          cacheReadTokens: 800,
+          cacheHitPercent: 40,
+          costUsd: 0.0047,
+        },
+      },
+      { id: "a1", role: "assistant", text: "Done." },
+      {
+        id: "u2",
+        role: "user",
+        text: "Very slow stream",
+        startedAt: 30_000,
+        durationMs: 10_000,
+        turnMetrics: { outputTokens: 4 },
+      },
+      { id: "a2", role: "assistant", text: "Tiny." },
+      {
+        id: "u3",
+        role: "user",
+        text: "Rate-only turn without provider usage",
+        startedAt: 45_000,
+        durationMs: 5_000,
+        outputRate: 9.96,
+      },
+      { id: "a3", role: "assistant", text: "Fast." },
+    ];
+    const markup = renderToStaticMarkup(
+      createElement(AgentTranscript, {
+        blocks,
+        harness: "claude",
+      }),
+    );
+
+    // u1: prefers measured 84.6 -> "85 tok/s" over wall-clock 100/25s = 4 tok/s,
+    // and includes reasoning tokens + list cost.
+    expect(markup).toContain("Cache hit 40% · Output 85 tok/s");
+    expect(markup).toContain("240 reasoning");
+    expect(markup).toContain("≈ $0.0047 list");
+    // u2: fallback 4 / 10s = 0.4 tok/s renders "Output 0.4 tok/s" (never "0 tok/s").
+    expect(markup).toContain("Output 0.4 tok/s");
+    expect(markup).not.toContain("Output 0 tok/s");
+    // u3: 9.96 rounds to "10 tok/s" (never "10.0 tok/s") even without turnMetrics.
+    expect(markup).toContain("Output 10 tok/s");
+    expect(markup).not.toContain("10.0 tok/s");
+
+    // hideTurnMetrics hides rate-only badges too.
+    const hidden = renderToStaticMarkup(
+      createElement(AgentTranscript, {
+        blocks,
+        harness: "claude",
+        hideTurnMetrics: true,
+      }),
+    );
+    expect(hidden).not.toContain("Turn metrics:");
+  });
+
   it("does not assign the current model to a legacy completed turn", () => {
     const blocks: Block[] = [
       {

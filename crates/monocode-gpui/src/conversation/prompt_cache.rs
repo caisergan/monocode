@@ -317,7 +317,10 @@ mod tests {
                     t.turns.insert(5, turn(600, 20_000));
                 });
                 // The latest prompt's own figure: 600 tokens in 20 s.
-                assert_eq!(v.speed_read_out(cx), Some((30., false)));
+                assert_eq!(
+                    v.speed_read_out(cx),
+                    Some((30., live_speed::SpeedState::Finished))
+                );
                 cx.notify();
             })
             .unwrap();

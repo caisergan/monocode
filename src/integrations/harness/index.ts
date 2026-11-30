@@ -15,6 +15,14 @@ export {
   stopStreaming,
 } from "./core/apply";
 export {
+  StreamSpeed,
+  TurnSpeedTracker,
+  estimateStreamTokens,
+  validTokenRate,
+  formatTokenRateNumber,
+  formatTokenRateLabel,
+} from "./core/streamSpeed";
+export {
   sendCursorTurn,
   cancelCursorTurn,
   respondCursorApproval,

@@ -50,6 +50,8 @@ pub(crate) struct Update {
     pub(crate) provider_title: Option<String>,
     pub(crate) context: Option<monocode_core::context::Usage>,
     pub(crate) metrics: Option<monocode_core::agent::TurnMetrics>,
+    /// Worker-measured active-writing token rate for the settled turn.
+    pub(crate) output_rate: Option<f64>,
     pub(crate) usage_limit: Option<monocode_core::usage::Limit>,
     /// The tasks a yielded turn still waits on, when that changed.
     pub(crate) background: Option<Vec<provider::BackgroundTask>>,
@@ -90,6 +92,53 @@ pub(crate) fn locked(store: &Database) -> Result<std::sync::MutexGuard<'_, Store
     store
         .lock()
         .map_err(|_| "Native session store unavailable".into())
+}
+
+/// Event-driven active-writing token-rate tracker for a single worker turn.
+/// Counts assistant text, reasoning, and growing tool-call input arguments
+/// while immediately pausing on tool execution, approvals, questions, and
+/// interjection/steer boundaries so sub-1.5s waits never inflate writing time.
+#[derive(Default)]
+struct TurnSpeedTracker {
+    speed: monocode_core::speed::StreamSpeed,
+    total_tokens: f64,
+    tool_tokens: std::collections::HashMap<String, f64>,
+}
+
+impl TurnSpeedTracker {
+    fn on_text(&mut self, text: &str, now: std::time::Instant) {
+        let delta = monocode_core::speed::estimate_tokens(text);
+        if delta > 0.0 {
+            self.total_tokens += delta;
+            self.speed.sample(self.total_tokens, now);
+        }
+    }
+
+    fn on_tool(&mut self, tool: &monocode_core::tool::ToolCall, now: std::time::Instant) {
+        let tokens = monocode_core::speed::tool_input_tokens(tool);
+        let prev = self.tool_tokens.entry(tool.id.clone()).or_insert(0.0);
+        if tokens > *prev {
+            self.total_tokens += tokens - *prev;
+            *prev = tokens;
+            if tool.state == monocode_core::tool::ToolState::Running && tool.output.is_empty() {
+                self.speed.sample(self.total_tokens, now);
+            } else {
+                self.speed.pause();
+            }
+        } else {
+            self.speed.pause();
+        }
+    }
+
+    fn pause(&mut self) {
+        self.speed.pause();
+    }
+
+    fn finish(&mut self, now: std::time::Instant) -> Option<f64> {
+        self.speed
+            .finish(Some(self.total_tokens), now)
+            .and_then(monocode_core::speed::valid_rate)
+    }
 }
 
 pub(crate) fn run_turn(
@@ -164,6 +213,7 @@ fn run_turn_using(
         .unwrap_or_default();
     let mut usage_limit = None;
     let mut saw_active_swarm = false;
+    let mut turn_speed = TurnSpeedTracker::default();
     let result = (|| {
         if let Some(reason) = locked(&store)?.edit_recovery_reason(summary.id)? {
             return Err(reason);
@@ -265,6 +315,7 @@ fn run_turn_using(
                 provider_title: None,
                 context: None,
                 metrics: None,
+                output_rate: None,
                 usage_limit: None,
                 background: None,
                 swarm: None,
@@ -326,6 +377,7 @@ fn run_turn_using(
                     provider_title: None,
                     context: None,
                     metrics: None,
+                    output_rate: None,
                     usage_limit: None,
                     background: None,
                     swarm: None,
@@ -380,6 +432,7 @@ fn run_turn_using(
                     provider_title: None,
                     context: None,
                     metrics: None,
+                    output_rate: None,
                     usage_limit: None,
                     background: None,
                     swarm: None,
@@ -446,6 +499,7 @@ fn run_turn_using(
                     provider_title: None,
                     context: None,
                     metrics: None,
+                    output_rate: None,
                     usage_limit: None,
                     background: None,
                     swarm: None,
@@ -752,6 +806,7 @@ fn run_turn_using(
                             }
                         }
                         Event::FollowUp(message) => {
+                            turn_speed.pause();
                             let at = transcript.begin(if message.internal {
                                 "mono-system"
                             } else {
@@ -807,6 +862,7 @@ fn run_turn_using(
                             }
                         }
                         Event::Text(text) => {
+                            turn_speed.on_text(&text, std::time::Instant::now());
                             if transcript.rows.last().is_none_or(|r| r.role != "assistant") {
                                 start = start.min(transcript.begin("assistant"));
                             }
@@ -818,6 +874,7 @@ fn run_turn_using(
                             if text.is_empty() {
                                 continue;
                             }
+                            turn_speed.on_text(&text, std::time::Instant::now());
                             if transcript.rows.last().is_none_or(|r| r.role != "reasoning") {
                                 start = start.min(transcript.begin("reasoning"));
                             }
@@ -826,6 +883,7 @@ fn run_turn_using(
                             pending.changed(at);
                         }
                         Event::Tool(tool) => {
+                            turn_speed.on_tool(&tool, std::time::Instant::now());
                             if tool.is_compaction() {
                                 status = if tool.state == monocode_core::tool::ToolState::Running {
                                     "Compacting context…"
@@ -917,6 +975,7 @@ fn run_turn_using(
                             custom_type,
                             severity,
                         } => {
+                            turn_speed.pause();
                             let note = monocode_core::transcript::Interjection {
                                 text,
                                 custom_type,
@@ -941,6 +1000,7 @@ fn run_turn_using(
                             pending.context_changed();
                         }
                         Event::Approval(approval) => {
+                            turn_speed.pause();
                             status = "Waiting for approval".into();
                             approvals.push(approval);
                             boundary = true;
@@ -950,6 +1010,7 @@ fn run_turn_using(
                             boundary = true;
                         }
                         Event::Question(question) => {
+                            turn_speed.pause();
                             status = "Waiting for your answer".into();
                             questions.push(question);
                             boundary = true;
@@ -1009,6 +1070,7 @@ fn run_turn_using(
                             provider_title,
                             context: context_changed.then_some(context),
                             metrics,
+                            output_rate: None,
                             usage_limit: None,
                             background,
                             swarm,
@@ -1170,6 +1232,7 @@ fn run_turn_using(
             .unwrap_or_else(|error| format!("Saving failed: {error}"));
         (final_start, transcript.rows[final_start..].to_vec(), status)
     };
+    let worker_output_rate = turn_speed.finish(std::time::Instant::now());
     // Settle provenance in storage before notifying the view, including when
     // its window has closed or the provider was cancelled.
     if let Some((turn, mut info)) = turn_receipt {
@@ -1177,6 +1240,7 @@ fn run_turn_using(
         info.duration_ms = info.started_at.map_or(0, |at| completed.saturating_sub(at));
         info.duration_known = true;
         info.completed_at = info.started_at.map(|_| completed);
+        info.output_rate = worker_output_rate;
         info.stopped = cancelled;
         if let Err(error) = persistence::save_turn_receipt(&store, summary.id, turn, info) {
             status = format!("{status} · Saving turn metadata failed: {error}");
@@ -1223,6 +1287,7 @@ fn run_turn_using(
         provider_title: None,
         context: None,
         metrics: None,
+        output_rate: worker_output_rate,
         usage_limit: if cancelled { None } else { usage_limit },
         background: None,
         swarm: final_swarm,
@@ -1427,5 +1492,66 @@ mod edited_paths_tests {
             ),
         ];
         assert_eq!(edited_paths(&rows), ["/repo/a.rs", "relative.rs"]);
+    }
+}
+
+#[cfg(test)]
+mod turn_speed_tests {
+    use super::TurnSpeedTracker;
+    use monocode_core::tool::{ToolCall, ToolState};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn worker_tracker_counts_text_reasoning_and_tool_inputs_while_pausing_sub_idle_tools() {
+        let mut tracker = TurnSpeedTracker::default();
+        let mut at = Instant::now();
+        // 100 tok/s text stream (40 ASCII chars = 10 tokens every 100 ms).
+        let chunk = "a".repeat(40);
+        for _ in 0..6 {
+            tracker.on_text(&chunk, at);
+            at += Duration::from_millis(100);
+        }
+        // Stream growing tool input arguments at 100 tok/s too (40 ASCII chars = 10 tok).
+        let mut tool = ToolCall::new("tool-1", "Edit");
+        tool.input = "b".repeat(36); // "Edit" (1 tok) + 36 chars (9 tok) = 10 tok
+        tracker.on_tool(&tool, at);
+        at += Duration::from_millis(100);
+        tool.input.push_str(&"b".repeat(40)); // +10 tok
+        tracker.on_tool(&tool, at);
+
+        // Tool executes for 700ms (< 1.5s IDLE) and completes with massive output.
+        at += Duration::from_millis(700);
+        tool.output = "x".repeat(50_000);
+        tool.state = ToolState::Completed;
+        tracker.on_tool(&tool, at);
+
+        // Approval pause (600ms) followed by more writing at 100 tok/s.
+        at += Duration::from_millis(600);
+        tracker.pause();
+        at += Duration::from_millis(100);
+        for _ in 0..5 {
+            tracker.on_text(&chunk, at);
+            at += Duration::from_millis(100);
+        }
+
+        let rate = tracker.finish(at).expect("worker rate measured");
+        assert!(
+            (rate - 100.0).abs() < 1e-6,
+            "sub-1.5s tool execution or output corrupted worker rate: got {rate}"
+        );
+    }
+
+    #[test]
+    fn worker_tracker_ignores_compaction_and_measures_fast_250ms_reply() {
+        let mut tracker = TurnSpeedTracker::default();
+        let t0 = Instant::now();
+        let compaction = ToolCall::new("c1", "contextCompaction");
+        tracker.on_tool(&compaction, t0);
+        let t1 = t0 + Duration::from_secs(4);
+        tracker.on_text(&"a".repeat(32), t1); // 8 tok
+        let t2 = t1 + Duration::from_millis(250);
+        tracker.on_text(&"a".repeat(48), t2); // +12 tok -> 12 / 0.25s = 48 tok/s
+        let rate = tracker.finish(t2).expect("fast reply rate");
+        assert!((rate - 48.0).abs() < 1e-6, "got {rate}");
     }
 }

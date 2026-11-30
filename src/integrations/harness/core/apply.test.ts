@@ -1295,15 +1295,79 @@ describe("applyHarnessEvent turn metrics", () => {
       type: "turn.metrics",
       inputTokens: 1_000,
       outputTokens: 250,
+      reasoningTokens: 120,
       cacheReadTokens: 800,
       cacheHitPercent: 44.4,
+      costUsd: 0.0125,
     });
     expect(session.blocks[0]?.turnMetrics).toEqual({
       inputTokens: 1_000,
       outputTokens: 250,
+      reasoningTokens: 120,
       cacheReadTokens: 800,
       cacheHitPercent: 44.4,
+      costUsd: 0.0125,
     });
+  });
+
+  it("keeps steered-turn turnMetrics, durationMs, and outputRate on the root user block", () => {
+    let session = appendUser(newSession("codex", "/repo"), "Root prompt");
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "First part",
+    });
+    session = appendSteerUser(session, "Pivot mid-turn");
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "Second part",
+    });
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      inputTokens: 400,
+      outputTokens: 180,
+      reasoningTokens: 50,
+      costUsd: 0.008,
+    });
+    const endedAt = (session.blocks[0].startedAt ?? 0) + 12_000;
+    session = stopStreaming(session, endedAt, 84.5);
+
+    const rootUser = session.blocks[0];
+    const steeredUser = session.blocks.find(
+      (block) => block.role === "user" && block.sentAt != null,
+    );
+    expect(rootUser.turnMetrics).toEqual({
+      inputTokens: 400,
+      outputTokens: 180,
+      reasoningTokens: 50,
+      costUsd: 0.008,
+    });
+    expect(rootUser.durationMs).toBe(12_000);
+    expect(rootUser.outputRate).toBe(84.5);
+    expect(steeredUser?.turnMetrics).toBeUndefined();
+    expect(steeredUser?.durationMs).toBeUndefined();
+    expect(steeredUser?.outputRate).toBeUndefined();
+
+    // A second stopStreaming call without outputRate must never wipe it.
+    const resaved = stopStreaming(session, endedAt + 5_000);
+    expect(resaved.blocks[0]?.outputRate).toBe(84.5);
+    expect(resaved.blocks[0]?.durationMs).toBe(12_000);
+  });
+
+  it("falls back to the last user block when every user block has sentAt", () => {
+    let session = newSession("codex", "/repo");
+    session = {
+      ...session,
+      blocks: [
+        { id: "u1", role: "user", text: "First", sentAt: 1000 },
+        { id: "u2", role: "user", text: "Second", sentAt: 2000 },
+      ],
+    };
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      outputTokens: 42,
+    });
+    expect(session.blocks[0]?.turnMetrics).toBeUndefined();
+    expect(session.blocks[1]?.turnMetrics).toEqual({ outputTokens: 42 });
   });
 });
 

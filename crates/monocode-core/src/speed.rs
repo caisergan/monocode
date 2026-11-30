@@ -1,0 +1,592 @@
+//! UI-independent, deterministic streaming token-rate engine and formatters.
+//!
+//! `StreamSpeed` measures how fast a model writes tokens while actively
+//! streaming, excluding time-to-first-token (TTFT), idle stalls, tool
+//! executions, and approval/question pauses.
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+/// Sliding window for the live reading: long enough to smooth bursty arrivals,
+/// short enough that rate changes show promptly.
+pub const WINDOW: Duration = Duration::from_millis(3000);
+/// Minimum active writing span before the live sliding-window reading appears.
+pub const MEASURED: Duration = Duration::from_millis(500);
+/// Minimum active writing span for a completed turn average when at least
+/// `MIN_AVERAGE_TOKENS` tokens were measured across multiple samples.
+pub const MIN_AVERAGE: Duration = Duration::from_millis(200);
+/// Quiet gap beyond which the stream is treated as paused (tool call or wait).
+pub const IDLE: Duration = Duration::from_millis(1500);
+
+const MIN_AVERAGE_TOKENS: f64 = 4.0;
+
+/// Unicode- and code-aware token estimator counted per Unicode scalar value.
+///
+/// Avoids the UTF-8 byte-length distortion that inflates multi-byte scripts
+/// (e.g. Turkish, Cyrillic, Arabic, CJK, emoji) when dividing bytes by 4.
+pub fn estimate_tokens(text: &str) -> f64 {
+    let mut tokens = 0.0;
+    for ch in text.chars() {
+        tokens += if ch.is_ascii() {
+            if ch.is_ascii_punctuation() {
+                0.35
+            } else {
+                0.25
+            }
+        } else if ch < '\u{2E00}' {
+            0.33
+        } else {
+            0.85
+        };
+    }
+    tokens
+}
+
+/// Estimated tokens the model wrote to invoke `tool`: its name and input
+/// arguments only. Never counts tool output, panels, or display metadata, and
+/// returns `0.0` for synthetic compaction milestones.
+pub fn tool_input_tokens(tool: &crate::tool::ToolCall) -> f64 {
+    if tool.is_compaction() {
+        return 0.0;
+    }
+    estimate_tokens(&tool.name) + estimate_tokens(&tool.input)
+}
+
+/// Estimated model output tokens represented by a single transcript row.
+pub fn row_output_tokens(row: &crate::transcript::Row) -> f64 {
+    match row.role.as_str() {
+        "assistant" | "reasoning" => estimate_tokens(&row.text),
+        "tool" => serde_json::from_str::<crate::tool::ToolCall>(&row.text)
+            .map(|tool| tool_input_tokens(&tool))
+            .unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Estimated model output tokens across a slice of transcript rows.
+pub fn rows_output_tokens(rows: &[crate::transcript::Row]) -> f64 {
+    rows.iter().map(row_output_tokens).sum()
+}
+
+/// Validates a token-rate reading: finite and strictly positive.
+pub fn valid_rate(rate: f64) -> Option<f64> {
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
+fn format_compact_rate(rounded: f64) -> String {
+    let compact = |divisor: f64, suffix: &str| {
+        // Round half away from zero to 1 decimal place to match JS `toFixed(1)`
+        // (Rust's `format!("{:.1}")` uses ties-to-even).
+        let scaled = (rounded / divisor * 10.0).round() / 10.0;
+        let formatted = format!("{scaled:.1}");
+        let trimmed = formatted.strip_suffix(".0").unwrap_or(&formatted);
+        format!("{trimmed}{suffix}")
+    };
+    if rounded >= 1e9 {
+        compact(1e9, "B")
+    } else if rounded >= 1e6 {
+        compact(1e6, "M")
+    } else if rounded >= 1e3 {
+        compact(1e3, "K")
+    } else {
+        format!("{rounded:.0}")
+    }
+}
+
+/// Formats a token rate as a compact number string without unit suffix.
+///
+/// Rates that round to `< 10.0` at one decimal place format with one decimal
+/// (`"0.1"`..`"9.9"`, clamped up from tiny positive values like `0.04` to
+/// `"0.1"`). Rates that round to `10..10_000` (including `9.96`) format as
+/// whole integers (`"10"`, `"42"`, `"1250"`), never `"10.0"`. Rates rounding
+/// to `>= 10_000` use compact suffixes (`"12.5K"`, `"1.5M"`), matching Web &
+/// Mobile `formatTokenRateNumber`.
+pub fn format_rate_number(rate: f64) -> Option<String> {
+    let rate = valid_rate(rate)?;
+    let tenths = (rate * 10.0).round() / 10.0;
+    if tenths < 10.0 {
+        Some(format!("{:.1}", tenths.max(0.1)))
+    } else {
+        let rounded = rate.round();
+        if rounded < 10_000.0 {
+            Some(format!("{rounded:.0}"))
+        } else {
+            Some(format_compact_rate(rounded))
+        }
+    }
+}
+
+/// Formats a token rate as `"{n} tok/s"`.
+pub fn format_tok_per_sec(rate: f64) -> Option<String> {
+    format_rate_number(rate).map(|n| format!("{n} tok/s"))
+}
+
+/// Formats a token rate as `"Output {n} tok/s"`.
+pub fn format_output_tok_per_sec(rate: f64) -> Option<String> {
+    format_rate_number(rate).map(|n| format!("Output {n} tok/s"))
+}
+
+/// Deterministic streaming token-rate tracker for a single turn.
+#[derive(Clone, Debug, Default)]
+pub struct StreamSpeed {
+    /// `(timestamp, cumulative_tokens)` inside the active writing burst,
+    /// oldest first with strictly increasing timestamps and span `<= WINDOW`.
+    samples: VecDeque<(Instant, f64)>,
+    /// Live sliding-window rate while actively writing, or `None` while idle /
+    /// paused / warming up.
+    shown: Option<f64>,
+    /// Cumulative tokens written across active writing intervals in this turn.
+    written: f64,
+    /// Cumulative active writing duration in this turn (excludes TTFT & pauses).
+    writing: Duration,
+    /// Highest cumulative token count observed in this turn so rewrites that
+    /// shrink and re-grow never double-count into `written`.
+    high_water: f64,
+    /// Most recently observed token count, preserved across `pause()` so
+    /// unchanged ticks during a tool/approval wait do not reopen a burst.
+    last_tokens: f64,
+}
+
+impl StreamSpeed {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the turn's cumulative output tokens at `now`.
+    pub fn sample(&mut self, total_tokens: f64, now: Instant) {
+        if !total_tokens.is_finite() || total_tokens < 0.0 {
+            return;
+        }
+        let Some(&(at, seen)) = self.samples.back() else {
+            // Waiting for first tokens or paused after tool/idle: only open a
+            // new burst when tokens actually advance past what was already seen.
+            if total_tokens > self.last_tokens {
+                self.samples.push_back((now, total_tokens));
+                self.last_tokens = total_tokens;
+                if total_tokens > self.high_water {
+                    self.high_water = total_tokens;
+                }
+            } else if total_tokens < self.last_tokens {
+                // Rewritten shorter while paused; track the new floor without
+                // lowering `high_water` or starting a burst until growth resumes.
+                self.last_tokens = total_tokens;
+            }
+            return;
+        };
+        if now < at {
+            return;
+        }
+        let gap = now.duration_since(at);
+        if total_tokens == seen {
+            if gap > IDLE {
+                self.pause();
+            }
+            return;
+        }
+        if total_tokens < seen {
+            // Text shrank / rewrote: open a fresh sliding window without
+            // crediting time or lowering `high_water`.
+            self.samples.clear();
+            self.shown = None;
+            self.last_tokens = total_tokens;
+            if total_tokens > 0.0 {
+                self.samples.push_back((now, total_tokens));
+            }
+            return;
+        }
+        if gap > IDLE {
+            // First tokens after an idle pause: when generation resumed is
+            // unknown, so anchor a fresh burst without counting the pause gap.
+            self.samples.clear();
+            self.shown = None;
+            self.samples.push_back((now, total_tokens));
+            self.last_tokens = total_tokens;
+            if total_tokens > self.high_water {
+                self.high_water = total_tokens;
+            }
+            return;
+        }
+
+        let delta = total_tokens - seen;
+        if gap.is_zero() {
+            if self.writing > Duration::ZERO && total_tokens > self.high_water {
+                let fresh = if seen >= self.high_water {
+                    delta
+                } else {
+                    total_tokens - self.high_water
+                };
+                self.written += fresh;
+            }
+            if total_tokens > self.high_water {
+                self.high_water = total_tokens;
+            }
+            if let Some(back) = self.samples.back_mut() {
+                back.1 = total_tokens;
+            }
+        } else {
+            if total_tokens > self.high_water {
+                if seen >= self.high_water {
+                    self.written += delta;
+                    self.writing += gap;
+                } else {
+                    let fresh = total_tokens - self.high_water;
+                    let fraction = (fresh / delta).clamp(0.0, 1.0);
+                    self.written += fresh;
+                    self.writing += gap.mul_f64(fraction);
+                }
+                self.high_water = total_tokens;
+            }
+            self.samples.push_back((now, total_tokens));
+        }
+        self.last_tokens = total_tokens;
+
+        // Trim the sliding window so its span never exceeds `WINDOW` (no
+        // `WINDOW + IDLE` overhang). When the oldest segment straddles the
+        // `now - WINDOW` boundary, linearly interpolate the anchor at the exact
+        // boundary to avoid both overhang and sudden window shrinkage.
+        while self.samples.len() > 1 && now.duration_since(self.samples[1].0) >= WINDOW {
+            self.samples.pop_front();
+        }
+        if self.samples.len() > 1 {
+            let span = now.duration_since(self.samples[0].0);
+            if span > WINDOW {
+                let cutoff = self.samples[0].0 + (span - WINDOW);
+                let (t0, v0) = self.samples[0];
+                let (t1, v1) = self.samples[1];
+                let seg = t1.duration_since(t0).as_secs_f64();
+                let anchor_tokens = if seg > 0.0 {
+                    let frac = (cutoff.duration_since(t0).as_secs_f64() / seg).clamp(0.0, 1.0);
+                    v0 + (v1 - v0) * frac
+                } else {
+                    v1
+                };
+                self.samples[0] = (cutoff, anchor_tokens);
+            }
+        }
+
+        let (first, start) = self.samples[0];
+        let waited = now.duration_since(first);
+        let window_tokens = total_tokens - start;
+        if waited >= MEASURED && window_tokens > 0.0 {
+            self.shown = valid_rate(window_tokens / waited.as_secs_f64());
+        }
+    }
+
+    /// Mark the stream paused immediately (e.g. tool execution, approval, or
+    /// question wait) so sub-`IDLE` waits never enter `writing`.
+    pub fn pause(&mut self) {
+        self.samples.clear();
+        self.shown = None;
+    }
+
+    /// True while a live sliding-window speed is active (`"Writing X tok/s"`),
+    /// false while warming up or paused (`"Average X tok/s"`).
+    pub fn is_actively_writing(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// Turn average over active writing time only.
+    pub fn average(&self) -> Option<f64> {
+        let measured = (self.writing >= MEASURED && self.written > 0.0)
+            || (self.writing >= MIN_AVERAGE && self.written >= MIN_AVERAGE_TOKENS);
+        if !measured {
+            return None;
+        }
+        valid_rate(self.written / self.writing.as_secs_f64())
+    }
+
+    /// Current live rate while actively writing, or the turn's running average
+    /// while paused.
+    pub fn reading(&self) -> Option<f64> {
+        self.shown.or_else(|| self.average())
+    }
+
+    /// Finalize the turn: optionally fold in `final_tokens` at `now` so the
+    /// last sub-tick tail is not lost, compute the average, and reset state.
+    pub fn finish(&mut self, final_tokens: Option<f64>, now: Instant) -> Option<f64> {
+        if let Some(tokens) = final_tokens {
+            self.sample(tokens, now);
+        }
+        let average = self.average();
+        self.clear();
+        average
+    }
+
+    /// Reset all state for the next turn.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.shown = None;
+        self.written = 0.0;
+        self.writing = Duration::ZERO;
+        self.high_water = 0.0;
+        self.last_tokens = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        tool::{ToolCall, ToolState},
+        transcript::Row,
+    };
+
+    const TICK: Duration = Duration::from_millis(250);
+
+    fn stream(speed: &mut StreamSpeed, from: f64, to: f64, at: &mut Instant, step: f64) {
+        let mut tokens = from;
+        while tokens < to {
+            tokens = (tokens + step).min(to);
+            *at += TICK;
+            speed.sample(tokens, *at);
+        }
+    }
+
+    #[test]
+    fn estimate_tokens_distinguishes_ascii_punctuation_latin_ext_and_cjk_emoji() {
+        assert_eq!(estimate_tokens(""), 0.0);
+        // 4 ASCII alnum/space chars -> 1.0 token.
+        assert!((estimate_tokens("abcd") - 1.0).abs() < 1e-9);
+        assert!((estimate_tokens("a b\n") - 1.0).abs() < 1e-9);
+        // ASCII punctuation -> 0.35 each.
+        assert!((estimate_tokens("{};=") - 1.4).abs() < 1e-9);
+        // Turkish letters (< U+2E00) -> 0.33 each (not UTF-8 byte / 4 = 0.5).
+        assert!((estimate_tokens("şğüöçıİ") - 7.0 * 0.33).abs() < 1e-9);
+        // Cyrillic & Arabic (< U+2E00) -> 0.33 each.
+        assert!((estimate_tokens("Привет") - 6.0 * 0.33).abs() < 1e-9);
+        assert!((estimate_tokens("مرحبا") - 5.0 * 0.33).abs() < 1e-9);
+        // CJK, Kana, Hangul, Emoji (>= U+2E00) -> 0.85 each.
+        assert!((estimate_tokens("漢字かな한글🙂") - 7.0 * 0.85).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tool_and_row_estimators_count_only_model_output_and_skip_compaction() {
+        let mut call = ToolCall::new("c1", "Edit");
+        call.input = r#"{"file_path":"src/lib.rs","old_string":"a","new_string":"b"}"#.into();
+        call.output = "x".repeat(50_000);
+        call.display = Some(serde_json::json!({"huge": "y".repeat(50_000)}));
+        call.state = ToolState::Completed;
+
+        let expected = estimate_tokens(&call.name) + estimate_tokens(&call.input);
+        assert!((tool_input_tokens(&call) - expected).abs() < 1e-9);
+        assert!(expected < 100.0, "must never count tool output or display");
+
+        let compaction = ToolCall::new("c2", "contextCompaction");
+        assert_eq!(tool_input_tokens(&compaction), 0.0);
+
+        let assistant = Row {
+            role: "assistant".into(),
+            text: "Hello world!".into(),
+            first: true,
+            sent_at: None,
+        };
+        let reasoning = Row {
+            role: "reasoning".into(),
+            text: "Thinking...".into(),
+            first: true,
+            sent_at: None,
+        };
+        let user = Row {
+            role: "user".into(),
+            text: "Ignore this prompt".into(),
+            first: true,
+            sent_at: None,
+        };
+        let tool_row = Row {
+            role: "tool".into(),
+            text: serde_json::to_string(&call).unwrap(),
+            first: true,
+            sent_at: None,
+        };
+        let bad_tool_row = Row {
+            role: "tool".into(),
+            text: "not json".into(),
+            first: true,
+            sent_at: None,
+        };
+        assert!((row_output_tokens(&assistant) - estimate_tokens(&assistant.text)).abs() < 1e-9);
+        assert!((row_output_tokens(&reasoning) - estimate_tokens(&reasoning.text)).abs() < 1e-9);
+        assert_eq!(row_output_tokens(&user), 0.0);
+        assert!((row_output_tokens(&tool_row) - expected).abs() < 1e-9);
+        assert_eq!(row_output_tokens(&bad_tool_row), 0.0);
+        assert!(
+            (rows_output_tokens(&[user, assistant.clone(), reasoning.clone(), tool_row])
+                - (estimate_tokens(&assistant.text)
+                    + estimate_tokens(&reasoning.text)
+                    + expected))
+                .abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn rate_formatting_handles_boundaries_and_invalid_values() {
+        assert_eq!(valid_rate(f64::NAN), None);
+        assert_eq!(valid_rate(f64::INFINITY), None);
+        assert_eq!(valid_rate(f64::NEG_INFINITY), None);
+        assert_eq!(valid_rate(0.0), None);
+        assert_eq!(valid_rate(-3.5), None);
+        assert_eq!(valid_rate(0.01), Some(0.01));
+
+        assert_eq!(format_rate_number(f64::NAN), None);
+        assert_eq!(format_rate_number(f64::INFINITY), None);
+        assert_eq!(format_rate_number(0.0), None);
+        assert_eq!(format_rate_number(-1.0), None);
+        assert_eq!(format_rate_number(0.04).as_deref(), Some("0.1"));
+        assert_eq!(format_rate_number(0.4).as_deref(), Some("0.4"));
+        assert_eq!(format_rate_number(9.94).as_deref(), Some("9.9"));
+        assert_eq!(format_rate_number(9.96).as_deref(), Some("10"));
+        assert_eq!(format_rate_number(10.0).as_deref(), Some("10"));
+        assert_eq!(format_rate_number(42.4).as_deref(), Some("42"));
+        assert_eq!(format_rate_number(42.5).as_deref(), Some("43"));
+        assert_eq!(format_rate_number(999.0).as_deref(), Some("999"));
+        assert_eq!(format_rate_number(1250.0).as_deref(), Some("1250"));
+        assert_eq!(format_rate_number(9_999.4).as_deref(), Some("9999"));
+        assert_eq!(format_rate_number(9_999.6).as_deref(), Some("10K"));
+        assert_eq!(format_rate_number(12_250.0).as_deref(), Some("12.3K"));
+        assert_eq!(format_rate_number(12_345.0).as_deref(), Some("12.3K"));
+        assert_eq!(format_rate_number(12_500.0).as_deref(), Some("12.5K"));
+        assert_eq!(format_rate_number(1_500_000.0).as_deref(), Some("1.5M"));
+
+        assert_eq!(format_tok_per_sec(9.96).as_deref(), Some("10 tok/s"));
+        assert_eq!(format_tok_per_sec(12_500.0).as_deref(), Some("12.5K tok/s"));
+        assert_eq!(
+            format_output_tok_per_sec(4.24).as_deref(),
+            Some("Output 4.2 tok/s")
+        );
+        assert_eq!(format_tok_per_sec(0.0), None);
+    }
+
+    #[test]
+    fn sub_idle_pause_excludes_tool_execution_time_from_average() {
+        let mut speed = StreamSpeed::new();
+        let mut at = Instant::now();
+        // 100 tok/s for 1 second (4 ticks of 25 tokens -> 75 measured over 750ms).
+        stream(&mut speed, 0.0, 100.0, &mut at, 25.0);
+        assert!(speed.is_actively_writing());
+        let before = speed.average().unwrap();
+        assert!((before - 100.0).abs() < 1e-6, "got {before}");
+
+        // Tool runs for 800ms (< IDLE 1500ms); pause() prevents the wait from
+        // entering `writing` even while 250ms ticks keep sampling unchanged tokens.
+        speed.pause();
+        assert!(!speed.is_actively_writing());
+        assert_eq!(speed.reading(), speed.average());
+        for _ in 0..3 {
+            at += TICK;
+            speed.sample(100.0, at);
+            assert!(!speed.is_actively_writing());
+        }
+        // Resume writing at 100 tok/s after 800ms total wait.
+        at += Duration::from_millis(50);
+        speed.sample(125.0, at);
+        stream(&mut speed, 125.0, 225.0, &mut at, 25.0);
+        assert!(speed.is_actively_writing());
+
+        let avg = speed.average().unwrap();
+        assert!(
+            (avg - 100.0).abs() < 1e-6,
+            "sub-1.5s tool pause leaked into average: got {avg}"
+        );
+    }
+
+    #[test]
+    fn fast_multi_chunk_reply_in_200_to_499ms_produces_average() {
+        let mut speed = StreamSpeed::new();
+        let t0 = Instant::now();
+        // 5s TTFT waiting at 0 tokens.
+        speed.sample(0.0, t0);
+        let t1 = t0 + Duration::from_secs(5);
+        speed.sample(8.0, t1);
+        assert_eq!(speed.average(), None);
+        // 250ms later, 12 more tokens arrive and the turn finishes.
+        let t2 = t1 + Duration::from_millis(250);
+        let rate = speed.finish(Some(20.0), t2).expect("fast reply average");
+        assert!((rate - 48.0).abs() < 1e-6, "got {rate}");
+        // Cleared after finish, second finish returns None.
+        assert_eq!(speed.finish(None, t2), None);
+        assert_eq!(speed.reading(), None);
+    }
+
+    #[test]
+    fn single_chunk_reply_and_sub_threshold_reply_have_no_speed() {
+        let mut speed = StreamSpeed::new();
+        let t0 = Instant::now();
+        speed.sample(0.0, t0);
+        speed.sample(500.0, t0 + Duration::from_secs(3));
+        assert_eq!(speed.finish(Some(500.0), t0 + Duration::from_secs(4)), None);
+
+        // 250ms with only 2 tokens (< 4.0) stays None.
+        let mut tiny = StreamSpeed::new();
+        tiny.sample(1.0, t0);
+        assert_eq!(tiny.finish(Some(3.0), t0 + Duration::from_millis(250)), None);
+    }
+
+    #[test]
+    fn rewrite_shrink_and_regrow_does_not_double_count_or_dilute_average() {
+        let mut speed = StreamSpeed::new();
+        let mut at = Instant::now();
+        // Write 100 tokens at 100 tok/s (1 opening + 3 intervals = 75 tokens / 0.75s).
+        stream(&mut speed, 0.0, 100.0, &mut at, 25.0);
+        assert!((speed.average().unwrap() - 100.0).abs() < 1e-6);
+
+        // Snapshot shrinks back to 40 tokens, then re-grows through 100 up to 165
+        // at the same 100 tok/s (crossing high_water mid-tick from 90 -> 115).
+        at += TICK;
+        speed.sample(40.0, at);
+        assert!(!speed.is_actively_writing());
+        stream(&mut speed, 40.0, 165.0, &mut at, 25.0);
+
+        // Only the 65 new tokens above high_water (100 -> 165) were added.
+        assert!(
+            (speed.written - 140.0).abs() < 1e-9,
+            "double-counted rewritten text: written={}",
+            speed.written
+        );
+        let avg = speed.average().unwrap();
+        assert!((avg - 100.0).abs() < 1e-6, "rewrote diluted rate: {avg}");
+    }
+
+    #[test]
+    fn sliding_window_never_overhangs_past_window_duration() {
+        let mut speed = StreamSpeed::new();
+        let t0 = Instant::now();
+        // Stuttery arrivals with 1.4s gaps (<= IDLE): naive pruning stretches to
+        // WINDOW + 1.4s = 4.4s. Verify window span stays <= WINDOW (3.0s) and
+        // rate reflects the true 100 tok/s stream.
+        speed.sample(100.0, t0);
+        speed.sample(240.0, t0 + Duration::from_millis(1400));
+        speed.sample(380.0, t0 + Duration::from_millis(2800));
+        let now = t0 + Duration::from_millis(4200);
+        speed.sample(520.0, now);
+
+        let span = now.duration_since(speed.samples.front().unwrap().0);
+        assert!(span <= WINDOW, "window overhang: {span:?} > {WINDOW:?}");
+        let rate = speed.shown.expect("live sliding window rate");
+        assert!((rate - 100.0).abs() < 1e-6, "got {rate}");
+    }
+
+    #[test]
+    fn invalid_inputs_and_idle_pauses_are_handled_cleanly() {
+        let mut speed = StreamSpeed::new();
+        let mut at = Instant::now();
+        speed.sample(f64::NAN, at);
+        speed.sample(f64::INFINITY, at);
+        speed.sample(-10.0, at);
+        assert_eq!(speed.reading(), None);
+
+        stream(&mut speed, 0.0, 200.0, &mut at, 25.0);
+        assert!(speed.is_actively_writing());
+        // Wait > IDLE without pause(): shown clears, average remains.
+        at += IDLE + Duration::from_millis(100);
+        speed.sample(200.0, at);
+        assert!(!speed.is_actively_writing());
+        assert!((speed.reading().unwrap() - 100.0).abs() < 1e-6);
+
+        // Resume after idle pause: new burst is measured cleanly.
+        stream(&mut speed, 200.0, 400.0, &mut at, 25.0);
+        assert!(speed.is_actively_writing());
+        assert!((speed.average().unwrap() - 100.0).abs() < 1e-6);
+    }
+}

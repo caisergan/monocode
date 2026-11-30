@@ -1269,4 +1269,61 @@ describe("desktop app access", () => {
       interrupted: true,
     });
   });
+
+  it("stamps active-writing outputRate on the root user block while excluding sub-1.5s tool pauses", async () => {
+    const { engine, store, turns, id } = setup();
+    let now = 1_700_000_000_000;
+    const dateNow = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      engine.command({
+        type: "send",
+        commandId: "speed-turn",
+        sessionId: id,
+        text: "Write something",
+      });
+      await vi.waitFor(() => expect(turns).toHaveLength(1));
+
+      // Burst 1: 400 ASCII chars (100 tokens) over 1000ms => 100 tok/s
+      now += 1000;
+      turns[0].input.onEvent({ type: "message.delta", text: "a".repeat(80) });
+      now += 500;
+      turns[0].input.onEvent({ type: "message.delta", text: "b".repeat(200) });
+      now += 500;
+      turns[0].input.onEvent({ type: "message.delta", text: "c".repeat(200) });
+
+      // Sub-1.5s tool execution with large output must pause and never count output.
+      turns[0].input.onEvent({
+        type: "tool.started",
+        callId: "tool-1",
+        title: "Read",
+        kind: "read",
+        status: "in_progress",
+      });
+      now += 900;
+      turns[0].input.onEvent({
+        type: "tool.updated",
+        callId: "tool-1",
+        status: "completed",
+        detail: "z".repeat(40_000),
+      });
+
+      // Burst 2: 400 ASCII chars (100 tokens) over 1000ms => 100 tok/s
+      now += 200;
+      turns[0].input.onEvent({ type: "message.delta", text: "d".repeat(80) });
+      now += 1000;
+      turns[0].input.onEvent({ type: "message.delta", text: "e".repeat(400) });
+
+      turns[0].finish();
+      await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+
+      const userBlock = store
+        .session(id)
+        .session.blocks.find((block) => block.id === "speed-turn");
+      expect(userBlock?.outputRate).toBeDefined();
+      expect(userBlock!.outputRate!).toBeGreaterThan(95);
+      expect(userBlock!.outputRate!).toBeLessThan(110);
+    } finally {
+      dateNow.mockRestore();
+    }
+  });
 });

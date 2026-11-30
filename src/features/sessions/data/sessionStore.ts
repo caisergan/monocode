@@ -50,6 +50,7 @@ import type {
   TurnMetrics,
 } from "../model/session";
 
+import { validTokenRate } from "../../../integrations/harness/core/streamSpeed";
 import {
   HARNESSES,
   RUNTIME_MODES,
@@ -1074,6 +1075,8 @@ function sanitizeBlock(
   if (image) next.image = image;
   if (block.startedAt != null) next.startedAt = block.startedAt;
   if (block.durationMs != null) next.durationMs = block.durationMs;
+  const outputRate = validTokenRate(block.outputRate);
+  if (block.role === "user" && outputRate != null) next.outputRate = outputRate;
   if (
     (block.role === "assistant" || block.role === "approval") &&
     typeof block.monoHabit?.id === "string" &&
@@ -1389,6 +1392,9 @@ function sanitizeTurnMetrics(value: unknown): TurnMetrics | undefined {
     ...(number("outputTokens") != null
       ? { outputTokens: number("outputTokens") }
       : {}),
+    ...(number("reasoningTokens") != null
+      ? { reasoningTokens: number("reasoningTokens") }
+      : {}),
     ...(number("cacheReadTokens") != null
       ? { cacheReadTokens: number("cacheReadTokens") }
       : {}),
@@ -1401,6 +1407,7 @@ function sanitizeTurnMetrics(value: unknown): TurnMetrics | undefined {
     ...(number("cacheTtlSeconds") != null
       ? { cacheTtlSeconds: number("cacheTtlSeconds") }
       : {}),
+    ...(number("costUsd") != null ? { costUsd: number("costUsd") } : {}),
   };
   return Object.keys(metrics).length > 0 ? metrics : undefined;
 }

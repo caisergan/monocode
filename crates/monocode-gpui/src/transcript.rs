@@ -899,11 +899,12 @@ pub(crate) struct TranscriptView {
     work_folds: HashMap<usize, bool>,
     reveals: HashMap<usize, PacedText>,
     live_start: usize,
+    live_pause_epoch: u64,
     motions: HashMap<(usize, usize), Motion>,
     reflow: crate::reflow_motion::ReflowMotion,
     frame_scheduled: bool,
     last_motion_frame: Option<Instant>,
-    visible: bool,
+    pub(crate) visible: bool,
     viewport: Bounds<Pixels>,
     anchor_turn: Option<usize>,
     prompt_rise: Option<(usize, Instant)>,
@@ -2380,11 +2381,13 @@ impl TranscriptView {
         let pending = self.note_pending.contains(&turn);
         let info = self.turns.get(&turn).cloned().unwrap_or_default();
         let metrics = info.metrics.filter(|m| m.reported());
+        let show_metrics =
+            metrics.is_some() || info.output_rate.and_then(monocode_core::speed::valid_rate).is_some();
         // Reserve the full icon strip before the sibling clock is laid out.
         // Intrinsic flex measurement otherwise reports only its widest button.
         let strip_width = if output.is_empty() { 14. } else { 44. }
             + if self.side_question { 0. } else { 52. }
-            + if metrics.is_some() { 29. } else { 0. };
+            + if show_metrics { 29. } else { 0. };
         let mut actions = div()
             .flex()
             .items_center()
@@ -2510,7 +2513,7 @@ impl TranscriptView {
                     })),
             );
         }
-        if metrics.is_some() {
+        if show_metrics {
             let anchor = self
                 .action_anchors
                 .entry((turn, "metrics"))
@@ -2590,25 +2593,7 @@ impl TranscriptView {
                 "opinion" => ("Second opinion".into(), None),
                 _ => {
                     let metrics = metrics.unwrap_or_default();
-                    let mut summary = Vec::new();
-                    if let Some(hit) = metrics.cache_hit_percent {
-                        summary.push(format!("Cache hit {hit:.0}%"));
-                    }
-                    // The speed measured as the reply streamed, where there
-                    // is one: the footer reads the same figure.
-                    if let Some(rate) = info.output_rate {
-                        summary.push(format!("Output {rate:.0} tok/s"));
-                    } else if info.duration_ms > 0 && metrics.output_tokens > 0 {
-                        summary.push(format!(
-                            "Output {:.0} tok/s",
-                            metrics.output_tokens as f64 / (info.duration_ms as f64 / 1000.)
-                        ));
-                    }
-                    let headline = if summary.is_empty() {
-                        "Turn tokens".into()
-                    } else {
-                        summary.join(" · ")
-                    };
+                    let headline = self.turn_metrics_headline(turn, &info, metrics);
                     let detail = [
                         (metrics.input_tokens, "input"),
                         (metrics.output_tokens, "output"),
@@ -2620,10 +2605,15 @@ impl TranscriptView {
                     .map(|(n, label)| {
                         format!("{} {label}", monocode_core::context::format_tokens(n))
                     })
-                    .chain(metrics.cost_usd.map(turn_cost))
+                    .chain(
+                        metrics
+                            .cost_usd
+                            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                            .map(turn_cost),
+                    )
                     .collect::<Vec<_>>()
                     .join(" · ");
-                    (headline, Some(detail))
+                    (headline, (!detail.is_empty()).then_some(detail))
                 }
             };
             if let Some(anchor) = self.action_anchors.get(&(turn, action)) {
@@ -2743,6 +2733,7 @@ impl TranscriptView {
             work_folds: HashMap::new(),
             reveals: HashMap::new(),
             live_start: 0,
+            live_pause_epoch: 0,
             motions: HashMap::new(),
             reflow: Default::default(),
             frame_scheduled: false,
@@ -2815,28 +2806,149 @@ impl TranscriptView {
         self.rebuild(0, cx);
         cx.notify();
     }
-    /// The bytes a streaming reply has written so far: its own prose and
-    /// thinking, the prompts and tool calls aside. The live speed reads it
-    /// without counting tokens the provider has not reported yet.
-    pub(crate) fn live_output_bytes(&self) -> usize {
+    /// Estimated model-generated tokens written in the active streaming turn:
+    /// assistant prose, reasoning, and tool-call input arguments (never tool
+    /// output, panels, display metadata, or compaction milestones).
+    pub(crate) fn live_output_tokens(&self) -> f64 {
         if !self.streaming {
-            return 0;
+            return 0.0;
+        }
+        monocode_core::speed::rows_output_tokens(
+            &self.source[self.live_start.min(self.source.len())..],
+        )
+    }
+    /// Monotonic counter incremented whenever a live turn patch observes tool
+    /// execution output, tool completion/compaction, or a steer/interjection
+    /// boundary so the UI `StreamSpeed` timer can pause immediately.
+    pub(crate) fn live_pause_epoch(&self) -> u64 {
+        self.live_pause_epoch
+    }
+    /// True while the active streaming turn has at least one `ToolState::Running`
+    /// tool call, allowing the UI timer to pause once tool input stabilizes.
+    pub(crate) fn live_tool_running(&self) -> bool {
+        if !self.streaming {
+            return false;
         }
         self.source[self.live_start.min(self.source.len())..]
             .iter()
-            .filter(|row| matches!(row.role.as_str(), "assistant" | "reasoning"))
-            .map(|row| row.text.len())
-            .sum()
+            .filter(|row| row.role == "tool")
+            .any(|row| {
+                serde_json::from_str::<ToolCall>(&row.text)
+                    .is_ok_and(|tool| tool.state == ToolState::Running)
+            })
     }
-    /// What the turn whose rows begin at `turn` wrote, in bytes: its assistant
-    /// and reasoning rows, to the end. A turn the provider did not account
-    /// for still has its text to count.
-    pub(crate) fn turn_output_bytes(&self, turn: usize) -> usize {
-        self.source[turn.min(self.source.len())..]
+    /// Point `live_start` at an already-in-progress turn's root prompt when
+    /// attaching to a running remote session whose prompt and partial reply are
+    /// already present in `self.source`.
+    pub(crate) fn attach_live_turn(&mut self) {
+        if !self.streaming {
+            return;
+        }
+        let Some(last_prompt) = self
+            .source
             .iter()
-            .filter(|row| matches!(row.role.as_str(), "assistant" | "reasoning"))
-            .map(|row| row.text.len())
-            .sum()
+            .rposition(|row| row.first && row.is_prompt())
+        else {
+            return;
+        };
+        let last_turn = (last_prompt + 1..self.source.len())
+            .find(|&at| self.source[at].first)
+            .unwrap_or(self.source.len());
+        let root_turn = self
+            .turns
+            .get(&last_turn)
+            .and_then(|info| info.joined_turn)
+            .unwrap_or(last_turn);
+        if self
+            .turns
+            .get(&root_turn)
+            .is_some_and(|info| info.duration_known)
+        {
+            return;
+        }
+        let root_prompt = if root_turn == last_turn {
+            last_prompt
+        } else {
+            self.source[..root_turn.min(self.source.len())]
+                .iter()
+                .rposition(|row| row.first && row.is_prompt())
+                .unwrap_or(last_prompt)
+        };
+        self.live_start = root_prompt;
+    }
+    /// Estimated model-generated tokens belonging to `turn`, stopping at the
+    /// next unrelated prompt or post-turn Mono row while keeping joined steers.
+    pub(crate) fn turn_output_tokens(&self, turn: usize) -> f64 {
+        let mut tokens = 0.0;
+        let mut i = turn.min(self.source.len());
+        while i < self.source.len() {
+            let row = &self.source[i];
+            if row.is_prompt() {
+                let prompt_end = (i + 1..self.source.len())
+                    .find(|&at| self.source[at].first || !self.source[at].is_prompt())
+                    .unwrap_or(self.source.len());
+                if self
+                    .turns
+                    .get(&prompt_end)
+                    .and_then(|info| info.joined_turn)
+                    == Some(turn)
+                {
+                    i = prompt_end;
+                    continue;
+                }
+                break;
+            }
+            tokens += monocode_core::speed::row_output_tokens(row);
+            i += 1;
+        }
+        tokens
+    }
+    /// Resolved output token rate for `turn`: prefers the validated measured
+    /// streaming rate on `info`, falling back to provider `output_tokens` (or
+    /// `turn_output_tokens`) over `duration_ms` when unmeasured.
+    pub(crate) fn turn_output_rate(
+        &self,
+        turn: usize,
+        info: &monocode_core::agent::TurnInfo,
+    ) -> Option<f64> {
+        if let Some(rate) = info.output_rate.and_then(monocode_core::speed::valid_rate) {
+            return Some(rate);
+        }
+        if info.duration_ms == 0 {
+            return None;
+        }
+        let output = info
+            .metrics
+            .map(|metrics| metrics.output_tokens)
+            .filter(|tokens| *tokens > 0)
+            .map(|tokens| tokens as f64)
+            .unwrap_or_else(|| self.turn_output_tokens(turn));
+        monocode_core::speed::valid_rate(output / (info.duration_ms as f64 / 1000.0))
+    }
+    /// Headline for the turn metrics popover, matching the composer footer's
+    /// rate source and formatting rules.
+    pub(crate) fn turn_metrics_headline(
+        &self,
+        turn: usize,
+        info: &monocode_core::agent::TurnInfo,
+        metrics: monocode_core::agent::TurnMetrics,
+    ) -> String {
+        let mut summary = Vec::new();
+        if let Some(hit) = metrics.cache_hit_percent.filter(|hit| hit.is_finite()) {
+            summary.push(format!("Cache hit {hit:.0}%"));
+        }
+        // The speed measured as the reply streamed, where there
+        // is one: the footer reads the same figure.
+        if let Some(rate) = self.turn_output_rate(turn, info)
+            && let Some(label) = monocode_core::speed::format_output_tok_per_sec(rate)
+        {
+            summary.push(label);
+        }
+        if summary.is_empty() {
+            "Turn tokens".into()
+        } else {
+            summary.join(" · ")
+        }
     }
     /// Stop visible work immediately, while the provider drains and saves.
     pub(crate) fn stop_streaming(&mut self, cx: &mut Context<Self>) {
@@ -2897,6 +3009,7 @@ impl TranscriptView {
         if streaming {
             self.active_provider_turn_id = None;
             self.live_start = self.source.len();
+            self.live_pause_epoch = 0;
             *self.turn_subagents.borrow_mut() = None;
             // The provider starts before its prompt arrives. Keep an ordinary
             // chat's existing spacer and scroll position until patch accepts
@@ -3138,6 +3251,35 @@ impl TranscriptView {
         let known = self.source.len();
         for (ix, row) in rows.into_iter().enumerate() {
             let ix = start + ix;
+            if self.streaming && ix >= self.live_start {
+                let changed = self.source.get(ix).is_none_or(|old| old != &row);
+                if changed {
+                    if row.role == "tool" {
+                        let old_tokens = self
+                            .source
+                            .get(ix)
+                            .map(monocode_core::speed::row_output_tokens)
+                            .unwrap_or(0.0);
+                        let paused = match serde_json::from_str::<ToolCall>(&row.text) {
+                            Ok(tool) => {
+                                let new_tokens = monocode_core::speed::tool_input_tokens(&tool);
+                                tool.is_compaction()
+                                    || tool.state != ToolState::Running
+                                    || !tool.output.is_empty()
+                                    || new_tokens <= old_tokens
+                            }
+                            Err(_) => true,
+                        };
+                        if paused {
+                            self.live_pause_epoch = self.live_pause_epoch.wrapping_add(1);
+                        }
+                    } else if row.role == "interjection"
+                        || (row.first && row.is_prompt() && ix > self.live_start)
+                    {
+                        self.live_pause_epoch = self.live_pause_epoch.wrapping_add(1);
+                    }
+                }
+            }
             let bytes = row.text.capacity().saturating_add(row.role.capacity());
             if ix < self.source.len() {
                 let old = &self.source[ix];

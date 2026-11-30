@@ -45,6 +45,7 @@ import type { TranscriptAgent } from "./TranscriptTurn";
 import { MessageActionsSheet, type HeldMessage } from "./MessageActionsSheet";
 import { TurnMetricsSheet } from "./TurnMetricsSheet";
 import { useReportSessionError, type SessionErrorNotice } from "./sessionError";
+import { hasTurnMetrics } from "./transcriptFormat";
 
 type Handle = { scrollToEnd: () => Promise<void>; selectText: (text: string) => Promise<void> };
 type Action = {
@@ -63,6 +64,7 @@ type Action = {
   documentId?: string;
   copyText?: string;
   metrics?: TurnMetrics;
+  outputRate?: number;
   durationMs?: number;
   completedAt?: number;
   notice?: SessionErrorNotice;
@@ -208,7 +210,8 @@ export function NativeTranscript({
   const handleAction = useCallback(
     ({ nativeEvent: action }: NativeSyntheticEvent<Action>) => {
       if (action.type === "error" && action.notice) showError(action.notice);
-      else if (action.type === "metrics" && action.metrics) setMetrics(action);
+      else if (action.type === "metrics" && hasTurnMetrics(action.metrics, action.outputRate))
+        setMetrics(action);
       else if (action.type === "copy" && typeof action.copyText === "string") {
         void Clipboard.setStringAsync(action.copyText)
           .then(() => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light))
@@ -299,12 +302,13 @@ export function NativeTranscript({
           onReact={(message, emoji) => react(message.id, emoji)}
         />
       ) : null}
-      {metrics?.metrics ? (
+      {metrics && hasTurnMetrics(metrics.metrics, metrics.outputRate) ? (
         <TurnMetricsSheet
           isPresented={focused}
           onDismiss={() => setMetrics(null)}
           metrics={metrics.metrics}
           elapsedMs={metrics.durationMs ?? null}
+          outputRate={metrics.outputRate}
           completedAt={metrics.completedAt}
         />
       ) : null}

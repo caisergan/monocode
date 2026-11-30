@@ -1146,7 +1146,14 @@ fn project(
     // A reply that was only a reaction has nothing of its own to copy or time.
     if turn["footer"] == true && !reacted_only {
         let mut row = Row::text(format!("{turn_id}:footer"), "footer", "");
-        row.action = json!({"type":"footer","copyText":turn["copyText"],"metrics":turn["metrics"],"durationMs":turn["durationMs"],"completedAt":turn["completedAt"]});
+        row.action = json!({
+            "type": "footer",
+            "copyText": turn["copyText"],
+            "metrics": turn["metrics"],
+            "outputRate": turn["outputRate"],
+            "durationMs": turn["durationMs"],
+            "completedAt": turn["completedAt"],
+        });
         rows.push(Arc::new(row));
     }
     markdown.retain(|id, _| used_markdown.contains(id));
@@ -1955,5 +1962,56 @@ mod tests {
         assert_eq!(closed_row["action"]["open"], false);
         assert_eq!(closed_row["action"]["expandable"], true);
         assert!(closed_row["action"].get("detail").is_none());
+    }
+
+    #[test]
+    fn footer_action_preserves_output_rate_reasoning_tokens_and_cost_usd() {
+        let turn = json!({
+            "id": "t1",
+            "footer": true,
+            "copyText": "Answer",
+            "outputRate": 84.6,
+            "durationMs": 12_000,
+            "completedAt": 1_700_000_012_000_u64,
+            "metrics": {
+                "inputTokens": 1200,
+                "outputTokens": 250,
+                "reasoningTokens": 180,
+                "cacheReadTokens": 800,
+                "cacheHitPercent": 40.0,
+                "costUsd": 0.0047
+            },
+            "items": [
+                {"id": "u", "type": "user", "text": "Explain"},
+                {"id": "a", "type": "text", "text": "Answer"}
+            ]
+        });
+        let rows = project(&turn, &mut HashMap::new(), &HashMap::new(), false);
+        let footer = rows.iter().find(|r| r.kind == "footer").expect("footer row");
+        assert_eq!(footer.action["type"], "footer");
+        assert_eq!(footer.action["outputRate"], json!(84.6));
+        assert_eq!(footer.action["durationMs"], json!(12_000));
+        assert_eq!(footer.action["metrics"]["reasoningTokens"], json!(180));
+        assert_eq!(footer.action["metrics"]["costUsd"], json!(0.0047));
+
+        // Rate-only turn without metrics still forwards outputRate on the footer.
+        let rate_only = json!({
+            "id": "t2",
+            "footer": true,
+            "copyText": "Quick",
+            "outputRate": 9.96,
+            "durationMs": 5_000,
+            "items": [
+                {"id": "u", "type": "user", "text": "Hi"},
+                {"id": "a", "type": "text", "text": "Quick"}
+            ]
+        });
+        let rate_rows = project(&rate_only, &mut HashMap::new(), &HashMap::new(), false);
+        let rate_footer = rate_rows
+            .iter()
+            .find(|r| r.kind == "footer")
+            .expect("rate-only footer row");
+        assert_eq!(rate_footer.action["outputRate"], json!(9.96));
+        assert!(rate_footer.action["metrics"].is_null());
     }
 }
