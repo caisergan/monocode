@@ -4,6 +4,7 @@
 //! streaming, excluding time-to-first-token (TTFT), idle stalls, tool
 //! executions, and approval/question pauses.
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     time::{Duration, Instant},
 };
@@ -47,22 +48,129 @@ pub fn estimate_tokens(text: &str) -> f64 {
     tokens
 }
 
+/// Lightweight summary of a serialized `tool` transcript row needed for token
+/// speed accounting and live pause detection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToolSpeedInfo {
+    pub tokens: f64,
+    pub running: bool,
+    pub is_compaction: bool,
+    pub has_output: bool,
+}
+
+/// Extract `ToolSpeedInfo` directly from a materialized `ToolCall`.
+pub fn tool_speed_info(tool: &crate::tool::ToolCall) -> ToolSpeedInfo {
+    let is_compaction = tool.is_compaction();
+    ToolSpeedInfo {
+        tokens: if is_compaction {
+            0.0
+        } else {
+            estimate_tokens(&tool.name) + estimate_tokens(&tool.input)
+        },
+        running: tool.state == crate::tool::ToolState::Running,
+        is_compaction,
+        has_output: !tool.output.is_empty(),
+    }
+}
+
+fn deserialize_non_empty_str<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct NonEmptyStrVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for NonEmptyStrVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string or null")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(!v.is_empty())
+        }
+
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(!v.is_empty())
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(false)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(false)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_str(self)
+        }
+    }
+
+    deserializer.deserialize_option(NonEmptyStrVisitor)
+}
+
+#[derive(serde::Deserialize)]
+struct ToolSpeedRow<'a> {
+    #[serde(borrow, default)]
+    name: Cow<'a, str>,
+    #[serde(borrow, default)]
+    input: Cow<'a, str>,
+    state: crate::tool::ToolState,
+    #[serde(
+        default,
+        rename = "output",
+        deserialize_with = "deserialize_non_empty_str"
+    )]
+    has_output: bool,
+}
+
+/// Extract `ToolSpeedInfo` from a serialized `ToolCall` JSON row without
+/// allocating `output`, `id`, `panel`, or `display`.
+pub fn parse_tool_speed_info(json: &str) -> Option<ToolSpeedInfo> {
+    let row: ToolSpeedRow<'_> = serde_json::from_str(json).ok()?;
+    let is_compaction = row.name == "contextCompaction";
+    let tokens = if is_compaction {
+        0.0
+    } else {
+        estimate_tokens(&row.name) + estimate_tokens(&row.input)
+    };
+    Some(ToolSpeedInfo {
+        tokens,
+        running: row.state == crate::tool::ToolState::Running,
+        is_compaction,
+        has_output: row.has_output,
+    })
+}
+
 /// Estimated tokens the model wrote to invoke `tool`: its name and input
 /// arguments only. Never counts tool output, panels, or display metadata, and
 /// returns `0.0` for synthetic compaction milestones.
 pub fn tool_input_tokens(tool: &crate::tool::ToolCall) -> f64 {
-    if tool.is_compaction() {
-        return 0.0;
-    }
-    estimate_tokens(&tool.name) + estimate_tokens(&tool.input)
+    tool_speed_info(tool).tokens
 }
 
 /// Estimated model output tokens represented by a single transcript row.
 pub fn row_output_tokens(row: &crate::transcript::Row) -> f64 {
     match row.role.as_str() {
         "assistant" | "reasoning" => estimate_tokens(&row.text),
-        "tool" => serde_json::from_str::<crate::tool::ToolCall>(&row.text)
-            .map(|tool| tool_input_tokens(&tool))
+        "tool" => parse_tool_speed_info(&row.text)
+            .map(|info| info.tokens)
             .unwrap_or(0.0),
         _ => 0.0,
     }
@@ -214,7 +322,10 @@ impl StreamSpeed {
 
         let delta = total_tokens - seen;
         if gap.is_zero() {
-            if self.writing > Duration::ZERO && total_tokens > self.high_water {
+            if self.samples.len() > 1
+                && self.writing > Duration::ZERO
+                && total_tokens > self.high_water
+            {
                 let fresh = if seen >= self.high_water {
                     delta
                 } else {
@@ -627,5 +738,167 @@ mod tests {
         stream(&mut speed, 200.0, 400.0, &mut at, 25.0);
         assert!(speed.is_actively_writing());
         assert!((speed.average().unwrap() - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zero_gap_on_burst_opening_after_pause_does_not_inflate_average() {
+        let mut speed = StreamSpeed::new();
+        let mut at = Instant::now();
+
+        // Burst 1: 100 tok/s across 4 ticks (75 written over 750ms).
+        stream(&mut speed, 0.0, 100.0, &mut at, 25.0);
+        assert!((speed.written - 75.0).abs() < 1e-9);
+        assert_eq!(speed.writing, Duration::from_millis(750));
+        assert!((speed.average().unwrap() - 100.0).abs() < 1e-6);
+
+        // Pause clears `samples` while preserving `writing > 0` from Burst 1.
+        speed.pause();
+        at += Duration::from_millis(500);
+
+        // Burst 2 opens with two chunks at the exact same Instant `t_resume`.
+        let t_resume = at;
+        speed.sample(120.0, t_resume);
+        speed.sample(200.0, t_resume);
+
+        assert_eq!(speed.samples.len(), 1);
+        assert_eq!(speed.samples.back(), Some(&(t_resume, 200.0)));
+        assert!(
+            (speed.written - 75.0).abs() < 1e-9,
+            "same-timestamp burst opening must not credit untimed tokens: written={}",
+            speed.written
+        );
+        assert_eq!(speed.writing, Duration::from_millis(750));
+        assert!((speed.high_water - 200.0).abs() < 1e-9);
+        assert!(
+            (speed.average().unwrap() - 100.0).abs() < 1e-6,
+            "average spiked after pause: got {:?}",
+            speed.average()
+        );
+
+        // Once Burst 2 has multiple samples (samples.len() > 1), a subsequent
+        // same-timestamp chunk coalesces into the back sample and credits tokens.
+        let t_next = t_resume + TICK;
+        speed.sample(225.0, t_next);
+        assert_eq!(speed.samples.len(), 2);
+        assert!((speed.written - 100.0).abs() < 1e-9);
+        assert_eq!(speed.writing, Duration::from_millis(1000));
+        assert!((speed.average().unwrap() - 100.0).abs() < 1e-6);
+
+        speed.sample(250.0, t_next);
+        assert_eq!(speed.samples.len(), 2);
+        assert_eq!(speed.samples.back(), Some(&(t_next, 250.0)));
+        assert!((speed.written - 125.0).abs() < 1e-9);
+        assert_eq!(speed.writing, Duration::from_millis(1000));
+        assert!((speed.average().unwrap() - 125.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_tool_speed_info_matches_tool_speed_info_across_states_and_payloads() {
+        use crate::tool::tasks::{Panel, Task, TaskList, TaskStatus};
+
+        // 1. Running tool with escaped JSON input (`\"`, `\n`) and empty output.
+        let mut running_call = ToolCall::new("c-run", "Bash");
+        running_call.input = "{\"command\":\"printf \\\"hello\\nworld\\\"\\n\"}".into();
+        running_call.output = String::new();
+        running_call.state = ToolState::Running;
+        let running_json = serde_json::to_string(&running_call).unwrap();
+        let running_parsed = parse_tool_speed_info(&running_json).expect("running tool");
+        let running_direct = tool_speed_info(&running_call);
+        assert_eq!(running_parsed, running_direct);
+        assert!(running_parsed.running);
+        assert!(!running_parsed.is_compaction);
+        assert!(!running_parsed.has_output);
+        assert!((running_parsed.tokens - tool_input_tokens(&running_call)).abs() < 1e-9);
+        assert!(running_parsed.tokens > 0.0);
+
+        // 2. Completed / Failed / Cancelled tools with 64 KB output (including
+        // escapes), large display JSON, and a structured panel.
+        let huge_output = "line \"quoted\"\n".repeat(5_000); // > 64 KB
+        assert!(huge_output.len() > 64 * 1024);
+        for state in [
+            ToolState::Completed,
+            ToolState::Failed,
+            ToolState::Cancelled,
+        ] {
+            let mut call = ToolCall::new("c-done", "Edit");
+            call.input = r#"{"file_path":"crates/monocode-core/src/speed.rs","old_string":"a\nb","new_string":"c\"d"}"#.into();
+            call.output = huge_output.clone();
+            call.state = state;
+            call.panel = Some(Panel::Tasks(TaskList {
+                items: vec![Task {
+                    id: Some("t1".into()),
+                    text: "Optimize speed parser".into(),
+                    status: TaskStatus::Completed,
+                }],
+                explanation: "Task panel metadata".into(),
+            }));
+            call.display = Some(serde_json::json!({
+                "title": "Edit speed.rs",
+                "blob": "z".repeat(32_768),
+                "nested": { "items": [1, 2, 3] }
+            }));
+
+            let json = serde_json::to_string(&call).unwrap();
+            let parsed = parse_tool_speed_info(&json).expect("finished tool");
+            let direct = tool_speed_info(&call);
+            assert_eq!(parsed, direct);
+            assert!(!parsed.running);
+            assert!(!parsed.is_compaction);
+            assert!(parsed.has_output);
+            assert!((parsed.tokens - tool_input_tokens(&call)).abs() < 1e-9);
+            assert!(
+                parsed.tokens < 100.0,
+                "must never count output/panel/display"
+            );
+        }
+
+        // 3. Synthetic contextCompaction milestone always yields 0.0 tokens.
+        let mut compaction = ToolCall::new("c-compact", "contextCompaction");
+        compaction.input = r#"{"reason":"auto","tokens":120000}"#.into();
+        compaction.output = "Compacted conversation history".into();
+        compaction.state = ToolState::Completed;
+        let compaction_json = serde_json::to_string(&compaction).unwrap();
+        let compaction_parsed = parse_tool_speed_info(&compaction_json).expect("compaction tool");
+        let compaction_direct = tool_speed_info(&compaction);
+        assert_eq!(compaction_parsed, compaction_direct);
+        assert!(compaction_parsed.is_compaction);
+        assert_eq!(compaction_parsed.tokens, 0.0);
+        assert!(!compaction_parsed.running);
+        assert!(compaction_parsed.has_output);
+        let compaction_row = Row {
+            role: "tool".into(),
+            text: compaction_json,
+            first: true,
+            sent_at: None,
+        };
+        assert_eq!(row_output_tokens(&compaction_row), 0.0);
+
+        // 4. Null / omitted output yields `has_output == false`.
+        let null_output = parse_tool_speed_info(
+            r#"{"name":"Read","input":"a.rs","state":"completed","output":null}"#,
+        )
+        .expect("null output");
+        assert!(!null_output.has_output);
+        assert!(!null_output.running);
+        let missing_output =
+            parse_tool_speed_info(r#"{"name":"Read","input":"a.rs","state":"running"}"#)
+                .expect("omitted output");
+        assert!(!missing_output.has_output);
+        assert!(missing_output.running);
+
+        // 5. Malformed JSON and non-tool JSON missing or invalid `state` return None.
+        assert_eq!(parse_tool_speed_info("not json"), None);
+        assert_eq!(parse_tool_speed_info("{}"), None);
+        assert_eq!(parse_tool_speed_info("[]"), None);
+        assert_eq!(
+            parse_tool_speed_info(r#"{"id":"1","name":"Bash","input":"ls","output":""}"#),
+            None
+        );
+        assert_eq!(
+            parse_tool_speed_info(
+                r#"{"id":"1","name":"Bash","input":"ls","output":"","state":"unknown"}"#
+            ),
+            None
+        );
     }
 }
