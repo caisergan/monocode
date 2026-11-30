@@ -71,7 +71,7 @@ impl Preview {
 }
 fn append_markdown(rows: &mut Vec<Row>, text: &str, cwd: &str) {
     for block in &markdown_model::parse_full_hard_breaks(text).blocks {
-        for mut row in markdown::rows(&block.block) {
+        for mut row in markdown::rows_unsplit(&block.block) {
             markdown::resolve_file_links(&mut row, cwd);
             rows.push(Row::Markdown(row));
         }
@@ -122,6 +122,7 @@ impl Render for Preview {
                             Part::Code { fence, lines } => div()
                                 .id(id.clone())
                                 .overflow_x_scroll()
+                                .restrict_scroll_to_axis()
                                 .rounded_lg()
                                 .border_1()
                                 .border_color(content(0.1))

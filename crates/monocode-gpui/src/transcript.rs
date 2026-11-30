@@ -850,6 +850,7 @@ pub(crate) struct TranscriptView {
     highlight_epoch: u64,
     highlight_order: VecDeque<(u64, usize)>,
     highlight_bytes: usize,
+    horizontal_scrolls: HashMap<(usize, usize), gpui::ScrollHandle>,
     copied: Option<u64>,
     copied_response: Option<(usize, Instant)>,
     /// Edits a person asked to take back, by tool call id.
@@ -2713,6 +2714,7 @@ impl TranscriptView {
             highlight_epoch: 0,
             highlight_order: VecDeque::new(),
             highlight_bytes: 0,
+            horizontal_scrolls: HashMap::new(),
             copied: None,
             copied_response: None,
             edit_undo: HashMap::new(),
@@ -4711,6 +4713,10 @@ impl TranscriptView {
         })
         .detach();
     }
+    fn horizontal_scroll(&mut self, row_key: (usize, usize), chunk: usize) -> gpui::ScrollHandle {
+        let block_key = (row_key.0, row_key.1.saturating_sub(chunk));
+        self.horizontal_scrolls.entry(block_key).or_default().clone()
+    }
     fn code(
         &mut self,
         fence: Arc<Fence>,
@@ -4721,6 +4727,9 @@ impl TranscriptView {
         self.highlight(&fence, cx);
         let first = lines.start == 0;
         let last = lines.end == fence.lines.len();
+        let scroll_handle =
+            self.horizontal_scroll(self.rows[ix].key, lines.start / markdown::PART_LINES);
+        let stop_scroll = scroll_handle.clone();
         let key = fence.key;
         let code = fence.code.clone();
         let copied = self.copied == Some(key);
@@ -4847,8 +4856,17 @@ impl TranscriptView {
                 div()
                     .id(("code-scroll", ix))
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&scroll_handle)
+                    .on_scroll_wheel(move |event: &gpui::ScrollWheelEvent, window, cx| {
+                        let delta = event.delta.pixel_delta(window.line_height());
+                        if stop_scroll.max_offset().x > px(0.) && delta.x.abs() > delta.y.abs() {
+                            cx.stop_propagation();
+                        }
+                    })
                     .w_full()
-                    .py(px(10.))
+                    .when(first, |d| d.pt(px(10.)))
+                    .when(last, |d| d.pb(px(10.)))
                     .pr_2()
                     .when(first && !fence.label.is_empty(), |d| {
                         d.border_t_1().border_color(content(0.1))
@@ -5531,6 +5549,10 @@ impl TranscriptView {
                 } else if let Part::Visual { id, caption } = &md.part {
                     self.placed_visual(id, caption, cx)
                 } else {
+                    let table_scroll = match &md.part {
+                        Part::Table { chunk, .. } => Some(self.horizontal_scroll(row.key, *chunk)),
+                        _ => None,
+                    };
                     markdown::body_selected(
                         md,
                         format!("md-{ix}").into(),
@@ -5549,6 +5571,7 @@ impl TranscriptView {
                             self.text_selection(row.key, message_start, !user && !error, cx)
                         },
                         Some(&prepared),
+                        table_scroll,
                     )
                     .into_any_element()
                 };
@@ -7984,6 +8007,281 @@ mod scroll_tests {
                 );
                 view.jump_to_bottom(cx);
                 assert!(!view.show_jump && view.list.is_following_tail());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn chunked_code_and_tables_ignore_vertical_scroll_on_x_and_sync_horizontal_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{ScrollDelta, ScrollWheelEvent, TouchPhase};
+
+        let code_lines: String = (1..=60)
+            .map(|n| format!("{n:02} {}", "abcdefghij".repeat(16)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let table_rows: String = (1..=30)
+            .map(|n| {
+                format!(
+                    "| row {n:02} | {} | {} | {} | {} |",
+                    "col-a".repeat(6),
+                    "col-b".repeat(6),
+                    "col-c".repeat(6),
+                    "col-d".repeat(6),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let markdown = format!(
+            "```markdown\n{code_lines}\n```\n\n| Col 1 | Col 2 | Col 3 | Col 4 | Col 5 |\n| --- | --- | --- | --- | --- |\n{table_rows}\n"
+        );
+
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(640.), px(900.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| TranscriptView::new()),
+            )
+            .unwrap()
+        });
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |view, _, cx| {
+                view.patch(0, vec![row("assistant", &markdown)], cx);
+                settle(view, cx);
+                view.list.pause_following_tail();
+                view.list.scroll_to_reveal_item(0);
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                view.list.scroll_to(gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let (code_chunks, table_chunks, code_hit, initial_left, seam_gap) = window
+            .update(cx, |view, _, _| {
+                let code_chunks: Vec<_> = view
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        matches!(&r.body, Body::Markdown(md) if matches!(md.part, markdown::Part::Code { .. }))
+                    })
+                    .map(|(ix, r)| (ix, r.key))
+                    .collect();
+                let table_chunks: Vec<_> = view
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        matches!(&r.body, Body::Markdown(md) if matches!(md.part, markdown::Part::Table { .. }))
+                    })
+                    .map(|(ix, r)| (ix, r.key))
+                    .collect();
+                assert!(code_chunks.len() >= 2, "expected multi-chunk code block");
+                assert!(table_chunks.len() >= 2, "expected multi-chunk table");
+
+                let (left0, _, bottom0) = view.selection.row_bounds(code_chunks[0].1).unwrap();
+                let (left1, top1, _) = view.selection.row_bounds(code_chunks[1].1).unwrap();
+                assert_eq!(left0, left1);
+                let bounds0 = view.list.bounds_for_item(code_chunks[0].0).unwrap();
+                let hit = point(
+                    bounds0.left() + bounds0.size.width / 2.,
+                    bounds0.top() + px(120.),
+                );
+                (code_chunks, table_chunks, hit, left0, top1 - bottom0)
+            })
+            .unwrap();
+
+        assert!(
+            seam_gap <= px(2.),
+            "chunk boundary should not add extra vertical padding between adjacent lines (gap was {seam_gap:?})"
+        );
+
+        // Pure vertical mouse wheel over chunk 0 must NOT move chunk 0 horizontally.
+        cx.simulate_event(ScrollWheelEvent {
+            position: code_hit,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        // Vertical trackpad scroll with slight lateral drift must NOT move chunk 0 horizontally.
+        for (phase, dx, dy) in [
+            (TouchPhase::Started, -2., -24.),
+            (TouchPhase::Moved, -3., -28.),
+            (TouchPhase::Ended, 0., 0.),
+        ] {
+            cx.simulate_event(ScrollWheelEvent {
+                position: code_hit,
+                delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                modifiers: Default::default(),
+                touch_phase: phase,
+            });
+        }
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |view, _, _| {
+                let (left0, _, _) = view.selection.row_bounds(code_chunks[0].1).unwrap();
+                let (left1, _, _) = view.selection.row_bounds(code_chunks[1].1).unwrap();
+                assert_eq!(
+                    left0, initial_left,
+                    "vertical scroll must not shift code chunk 0 horizontally"
+                );
+                assert_eq!(
+                    left1, initial_left,
+                    "vertical scroll must not shift code chunk 1 horizontally"
+                );
+            })
+            .unwrap();
+
+        // Intentional horizontal scroll on chunk 0 must keep chunk 0 and chunk 1 aligned
+        // and must not drift the vertical list.
+        let vertical_before_x = window
+            .update(cx, |view, _, _| view.list.logical_scroll_top())
+            .unwrap();
+        for (phase, dx, dy) in [
+            (TouchPhase::Started, -50., -2.),
+            (TouchPhase::Moved, -50., 1.),
+            (TouchPhase::Ended, 0., 0.),
+        ] {
+            cx.simulate_event(ScrollWheelEvent {
+                position: code_hit,
+                delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                modifiers: Default::default(),
+                touch_phase: phase,
+            });
+        }
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |view, _, _| {
+                let (left0, _, _) = view.selection.row_bounds(code_chunks[0].1).unwrap();
+                let (left1, _, _) = view.selection.row_bounds(code_chunks[1].1).unwrap();
+                assert!(
+                    left0 < initial_left - px(40.),
+                    "horizontal scroll should scroll the code block left (left0={left0:?}, initial={initial_left:?})"
+                );
+                assert_eq!(
+                    left0, left1,
+                    "all chunks of the same code block must share one horizontal scroll offset"
+                );
+                let vertical_after_x = view.list.logical_scroll_top();
+                assert_eq!(
+                    vertical_after_x.item_ix, vertical_before_x.item_ix,
+                    "horizontal scroll over code must not scroll the transcript vertically"
+                );
+                assert_eq!(
+                    vertical_after_x.offset_in_item, vertical_before_x.offset_in_item,
+                    "horizontal scroll over code must not drift the transcript vertically"
+                );
+            })
+            .unwrap();
+
+        // Scroll to the boundary between table chunk 0 and chunk 1 so both are visible.
+        window
+            .update(cx, |view, _, cx| {
+                view.list.scroll_to(gpui::ListOffset {
+                    item_ix: table_chunks[1].0,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                view.list.scroll_by(px(240.));
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let (table_hit, table_initial_left) = window
+            .update(cx, |view, _, _| {
+                let (left0, _, _) = view.selection.row_bounds(table_chunks[0].1).unwrap();
+                let (left1, _, _) = view.selection.row_bounds(table_chunks[1].1).unwrap();
+                assert_eq!(left0, left1);
+                let bounds0 = view.list.bounds_for_item(table_chunks[0].0).unwrap();
+                let hit = point(
+                    bounds0.left() + bounds0.size.width / 2.,
+                    bounds0.bottom() - px(24.),
+                );
+                (hit, left0)
+            })
+            .unwrap();
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: table_hit,
+            delta: ScrollDelta::Lines(point(0., 2.)),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |view, _, _| {
+                let (left0, _, _) = view.selection.row_bounds(table_chunks[0].1).unwrap();
+                let (left1, _, _) = view.selection.row_bounds(table_chunks[1].1).unwrap();
+                assert_eq!(
+                    left0, table_initial_left,
+                    "vertical scroll must not shift table chunk 0 horizontally"
+                );
+                assert_eq!(
+                    left1, table_initial_left,
+                    "vertical scroll must not shift table chunk 1 horizontally"
+                );
+            })
+            .unwrap();
+
+        for (phase, dx, dy) in [
+            (TouchPhase::Started, -60., 0.),
+            (TouchPhase::Moved, -40., 0.),
+            (TouchPhase::Ended, 0., 0.),
+        ] {
+            cx.simulate_event(ScrollWheelEvent {
+                position: table_hit,
+                delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                modifiers: Default::default(),
+                touch_phase: phase,
+            });
+        }
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |view, _, _| {
+                let (left0, _, _) = view.selection.row_bounds(table_chunks[0].1).unwrap();
+                let (left1, _, _) = view.selection.row_bounds(table_chunks[1].1).unwrap();
+                assert!(
+                    left0 < table_initial_left - px(40.),
+                    "horizontal scroll should scroll the table left"
+                );
+                assert_eq!(
+                    left0, left1,
+                    "all chunks of the same table must share one horizontal scroll offset"
+                );
             })
             .unwrap();
     }

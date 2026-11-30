@@ -285,6 +285,10 @@ impl TranscriptView {
             .into_iter()
             .filter_map(|((at, part), motion)| Some(((f(at)?, part), motion)))
             .collect();
+        self.horizontal_scrolls = std::mem::take(&mut self.horizontal_scrolls)
+            .into_iter()
+            .filter_map(|((at, part), handle)| Some(((f(at)?, part), handle)))
+            .collect();
         pair(&mut self.history_search, f);
         pair(&mut self.search_match, f);
         pair(&mut self.copied_response, f);
@@ -368,6 +372,7 @@ impl TranscriptView {
         self.highlight_active = false;
         self.highlight_order.clear();
         self.highlight_bytes = 0;
+        self.horizontal_scrolls.clear();
         self.restore_history(rows, cx);
     }
     /// A conservative payload estimate, including the source, parsed markdown
@@ -448,6 +453,7 @@ impl TranscriptView {
         self.highlight_active = false;
         self.highlight_order = VecDeque::new();
         self.highlight_bytes = 0;
+        self.horizontal_scrolls = HashMap::new();
         self.list.reset(1);
         cx.notify();
         true
