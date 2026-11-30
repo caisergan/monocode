@@ -2125,7 +2125,7 @@ impl Conversation {
                         markdown_model::parse_full(text)
                             .blocks
                             .iter()
-                            .flat_map(|block| markdown::rows(&block.block))
+                            .flat_map(|block| markdown::rows_unsplit(&block.block))
                             .collect(),
                     );
                     *cache = Some((text.to_owned(), parsed.clone()));
@@ -2144,6 +2144,7 @@ impl Conversation {
                     Part::Code { fence, lines } => div()
                         .id(id.clone())
                         .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
                         .rounded_lg()
                         .border_1()
                         .border_color(content(0.1))

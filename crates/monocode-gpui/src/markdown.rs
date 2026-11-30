@@ -67,7 +67,7 @@ impl Tone {
     }
 }
 const PART_BYTES: usize = 2048;
-const PART_LINES: usize = 24;
+pub(crate) const PART_LINES: usize = 24;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Fence {
@@ -162,6 +162,7 @@ pub(crate) enum Part {
         cells: Vec<Vec<Vec<InlineRun>>>,
         columns: Arc<[f32]>,
         align: Vec<TableAlign>,
+        chunk: usize,
         header: bool,
         last: bool,
     },
@@ -186,6 +187,50 @@ pub(crate) fn rows(block: &Block) -> Vec<MarkdownRow> {
     let mut rows = Vec::new();
     flatten(block, 0, 0, None, &mut rows);
     rows
+}
+
+/// Flattens a block without splitting code fences or tables into virtualization chunks,
+/// for document views that lay out each block as a single container.
+pub(crate) fn rows_unsplit(block: &Block) -> Vec<MarkdownRow> {
+    let mut out: Vec<MarkdownRow> = Vec::new();
+    for row in rows(block) {
+        if let Some(previous) = out.last_mut() {
+            match (&mut previous.part, &row.part) {
+                (
+                    Part::Code {
+                        fence: prev_fence,
+                        lines: prev_lines,
+                    },
+                    Part::Code { fence, lines },
+                ) if Arc::ptr_eq(prev_fence, fence) && prev_lines.end == lines.start => {
+                    prev_lines.end = lines.end;
+                    continue;
+                }
+                (
+                    Part::Table {
+                        cells: prev_cells,
+                        columns: prev_columns,
+                        last: prev_last,
+                        ..
+                    },
+                    Part::Table {
+                        cells,
+                        columns,
+                        header: false,
+                        last,
+                        ..
+                    },
+                ) if Arc::ptr_eq(prev_columns, columns) => {
+                    prev_cells.extend(cells.iter().cloned());
+                    *prev_last = *last;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(row);
+    }
+    out
 }
 fn flatten(
     block: &Block,
@@ -275,6 +320,7 @@ fn flatten(
                         cells: cells.to_vec(),
                         columns: columns.clone(),
                         align: align.clone(),
+                        chunk: ix,
                         header: ix == 0,
                         last: (ix + 1) * PART_LINES >= all.len(),
                     },
@@ -870,7 +916,7 @@ pub(crate) fn body(
     fade: Option<&crate::reveal::WordFades>,
     now: Instant,
 ) -> AnyElement {
-    body_selected(row, id, tone, fade, now, None, None)
+    body_selected(row, id, tone, fade, now, None, None, None)
 }
 pub(crate) fn body_selected(
     row: &MarkdownRow,
@@ -880,6 +926,7 @@ pub(crate) fn body_selected(
     now: Instant,
     selection: Option<TextSelection>,
     prepared: Option<&PreparedRow>,
+    horizontal_scroll: Option<gpui::ScrollHandle>,
 ) -> AnyElement {
     // Share one logical row across its styled fragments. Selection boundaries
     // then span inline code and formatting without scanning transcript history.
@@ -965,12 +1012,27 @@ pub(crate) fn body_selected(
             align,
             header,
             last,
+            ..
         } => body
             .id(id.clone())
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .when_some(horizontal_scroll, |d, handle| {
+                let stop = handle.clone();
+                d.track_scroll(&handle).on_scroll_wheel(
+                    move |event: &gpui::ScrollWheelEvent, window, cx| {
+                        let delta = event.delta.pixel_delta(window.line_height());
+                        if stop.max_offset().x > px(0.) && delta.x.abs() > delta.y.abs() {
+                            cx.stop_propagation();
+                        }
+                    },
+                )
+            })
             .rounded_t(px(if *header { 10. } else { 0. }))
             .rounded_b(px(if *last { 10. } else { 0. }))
-            .border_1()
+            .border_x_1()
+            .when(*header, |d| d.border_t_1())
+            .when(*last, |d| d.border_b_1())
             .border_color(content(0.1))
             .bg(content(0.06))
             .child(
@@ -1460,6 +1522,7 @@ mod rich_wrap_tests {
                     Instant::now(),
                     None,
                     Some(&prepared),
+                    None,
                 ))
         }
     }

@@ -8,7 +8,7 @@ use gpui::{
     AnyElement, Context, ListAlignment, ListState, Render, Role, SharedString, Window, div, list,
     prelude::*, px,
 };
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 pub(super) struct DocumentData {
     metadata: Option<String>,
@@ -38,6 +38,7 @@ pub(super) struct SkillDocument {
     data: Arc<DocumentData>,
     source: bool,
     metadata_open: bool,
+    horizontal_scrolls: HashMap<usize, gpui::ScrollHandle>,
     list: ListState,
 }
 impl SkillDocument {
@@ -51,6 +52,7 @@ impl SkillDocument {
             data,
             source,
             metadata_open: false,
+            horizontal_scrolls: HashMap::new(),
             list: ListState::new(count, ListAlignment::Top, px(320.)),
         }
     }
@@ -152,16 +154,44 @@ impl SkillDocument {
         let row = &self.data.rows[at];
         let id: SharedString = format!("skill-document-row-{at}").into();
         let body = match &row.part {
-            Part::Code { fence, lines } => div()
-                .id(id.clone())
-                .overflow_x_scroll()
-                .rounded_lg()
-                .border_1()
-                .border_color(content(0.1))
-                .bg(content(0.03))
-                .py_2()
-                .child(markdown::code_lines(fence, lines.clone(), None, "", false))
-                .into_any_element(),
+            Part::Code { fence, lines } => {
+                let first = lines.start == 0;
+                let last = lines.end == fence.lines.len();
+                let handle = self
+                    .horizontal_scrolls
+                    .entry(at.saturating_sub(lines.start / markdown::PART_LINES))
+                    .or_default()
+                    .clone();
+                let stop = handle.clone();
+                div()
+                    .id(id.clone())
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&handle)
+                    .on_scroll_wheel(move |event: &gpui::ScrollWheelEvent, window, cx| {
+                        let delta = event.delta.pixel_delta(window.line_height());
+                        if stop.max_offset().x > px(0.) && delta.x.abs() > delta.y.abs() {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .rounded_t(px(if first { 8. } else { 0. }))
+                    .rounded_b(px(if last { 8. } else { 0. }))
+                    .border_x_1()
+                    .when(first, |d| d.border_t_1().pt_2())
+                    .when(last, |d| d.border_b_1().pb_2())
+                    .border_color(content(0.1))
+                    .bg(content(0.03))
+                    .child(markdown::code_lines(fence, lines.clone(), None, "", false))
+                    .into_any_element()
+            }
+            Part::Table { chunk, .. } => {
+                let handle = self
+                    .horizontal_scrolls
+                    .entry(at.saturating_sub(*chunk))
+                    .or_default()
+                    .clone();
+                markdown::body_selected(row, id, Tone::Normal, None, Instant::now(), None, None, Some(handle))
+            }
             _ => markdown::body(row, id, Tone::Normal, None, Instant::now()),
         };
         frame

@@ -82,6 +82,20 @@ impl Selection {
     pub(super) fn begin_frame(&self) {
         self.0.borrow_mut().layouts.clear();
     }
+    #[cfg(test)]
+    pub(super) fn row_bounds(&self, row: (usize, usize)) -> Option<(Pixels, Pixels, Pixels)> {
+        let state = self.0.borrow();
+        let mut left: Option<Pixels> = None;
+        let mut top: Option<Pixels> = None;
+        let mut bottom: Option<Pixels> = None;
+        for fragment in state.layouts.values().filter(|f| f.row == row) {
+            let bounds = fragment.layout.bounds();
+            left = Some(left.map_or(bounds.left(), |cur| cur.min(bounds.left())));
+            top = Some(top.map_or(bounds.top(), |cur| cur.min(bounds.top())));
+            bottom = Some(bottom.map_or(bounds.bottom(), |cur| cur.max(bounds.bottom())));
+        }
+        Some((left?, top?, bottom?))
+    }
     fn range(
         &self,
         row: (usize, usize),

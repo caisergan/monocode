@@ -74,22 +74,8 @@ impl InboxDocument {
 
 fn append_markdown(rows: &mut Vec<Row>, text: &str, cwd: &std::path::Path) {
     for block in &markdown_model::parse_full(text).blocks {
-        for mut row in markdown::rows(&block.block) {
+        for mut row in markdown::rows_unsplit(&block.block) {
             markdown::resolve_file_links(&mut row, &cwd.to_string_lossy());
-            // Transcript code is chunked for virtualization. A document displays
-            // the whole fence in a single bordered code block instead.
-            if let Part::Code { fence, lines } = &row.part
-                && let Some(Row::Markdown(previous, _)) = rows.last_mut()
-                && let Part::Code {
-                    fence: last,
-                    lines: last_lines,
-                } = &mut previous.part
-                && Arc::ptr_eq(fence, last)
-                && last_lines.end == lines.start
-            {
-                last_lines.end = lines.end;
-                continue;
-            }
             if rows.is_empty() {
                 row.gap = 0.;
             }
@@ -208,6 +194,7 @@ impl InboxDocument {
                         .w_full()
                         .min_w_0()
                         .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
                         .rounded(px(10.))
                         .border_1()
                         .border_color(content(0.1))
