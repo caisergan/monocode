@@ -10,6 +10,7 @@ const workspace = vi.hoisted(() => ({
   answerQuestion: vi.fn(),
   keepQuestionOpen: vi.fn(),
   alert: vi.fn(),
+  connected: true,
   real: false,
   nativeTranscript: false,
   pairing: { desktop: { fingerprint: "desktop" } },
@@ -79,6 +80,7 @@ vi.mock("@/features/workspace/WorkspaceProvider", async (importOriginal) => {
 });
 vi.mock("@/features/connection/ConnectionProvider", () => ({
   useConnection: () => ({
+    connected: workspace.connected,
     pairing: workspace.pairing,
     catalog: { projects: [], monos: [], sessions: [] },
     selection: { projectIds: [], monoIds: [] },
@@ -133,6 +135,7 @@ describe("question card", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    workspace.connected = true;
     workspace.real = false;
     workspace.nativeTranscript = false;
     vi.stubGlobal("__DEV__", false);
@@ -276,5 +279,35 @@ describe("question card", () => {
     act(() => touch());
     expect(workspace.keepQuestionOpen).toHaveBeenCalledTimes(2);
     expect(workspace.keepQuestionOpen).toHaveBeenLastCalledWith("session", 4);
+  });
+
+  it("disables Skip, Continue, and Send while offline and renders Reconnect to answer", async () => {
+    workspace.connected = false;
+    render({ requestId: 5, questions: [colour, size], autoResolveAt: Date.now() + 30_000 });
+
+    expect(host.textContent).toContain("Reconnect to answer");
+    expect(button("Skip").disabled).toBe(true);
+    expect(button("Continue").disabled).toBe(true);
+
+    // Even after picking an option, Continue stays disabled offline.
+    await press("RedWarm");
+    expect(button("Continue").disabled).toBe(true);
+    await press("Continue");
+    await press("Skip");
+    expect(workspace.answerQuestion).not.toHaveBeenCalled();
+
+    // Touching a timed question while offline does not invoke keepQuestionOpen.
+    const card = host.querySelector("section")!;
+    act(() => card.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    expect(workspace.keepQuestionOpen).not.toHaveBeenCalled();
+
+    // Single-question prompt disables Send and Skip while offline.
+    render({ requestId: 6, questions: [colour] });
+    await press("Blue");
+    expect(host.textContent).toContain("Reconnect to answer");
+    expect(button("Skip").disabled).toBe(true);
+    expect(button("Send").disabled).toBe(true);
+    await press("Send");
+    expect(workspace.answerQuestion).not.toHaveBeenCalled();
   });
 });
