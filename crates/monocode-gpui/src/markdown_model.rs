@@ -9,6 +9,8 @@ pub(crate) struct InlineStyle {
     pub code: bool,
     pub strikethrough: bool,
     pub link: Option<String>,
+    pub link_id: u32,
+    pub code_id: u32,
     pub task: Option<TaskMarker>,
     pub math: bool,
     pub search: Option<bool>,
@@ -334,12 +336,13 @@ fn mend_prose(source: &str) -> String {
             break;
         }
         if byte == b'[' {
-            brackets.push(at);
+            brackets.push((at, stack.len()));
         }
         if byte == b']'
-            && let Some(open) = brackets.pop()
+            && let Some((open, stack_depth)) = brackets.pop()
             && text.as_bytes().get(at + 1) == Some(&b'(')
         {
+            stack.truncate(stack_depth);
             let mut depth = 1;
             let mut end = at + 2;
             while end < text.len() {
@@ -391,9 +394,12 @@ fn mend_prose(source: &str) -> String {
             let intraword = byte == b'_'
                 && previous.is_some_and(char::is_alphanumeric)
                 && next.is_some_and(char::is_alphanumeric);
+            let cannot_close_underscore = byte == b'_' && next.is_some_and(char::is_alphanumeric);
             if !rule && !list && !intraword && (byte != b'~' || n == 2) && n <= 3 {
                 let delimiter = text[at..at + n].to_owned();
-                if previous.is_some_and(|c| !c.is_whitespace()) && stack.last() == Some(&delimiter)
+                if previous.is_some_and(|c| !c.is_whitespace())
+                    && !cannot_close_underscore
+                    && stack.last() == Some(&delimiter)
                 {
                     stack.pop();
                 } else if next.is_some_and(|c| !c.is_whitespace()) {
@@ -406,12 +412,14 @@ fn mend_prose(source: &str) -> String {
         }
     }
     if code.is_none()
-        && let Some(open) = brackets.last().copied()
+        && let Some((open, stack_depth)) = brackets.last().copied()
     {
         if open > 0 && text.as_bytes()[open - 1] == b'!' {
             text.truncate(open - 1);
+            stack.truncate(stack_depth);
         } else if !text[open + 1..].trim().is_empty() {
             text.push_str("](streamdown:incomplete-link)");
+            stack.truncate(stack_depth);
         }
     }
     let whitespace = text.len() - text.trim_end().len();
@@ -472,18 +480,27 @@ fn parse_at(text: &str, base: usize, hard_breaks: bool) -> BlockTree {
         });
         if depth == 0 {
             let mut events = std::mem::take(&mut pending).into_iter().peekable();
-            tree.blocks
-                .extend(blocks(&mut events, None, 0).into_iter().map(|block| {
-                    Arc::new(TopBlock {
-                        range: base + start..base + range.end,
-                        block,
-                    })
-                }));
+            let mut next_span = 0;
+            tree.blocks.extend(
+                blocks(&mut events, None, 0, &mut next_span)
+                    .into_iter()
+                    .map(|block| {
+                        Arc::new(TopBlock {
+                            range: base + start..base + range.end,
+                            block,
+                        })
+                    }),
+            );
         }
     }
     tree
 }
-fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<Block> {
+fn blocks(
+    events: &mut Events<'_>,
+    until: Option<TagEnd>,
+    depth: usize,
+    next_span: &mut u32,
+) -> Vec<Block> {
     let mut out = Vec::new();
     while let Some(event) = events.next() {
         match event {
@@ -495,7 +512,7 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
                         continue;
                     }
                     out.push(Block::Paragraph {
-                        runs: inlines(events, TagEnd::Paragraph),
+                        runs: inlines(events, TagEnd::Paragraph, next_span),
                     })
                 }
                 Tag::Heading { level, .. } => {
@@ -509,7 +526,7 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
                     };
                     out.push(Block::Heading {
                         level: number,
-                        runs: inlines(events, TagEnd::Heading(level)),
+                        runs: inlines(events, TagEnd::Heading(level), next_span),
                     });
                 }
                 Tag::CodeBlock(kind) => {
@@ -528,7 +545,7 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
                     out.push(Block::CodeBlock { language, code });
                 }
                 Tag::BlockQuote(kind) => out.push(Block::BlockQuote {
-                    children: blocks(events, Some(TagEnd::BlockQuote(kind)), depth + 1),
+                    children: blocks(events, Some(TagEnd::BlockQuote(kind)), depth + 1, next_span),
                 }),
                 Tag::List(start) => {
                     let mut items = Vec::new();
@@ -536,7 +553,7 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
                         match event {
                             Event::End(TagEnd::List(_)) => break,
                             Event::Start(Tag::Item) => {
-                                items.push(blocks(events, Some(TagEnd::Item), depth + 1))
+                                items.push(blocks(events, Some(TagEnd::Item), depth + 1, next_span))
                             }
                             _ => {}
                         }
@@ -564,7 +581,7 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
                             Event::End(TagEnd::Table) => break,
                             Event::Start(Tag::TableHead) => head = true,
                             Event::Start(Tag::TableCell) => {
-                                row.push(inlines(events, TagEnd::TableCell))
+                                row.push(inlines(events, TagEnd::TableCell, next_span))
                             }
                             Event::End(TagEnd::TableHead) => {
                                 header = std::mem::take(&mut row);
@@ -584,7 +601,7 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
                 }
                 tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. }) => {
                     let mut runs = Vec::new();
-                    inline_span(events, tag, InlineStyle::default(), &mut runs);
+                    inline_span(events, tag, InlineStyle::default(), &mut runs, next_span);
                     if let Some(Block::Paragraph { runs: previous }) = out.last_mut() {
                         previous.extend(runs);
                     } else {
@@ -605,7 +622,7 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
             | Event::HardBreak
             | Event::InlineMath(_)) => {
                 let mut runs = vec![];
-                append_run(&mut runs, event, InlineStyle::default());
+                append_run(&mut runs, event, InlineStyle::default(), next_span);
                 while let Some(next) = events.peek() {
                     if matches!(
                         next,
@@ -621,9 +638,9 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
                     let next = events.next().unwrap();
                     match next {
                         Event::Start(tag) => {
-                            inline_span(events, tag, InlineStyle::default(), &mut runs)
+                            inline_span(events, tag, InlineStyle::default(), &mut runs, next_span)
                         }
-                        event => append_run(&mut runs, event, InlineStyle::default()),
+                        event => append_run(&mut runs, event, InlineStyle::default(), next_span),
                     }
                 }
                 if let Some(Block::Paragraph { runs: previous }) = out.last_mut() {
@@ -636,7 +653,7 @@ fn blocks(events: &mut Events<'_>, until: Option<TagEnd>, depth: usize) -> Vec<B
                 tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. }),
             ) => {
                 let mut runs = vec![];
-                inline_span(events, tag, InlineStyle::default(), &mut runs);
+                inline_span(events, tag, InlineStyle::default(), &mut runs, next_span);
                 if let Some(Block::Paragraph { runs: previous }) = out.last_mut() {
                     previous.extend(runs);
                 } else {
@@ -674,20 +691,23 @@ fn placed_visual(events: &mut Events<'_>) -> Option<Block> {
         }
     }
     // Anything after the image on the same line stays prose.
-    let rest = inlines(events, TagEnd::Paragraph);
+    let mut ignored_span = 0;
+    let rest = inlines(events, TagEnd::Paragraph, &mut ignored_span);
     let rest: String = rest.iter().map(|r| r.text.as_str()).collect();
     if !rest.trim().is_empty() {
         caption = format!("{caption} {}", rest.trim()).trim().to_owned();
     }
     Some(Block::Visual { id, caption })
 }
-fn inlines(events: &mut Events<'_>, end: TagEnd) -> Vec<InlineRun> {
+fn inlines(events: &mut Events<'_>, end: TagEnd, next_span: &mut u32) -> Vec<InlineRun> {
     let mut out = Vec::new();
     while let Some(event) = events.next() {
         match event {
             Event::End(tag) if tag == end => break,
-            Event::Start(tag) => inline_span(events, tag, InlineStyle::default(), &mut out),
-            event => append_run(&mut out, event, InlineStyle::default()),
+            Event::Start(tag) => {
+                inline_span(events, tag, InlineStyle::default(), &mut out, next_span)
+            }
+            event => append_run(&mut out, event, InlineStyle::default(), next_span),
         }
     }
     out
@@ -697,6 +717,7 @@ fn inline_span(
     tag: Tag<'_>,
     mut style: InlineStyle,
     out: &mut Vec<InlineRun>,
+    next_span: &mut u32,
 ) {
     let end = tag.to_end();
     match tag {
@@ -704,23 +725,33 @@ fn inline_span(
         Tag::Emphasis => style.italic = true,
         Tag::Strikethrough => style.strikethrough = true,
         Tag::Link { dest_url, .. } if dest_url.as_ref() != "streamdown:incomplete-link" => {
+            *next_span += 1;
             style.link = Some(dest_url.into_string());
+            style.link_id = *next_span;
         }
         _ => {}
     }
     while let Some(event) = events.next() {
         match event {
             Event::End(tag) if tag == end => break,
-            Event::Start(tag) => inline_span(events, tag, style.clone(), out),
-            event => append_run(out, event, style.clone()),
+            Event::Start(tag) => inline_span(events, tag, style.clone(), out, next_span),
+            event => append_run(out, event, style.clone(), next_span),
         }
     }
 }
-fn append_run(out: &mut Vec<InlineRun>, event: Event<'_>, mut style: InlineStyle) {
+fn append_run(
+    out: &mut Vec<InlineRun>,
+    event: Event<'_>,
+    mut style: InlineStyle,
+    next_span: &mut u32,
+) {
+    let coalesce = matches!(event, Event::Text(_) | Event::SoftBreak);
     let text = match event {
         Event::Text(text) => text.into_string(),
         Event::Code(text) => {
+            *next_span += 1;
             style.code = true;
+            style.code_id = *next_span;
             text.into_string()
         }
         Event::SoftBreak => " ".into(),
@@ -735,6 +766,13 @@ fn append_run(out: &mut Vec<InlineRun>, event: Event<'_>, mut style: InlineStyle
         }
         _ => return,
     };
+    if coalesce
+        && let Some(last) = out.last_mut()
+        && last.style == style
+    {
+        last.text.push_str(&text);
+        return;
+    }
     out.push(InlineRun { text, style });
 }
 
@@ -757,6 +795,25 @@ mod note_break_tests {
             panic!("expected code")
         };
         assert_eq!(code, "one\ntwo\n");
+    }
+
+    #[test]
+    fn streaming_repair_does_not_leak_underscores_from_file_links() {
+        let complete =
+            "- [models/_layout.tsx](file:///repo/models/_layout.tsx): Wired `ModalSheet`";
+        assert_eq!(mend_stream(complete), complete);
+
+        let incomplete_label = "- [models/_layout.tsx";
+        assert_eq!(
+            mend_stream(incomplete_label),
+            "- [models/_layout.tsx](streamdown:incomplete-link)"
+        );
+
+        let wrapped = "_italic [models/_layout.tsx](file:///repo/models/_layout.tsx) more";
+        assert_eq!(
+            mend_stream(wrapped),
+            "_italic [models/_layout.tsx](file:///repo/models/_layout.tsx) more_"
+        );
     }
 }
 
