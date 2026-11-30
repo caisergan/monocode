@@ -16,6 +16,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useConnection, useMonoTools } from "@/features/connection/ConnectionProvider";
 import { PixelMascot } from "@/features/mascots/PixelMascot";
 import { ProjectMascot } from "@/features/mascots/ProjectMascot";
+import { filterTopLevelSessions, sessionNeedsYou } from "@/features/sessions/agents";
 import { plainText } from "@/features/sessions/markdownParser";
 import { HEADER_GAP, HEADER_HEIGHT, useKeyboardLift } from "@/features/sessions/SessionScreen";
 import { MONOCODE_MARK } from "@/ui/brand";
@@ -72,7 +73,7 @@ export function WorkspaceDrawer() {
   const insets = useSafeAreaInsets();
   const colors = useColors();
   const styles = useStyles();
-  const { projects, monos: roster } = useWorkspace();
+  const { projects, monos: roster, sessions } = useWorkspace();
   const { pairing } = useConnection();
   const tools = useMonoTools();
   const [query, setQuery] = useState("");
@@ -103,11 +104,20 @@ export function WorkspaceDrawer() {
         ),
     [roster, needle, filter, unread],
   );
+  const needsYouProjects = useMemo(() => {
+    const ids = new Set<string>();
+    for (const session of filterTopLevelSessions(sessions)) {
+      if (sessionNeedsYou(session)) ids.add(session.projectId);
+    }
+    return ids;
+  }, [sessions]);
   const shownProjects = projects.filter(
     (project) =>
       (!needle || project.name.toLowerCase().includes(needle)) &&
       // A project has no replies to read, so only "All" and "Working now" keep it.
-      (filter === "all" || (filter === "working" && project.busy)),
+      (filter === "all" ||
+        (filter === "working" &&
+          (project.busy || needsYouProjects.has(project.id)))),
   );
 
   // The drawer shuts at once over a loading cover, and the next screen is
@@ -193,6 +203,7 @@ export function WorkspaceDrawer() {
                   key={project.id}
                   project={project}
                   active={project.id === activeProject}
+                  needsYou={needsYouProjects.has(project.id)}
                   onPress={openProject}
                 />
               ))}
@@ -439,17 +450,19 @@ export function oneLine(text: string) {
 const ProjectRow = memo(function ProjectRow({
   project,
   active,
+  needsYou,
   onPress,
 }: {
   project: Project;
   active: boolean;
+  needsYou: boolean;
   onPress: (id: string) => void;
 }) {
   const styles = useStyles();
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={project.name}
+      accessibilityLabel={needsYou ? `${project.name}, needs attention` : project.name}
       accessibilityState={{ selected: active }}
       onPress={() => onPress(project.id)}
       style={({ pressed }) => [styles.projectRow, (active || pressed) && styles.rowActive]}
@@ -466,6 +479,12 @@ const ProjectRow = memo(function ProjectRow({
       <Text style={[styles.rowLabel, styles.rowText]} numberOfLines={1}>
         {project.name}
       </Text>
+      {needsYou ? (
+        <View
+          testID={`project-caution-${project.id}`}
+          style={styles.projectCautionDot}
+        />
+      ) : null}
     </Pressable>
   );
 });
@@ -536,10 +555,17 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     gap: ROW_GAP,
     minHeight: 52,
-    paddingHorizontal: ROW_INSET,
+    paddingLeft: ROW_INSET,
+    paddingRight: ROW_INSET + 12,
     paddingVertical: 8,
     borderRadius: radii.row,
     borderCurve: "continuous",
+  },
+  projectCautionDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: colors.caution,
   },
   // The width of a Mono's figure, so the logo above centres on it either way.
   projectIcon: {

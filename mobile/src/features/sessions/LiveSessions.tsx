@@ -39,6 +39,7 @@ import { radii, themedStyles, useColors, withAlpha } from "@/ui/theme";
 import {
   leadAgentCountLabel,
   leadBlockedLabel,
+  leadRollup,
   sessionNeedsYou,
 } from "./agents";
 import { FinishedSessions } from "./FinishedSessions";
@@ -168,7 +169,7 @@ function NowWorking({
   swiping?: SharedValue<boolean>;
 }) {
   const styles = useStyles();
-  const { stop, rememberSession } = useWorkspace();
+  const { stop, stopLeadAndAgents, rememberSession } = useWorkspace();
   const ticker = useRef<TickerHandle>(null);
   const [active, setActive] = useState(0);
   // Keep the entire presentation, including titles, count and arrival subtitle,
@@ -238,7 +239,21 @@ function NowWorking({
   const stopSession = (picked: SessionSummary) => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     markStoppedHere(picked.id);
-    stop(picked.id).catch((reason) =>
+    const rollup = leadRollup(picked.orchestration);
+    const hasLiveAgents = Boolean(
+      picked.orchestration &&
+        (picked.orchestration.live ||
+          picked.orchestration.runningCount > 0 ||
+          picked.orchestration.blockedCount > 0 ||
+          rollup.running > 0 ||
+          rollup.blocked > 0),
+    );
+    const cancel = hasLiveAgents
+      ? stopLeadAndAgents
+        ? stopLeadAndAgents(picked.id)
+        : stop(picked.id, "all")
+      : stop(picked.id);
+    cancel.catch((reason) =>
       Alert.alert("Could not stop", String(reason)),
     );
   };

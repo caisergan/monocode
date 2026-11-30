@@ -16,6 +16,7 @@ export function sessionRoute(
   projectId: string,
   sessionId: string,
   leadId?: string,
+  options?: { openAgents?: boolean },
 ) {
   return {
     pathname: "/project/[projectId]/session/[sessionId]" as const,
@@ -23,16 +24,14 @@ export function sessionRoute(
       projectId,
       sessionId,
       ...(leadId ? { leadId } : {}),
+      ...(options?.openAgents ? { openAgents: "1" } : {}),
     },
   };
 }
 
-/** Route target for opening a lead's Agent Roster modal. */
+/** Route target for opening a lead session with its Agents panel open. */
 export function agentsRoute(projectId: string, sessionId: string) {
-  return {
-    pathname: "/agents" as const,
-    params: { projectId, sessionId },
-  };
+  return sessionRoute(projectId, sessionId, undefined, { openAgents: true });
 }
 
 export type NotificationRouteData = {

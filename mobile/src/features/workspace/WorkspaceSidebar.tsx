@@ -8,6 +8,7 @@ import {
   isSessionLive,
   leadAgentCountLabel,
   leadBlockedLabel,
+  leadRollup,
   sessionNeedsYou,
   waitingLabel,
 } from "@/features/sessions/agents";
@@ -29,7 +30,12 @@ export function WorkspaceSidebar() {
   const { projects, sessions, monos } = useWorkspace();
   const params = useGlobalSearchParams<{ projectId?: string; sessionId?: string; monoId?: string }>();
   const selected = projectForRoute(projects, params.projectId);
-  const recent = filterTopLevelSessions(sessions)
+  const topLevel = filterTopLevelSessions(sessions);
+  const needsYouProjects = new Set<string>();
+  for (const session of topLevel) {
+    if (sessionNeedsYou(session)) needsYouProjects.add(session.projectId);
+  }
+  const recent = topLevel
     .filter((session) => projects.some((project) => project.id === session.projectId))
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, RECENT_LIMIT);
@@ -55,23 +61,36 @@ export function WorkspaceSidebar() {
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        {projects.map((project) => (
-          <Pressable
-            key={project.id}
-            accessibilityRole="button"
-            accessibilityLabel={`Open project ${project.name}`}
-            accessibilityState={{ selected: selected?.id === project.id }}
-            onPress={() => router.navigate({
-              pathname: "/project/[projectId]",
-              params: { projectId: project.id },
-            })}
-            style={({ pressed }) => [styles.row, selected?.id === project.id && styles.selected, pressed && styles.pressed]}
-          >
-            <ProjectMascot project={project.path} name={project.mascot} color={project.color} size={22} />
-            <Text numberOfLines={1} style={styles.title}>{project.name}</Text>
-            <Icon name="compose" size={16} color={colors.muted} />
-          </Pressable>
-        ))}
+        {projects.map((project) => {
+          const needsYou = needsYouProjects.has(project.id);
+          return (
+            <Pressable
+              key={project.id}
+              accessibilityRole="button"
+              accessibilityLabel={
+                needsYou
+                  ? `Open project ${project.name}, needs attention`
+                  : `Open project ${project.name}`
+              }
+              accessibilityState={{ selected: selected?.id === project.id }}
+              onPress={() => router.navigate({
+                pathname: "/project/[projectId]",
+                params: { projectId: project.id },
+              })}
+              style={({ pressed }) => [styles.row, selected?.id === project.id && styles.selected, pressed && styles.pressed]}
+            >
+              <ProjectMascot project={project.path} name={project.mascot} color={project.color} size={22} />
+              <Text numberOfLines={1} style={styles.title}>{project.name}</Text>
+              {needsYou ? (
+                <View
+                  testID={`sidebar-project-caution-${project.id}`}
+                  style={[styles.dot, { backgroundColor: colors.caution }]}
+                />
+              ) : null}
+              <Icon name="compose" size={16} color={colors.muted} />
+            </Pressable>
+          );
+        })}
         {!projects.length ? <Text style={styles.empty}>No projects selected.</Text> : null}
 
         {monos.length ? <Text accessibilityRole="header" style={styles.section}>Monos</Text> : null}
@@ -93,13 +112,18 @@ export function WorkspaceSidebar() {
         {recent.map((session) => {
           const live = isSessionLive(session);
           const needsYou = sessionNeedsYou(session);
+          const rollup = leadRollup(session.orchestration);
           const waiting = waitingLabel(session.waiting);
           const blocked = leadBlockedLabel(session.orchestration);
           const agents = leadAgentCountLabel(session.orchestration);
           const statusText =
             waiting ??
             blocked ??
-            (live ? "Working" : relativeTime(session.updatedAt));
+            (session.busy
+              ? "Working"
+              : rollup.running > 0
+                ? `${rollup.running} working`
+                : relativeTime(session.updatedAt));
           return (
             <Pressable
               key={session.id}
@@ -126,7 +150,7 @@ export function WorkspaceSidebar() {
                   <View style={styles.badges}>
                     {agents ? (
                       <View style={styles.badge}>
-                        <Icon name="layers" size={10} color={colors.muted} />
+                        <Icon name="share" size={10} color={colors.muted} />
                         <Text style={styles.badgeText} numberOfLines={1}>{agents}</Text>
                       </View>
                     ) : null}
