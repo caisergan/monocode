@@ -16,6 +16,10 @@ import { Icon, type IconName } from "@/ui/Icon";
 import { Shimmer } from "@/ui/Shimmer";
 import { withAlpha, themedStyles, useColors } from "@/ui/theme";
 
+import {
+  DelegatedBriefCard,
+  type DelegatedBriefContext,
+} from "./DelegatedBriefCard";
 import { LaunchedSessions } from "./LaunchedSessionCard";
 import { DocumentCard, MonoChoices } from "./MonoCards";
 import { Markdown } from "./Markdown";
@@ -63,13 +67,21 @@ const CONTENT_X = GUTTER + FOLD_MARK + 6;
 export const TranscriptTurn = memo(function TranscriptTurn({
   turn,
   agent,
+  delegatedFrom,
+  isFirstTurn = false,
   onError,
 }: {
   turn: Turn;
   agent?: TranscriptAgent;
+  delegatedFrom?: DelegatedBriefContext;
+  isFirstTurn?: boolean;
   onError: (notice: SessionErrorNotice) => void;
 }) {
   const styles = useStyles();
+  const firstUserIndex =
+    delegatedFrom && isFirstTurn
+      ? turn.items.findIndex((entry) => entry.type === "user")
+      : -1;
   return (
     <View>
       {turn.stampAt != null ? <DaySeparator at={turn.stampAt} /> : null}
@@ -77,6 +89,16 @@ export const TranscriptTurn = memo(function TranscriptTurn({
         const previous = turn.items[index - 1];
         switch (item.type) {
           case "user":
+            if (delegatedFrom && index === firstUserIndex) {
+              return (
+                <DelegatedBriefCard
+                  key={item.id}
+                  text={item.text}
+                  at={item.at}
+                  context={delegatedFrom}
+                />
+              );
+            }
             return <UserMessage key={item.id} item={item} mono={!!agent} />;
           case "header":
             return agent ? (
@@ -150,7 +172,7 @@ function OrchestrationUpdateNotice({
         accessibilityLabel={`Update from agents: ${item.text}`}
         style={({ pressed }) => [styles.orchNoticeHeader, pressed && styles.pressed]}
       >
-        <Icon name="layers" size={15} color={colors.accent} />
+        <Icon name="share" size={15} color={colors.accent} />
         <View style={styles.orchNoticeText}>
           <Text style={styles.orchNoticeKicker}>Update from agents</Text>
           <Text style={styles.orchNoticeSummary} numberOfLines={open ? undefined : 2}>

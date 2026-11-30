@@ -557,12 +557,30 @@ final class TranscriptRowModel {
       let headerHeight = max(iconSize, textHeight) + padY * 2
       let headerTop: CGFloat = 8
       let textTop = headerTop + (headerHeight - textHeight) / 2
+      let orchestratorIcon =
+        TranscriptArtwork.shared.image("icon:share")
+        ?? UIImage(
+          systemName: "point.3.connected.trianglepath.dotted",
+          withConfiguration: UIImage.SymbolConfiguration(pointSize: iconSize, weight: .medium)
+        )?.withRenderingMode(.alwaysTemplate)
+        ?? TranscriptArtwork.shared.image("icon:robot")
+      let iconBox = CGRect(
+        x: cardX + padX, y: headerTop + (headerHeight - iconSize) / 2,
+        width: iconSize, height: iconSize)
+      let iconRect: CGRect
+      if let size = orchestratorIcon?.size, size.width > 0, size.height > 0 {
+        let fit = min(iconBox.width / size.width, iconBox.height / size.height)
+        let fitted = CGSize(width: size.width * fit, height: size.height * fit)
+        iconRect = CGRect(
+          x: iconBox.midX - fitted.width / 2, y: iconBox.midY - fitted.height / 2,
+          width: fitted.width, height: fitted.height)
+      } else {
+        iconRect = iconBox
+      }
       marks.append(
         TranscriptMark(
-          rect: CGRect(
-            x: cardX + padX, y: headerTop + (headerHeight - iconSize) / 2,
-            width: iconSize, height: iconSize),
-          image: TranscriptArtwork.shared.image("icon:robot"),
+          rect: iconRect,
+          image: orchestratorIcon,
           tint: UIColor.transcriptHex(style.accent)))
       add(kicker, x: textX, y: textTop, width: textWidth, height: kickerLine, lines: 1)
       add(
