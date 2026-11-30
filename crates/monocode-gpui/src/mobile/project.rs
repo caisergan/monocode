@@ -249,12 +249,32 @@ fn resolve_openable(root: &Path, href: &str) -> Option<String> {
     Some(pick_openable(&files, &hint).unwrap_or(hint))
 }
 
+fn strip_location(path: &str) -> &str {
+    crate::activity::strip_file_location(path)
+}
+
 fn openable_hint(root: &Path, href: &str) -> String {
-    let mut value = href.trim().replace('\\', "/");
-    if let Some(rest) = value.strip_prefix("file://") {
-        value = rest.to_string();
+    let mut value = strip_location(href.trim()).to_owned();
+    if href.trim().starts_with("file://") || value.contains('%') {
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%'
+                && at + 2 < bytes.len()
+                && let Ok(hex) = std::str::from_utf8(&bytes[at + 1..at + 3])
+                && let Ok(byte) = u8::from_str_radix(hex, 16)
+            {
+                decoded.push(byte);
+                at += 3;
+            } else {
+                decoded.push(bytes[at]);
+                at += 1;
+            }
+        }
+        value = String::from_utf8_lossy(&decoded).into_owned();
     }
-    value = strip_location(&value).to_string();
+    value = value.replace('\\', "/");
     let base = root.to_string_lossy().replace('\\', "/");
     let base = base.trim_end_matches('/');
     if !base.is_empty()
@@ -275,27 +295,6 @@ fn openable_hint(root: &Path, href: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string()
-}
-
-/// `path` without a trailing `:12`, `:12:3`, `#L12` or `#L12-L20`.
-fn strip_location(path: &str) -> &str {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if let Some((head, tail)) = path.rsplit_once("#L") {
-        let tail = tail
-            .split_once("-L")
-            .map_or(tail, |(a, b)| if digits(b) { a } else { "x" });
-        if digits(tail) {
-            return head;
-        }
-    }
-    let mut out = path;
-    for _ in 0..2 {
-        match out.rsplit_once(':') {
-            Some((head, tail)) if digits(tail) && !head.is_empty() => out = head,
-            _ => break,
-        }
-    }
-    out
 }
 
 fn pick_openable(files: &[ProjectFile], hint: &str) -> Option<String> {
@@ -1130,6 +1129,9 @@ mod tests {
         assert_eq!(strip_location("src/app.ts:12"), "src/app.ts");
         assert_eq!(strip_location("src/app.ts:12:3"), "src/app.ts");
         assert_eq!(strip_location("src/app.ts#L4-L9"), "src/app.ts");
+        assert_eq!(strip_location("outcomes.py:L1337-L1372"), "outcomes.py");
+        assert_eq!(strip_location("README.md:L36"), "README.md");
+        assert_eq!(strip_location("src/app.ts:10-20"), "src/app.ts");
         assert_eq!(strip_location("src/app.ts"), "src/app.ts");
     }
 

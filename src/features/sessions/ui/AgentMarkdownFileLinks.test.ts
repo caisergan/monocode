@@ -181,6 +181,32 @@ describe("markdown file navigation", () => {
     ).toHaveLength(0);
   });
 
+  it("renders :L range links and shortened file-line citations as file chips", async () => {
+    await render(
+      "See [outcomes.py:L1337-L1372](file:///repo/outcomes.py#L1337-L1372), [roadmap:L415](file:///repo/docs/ROADMAP.md#L415), [v2.1:L42](file:///repo/prompts/v2.1.md#L42), and [outcomes.py:L1337-L1372](https://example.com/outcomes.py#L1337-L1372).",
+    );
+    const links = [...container.querySelectorAll<HTMLAnchorElement>("a")];
+    expect(links).toHaveLength(4);
+
+    for (const index of [0, 1, 2]) {
+      expect(
+        links[index].querySelectorAll(':scope > span[aria-hidden="true"]'),
+      ).toHaveLength(1);
+    }
+    expect(
+      links[3].querySelectorAll('[aria-hidden="true"]'),
+    ).toHaveLength(0);
+
+    await act(async () => links[0].click());
+    expect(onOpenFile).toHaveBeenCalledWith("/repo/outcomes.py", {
+      line: 1337,
+    });
+    await act(async () => links[1].click());
+    expect(onOpenFile).toHaveBeenCalledWith("/repo/docs/ROADMAP.md", {
+      line: 415,
+    });
+  });
+
   it.each([
     "[Source](file://localhost/%2Fhost/share/file.md)",
     "`file://localhost/%2Fhost/share/file.md`",

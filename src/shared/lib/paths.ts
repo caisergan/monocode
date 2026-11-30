@@ -210,12 +210,18 @@ function parseWorkspaceFileReference(
   // Strip heading anchors before decoding, keeping encoded '#' in filenames.
   if (decodeUrl) {
     const hash = value.indexOf("#");
-    if (hash > 0 && !/^L\d+(?:-L\d+)?$/.test(value.slice(hash + 1)))
+    if (
+      hash > 0 &&
+      !/^L\d+(?:-L?\d+|(?:C|:C?)\d+)?$/.test(value.slice(hash + 1))
+    )
       value = value.slice(0, hash);
   }
-  const location = value.match(/(?::(\d+)(?::(\d+))?|#L(\d+)(?:-L\d+)?)$/);
-  const line = Number(location?.[1] ?? location?.[3]);
-  const column = location?.[2] ? Number(location[2]) : undefined;
+  const location = value.match(
+    /(?::(?:(\d+)(?::(\d+)|-\d+)?|L(\d+)(?::C?(\d+)|-L?\d+)?)|#L(\d+)(?:-L?\d+|(?:C|:C?)(\d+))?)$/,
+  );
+  const line = Number(location?.[1] ?? location?.[3] ?? location?.[5]);
+  const columnRaw = location?.[2] ?? location?.[4] ?? location?.[6];
+  const column = columnRaw ? Number(columnRaw) : undefined;
   const navigation =
     Number.isSafeInteger(line) && line > 0
       ? { line, ...(column && Number.isSafeInteger(column) ? { column } : {}) }

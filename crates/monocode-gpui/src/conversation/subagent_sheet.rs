@@ -75,8 +75,8 @@ struct OpenRun {
     trail_source: String,
     context: Option<ContextReader>,
     inline_context: Option<InlineContext>,
-    /// The brief as markdown, parsed once for each text.
-    brief: std::cell::RefCell<Option<(String, std::rc::Rc<Vec<MarkdownRow>>)>>,
+    /// The brief as markdown, parsed once for each `(cwd, text)`.
+    brief: std::cell::RefCell<Option<(String, String, std::rc::Rc<Vec<MarkdownRow>>)>>,
     shown_at: Instant,
     stopping: Option<Instant>,
     wake: Option<Task<()>>,
@@ -138,9 +138,11 @@ impl Conversation {
                 .run
                 .as_ref()
                 .map_or(SheetView::default(), |run| run.view);
+            let cwd = self.execution_cwd().to_owned();
             let trail = cx.new(|_| {
                 let mut trail = TranscriptView::new();
                 trail.agent_trail();
+                trail.file_link_base = Some(cwd);
                 trail
             });
             self.subagent_sheet.run = Some(OpenRun {
@@ -253,6 +255,7 @@ impl Conversation {
         }
         let can_read = !self.is_remote();
         let provider = self.summary.provider.clone();
+        let cwd = self.execution_cwd().to_owned();
         let Some(run) = self.subagent_sheet.run.as_mut() else {
             return;
         };
@@ -269,13 +272,20 @@ impl Conversation {
                 first: true,
                 sent_at: None,
             };
+            let trail_cwd = cwd.clone();
             run.trail.update(cx, |trail, cx| {
+                trail.file_link_base = Some(trail_cwd);
                 trail.streaming(running, cx);
                 trail.patch(0, vec![row], cx);
             });
         } else {
-            run.trail
-                .update(cx, |trail, cx| trail.streaming(running, cx));
+            let trail_cwd = cwd.clone();
+            run.trail.update(cx, |trail, cx| {
+                if trail.file_link_base.as_deref() != Some(trail_cwd.as_str()) {
+                    trail.file_link_base = Some(trail_cwd);
+                }
+                trail.streaming(running, cx)
+            });
         }
         // The conversation is only read once it is asked for.
         let path = run
@@ -294,8 +304,16 @@ impl Conversation {
                 path,
                 run.id.clone(),
                 provider.clone(),
+                cwd.clone(),
                 cx,
             ));
+        } else if let Some(context) = run.context.as_ref() {
+            let context_cwd = cwd.clone();
+            context.view.update(cx, |view, _| {
+                if view.file_link_base.as_deref() != Some(context_cwd.as_str()) {
+                    view.file_link_base = Some(context_cwd);
+                }
+            });
         }
         // When no readable transcript file exists and the provider streamed the
         // run's messages inline (e.g. Pi `--no-session`), build the Context
@@ -306,10 +324,12 @@ impl Conversation {
         {
             let started_at = run.agent.run.started_at;
             let model = run.agent.run.model.clone().unwrap_or_default();
+            let inline_cwd = cwd.clone();
             let inline = run.inline_context.get_or_insert_with(|| {
                 let view = cx.new(|_| {
                     let mut view = TranscriptView::new();
                     view.side_question();
+                    view.file_link_base = Some(inline_cwd.clone());
                     view
                 });
                 InlineContext {
@@ -329,6 +349,7 @@ impl Conversation {
                 if from < rows.len() || rows.len() < inline.rows.len() {
                     let patch = rows[from..].to_vec();
                     inline.view.update(cx, |view, cx| {
+                        view.file_link_base = Some(inline_cwd);
                         view.streaming(running, cx);
                         view.patch(from, patch, cx);
                         view.identity(&provider, &model);
@@ -336,6 +357,7 @@ impl Conversation {
                     });
                 } else {
                     inline.view.update(cx, |view, cx| {
+                        view.file_link_base = Some(inline_cwd);
                         view.streaming(running, cx);
                         view.identity(&provider, &model);
                         view.turn_started_at(started_at);
@@ -344,6 +366,9 @@ impl Conversation {
                 inline.rows = rows;
             } else {
                 inline.view.update(cx, |view, cx| {
+                    if view.file_link_base.as_deref() != Some(inline_cwd.as_str()) {
+                        view.file_link_base = Some(inline_cwd);
+                    }
                     view.streaming(running, cx);
                     view.turn_started_at(started_at);
                 });
@@ -496,9 +521,10 @@ impl Conversation {
             window.request_animation_frame();
         }
         let eased = crate::reveal::bezier(body_t, 0.22, 1., 0.36, 1.);
+        let cwd = self.execution_cwd();
         let body = match view {
             SheetView::Activity => activity_view(run),
-            SheetView::Context => context_view(run, can_read),
+            SheetView::Context => context_view(run, can_read, cwd),
         };
         div()
             .id("subagent-sheet")
@@ -899,7 +925,7 @@ fn activity_view(run: &OpenRun) -> AnyElement {
 /// Everything in the run's window: the brief its parent wrote, then its own
 /// conversation, read from the provider's transcript. Without a readable
 /// transcript the brief is what there is.
-fn context_view(run: &OpenRun, can_read: bool) -> AnyElement {
+fn context_view(run: &OpenRun, can_read: bool, cwd: &str) -> AnyElement {
     if let Some(context) = run
         .context
         .as_ref()
@@ -966,7 +992,7 @@ fn context_view(run: &OpenRun, can_read: bool) -> AnyElement {
                     .bg(content(0.03))
                     .px(px(12.))
                     .py(px(8.))
-                    .child(brief_markdown(run, prompt)),
+                    .child(brief_markdown(run, prompt, cwd)),
             )
         })
         .child(div().pt(px(12.)).child(sheet_note(if reading {
@@ -980,20 +1006,26 @@ fn context_view(run: &OpenRun, can_read: bool) -> AnyElement {
 }
 
 /// AgentMarkdown: the brief as the parent wrote it, lists and code included.
-fn brief_markdown(run: &OpenRun, text: String) -> AnyElement {
+fn brief_markdown(run: &OpenRun, text: String, cwd: &str) -> AnyElement {
     let rows = {
         let mut brief = run.brief.borrow_mut();
         match brief.as_ref() {
-            Some((parsed, rows)) if *parsed == text => rows.clone(),
+            Some((cached_cwd, parsed, rows)) if cached_cwd == cwd && *parsed == text => {
+                rows.clone()
+            }
             _ => {
                 let rows: std::rc::Rc<Vec<MarkdownRow>> = std::rc::Rc::new(
                     markdown_model::parse_full(&text)
                         .blocks
                         .iter()
                         .flat_map(|block| markdown::rows_unsplit(&block.block))
+                        .map(|mut row| {
+                            markdown::resolve_file_links(&mut row, cwd);
+                            row
+                        })
                         .collect(),
                 );
-                *brief = Some((text, rows.clone()));
+                *brief = Some((cwd.to_owned(), text, rows.clone()));
                 rows
             }
         }
@@ -1049,11 +1081,13 @@ fn start_context_reader(
     path: String,
     run_id: String,
     provider: String,
+    cwd: String,
     cx: &mut Context<Conversation>,
 ) -> ContextReader {
     let view = cx.new(|_| {
         let mut view = TranscriptView::new();
         view.side_question();
+        view.file_link_base = Some(cwd);
         view
     });
     let reader_path = path.clone();
@@ -1173,14 +1207,25 @@ mod tests {
                 view.open_subagent_sheet("a", cx);
                 view.set_sheet_view(SheetView::Context, cx);
                 let run = view.subagent_sheet.run.as_mut().unwrap();
-                run.agent.run.prompt = Some("Then **report**:\n\n- what ran\n- how long".into());
+                run.agent.run.prompt = Some(
+                    "Then **report** from [outcomes.py:L1337-L1372](outcomes.py:L1337-L1372):\n\n- what ran\n- how long"
+                        .into(),
+                );
+                assert!(run.trail.read(cx).file_link_base.is_some());
                 let rows = {
                     let prompt = run.agent.run.prompt.clone().unwrap();
-                    let _ = brief_markdown(run, prompt);
-                    run.brief.borrow().as_ref().unwrap().1.clone()
+                    let _ = brief_markdown(run, prompt, "/repo");
+                    run.brief.borrow().as_ref().unwrap().2.clone()
                 };
                 assert_eq!(rows.len(), 3, "a paragraph and two list items");
                 assert_eq!(rows.iter().filter(|row| row.marker.is_some()).count(), 2);
+                let Part::Text { runs, .. } = &rows[0].part else {
+                    panic!("expected text row");
+                };
+                assert!(runs.iter().any(|run| {
+                    run.text == "outcomes.py:L1337-L1372"
+                        && run.style.link.as_deref() == Some("/repo/outcomes.py:1337:1")
+                }));
             })
             .unwrap();
     }

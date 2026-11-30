@@ -163,9 +163,13 @@ impl Btw {
                 thread.draft = input.read(cx).content.to_string();
             }
         });
+        let initial_cwd = target.cwd.clone();
         let transcript = cx.new(|_| {
             let mut view = TranscriptView::new();
             view.side_question();
+            if !initial_cwd.is_empty() {
+                view.file_link_base = Some(initial_cwd);
+            }
             view
         });
         let load_store = store.clone();
@@ -565,7 +569,15 @@ impl Btw {
         let streaming = thread.status == "running";
         let provider = thread.provider.clone();
         let model = crate::pickers::model_name(Kind::from_id(&provider), thread.model.as_deref());
+        let cwd = if thread.cwd.is_empty() {
+            self.target.cwd.clone()
+        } else {
+            thread.cwd.clone()
+        };
         self.transcript.update(cx, |view, cx| {
+            if !cwd.is_empty() && view.file_link_base.as_deref() != Some(cwd.as_str()) {
+                view.file_link_base = Some(cwd);
+            }
             view.identity(&provider, &model);
             view.patch(0, rows, cx);
             view.streaming(streaming, cx);

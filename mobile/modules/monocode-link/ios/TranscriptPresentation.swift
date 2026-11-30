@@ -117,12 +117,23 @@ enum TranscriptTypography {
     paragraph.minimumLineHeight = style.line(line)
     paragraph.maximumLineHeight = style.line(line)
     paragraph.lineBreakMode = mono ? .byClipping : .byWordWrapping
-    for run in runs {
-      let code = run["code"] as? Bool == true
+    func appendIcon(_ name: String, attributes: [NSAttributedString.Key: Any]) {
+      let icon = TranscriptInlineIcon(
+        TranscriptArtwork.shared.image(TranscriptArtwork.shared.file(name)),
+        size: 14 * style.scale)
+      var attachment = attributes
+      attachment[NSAttributedString.Key(kCTRunDelegateAttributeName as String)] =
+        icon.delegate()
+      attachment[.transcriptIcon] = icon
+      result.append(NSAttributedString(string: "\u{200B}", attributes: attributes))
+      result.append(NSAttributedString(string: "\u{FFFC}", attributes: attachment))
+      result.append(NSAttributedString(string: "\u{2060}", attributes: attributes))
+    }
+    func baseAttributes(for run: [String: Any], asMono: Bool) -> [NSAttributedString.Key: Any] {
       let weight: UIFont.Weight = bold || run["bold"] as? Bool == true ? .semibold : .regular
-      let pointSize = (code ? 15 : size) * style.scale
+      let pointSize = (asMono ? 15 : size) * style.scale
       var font =
-        mono || code
+        mono || asMono
         ? UIFont(name: weight == .semibold ? "Menlo-Bold" : "Menlo", size: pointSize)!
         : UIFont.systemFont(ofSize: pointSize, weight: weight)
       if run["italic"] as? Bool == true,
@@ -138,33 +149,83 @@ enum TranscriptTypography {
         attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
         attributes[.foregroundColor] = UIColor.transcriptHex(style.muted)
       }
+      return attributes
+    }
+    var index = 0
+    while index < runs.count {
+      if let link = runs[index]["link"] as? String {
+        var end = index + 1
+        while end < runs.count, (runs[end]["link"] as? String) == link {
+          end += 1
+        }
+        let group = runs[index..<end]
+        let isFile = TranscriptArtwork.isFileLink(link)
+        let hasCode = group.contains { $0["code"] as? Bool == true }
+        let fullText = group.compactMap { $0["text"] as? String }.joined()
+        let fileChipName =
+          isFile && !hasCode ? TranscriptArtwork.fileLinkChipName(label: fullText, url: link) : nil
+        if let fileChipName {
+          for (offset, run) in group.enumerated() {
+            var attributes = baseAttributes(for: run, asMono: true)
+            if style.fileLinks {
+              attributes[.link] =
+                "monocode-file:" + link.trimmingCharacters(in: .whitespacesAndNewlines)
+              attributes[.foregroundColor] = UIColor.transcriptHex(style.fileRef)
+            }
+            if offset == 0 {
+              appendIcon(fileChipName, attributes: attributes)
+            }
+            result.append(
+              NSAttributedString(string: run["text"] as? String ?? "", attributes: attributes))
+          }
+        } else {
+          for run in group {
+            let code = run["code"] as? Bool == true
+            let value = run["text"] as? String ?? ""
+            var attributes = baseAttributes(for: run, asMono: code)
+            if isFile, code, let name = TranscriptArtwork.inlineFileName(value) {
+              if style.fileLinks {
+                attributes[.link] =
+                  "monocode-file:" + link.trimmingCharacters(in: .whitespacesAndNewlines)
+                attributes[.foregroundColor] = UIColor.transcriptHex(style.fileRef)
+              }
+              appendIcon(name, attributes: attributes)
+            } else {
+              if isFile {
+                if style.fileLinks {
+                  attributes[.link] =
+                    "monocode-file:" + link.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+              } else {
+                attributes[.link] = link
+              }
+              attributes[.foregroundColor] = UIColor.transcriptHex(style.accent)
+            }
+            result.append(NSAttributedString(string: value, attributes: attributes))
+          }
+        }
+        index = end
+        continue
+      }
+      let run = runs[index]
+      let code = run["code"] as? Bool == true
       let value = run["text"] as? String ?? ""
-      if let link = run["link"] as? String {
-        attributes[.link] = link
-        attributes[.foregroundColor] = UIColor.transcriptHex(style.accent)
-      } else if code {
+      var attributes = baseAttributes(for: run, asMono: code)
+      if code {
         if let name = TranscriptArtwork.inlineFileName(value) {
           if style.fileLinks {
             attributes[.link] =
               "monocode-file:" + value.trimmingCharacters(in: .whitespacesAndNewlines)
             attributes[.foregroundColor] = UIColor.transcriptHex(style.fileRef)
           }
-          let icon = TranscriptInlineIcon(
-            TranscriptArtwork.shared.image(TranscriptArtwork.shared.file(name)),
-            size: 14 * style.scale)
-          var attachment = attributes
-          attachment[NSAttributedString.Key(kCTRunDelegateAttributeName as String)] =
-            icon.delegate()
-          attachment[.transcriptIcon] = icon
-          result.append(NSAttributedString(string: "\u{200B}", attributes: attributes))
-          result.append(NSAttributedString(string: "\u{FFFC}", attributes: attachment))
-          result.append(NSAttributedString(string: "\u{2060}", attributes: attributes))
+          appendIcon(name, attributes: attributes)
         } else {
           attributes[.backgroundColor] = UIColor.transcriptHex(style.content).withAlphaComponent(
             0.07)
         }
       }
       result.append(NSAttributedString(string: value, attributes: attributes))
+      index += 1
     }
     return result
   }

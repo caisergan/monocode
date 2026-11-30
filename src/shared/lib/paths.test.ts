@@ -48,6 +48,11 @@ describe("workspace file references", () => {
     ["progress%done.md", "/repo", "/repo/progress%done.md", undefined],
     ["Dockerfile", "/repo", "/repo/Dockerfile", undefined],
     ["src/main.ts:0", "/repo", "/repo/src/main.ts", undefined],
+    ["outcomes.py:L1337-L1372", "/repo", "/repo/outcomes.py", { line: 1337 }],
+    ["docs/README.md:L36", "/repo", "/repo/docs/README.md", { line: 36 }],
+    ["src/main.ts:L12:C4", "/repo", "/repo/src/main.ts", { line: 12, column: 4 }],
+    ["src/main.ts:10-20", "/repo", "/repo/src/main.ts", { line: 10 }],
+    ["src/main.ts#L12C4", "/repo", "/repo/src/main.ts", { line: 12, column: 4 }],
   ] as const)(
     "resolves %s with its source location",
     (href, cwd, path, navigation) => {
