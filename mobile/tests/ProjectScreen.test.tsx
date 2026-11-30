@@ -205,6 +205,12 @@ vi.mock("@/features/sessions/sessionError", () => ({
 vi.mock("@/features/sessions/LiveSessions", () => ({
   LiveSessions: () => null,
 }));
+vi.mock("@/features/sessions/AgentsDock", () => ({
+  AgentsDock: () => null,
+}));
+vi.mock("@/features/sessions/SiblingSwitcherMenu", () => ({
+  SiblingSwitcherMenu: () => null,
+}));
 vi.mock("@/features/sessions/NativeTranscript", () => ({
   NativeTranscript: () => null,
 }));

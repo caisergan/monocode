@@ -387,6 +387,9 @@ export function AgentsDock({
   }
   const [panelMounted, setPanelMounted] = useState(open);
   if (open && !panelMounted) setPanelMounted(true);
+  const handlePanelUnmounted = useCallback(() => {
+    setPanelMounted(false);
+  }, []);
 
   if (!hasFoldedSurface && !panelMounted) {
     return null;
@@ -440,7 +443,7 @@ export function AgentsDock({
           animateOnMount={!mountedOpenInitially}
           reducedMotion={reducedMotion}
           onOpenChange={onOpenChange}
-          onUnmounted={() => setPanelMounted(false)}
+          onUnmounted={handlePanelUnmounted}
           onOpenAgent={onOpenAgent}
         />
       ) : null}

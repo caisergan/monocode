@@ -592,7 +592,7 @@ export function Composer({
                 pressed && styles.pressed,
               ]}
             >
-              <Icon name="layers" size={14} color={colors.accent} />
+              <Icon name="share" size={14} color={colors.accent} />
               <Text style={styles.modeTextOrchestrator} numberOfLines={1}>
                 Orchestrator
               </Text>
@@ -602,7 +602,7 @@ export function Composer({
               accessibilityLabel="Orchestrator active"
               style={[styles.modePill, styles.modePillOrchestrator]}
             >
-              <Icon name="layers" size={14} color={colors.accent} />
+              <Icon name="share" size={14} color={colors.accent} />
               <Text style={styles.modeTextOrchestrator} numberOfLines={1}>
                 Orchestrator
               </Text>
@@ -629,7 +629,7 @@ export function Composer({
             ]}
           >
             <Icon
-              name={mode === "plan" ? "list" : "layers"}
+              name={mode === "plan" ? "list" : "share"}
               size={14}
               color={
                 mode === "orchestrator"

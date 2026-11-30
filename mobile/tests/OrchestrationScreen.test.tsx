@@ -2,12 +2,18 @@ import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AgentRequestsBanner } from "@/features/sessions/AgentRequestsBanner";
-import { ChildAgentBanner } from "@/features/sessions/ChildAgentBanner";
+import type { AgentsDockProps } from "@/features/sessions/AgentsDock";
+import type { DelegatedBriefContext } from "@/features/sessions/DelegatedBriefCard";
+import type {
+  ChildAgentActions,
+  SessionLineage,
+} from "@/features/sessions/SessionToolbar";
+import type { SiblingSwitcherMenuProps } from "@/features/sessions/SiblingSwitcherMenu";
 import { ProjectScreen } from "@/features/workspace/ProjectScreen";
 import type {
   AgentParentRef,
   AgentRequest,
+  ApprovalPrompt,
   OrchestrationInfo,
   Project,
   SessionMode,
@@ -22,11 +28,20 @@ const state = vi.hoisted(() => ({
   startSession: vi.fn(async () => "started-1"),
   sendMessage: vi.fn(async () => {}),
   stop: vi.fn(async () => {}),
+  stopLeadAndAgents: vi.fn(async () => {}),
   stopAgent: vi.fn(async () => {}),
   closeAgent: vi.fn(async () => {}),
   push: vi.fn(),
+  replace: vi.fn(),
   navigate: vi.fn(),
   alert: vi.fn(),
+  changesFiles: [] as Array<{
+    relative: string;
+    status: "modified";
+    additions: number;
+    deletions: number;
+    lines: never[];
+  }>,
   session: undefined as SessionSummary | undefined,
   leadSession: {
     id: "lead-1",
@@ -36,13 +51,40 @@ const state = vi.hoisted(() => ({
     model: "claude:opus",
     branch: "main",
     updatedAt: 100,
+    orchestration: {
+      enabled: true,
+      live: true,
+      driver: "host",
+      runningCount: 1,
+      blockedCount: 1,
+      failedCount: 0,
+      agents: [
+        {
+          sessionId: "agent-api",
+          name: "api",
+          title: "API worker",
+          harness: "claude",
+          modelName: "Opus 5.5",
+          status: "running",
+        },
+        {
+          sessionId: "agent-tests",
+          name: "tests",
+          title: "Tests worker",
+          harness: "codex",
+          modelName: "GPT-5.4",
+          status: "blocked",
+          waiting: "approval",
+        },
+      ],
+    },
   } as SessionSummary,
   conversation: {
     busy: false,
     error: null,
     question: null,
     usageLimit: null,
-    approval: null,
+    approval: null as ApprovalPrompt | null,
     orchestration: null as OrchestrationInfo | null,
     agentOf: null as AgentParentRef | null,
     agentRequests: [] as AgentRequest[],
@@ -53,6 +95,16 @@ const state = vi.hoisted(() => ({
   pickMode: vi.fn(),
   composerProps: null as Record<string, unknown> | null,
   toolbarProps: null as Record<string, unknown> | null,
+  titleProps: null as {
+    title: string;
+    subtitle: string;
+    lineage?: SessionLineage;
+  } | null,
+  dockProps: null as AgentsDockProps | null,
+  switcherProps: null as SiblingSwitcherMenuProps | null,
+  transcriptProps: null as {
+    delegatedFrom?: DelegatedBriefContext;
+  } | null,
 }));
 
 vi.mock("react-native", () => ({
@@ -60,7 +112,11 @@ vi.mock("react-native", () => ({
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
   Alert: { alert: state.alert },
-  StyleSheet: { absoluteFill: {}, hairlineWidth: 1, create: (s: unknown) => s },
+  StyleSheet: {
+    absoluteFill: {},
+    hairlineWidth: 1,
+    create: (s: unknown) => s,
+  },
   Pressable: ({
     children,
     onPress,
@@ -82,7 +138,11 @@ vi.mock("react-native", () => ({
   ),
 }));
 vi.mock("react-native-reanimated", () => ({
-  default: { View: ({ children }: { children?: ReactNode }) => <section>{children}</section> },
+  default: {
+    View: ({ children }: { children?: ReactNode }) => (
+      <section>{children}</section>
+    ),
+  },
   FadeIn: { duration: () => ({}) },
   FadeOut: { duration: () => ({}) },
   Easing: { out: () => {}, cubic: () => {} },
@@ -93,7 +153,12 @@ vi.mock("react-native-reanimated", () => ({
 }));
 vi.mock("react-native-worklets", () => ({ scheduleOnRN: vi.fn() }));
 vi.mock("expo-router", () => ({
-  router: { push: state.push, navigate: state.navigate, back: vi.fn() },
+  router: {
+    push: state.push,
+    replace: state.replace,
+    navigate: state.navigate,
+    back: vi.fn(),
+  },
   Stack: {
     Screen: () => null,
     Toolbar: Object.assign(() => null, { View: () => null }),
@@ -120,7 +185,10 @@ vi.mock("@/features/connection/nativeLink", () => ({
   hasNativeTranscript: false,
 }));
 vi.mock("@/features/connection/useProjectChanges", () => ({
-  useProjectChanges: () => ({ result: { branch: "main", files: [] }, error: null }),
+  useProjectChanges: () => ({
+    result: { branch: "main", files: state.changesFiles },
+    error: null,
+  }),
 }));
 vi.mock("@/features/connection/useProjectWorktrees", () => ({
   useProjectWorktrees: () => ({ worktrees: [], loaded: true }),
@@ -148,29 +216,76 @@ vi.mock("@/features/models/QuickModelTray", () => ({
 vi.mock("@/features/settings/newSessions", () => ({
   useOpenSessionAfterStarting: () => [false],
 }));
-vi.mock("@/features/sessions/Composer", () => ({
-  Composer: (props: Record<string, unknown>) => {
-    state.composerProps = props;
-    const onSend = props.onSend as (text: string, attachments: never[]) => Promise<void>;
+vi.mock("@/features/sessions/AgentsDock", () => ({
+  AgentsDock: (props: AgentsDockProps) => {
+    state.dockProps = props;
     return (
-      <div data-composer>
-        <button onClick={() => void onSend("Launch work", [])}>SendDraft</button>
+      <div data-agents-dock data-open={String(props.open)}>
+        <button onClick={() => props.onOpenChange(!props.open)}>
+          ToggleDock
+        </button>
+        <button onClick={() => props.onOpenAgent("agent-api")}>
+          OpenDockedAgent
+        </button>
       </div>
     );
   },
 }));
-vi.mock("@/features/sessions/ApprovalCard", () => ({ ApprovalCard: () => null }));
-vi.mock("@/features/sessions/QuestionCard", () => ({ QuestionCard: () => null }));
-vi.mock("@/features/sessions/UsageLimitCard", () => ({ UsageLimitCard: () => null }));
-vi.mock("@/features/sessions/EmptySession", () => ({ EmptySession: () => null }));
+vi.mock("@/features/sessions/SiblingSwitcherMenu", () => ({
+  SiblingSwitcherMenu: (props: SiblingSwitcherMenuProps) => {
+    state.switcherProps = props;
+    return props.visible ? (
+      <div data-sibling-switcher>
+        <button onClick={props.onBackToLead}>SwitcherBackToLead</button>
+        <button onClick={() => props.onSelectSibling("agent-tests")}>
+          SwitcherSelectTests
+        </button>
+      </div>
+    ) : null;
+  },
+}));
+vi.mock("@/features/sessions/Composer", () => ({
+  Composer: (props: Record<string, unknown>) => {
+    state.composerProps = props;
+    const onSend = props.onSend as (
+      text: string,
+      attachments: never[],
+    ) => Promise<void>;
+    return (
+      <div data-composer>
+        <button onClick={() => void onSend("Launch work", [])}>
+          SendDraft
+        </button>
+      </div>
+    );
+  },
+}));
+vi.mock("@/features/sessions/ApprovalCard", () => ({
+  ApprovalCard: () => null,
+}));
+vi.mock("@/features/sessions/QuestionCard", () => ({
+  QuestionCard: () => null,
+}));
+vi.mock("@/features/sessions/UsageLimitCard", () => ({
+  UsageLimitCard: () => null,
+}));
+vi.mock("@/features/sessions/EmptySession", () => ({
+  EmptySession: () => null,
+}));
 vi.mock("@/features/sessions/sessionError", () => ({
   useSessionErrorNotice: () => null,
   useReportSessionError: () => {},
   latestSessionError: () => null,
 }));
-vi.mock("@/features/sessions/LiveSessions", () => ({ LiveSessions: () => null }));
-vi.mock("@/features/sessions/NativeTranscript", () => ({ NativeTranscript: () => null }));
-vi.mock("@/features/sessions/Markdown", () => ({ FileOpener: () => null }));
+vi.mock("@/features/sessions/LiveSessions", () => ({
+  LiveSessions: () => null,
+}));
+vi.mock("@/features/sessions/NativeTranscript", () => ({
+  NativeTranscript: () => null,
+}));
+vi.mock("@/features/sessions/Markdown", () => ({
+  FileOpener: ({ children }: { children?: ReactNode }) => <>{children}</>,
+}));
 vi.mock("@/features/sessions/activityStore", () => ({
   markStartedHere: () => {},
   markViewing: () => () => {},
@@ -187,22 +302,34 @@ vi.mock("@/features/sessions/SessionScreen", () => ({
     children?: ReactNode;
   }) => (
     <>
-      <header>{below}</header>
+      <header data-below>{below}</header>
       <aside>{composer}</aside>
       {children}
     </>
   ),
 }));
-vi.mock("@/features/sessions/SessionsPage", () => ({ SessionsPage: () => null }));
+vi.mock("@/features/sessions/SessionsPage", () => ({
+  SessionsPage: () => null,
+}));
 vi.mock("@/features/sessions/SessionToolbar", () => ({
-  SessionTitle: () => null,
+  SessionTitle: (props: {
+    title: string;
+    subtitle: string;
+    lineage?: SessionLineage;
+  }) => {
+    state.titleProps = props;
+    return null;
+  },
   SessionToolbar: (props: Record<string, unknown>) => {
     state.toolbarProps = props;
     return null;
   },
 }));
 vi.mock("@/features/sessions/Transcript", () => ({
-  Transcript: () => null,
+  Transcript: (props: { delegatedFrom?: DelegatedBriefContext }) => {
+    state.transcriptProps = props;
+    return null;
+  },
   TranscriptLoading: () => null,
 }));
 vi.mock("@/features/workspace/ProjectPages", () => ({
@@ -226,6 +353,7 @@ vi.mock("@/features/workspace/WorkspaceProvider", () => ({
     startSession: state.startSession,
     sendMessage: state.sendMessage,
     stop: state.stop,
+    stopLeadAndAgents: state.stopLeadAndAgents,
     stopAgent: state.stopAgent,
     closeAgent: state.closeAgent,
     approve: state.approve,
@@ -233,7 +361,11 @@ vi.mock("@/features/workspace/WorkspaceProvider", () => ({
       id === "lead-1" ? state.leadSession : undefined,
   }),
   useConversation: () => state.conversation,
-  useConversationTurns: () => ({ turns: [], hasOlder: false, loadOlder: vi.fn() }),
+  useConversationTurns: () => ({
+    turns: [],
+    hasOlder: false,
+    loadOlder: vi.fn(),
+  }),
 }));
 vi.mock("@/ui/Icon", () => ({ Icon: () => null }));
 vi.mock("@/ui/AndroidHeader", () => ({ androidBackHeader: () => ({}) }));
@@ -241,14 +373,18 @@ vi.mock("@/ui/LiquidView", async () => {
   const { createContext } = await import("react");
   return {
     GlassBlurTarget: createContext(undefined),
-    LiquidView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+    LiquidView: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
   };
 });
 vi.mock("@/ui/ScenePager", () => ({
   useDrawerActions: () => ({ open: vi.fn() }),
   useDrawerSwipe: () => {},
 }));
-vi.mock("@/ui/Timed", () => ({ Timed: ({ children }: { children?: ReactNode }) => children }));
+vi.mock("@/ui/Timed", () => ({
+  Timed: ({ children }: { children?: ReactNode }) => children,
+}));
 vi.mock("@/ui/usePushedIn", () => ({
   usePushStarted: () => true,
   usePushedIn: () => true,
@@ -285,7 +421,7 @@ const project = {
   deletions: 0,
 } as Project;
 
-describe("ProjectScreen orchestration banner, inline approvals, child breadcrumb, and modes", () => {
+describe("ProjectScreen orchestration AgentsDock, toolbar swap, child lineage & modes", () => {
   let host: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
 
@@ -299,10 +435,15 @@ describe("ProjectScreen orchestration banner, inline approvals, child breadcrumb
     state.connected = true;
     state.offline = false;
     state.orchestratorModes = true;
+    state.changesFiles = [];
     state.session = undefined;
     state.pickedMode = null;
     state.composerProps = null;
     state.toolbarProps = null;
+    state.titleProps = null;
+    state.dockProps = null;
+    state.switcherProps = null;
+    state.transcriptProps = null;
     state.conversation = {
       busy: false,
       error: null,
@@ -325,80 +466,96 @@ describe("ProjectScreen orchestration banner, inline approvals, child breadcrumb
     host.remove();
   });
 
-  it("renders blocked-agent approval banner on lead, approves inline with agent sessionId, and opens agent", async () => {
+  it("mounts AgentsDock on lead sessions, toggles panel from toolbar/composer, computes diffSummary, and opens agent", async () => {
+    state.changesFiles = [
+      {
+        relative: "a.ts",
+        status: "modified",
+        additions: 12,
+        deletions: 3,
+        lines: [],
+      },
+      {
+        relative: "b.ts",
+        status: "modified",
+        additions: 4,
+        deletions: 1,
+        lines: [],
+      },
+    ];
     state.conversation.orchestration = {
       enabled: true,
       live: true,
-      agents: [],
-      runningCount: 0,
-      blockedCount: 2,
+      driver: "host",
+      agents: state.leadSession.orchestration!.agents,
+      runningCount: 1,
+      blockedCount: 1,
       failedCount: 0,
     };
-    state.conversation.agentRequests = [
-      {
-        sessionId: "agent-api",
-        name: "api",
-        title: "API worker",
-        kind: "approval",
-        approval: {
-          requestId: 42,
-          title: "Run database migration",
-          detail: "npx prisma migrate deploy",
-          kind: "shell",
-          canRemember: true,
-        },
-      },
-      {
-        sessionId: "agent-ui",
-        name: "ui",
-        title: "UI worker",
-        kind: "question",
-        question: {
-          requestId: 9,
-          questions: [
-            {
-              id: "q1",
-              prompt: "Use rounded pills?",
-              multiSelect: false,
-              allowCustom: false,
-              options: [],
-            },
-          ],
-        },
-      },
-    ];
+    state.conversation.approval = {
+      requestId: 1,
+      title: "Lead approval",
+    };
 
     act(() =>
-      root.render(<ProjectScreen project={project} sessionId="lead-1" />),
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="lead-1"
+          initialOpenAgents={false}
+        />,
+      ),
     );
 
-    expect(host.textContent).toContain("Agent api needs approval");
-    expect(host.textContent).toContain("Run database migration");
-    expect(host.textContent).toContain("Allow for session");
+    expect(state.dockProps).toBeTruthy();
+    expect(state.dockProps?.leadId).toBe("lead-1");
+    expect(state.dockProps?.open).toBe(false);
+    expect(state.dockProps?.hasLeadBlockingCard).toBe(true);
+    expect(state.toolbarProps?.diffSummary).toBe("2 files · +16 -4");
+    expect(state.toolbarProps?.agentsPanelOpen).toBe(false);
     expect(state.composerProps?.orchestratorActive).toBe(true);
 
-    // Inline Allow for session targets the child agent's sessionId!
-    await act(async () => findButton("Allow for session")!.click());
-    expect(state.approve).toHaveBeenCalledWith("agent-api", 42, "session");
+    // Toggling from the header toolbar opens the floating Agents panel
+    act(() => (state.toolbarProps?.onOpenAgents as () => void)());
+    expect(state.dockProps?.open).toBe(true);
+    expect(state.toolbarProps?.agentsPanelOpen).toBe(true);
 
-    // Inline Allow targets the child agent's sessionId
-    await act(async () => findButton("Allow")!.click());
-    expect(state.approve).toHaveBeenCalledWith("agent-api", 42, "allow");
+    // Tapping Stop Lead & All Agents calls stopLeadAndAgents with the lead ID
+    await act(async () => {
+      (state.toolbarProps?.onStopLeadAndAgents as () => void)();
+    });
+    expect(state.stopLeadAndAgents).toHaveBeenCalledWith("lead-1");
 
-    // Open agent pushes child agent with parent leadId
-    act(() => findButton("Open agent")!.click());
+    // Opening a child agent from AgentsDock pushes with parent leadId
+    act(() => findButton("OpenDockedAgent")!.click());
     expect(state.push).toHaveBeenCalledWith({
       pathname: "/project/[projectId]/session/[sessionId]",
       params: { projectId: "proj-1", sessionId: "agent-api", leadId: "lead-1" },
     });
-
-    // Cycle to the second blocked request (question)
-    act(() => findButton("Next blocked agent, 1 of 2")!.click());
-    expect(host.textContent).toContain("Agent ui has a question");
-    expect(host.textContent).toContain("Use rounded pills?");
   });
 
-  it("renders parent-lead breadcrumb and quick Stop/Close on child agent chat", async () => {
+  it("opens AgentsDock immediately when initialOpenAgents is true", () => {
+    state.conversation.orchestration = {
+      enabled: true,
+      live: false,
+      agents: [],
+      runningCount: 0,
+      blockedCount: 0,
+      failedCount: 0,
+    };
+    act(() =>
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="lead-1"
+          initialOpenAgents
+        />,
+      ),
+    );
+    expect(state.dockProps?.open).toBe(true);
+  });
+
+  it("wires child agent lineage header, SiblingSwitcherMenu (router.replace), child ••• menu, and DelegatedBriefCard without below banner", async () => {
     state.conversation.busy = true;
     state.conversation.agentOf = {
       sessionId: "lead-1",
@@ -415,17 +572,50 @@ describe("ProjectScreen orchestration banner, inline approvals, child breadcrumb
       ),
     );
 
-    expect(host.textContent).toContain("← Ship payments · api");
-    act(() => findButton("Back to lead Ship payments, agent api")!.click());
+    // Cramped below banner is retired on child agent chats
+    expect(host.querySelector("[data-below]")?.textContent).toBe("");
+    // Header title uses short handle + lineage pill with sibling-blocked dot
+    expect(state.titleProps?.title).toBe("api");
+    expect(state.titleProps?.lineage?.leadTitle).toBe("Ship payments");
+    expect(state.titleProps?.lineage?.hasOtherBlocked).toBe(true);
+    // Transcript receives delegated brief context
+    expect(state.transcriptProps?.delegatedFrom?.leadTitle).toBe(
+      "Ship payments",
+    );
+    expect(state.transcriptProps?.delegatedFrom?.statusLabel).toBe("Working");
+
+    // Tapping the lineage pill opens SiblingSwitcherMenu
+    act(() => state.titleProps?.lineage?.onPress());
+    expect(state.switcherProps?.visible).toBe(true);
+    expect(state.switcherProps?.siblings).toHaveLength(2);
+
+    // Selecting a sibling uses router.replace so Back still returns to Lead
+    act(() => findButton("SwitcherSelectTests")!.click());
+    expect(state.replace).toHaveBeenCalledWith({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: {
+        projectId: "proj-1",
+        sessionId: "agent-tests",
+        leadId: "lead-1",
+      },
+    });
+
+    // Child ••• menu actions target parent leadId and child name
+    const childAgent = state.toolbarProps?.childAgent as ChildAgentActions;
+    expect(childAgent.name).toBe("api");
+    expect(childAgent.leadTitle).toBe("Ship payments");
+    expect(childAgent.busy).toBe(true);
+
+    act(() => childAgent.onBackToLead());
     expect(state.navigate).toHaveBeenCalledWith({
       pathname: "/project/[projectId]/session/[sessionId]",
       params: { projectId: "proj-1", sessionId: "lead-1" },
     });
 
-    await act(async () => findButton("Stop agent api")!.click());
+    await act(async () => childAgent.onStop?.());
     expect(state.stopAgent).toHaveBeenCalledWith("lead-1", "api");
 
-    await act(async () => findButton("Close agent api")!.click());
+    await act(async () => childAgent.onClose?.());
     expect(state.closeAgent).toHaveBeenCalledWith("lead-1", "api");
   });
 
@@ -453,45 +643,5 @@ describe("ProjectScreen orchestration banner, inline approvals, child breadcrumb
     );
     expect(state.composerProps?.mode).toBeUndefined();
     expect(state.composerProps?.onModeChange).toBeUndefined();
-  });
-
-  it("hides Allow for session on AgentRequestsBanner when canRemember is omitted", () => {
-    act(() =>
-      root.render(
-        <AgentRequestsBanner
-          requests={[
-            {
-              sessionId: "agent-1",
-              name: "worker",
-              title: "Worker",
-              kind: "approval",
-              approval: { requestId: 5, title: "Edit file" },
-            },
-          ]}
-          onOpenAgent={vi.fn()}
-        />,
-      ),
-    );
-    expect(findButton("Allow")).toBeTruthy();
-    expect(findButton("Deny")).toBeTruthy();
-    expect(findButton("Allow for session")).toBeUndefined();
-  });
-
-  it("renders ChildAgentBanner standalone without Stop when idle", () => {
-    act(() =>
-      root.render(
-        <ChildAgentBanner
-          parent={{ sessionId: "lead-1", name: "ui" }}
-          busy={false}
-          offline={false}
-          onOpenLead={vi.fn()}
-          onStop={vi.fn(async () => {})}
-          onClose={vi.fn(async () => {})}
-        />,
-      ),
-    );
-    expect(host.textContent).toContain("← Lead · ui");
-    expect(findButton("Stop agent ui")).toBeUndefined();
-    expect(findButton("Close agent ui")).toBeTruthy();
   });
 });
