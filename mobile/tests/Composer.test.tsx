@@ -62,12 +62,14 @@ vi.mock("react-native", () => {
     Pressable: ({
       children,
       onPress,
+      onLongPress,
       accessibilityLabel,
       accessibilityHint,
       disabled,
     }: {
       children?: ReactNode;
       onPress?: () => void;
+      onLongPress?: () => void;
       accessibilityLabel?: string;
       accessibilityHint?: string;
       disabled?: boolean;
@@ -76,6 +78,10 @@ vi.mock("react-native", () => {
         aria-label={accessibilityLabel}
         data-hint={accessibilityHint}
         onClick={onPress}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          onLongPress?.();
+        }}
         disabled={disabled}
       >
         {children}
@@ -605,4 +611,21 @@ it("cycles composer modes via the mode chip and shows active Orchestrator pill o
   render(true, { orchestratorActive: true, onOrchestratorPress });
   act(() => button("Orchestrator active, open agents").click());
   expect(onOrchestratorPress).toHaveBeenCalledOnce();
+});
+
+it("announces fast mode and full access on the model pill and fires long-press quick switch", () => {
+  const onModelLongPress = vi.fn();
+  render(true, {
+    effort: "Max",
+    effortWarm: "max",
+    fast: true,
+    fullAccess: true,
+    onModelLongPress,
+  });
+  const pill = button("Model: GPT, Max effort, fast mode, full access");
+  expect(pill).toBeTruthy();
+  act(() => {
+    pill.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  });
+  expect(onModelLongPress).toHaveBeenCalledOnce();
 });

@@ -1,6 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useConnection } from "@/features/connection/ConnectionProvider";
+import type { Harness } from "@/features/workspace/types";
+
+export type AccountUsageMeter = {
+  title: string;
+  usedPercent: number;
+  percent: number;
+  label: string;
+  reset: string;
+};
+
+export type AccountUsageGroup = {
+  name: string;
+  models?: string | null;
+  meters: AccountUsageMeter[];
+};
 
 export type AccountUsageSnapshot = {
   status: {
@@ -10,15 +25,45 @@ export type AccountUsageSnapshot = {
   };
   updatedAt: number;
   stale: boolean;
-  meters: {
-    title: string;
-    usedPercent: number;
-    percent: number;
-    label: string;
-    reset: string;
-  }[];
+  meters: AccountUsageMeter[];
+  groups?: AccountUsageGroup[];
 };
+
+export type ProviderUsageState = {
+  accounts: Record<string, AccountUsageSnapshot>;
+  error: string | null;
+  refreshing: boolean;
+};
+
+export const USAGE_CAPABLE_PROVIDERS: readonly Harness[] = [
+  "claude",
+  "antigravity",
+  "codex",
+  "pi",
+  "opencode",
+  "devin",
+  "hermes",
+];
+
+export function reportsProviderUsage(provider: string | undefined): boolean {
+  return (
+    typeof provider === "string" &&
+    (USAGE_CAPABLE_PROVIDERS as readonly string[]).includes(provider)
+  );
+}
+
 type UsageResponse = { accounts: Record<string, AccountUsageSnapshot> };
+
+const UNSUPPORTED_PROVIDER_PREFIX =
+  "Usage is only available for Claude Code and Codex";
+
+function multiProviderError(reason: unknown): string {
+  const message = reason instanceof Error ? reason.message : String(reason);
+  return message === "Unsupported mobile operation" ||
+    message.startsWith(UNSUPPORTED_PROVIDER_PREFIX)
+    ? "Update the desktop app to show usage for this provider."
+    : "Could not refresh usage. Try again.";
+}
 
 /** Usage loads independently so the model picker and account choices stay available. */
 export function useAccountUsage(
@@ -120,4 +165,231 @@ export function useAccountUsage(
       void load(true);
     }, [load]),
   };
+}
+
+/** Loads and refreshes usage independently across every usage-capable provider. */
+export function useMultiProviderUsage(
+  projectId: string | undefined,
+  providers: readonly Harness[],
+): {
+  byProvider: Partial<Record<Harness, ProviderUsageState>>;
+  refresh: (provider: Harness) => void;
+  refreshAll: () => void;
+} {
+  const { command, pairing } = useConnection();
+  const desktop = pairing?.desktop.fingerprint;
+
+  const eligibleSignature = useMemo(() => {
+    const seen = new Set<Harness>();
+    const list: Harness[] = [];
+    for (const provider of providers) {
+      if (reportsProviderUsage(provider) && !seen.has(provider)) {
+        seen.add(provider);
+        list.push(provider);
+      }
+    }
+    return list.join(",");
+  }, [providers]);
+
+  const eligibleProviders = useMemo<Harness[]>(
+    () =>
+      eligibleSignature ? (eligibleSignature.split(",") as Harness[]) : [],
+    [eligibleSignature],
+  );
+
+  const [store, setStore] = useState<{
+    desktop: string | undefined;
+    entries: Record<string, ProviderUsageState>;
+  }>({ desktop, entries: {} });
+
+  const activeKeysRef = useRef<Set<string>>(new Set());
+  const generationsRef = useRef<Map<string, number>>(new Map());
+  const pendingRef = useRef<
+    Map<string, { refresh: boolean; result: Promise<void> }>
+  >(new Map());
+  const lastDesktopRef = useRef<string | undefined>(desktop);
+  const lastCommandRef = useRef(command);
+
+  const loadProvider = useCallback(
+    function fetchProvider(
+      provider: Harness,
+      refresh: boolean,
+    ): Promise<void> {
+      if (!projectId || !reportsProviderUsage(provider)) {
+        return Promise.resolve();
+      }
+      const key = `${desktop}\n${projectId}\n${provider}`;
+      if (!activeKeysRef.current.has(key)) {
+        return Promise.resolve();
+      }
+      const running = pendingRef.current.get(key);
+      if (running) {
+        if (refresh && !running.refresh) {
+          return running.result.then(() => fetchProvider(provider, true));
+        }
+        return running.result;
+      }
+      const version = (generationsRef.current.get(key) ?? 0) + 1;
+      generationsRef.current.set(key, version);
+      setStore((previous) => {
+        const base = previous.desktop === desktop ? previous.entries : {};
+        const existing = base[key];
+        return {
+          desktop,
+          entries: {
+            ...base,
+            [key]: {
+              accounts: existing?.accounts ?? {},
+              error: null,
+              refreshing: true,
+            },
+          },
+        };
+      });
+      const result = command<UsageResponse>("accounts.usage", {
+        projectId,
+        provider,
+        ...(refresh ? { refresh: true } : {}),
+      })
+        .then(
+          (response) => {
+            if (
+              !activeKeysRef.current.has(key) ||
+              generationsRef.current.get(key) !== version
+            ) {
+              return;
+            }
+            setStore((previous) => {
+              const base =
+                previous.desktop === desktop ? previous.entries : {};
+              return {
+                desktop,
+                entries: {
+                  ...base,
+                  [key]: {
+                    accounts: response.accounts,
+                    error: null,
+                    refreshing: false,
+                  },
+                },
+              };
+            });
+          },
+          (reason) => {
+            if (
+              !activeKeysRef.current.has(key) ||
+              generationsRef.current.get(key) !== version
+            ) {
+              return;
+            }
+            const error = multiProviderError(reason);
+            setStore((previous) => {
+              const base =
+                previous.desktop === desktop ? previous.entries : {};
+              const existing = base[key];
+              return {
+                desktop,
+                entries: {
+                  ...base,
+                  [key]: {
+                    accounts: existing?.accounts ?? {},
+                    error,
+                    refreshing: false,
+                  },
+                },
+              };
+            });
+          },
+        )
+        .finally(() => {
+          if (pendingRef.current.get(key)?.result === result) {
+            pendingRef.current.delete(key);
+          }
+        });
+      pendingRef.current.set(key, { refresh, result });
+      return result;
+    },
+    [command, desktop, projectId],
+  );
+
+  useEffect(() => {
+    const desktopChanged = lastDesktopRef.current !== desktop;
+    const commandChanged = lastCommandRef.current !== command;
+    lastDesktopRef.current = desktop;
+    lastCommandRef.current = command;
+
+    if (desktopChanged) {
+      setStore({ desktop, entries: {} });
+    }
+
+    const desired = new Set<string>();
+    if (projectId) {
+      for (const provider of eligibleProviders) {
+        desired.add(`${desktop}\n${projectId}\n${provider}`);
+      }
+    }
+
+    for (const existingKey of Array.from(activeKeysRef.current)) {
+      if (desktopChanged || commandChanged || !desired.has(existingKey)) {
+        generationsRef.current.set(
+          existingKey,
+          (generationsRef.current.get(existingKey) ?? 0) + 1,
+        );
+        activeKeysRef.current.delete(existingKey);
+        pendingRef.current.delete(existingKey);
+      }
+    }
+
+    if (!projectId) return;
+
+    for (const provider of eligibleProviders) {
+      const key = `${desktop}\n${projectId}\n${provider}`;
+      if (!activeKeysRef.current.has(key)) {
+        activeKeysRef.current.add(key);
+        void loadProvider(provider, false);
+      }
+    }
+  }, [command, desktop, eligibleProviders, loadProvider, projectId]);
+
+  useEffect(() => {
+    const activeKeys = activeKeysRef.current;
+    const generations = generationsRef.current;
+    const pending = pendingRef.current;
+    return () => {
+      for (const key of activeKeys) {
+        generations.set(key, (generations.get(key) ?? 0) + 1);
+      }
+      activeKeys.clear();
+      pending.clear();
+    };
+  }, []);
+
+  const byProvider = useMemo(() => {
+    const entries = store.desktop === desktop ? store.entries : {};
+    const result: Partial<Record<Harness, ProviderUsageState>> = {};
+    for (const provider of eligibleProviders) {
+      const key = `${desktop}\n${projectId}\n${provider}`;
+      result[provider] = entries[key] ?? {
+        accounts: {},
+        error: null,
+        refreshing: !!projectId,
+      };
+    }
+    return result;
+  }, [desktop, eligibleProviders, projectId, store]);
+
+  const refresh = useCallback(
+    (provider: Harness) => {
+      void loadProvider(provider, true);
+    },
+    [loadProvider],
+  );
+
+  const refreshAll = useCallback(() => {
+    for (const provider of eligibleProviders) {
+      void loadProvider(provider, true);
+    }
+  }, [eligibleProviders, loadProvider]);
+
+  return { byProvider, refresh, refreshAll };
 }

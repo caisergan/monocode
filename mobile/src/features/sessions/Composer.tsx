@@ -94,6 +94,9 @@ export function Composer({
   branch,
   model,
   effort,
+  effortWarm = null,
+  fast = false,
+  fullAccess = false,
   harness,
   onSend,
   busy = false,
@@ -104,6 +107,7 @@ export function Composer({
   onOrchestratorPress,
   onStop,
   onModelPress,
+  onModelLongPress,
   workspace,
   notice,
   active = true,
@@ -119,6 +123,12 @@ export function Composer({
   model: string;
   /** The model's effort, shown dimmer after its name as on desktop. */
   effort?: string;
+  /** Thermal tier for intense reasoning efforts (amber max, violet ultra). */
+  effortWarm?: "max" | "ultra" | null;
+  /** True when fast mode is active on the current model. */
+  fast?: boolean;
+  /** True when the session runs with full-access permissions. */
+  fullAccess?: boolean;
   harness?: Harness;
   onSend: (text: string, attachments: Attachment[]) => void | Promise<void>;
   busy?: boolean;
@@ -134,6 +144,8 @@ export function Composer({
   onStop?: () => Promise<void>;
   /** Opens the model sheet. */
   onModelPress?: () => void;
+  /** Opens the floating quick model switcher above the composer on long press. */
+  onModelLongPress?: () => void;
   /** Where it works, shown in place of the context and branch. */
   workspace?: ReactNode;
   /** The session's latest error, in place of the field until tapped away. */
@@ -254,6 +266,10 @@ export function Composer({
   });
   // Dictation takes over the bottom row: its buttons, and the pill's field.
   const dictation = useSharedValue(0);
+  const modelPressScale = useSharedValue(1);
+  const modelPillScaleStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: modelPressScale.get() }],
+  }));
   // Android still hit-tests transparent views. These absolute rows overlap the
   // collapsed input, so only their children may receive touches once the card
   // has finished opening. Keep this on the UI thread with the morph (no focus
@@ -515,17 +531,54 @@ export function Composer({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Model: ${model || "Desktop default"}${effort ? `, ${effort} effort` : ""}`}
-          accessibilityHint="Choose the model, account, effort and permissions"
+          accessibilityLabel={`Model: ${model || "Desktop default"}${effort ? `, ${effort} effort` : ""}${fast ? ", fast mode" : ""}${fullAccess ? ", full access" : ""}`}
+          accessibilityHint={
+            onModelLongPress
+              ? "Tap to choose the model, account, effort and permissions, or hold for quick switch"
+              : "Choose the model, account, effort and permissions"
+          }
           onPress={onModelPress}
-          style={({ pressed }) => [styles.modelPill, pressed && styles.pressed]}
+          onLongPress={onModelLongPress}
+          delayLongPress={320}
+          onPressIn={() => {
+            modelPressScale.set(
+              withTiming(0.965, { duration: 100, easing: Easing.out(Easing.cubic) }),
+            );
+          }}
+          onPressOut={() => {
+            modelPressScale.set(
+              withTiming(1, { duration: 180, easing: Easing.out(Easing.cubic) }),
+            );
+          }}
+          style={styles.modelPillHit}
         >
-          {harness ? <ProviderLogo harness={harness} size={16} color={colors.content} /> : null}
-          <Text style={styles.model} numberOfLines={1}>
-            {model || "Desktop default"}
-            {effort ? <Text style={styles.effort}> {effort}</Text> : null}
-          </Text>
-          <Icon name="chevronDown" size={14} color={colors.muted} />
+          <Animated.View
+            style={[
+              styles.modelPill,
+              fullAccess && styles.modelPillFull,
+              modelPillScaleStyle,
+            ]}
+          >
+            {harness ? <ProviderLogo harness={harness} size={16} color={colors.content} /> : null}
+            <Text style={styles.model} numberOfLines={1}>
+              {model || "Desktop default"}
+              {effort ? (
+                <Text
+                  style={[
+                    styles.effort,
+                    effortWarm === "max" && styles.effortMax,
+                    effortWarm === "ultra" && styles.effortUltra,
+                  ]}
+                >
+                  {" "}
+                  {effort}
+                </Text>
+              ) : null}
+            </Text>
+            {fast ? <Icon name="automation" size={12} color={colors.accent} /> : null}
+            {fullAccess ? <View style={styles.accessDot} /> : null}
+            <Icon name="chevronDown" size={14} color={colors.muted} />
+          </Animated.View>
         </Pressable>
         {orchestratorActive ? (
           onOrchestratorPress ? (
@@ -929,6 +982,9 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     gap: 6,
   },
+  modelPillHit: {
+    flexShrink: 1,
+  },
   // Shaped like the round buttons beside it: their height, tint and full rounding.
   modelPill: {
     flexShrink: 1,
@@ -938,7 +994,18 @@ const useStyles = themedStyles((colors) => ({
     height: BUTTON,
     paddingHorizontal: 12,
     borderRadius: BUTTON / 2,
+    borderCurve: "continuous",
     backgroundColor: colors.fill,
+  },
+  modelPillFull: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.caution,
+  },
+  accessDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: colors.caution,
   },
   modePill: {
     flexShrink: 0,
@@ -984,6 +1051,14 @@ const useStyles = themedStyles((colors) => ({
   effort: {
     color: colors.muted,
     fontWeight: "400",
+  },
+  effortMax: {
+    color: colors.caution,
+    fontWeight: "500",
+  },
+  effortUltra: {
+    color: colors.fileRef,
+    fontWeight: "500",
   },
   round: {
     width: BUTTON,

@@ -24,7 +24,14 @@ import Animated, {
 import { scheduleOnRN } from "react-native-worklets";
 
 import { useEmptyBackground } from "@/features/background/useEmptyBackground";
-import { effortLabel } from "@/features/models/modelChoice";
+import {
+  effortLabel,
+  effortSetting,
+  effortWarmTone,
+  fastSetting,
+  settingValue,
+} from "@/features/models/modelChoice";
+import { QuickModelTray } from "@/features/models/QuickModelTray";
 import {
   useForgetChoiceOnLeave,
   useSessionChoice,
@@ -132,11 +139,13 @@ export function ProjectScreen({
   const {
     session,
     chosen,
+    access,
     startAccess,
     accounts,
     mode: pickedMode,
     pickMode,
   } = useSessionChoice(project, sessionId);
+  const [quickTrayOpen, setQuickTrayOpen] = useState(false);
   useForgetChoiceOnLeave(project.id, sessionId);
   // Open, however it was reached, a session is off the finished deck, and
   // stays off it as it finishes in front of the user.
@@ -245,12 +254,30 @@ export function ProjectScreen({
   // The effort shown by the model's name, read from the desktop's models: for
   // a pick here or in Settings, else what the session or project runs with.
   const effortPick = chosen?.pick ?? catalog?.current;
-  const effort = effortPick
-    ? effortLabel(
-        catalog?.models.find((entry) => entry.id === effortPick.model),
-        effortPick,
-      )
+  const activeCatalogModel = effortPick
+    ? catalog?.models.find((entry) => entry.id === effortPick.model)
     : undefined;
+  const effort = effortPick ? effortLabel(activeCatalogModel, effortPick) : undefined;
+  const activeEffortSetting = effortSetting(activeCatalogModel);
+  const effortWarm =
+    effortPick && activeEffortSetting
+      ? effortWarmTone(settingValue(effortPick, activeEffortSetting))
+      : null;
+  const activeFastSetting = fastSetting(activeCatalogModel);
+  const fastActive = Boolean(
+    effortPick &&
+      activeFastSetting &&
+      settingValue(effortPick, activeFastSetting.setting) === activeFastSetting.on,
+  );
+  const fullAccess = harness !== "fx" && access === "full-access";
+  const openModelPicker = () =>
+    router.push({
+      pathname: "/models",
+      params: {
+        projectId: project.id,
+        ...(sessionId ? { sessionId } : {}),
+      },
+    });
 
   // When opening a new session, the empty screen fades away and is back once
   // that session is closed again.
@@ -468,6 +495,9 @@ export function ProjectScreen({
             branch={sessionId ? (session?.branch ?? project.branch) : branch}
             model={model}
             effort={effort}
+            effortWarm={effortWarm}
+            fast={fastActive}
+            fullAccess={fullAccess}
             harness={harness}
             canSteer={sessionId ? conversation.canSteer : undefined}
             orchestratorActive={sessionId ? orchestratorActive : false}
@@ -476,15 +506,8 @@ export function ProjectScreen({
             }
             mode={showModeToggle ? activeMode : undefined}
             onModeChange={showModeToggle ? pickMode : undefined}
-            onModelPress={() =>
-              router.push({
-                pathname: "/models",
-                params: {
-                  projectId: project.id,
-                  ...(sessionId ? { sessionId } : {}),
-                },
-              })
-            }
+            onModelPress={openModelPicker}
+            onModelLongPress={() => setQuickTrayOpen(true)}
             {...(sessionId
               ? {
                   busy: conversation.busy,
@@ -517,6 +540,16 @@ export function ProjectScreen({
                     />
                   ),
                 })}
+          />
+          <QuickModelTray
+            visible={quickTrayOpen}
+            projectId={project.id}
+            sessionId={sessionId}
+            onClose={() => setQuickTrayOpen(false)}
+            onOpenAll={() => {
+              setQuickTrayOpen(false);
+              openModelPicker();
+            }}
           />
         </>
       }

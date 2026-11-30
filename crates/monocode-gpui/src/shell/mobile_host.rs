@@ -3494,26 +3494,28 @@ impl Shell {
     }
 
     fn mobile_usage(&mut self, request: Request, cx: &mut Context<Self>) {
-        let kind = match request.params["provider"].as_str() {
-            Some("claude") => Kind::Claude,
-            Some("codex") => Kind::Codex,
-            _ => {
-                return request.reply(Err(
-                    "Usage is only available for Claude Code and Codex accounts".into(),
-                ));
-            }
+        let Some(kind) = request.params["provider"]
+            .as_str()
+            .and_then(usage_provider_kind)
+        else {
+            return request.reply(Err(
+                "Usage is not available for this provider".into(),
+            ));
         };
         let Some(center) = crate::accounts::get(cx) else {
             return request.reply(Ok(json!({"accounts": {}})));
         };
         let refresh = request.params["refresh"] == true;
-        let accounts: Vec<String> = center
+        let mut accounts: Vec<String> = center
             .read(cx)
             .book
             .list(kind)
             .into_iter()
             .map(|a| a.id)
             .collect();
+        if accounts.is_empty() {
+            accounts.push(monocode_core::accounts::DEFAULT.to_owned());
+        }
         center.update(cx, |center, cx| {
             for id in &accounts {
                 let key = crate::accounts::Key::new(kind, center.profile(id), None);
@@ -3547,46 +3549,26 @@ impl Shell {
                         let state = center.usage.get(&key);
                         let status = center.status(kind, id);
                         let snapshot = state.and_then(|s| s.snapshot.as_ref());
-                        let meters: Vec<Value> = snapshot
-                            .map(|s| s.windows.as_slice())
-                            .unwrap_or_default()
-                            .iter()
-                            .filter_map(|window| {
-                                let title = match window.minutes {
-                                    300 => "5h",
-                                    10_080 => "Weekly",
-                                    43_200 => "Monthly",
-                                    _ => return None,
-                                };
-                                let used = window.used_percent.clamp(0., 100.);
-                                let percent = if show_remaining { 100. - used } else { used };
-                                let reset = match window.resets_at {
-                                    None => window.label(),
-                                    Some(at) if at <= now => "reset due".into(),
-                                    Some(at) => format!("Resets in {}", monocode_core::usage::duration(at - now)),
-                                };
-                                Some(json!({
-                                    "title": title,
-                                    "usedPercent": used,
-                                    "percent": percent,
-                                    "label": format!("{percent:.0}% {}", if show_remaining { "left" } else { "used" }),
-                                    "reset": reset,
-                                }))
-                            })
-                            .collect();
-                        (
-                            id.clone(),
-                            json!({
-                                "status": {
-                                    "tone": tone_id(status.tone),
-                                    "label": status.label,
-                                    "detail": status.detail,
-                                },
-                                "updatedAt": snapshot.map_or(0, |s| s.updated_at),
-                                "stale": state.is_none_or(|s| s.fetching || s.error.is_some()),
-                                "meters": meters,
-                            }),
-                        )
+                        let meters = snapshot
+                            .map(|s| serialize_usage_meters(&s.windows, now, show_remaining))
+                            .unwrap_or_default();
+                        let mut entry = json!({
+                            "status": {
+                                "tone": tone_id(status.tone),
+                                "label": status.label,
+                                "detail": status.detail,
+                            },
+                            "updatedAt": snapshot.map_or(0, |s| s.updated_at),
+                            "stale": state.is_none_or(|s| s.fetching || s.error.is_some()),
+                            "meters": meters,
+                        });
+                        if let Some(groups) = snapshot
+                            .filter(|s| !s.groups.is_empty())
+                            .map(|s| serialize_usage_groups(&s.groups, now, show_remaining))
+                        {
+                            entry["groups"] = json!(groups);
+                        }
+                        (id.clone(), entry)
                     })
                     .collect();
                 json!({"accounts": snapshots})
@@ -3595,6 +3577,70 @@ impl Shell {
         })
         .detach();
     }
+}
+
+fn usage_provider_kind(provider: &str) -> Option<Kind> {
+    match provider {
+        "claude" => Some(Kind::Claude),
+        "codex" => Some(Kind::Codex),
+        "antigravity" => Some(Kind::Antigravity),
+        "pi" => Some(Kind::Pi),
+        "opencode" => Some(Kind::OpenCode),
+        "devin" => Some(Kind::Devin),
+        "hermes" => Some(Kind::Hermes),
+        _ => None,
+    }
+}
+
+fn serialize_usage_meters(
+    windows: &[monocode_core::usage::Window],
+    now: i64,
+    show_remaining: bool,
+) -> Vec<Value> {
+    windows
+        .iter()
+        .filter_map(|window| {
+            let title = match window.minutes {
+                300 => "5h".to_owned(),
+                1_440 => "Daily".to_owned(),
+                10_080 => "Weekly".to_owned(),
+                43_200 => "Monthly".to_owned(),
+                m if m > 0 => window.label(),
+                _ => return None,
+            };
+            let used = window.used_percent.clamp(0., 100.);
+            let percent = if show_remaining { 100. - used } else { used };
+            let reset = match window.resets_at {
+                None => window.label(),
+                Some(at) if at <= now => "reset due".into(),
+                Some(at) => format!("Resets in {}", monocode_core::usage::duration(at - now)),
+            };
+            Some(json!({
+                "title": title,
+                "usedPercent": used,
+                "percent": percent,
+                "label": format!("{percent:.0}% {}", if show_remaining { "left" } else { "used" }),
+                "reset": reset,
+            }))
+        })
+        .collect()
+}
+
+fn serialize_usage_groups(
+    groups: &[monocode_core::usage::WindowGroup],
+    now: i64,
+    show_remaining: bool,
+) -> Vec<Value> {
+    groups
+        .iter()
+        .map(|group| {
+            json!({
+                "name": group.name,
+                "models": group.models,
+                "meters": serialize_usage_meters(&group.windows, now, show_remaining),
+            })
+        })
+        .collect()
 }
 
 fn tone_id(tone: Tone) -> &'static str {
@@ -4493,5 +4539,110 @@ mod tests {
                 assert!(shell.sessions[&lead].read(cx).settings.orchestrator_enabled);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn mobile_usage_serializes_windows_groups_and_supported_providers() {
+        for (id, expected) in [
+            ("claude", Some(Kind::Claude)),
+            ("codex", Some(Kind::Codex)),
+            ("antigravity", Some(Kind::Antigravity)),
+            ("pi", Some(Kind::Pi)),
+            ("opencode", Some(Kind::OpenCode)),
+            ("devin", Some(Kind::Devin)),
+            ("hermes", Some(Kind::Hermes)),
+            ("cursor", None),
+            ("unknown", None),
+        ] {
+            assert_eq!(usage_provider_kind(id), expected);
+        }
+
+        let now = 1_700_000_000_000_i64;
+        let windows = vec![
+            monocode_core::usage::Window {
+                used_percent: 25.,
+                minutes: 300,
+                resets_at: Some(now + 2 * 3_600_000),
+            },
+            monocode_core::usage::Window {
+                used_percent: 40.,
+                minutes: 1_440,
+                resets_at: Some(now - 1_000),
+            },
+            monocode_core::usage::Window {
+                used_percent: 60.,
+                minutes: 10_080,
+                resets_at: None,
+            },
+            monocode_core::usage::Window {
+                used_percent: 80.,
+                minutes: 43_200,
+                resets_at: None,
+            },
+            monocode_core::usage::Window {
+                used_percent: 15.,
+                minutes: 90,
+                resets_at: None,
+            },
+            monocode_core::usage::Window {
+                used_percent: 10.,
+                minutes: 0,
+                resets_at: None,
+            },
+        ];
+
+        let used_meters = serialize_usage_meters(&windows, now, false);
+        assert_eq!(used_meters.len(), 5);
+        assert_eq!(used_meters[0]["title"], "5h");
+        assert_eq!(used_meters[0]["usedPercent"], 25.);
+        assert_eq!(used_meters[0]["percent"], 25.);
+        assert_eq!(used_meters[0]["label"], "25% used");
+        assert_eq!(used_meters[0]["reset"], "Resets in 2h");
+        assert_eq!(used_meters[1]["title"], "Daily");
+        assert_eq!(used_meters[1]["reset"], "reset due");
+        assert_eq!(used_meters[2]["title"], "Weekly");
+        assert_eq!(used_meters[2]["reset"], "wk");
+        assert_eq!(used_meters[3]["title"], "Monthly");
+        assert_eq!(used_meters[3]["reset"], "mo");
+        assert_eq!(used_meters[4]["title"], "90m");
+
+        let remaining_meters = serialize_usage_meters(&windows[..1], now, true);
+        assert_eq!(remaining_meters[0]["usedPercent"], 25.);
+        assert_eq!(remaining_meters[0]["percent"], 75.);
+        assert_eq!(remaining_meters[0]["label"], "75% left");
+
+        let groups = vec![
+            monocode_core::usage::WindowGroup {
+                name: "Gemini".into(),
+                models: Some("Gemini 4 Carbon, Gemini 4 Neon".into()),
+                windows: vec![monocode_core::usage::Window {
+                    used_percent: 30.,
+                    minutes: 300,
+                    resets_at: Some(now + 3_600_000),
+                }],
+            },
+            monocode_core::usage::WindowGroup {
+                name: "Claude / GPT".into(),
+                models: None,
+                windows: vec![monocode_core::usage::Window {
+                    used_percent: 55.,
+                    minutes: 1_440,
+                    resets_at: None,
+                }],
+            },
+        ];
+        let serialized_groups = serialize_usage_groups(&groups, now, false);
+        assert_eq!(serialized_groups.len(), 2);
+        assert_eq!(serialized_groups[0]["name"], "Gemini");
+        assert_eq!(
+            serialized_groups[0]["models"],
+            "Gemini 4 Carbon, Gemini 4 Neon"
+        );
+        assert_eq!(serialized_groups[0]["meters"][0]["title"], "5h");
+        assert_eq!(serialized_groups[0]["meters"][0]["label"], "30% used");
+        assert_eq!(serialized_groups[1]["name"], "Claude / GPT");
+        assert!(serialized_groups[1]["models"].is_null());
+        assert_eq!(serialized_groups[1]["meters"][0]["title"], "Daily");
+        assert_eq!(serialized_groups[1]["meters"][0]["label"], "55% used");
     }
 }

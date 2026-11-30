@@ -1,27 +1,46 @@
-import { Host as UniversalHost, Slider as UniversalSlider } from "@expo/ui";
-import { Host, Slider } from "@expo/ui/swift-ui";
-import { accessibilityLabel, tint } from "@expo/ui/swift-ui/modifiers";
 import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
   Pressable,
+  RefreshControl,
+  ScrollView,
   StyleSheet,
   Switch,
   Text,
+  TextInput,
   View,
+  type LayoutChangeEvent,
 } from "react-native";
+import Animated, {
+  Easing,
+  FadeIn,
+  FadeInRight,
+  FadeInLeft,
+  ReduceMotion,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+} from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ProviderLogo } from "@/features/sessions/ProviderLogo";
 import { SettingsPage } from "@/features/settings/SettingsUI";
 import { useDefaultModel } from "@/features/settings/defaultModel";
 import { projectForRoute } from "@/features/workspace/routing";
+import type { Harness } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
+import { Collapsible } from "@/ui/Collapsible";
 import { Icon, type IconName } from "@/ui/Icon";
-import { withAlpha, themedStyles, useColors } from "@/ui/theme";
+import { themedStyles, useColors, withAlpha } from "@/ui/theme";
 
+import { ACCESS_MODES } from "./access";
+import { EffortScrubber, effortWarmTone } from "./EffortScrubber";
 import {
   effortSetting,
   fastSetting,
@@ -29,15 +48,50 @@ import {
   settingValue,
   withModel,
 } from "./modelChoice";
-import { ACCESS_MODES } from "./access";
+import { useModelBookmarks } from "./modelFavorites";
 import { useSessionChoice } from "./sessionChoice";
 import type { CatalogModel, ModelPick, RuntimeMode } from "./types";
+import {
+  reportsProviderUsage,
+  useMultiProviderUsage,
+  type ProviderUsageState,
+} from "./useAccountUsage";
 import { useModelCatalog } from "./useModelCatalog";
-import { AccountPicker } from "./AccountPicker";
-import { useAccountUsage } from "./useAccountUsage";
+import {
+  summarizeProviderUsage,
+  UsageDeck,
+  UsageHeaderPill,
+  type UsageProviderSlide,
+} from "./UsageDeck";
 
-/** Efforts past "high" in amber, as the desktop's effort tiles warm up. */
-const HOT_EFFORT = /^(xhigh|max|ultra|ultracode|ultrathink)$/;
+const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
+
+const HARNESS_SHORT_LABELS: Partial<Record<Harness, string>> = {
+  claude: "Claude",
+  antigravity: "Antigravity",
+  codex: "Codex",
+  pi: "Pi",
+  opencode: "OpenCode",
+  cursor: "Cursor",
+  grok: "Grok",
+  omp: "OMP",
+  fx: "FX",
+  hermes: "Hermes",
+  devin: "Devin",
+};
+
+const ACCESS_SHORT_LABELS: Record<RuntimeMode, string> = {
+  supervised: "Supervised",
+  "auto-accept-edits": "Auto-edit",
+  auto: "Auto",
+  "full-access": "Full",
+};
+
+const EMPTY_USAGE_STATE: ProviderUsageState = {
+  accounts: {},
+  error: null,
+  refreshing: false,
+};
 
 /** An option with its choices, each with an icon and a line under it if it has them. */
 type Option = {
@@ -54,14 +108,18 @@ type Option = {
     warm?: boolean;
   }[];
   onPick: (value: string) => void;
-  /** Drawn as the effort slider, or as a switch between its two choices, off then on. */
+  /** Drawn as the effort scrubber, or as a switch between its two choices, off then on. */
   control?: "slider" | "switch";
 };
 
+function shortHarnessLabel(id: Harness, fallback: string): string {
+  return HARNESS_SHORT_LABELS[id] ?? fallback;
+}
+
 /**
- * What the picker's two screens share: the desktop's models, the session's
- * choice, and the chosen model's options and access. Each change goes
- * straight to the session, or to the new one about to start.
+ * What the picker screens share: the desktop's models, the session's choice,
+ * and the chosen model's options and access. Each change goes straight to the
+ * session, or to the new one about to start.
  */
 function useModelPicker(
   projectId: string | undefined,
@@ -70,8 +128,13 @@ function useModelPicker(
   const { projects } = useWorkspace();
   const project = projectForRoute(projects, projectId);
   // A Mono's conversation needs no project: the desktop answers for it alone.
-  const mono = sessionId?.startsWith("mono:") ? sessionId.slice("mono:".length) : undefined;
-  const { catalog, error } = useModelCatalog(project?.id ?? (mono && sessionId), sessionId);
+  const mono = sessionId?.startsWith("mono:")
+    ? sessionId.slice("mono:".length)
+    : undefined;
+  const { catalog, error } = useModelCatalog(
+    project?.id ?? (mono && sessionId),
+    sessionId,
+  );
   const { chosen, access, accounts, pickModel, pickAccess, pickAccount } =
     useSessionChoice(project, sessionId);
 
@@ -82,46 +145,86 @@ function useModelPicker(
   const others = otherSettings(model);
   // fx has no permissions, so the desktop shows no picker for it.
   const showAccess = choice?.harness !== "fx";
-  const providerAccounts =
-    catalog?.accounts?.filter(
-      (account) => account.provider === choice?.harness,
-    ) ?? [];
-  const accountId = choice
-    ? (accounts[choice.harness] ??
-      (sessionId && catalog?.current.harness === choice.harness
-        ? catalog.current.providerAccountId
-        : catalog?.selectedAccounts?.[choice.harness]) ??
-      "default")
-    : "default";
-  const selectAccount = (id: string) => {
-    if (!choice || (!project && !mono) || id === accountId) return;
-    const name = model?.name ?? choice.model;
-    pickAccount(choice, name, id);
-    if (mono) router.dismissTo({ pathname: "/mono/[monoId]", params: { monoId: mono } });
-    else if (sessionId && project)
-      router.dismissTo({
-        pathname: "/project/[projectId]",
-        params: { projectId: project.id },
-      });
+
+  const accountsForProvider = (provider: Harness) =>
+    catalog?.accounts?.filter((account) => account.provider === provider) ?? [];
+
+  const selectedAccountForProvider = (provider: Harness) =>
+    accounts[provider] ??
+    (sessionId && catalog?.current.harness === provider
+      ? catalog.current.providerAccountId
+      : catalog?.selectedAccounts?.[provider]) ??
+    "default";
+
+  const selectAccountForProvider = (provider: Harness, id: string) => {
+    if (!choice || (!project && !mono)) return;
+    const currentId = selectedAccountForProvider(provider);
+    if (id === currentId) return;
+
+    const providerModel =
+      provider === choice.harness
+        ? model
+        : catalog?.models.find((entry) => entry.harness === provider);
+    const targetPick: ModelPick =
+      provider === choice.harness
+        ? choice
+        : providerModel
+          ? withModel(choice, providerModel)
+          : { ...choice, harness: provider };
+    const name = providerModel?.name ?? targetPick.model;
+    pickAccount(targetPick, name, id);
+
+    // Switching the active chat's provider account opens a fresh draft with the
+    // chosen account, preserving model & permissions (existing behavior).
+    if (provider === choice.harness) {
+      if (mono) {
+        router.dismissTo({ pathname: "/mono/[monoId]", params: { monoId: mono } });
+      } else if (sessionId && project) {
+        router.dismissTo({
+          pathname: "/project/[projectId]",
+          params: { projectId: project.id },
+        });
+      }
+    }
   };
 
   // Only the model's part: permissions are set apart.
-  const update = ({ harness, model, modelSettings }: ModelPick) => {
+  const update = ({ harness, model: nextModel, modelSettings }: ModelPick) => {
     const name =
-      catalog?.models.find((entry) => entry.id === model)?.name ?? model;
-    pickModel({ harness, model, modelSettings }, name);
+      catalog?.models.find((entry) => entry.id === nextModel)?.name ?? nextModel;
+    pickModel({ harness, model: nextModel, modelSettings }, name);
   };
-  const setSetting = (id: string, settingValue: string) => {
+
+  const setSetting = (id: string, nextValue: string) => {
     if (!choice) return;
     update({
       ...choice,
-      modelSettings: { ...choice.modelSettings, [id]: settingValue },
+      modelSettings: { ...choice.modelSettings, [id]: nextValue },
     });
   };
-  const pick = (entry: CatalogModel) => {
-    if (!choice || entry.id === choice.model) return;
+
+  const pick = (entry: CatalogModel): string | null => {
+    if (!choice || entry.id === choice.model) return null;
     void Haptics.selectionAsync();
-    update(withModel(choice, entry));
+    const prevEffort = effort ? settingValue(choice, effort) : undefined;
+    const nextChoice = withModel(choice, entry);
+    const nextEffortSetting = effortSetting(entry);
+    const nextEffortVal = nextEffortSetting
+      ? settingValue(nextChoice, nextEffortSetting)
+      : undefined;
+    update(nextChoice);
+    if (
+      prevEffort &&
+      nextEffortSetting &&
+      nextEffortVal &&
+      nextEffortVal !== prevEffort
+    ) {
+      const nextLabel =
+        nextEffortSetting.options.find((opt) => opt.value === nextEffortVal)
+          ?.label ?? nextEffortVal;
+      return `Effort adapted to ${nextLabel}`;
+    }
+    return null;
   };
 
   const options: Option[] = !choice
@@ -136,7 +239,7 @@ function useModelPicker(
                 description: effort.description,
                 choices: effort.options.map((option) => ({
                   ...option,
-                  warm: HOT_EFFORT.test(option.value),
+                  warm: effortWarmTone(option.value) !== null,
                 })),
                 control: "slider" as const,
                 onPick: (next: string) => setSetting(effort.id, next),
@@ -192,102 +295,239 @@ function useModelPicker(
             ]
           : []),
       ];
-  // What the options button sums them up as: each one's choice, fast mode
-  // only when on.
-  const summary = options
-    .map((option) =>
-      fast && option.id === fast.setting.id
-        ? option.value === fast.on
-          ? "Fast"
-          : null
-        : option.choices.find((entry) => entry.value === option.value)?.label,
-    )
-    .filter(Boolean)
-    .join(" · ");
 
   return {
     catalog,
     error,
     choice,
     model,
+    effort,
+    fast,
+    others,
+    access,
+    showAccess,
     pick,
+    setSetting,
+    pickAccess,
     options,
-    summary,
-    fullAccess: showAccess && access === "full-access",
-    providerAccounts,
-    accountId,
-    selectAccount,
+    accountsForProvider,
+    selectedAccountForProvider,
+    selectAccountForProvider,
     resolvedProjectId: project?.id,
   };
 }
 
+type RailTab = "saved" | Harness;
+
 /**
- * The picker's first screen: a button to the chosen model's options, then
- * every provider's models in sections that fold away, the chosen provider's
- * open. A search, from the header, looks across every provider.
+ * Unified single-surface mobile model picker ("Command Deck"):
+ * - Compact header with inline morphing search & radial-ring Quota Pill
+ * - Smoothly expandable slidable Multi-Provider Usage Deck
+ * - Pinned Active Configuration Deck (Model identity + Fast pill + Thermal Effort Scrubber + Inline 4-mode Access bar)
+ * - Horizontal Provider Rail (★ Saved favorites/recents + all providers) with directional slide
+ * - Crafted model rows with tactile press scale, checkmarks, and favorite pinning
  */
 export function ModelList({
   projectId,
   sessionId,
-  query,
-  onOpenOptions,
+  query: externalQuery = "",
+  onOpenOptions: _onOpenOptions,
+  showHeader = false,
+  onClose,
 }: {
   projectId: string | undefined;
   sessionId: string | undefined;
   query: string;
   onOpenOptions: () => void;
+  /** Render the unified inline header (Model + Quota Ring + Inline Search + Done/Close). */
+  showHeader?: boolean;
+  onClose?: () => void;
 }) {
   const colors = useColors();
   const styles = useStyles();
+  const insets = useSafeAreaInsets();
+  const reducedMotion = useReducedMotion();
   const defaultModel = useDefaultModel();
+  const { favorites, recents, isFavorite, toggleFavorite, recordRecent } =
+    useModelBookmarks();
+
   const {
     catalog,
     error,
     choice,
     model,
+    effort,
+    fast,
+    others,
+    access,
+    showAccess,
     pick,
-    options,
-    summary,
-    fullAccess,
-    providerAccounts,
-    accountId,
-    selectAccount,
+    setSetting,
+    pickAccess,
+    accountsForProvider,
+    selectedAccountForProvider,
+    selectAccountForProvider,
     resolvedProjectId,
   } = useModelPicker(projectId, sessionId);
-  const usage = useAccountUsage(
-    providerAccounts.length > 0 ? resolvedProjectId : undefined,
-    choice?.harness,
-  );
-  // Sections opened or folded by hand; the rest follow the chosen provider.
-  const [folded, setFolded] = useState<Record<string, boolean>>({});
 
-  const needle = query.trim().toLowerCase();
-  const searching = needle.length > 0;
-  // Each provider with its models, or with its matches when searching.
-  const sections =
-    catalog?.harnesses
-      .map((harness) => ({
-        ...harness,
-        models: catalog.models.filter(
-          (entry) =>
-            entry.harness === harness.id &&
-            (!searching ||
-              [entry.name, entry.id, entry.provider ?? ""].some((field) =>
-                field.toLowerCase().includes(needle),
-              )),
-        ),
-      }))
-      .filter((section) => !searching || section.models.length > 0) ?? [];
-  const isOpen = (harness: string) =>
-    searching || !(folded[harness] ?? harness !== choice?.harness);
-  const toggle = (harness: string) => {
+  // Local inline search when `showHeader` is enabled; falls back to `externalQuery`
+  // when embedded under a native stack header (e.g. Mono profile).
+  const [searchingInline, setSearchingInline] = useState(false);
+  const [inlineQuery, setInlineQuery] = useState("");
+  const searchInputRef = useRef<TextInput>(null);
+  const activeQuery = showHeader ? inlineQuery : externalQuery;
+  const needle = activeQuery.trim().toLowerCase();
+  const searching = searchingInline || needle.length > 0;
+
+  // Usage drawer + active provider slide (resets cleanly whenever choiceHarness changes)
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [usageOverride, setUsageOverride] = useState<{
+    forHarness: Harness | undefined;
+    provider: Harness;
+  } | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [whisper, setWhisper] = useState<string | null>(null);
+  const whisperTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Horizontal Provider Rail tab selection
+  const [selectedTab, setSelectedTab] = useState<RailTab | null>(null);
+  const [slideDirection, setSlideDirection] = useState<"left" | "right" | null>(
+    null,
+  );
+  const activeTab: RailTab = selectedTab ?? choice?.harness ?? "saved";
+
+  const choiceHarness = choice?.harness;
+  const usageProvider =
+    usageOverride && usageOverride.forHarness === choiceHarness
+      ? usageOverride.provider
+      : null;
+
+  useEffect(() => {
+    return () => {
+      if (whisperTimer.current) clearTimeout(whisperTimer.current);
+    };
+  }, []);
+
+  // Build ordered list of usage-capable providers present in the catalog.
+  const usageProviders = useMemo<Harness[]>(() => {
+    if (!catalog) return [];
+    const available = catalog.harnesses
+      .map((h) => h.id)
+      .filter((id) => {
+        if (!reportsProviderUsage(id)) return false;
+        // On older desktops without `accounts`, only include providers that
+        // actually report usage via desktop (hide accountless claude/codex if
+        // accounts field is absent, matching backwards-compat test!).
+        if (
+          (id === "claude" || id === "codex") &&
+          catalog.accounts === undefined
+        ) {
+          return false;
+        }
+        return true;
+      });
+    return available;
+  }, [catalog]);
+
+  const multiUsage = useMultiProviderUsage(
+    usageProviders.length > 0 ? resolvedProjectId : undefined,
+    usageProviders,
+  );
+
+  const usageSlides = useMemo<UsageProviderSlide[]>(() => {
+    if (!catalog) return [];
+    return usageProviders.map((providerId) => {
+      const harness = catalog.harnesses.find((h) => h.id === providerId);
+      const label = harness?.label ?? providerId;
+      return {
+        id: providerId,
+        label,
+        shortLabel: shortHarnessLabel(providerId, label),
+        accounts: accountsForProvider(providerId),
+        selectedAccountId: selectedAccountForProvider(providerId),
+        usage: multiUsage.byProvider[providerId] ?? EMPTY_USAGE_STATE,
+      };
+    });
+  }, [
+    catalog,
+    usageProviders,
+    accountsForProvider,
+    selectedAccountForProvider,
+    multiUsage.byProvider,
+  ]);
+
+  const activeUsageProvider: Harness | undefined =
+    usageProvider && usageProviders.includes(usageProvider)
+      ? usageProvider
+      : choiceHarness && usageProviders.includes(choiceHarness)
+        ? choiceHarness
+        : usageProviders[0];
+
+  const headerUsageSlide = useMemo(() => {
+    if (!usageSlides.length) return null;
+    if (usageOpen && activeUsageProvider) {
+      return (
+        usageSlides.find((s) => s.id === activeUsageProvider) ?? usageSlides[0]
+      );
+    }
+    if (choiceHarness) {
+      const own = usageSlides.find((s) => s.id === choiceHarness);
+      if (own) return own;
+    }
+    return usageSlides[0];
+  }, [usageSlides, usageOpen, activeUsageProvider, choiceHarness]);
+
+  const headerUsageSummary = useMemo(
+    () => (headerUsageSlide ? summarizeProviderUsage(headerUsageSlide) : null),
+    [headerUsageSlide],
+  );
+
+  const railTabs = useMemo<
+    { id: RailTab; label: string; fullLabel: string; isSaved?: boolean }[]
+  >(() => {
+    if (!catalog) return [];
+    return [
+      { id: "saved", label: "Saved", fullLabel: "Saved", isSaved: true },
+      ...catalog.harnesses.map((h) => ({
+        id: h.id as RailTab,
+        label: shortHarnessLabel(h.id, h.label),
+        fullLabel: h.label,
+      })),
+    ];
+  }, [catalog]);
+
+  const handleSelectTab = (next: RailTab) => {
+    if (next === activeTab) return;
+    const oldIdx = railTabs.findIndex((t) => t.id === activeTab);
+    const newIdx = railTabs.findIndex((t) => t.id === next);
+    setSlideDirection(newIdx >= oldIdx ? "left" : "right");
+    setSelectedTab(next);
     void Haptics.selectionAsync();
-    setFolded((current) => ({ ...current, [harness]: isOpen(harness) }));
   };
 
-  // Still the page's scroll view while loading: the header's search bar
-  // settles on the first one it finds, and drops down if it comes in later.
-  if (!catalog || !choice)
+  const handlePickModel = (entry: CatalogModel) => {
+    const adapted = pick(entry);
+    recordRecent(entry.id);
+    setDirty(true);
+    if (adapted) {
+      setWhisper(adapted);
+      if (whisperTimer.current) clearTimeout(whisperTimer.current);
+      whisperTimer.current = setTimeout(() => setWhisper(null), 2600);
+    } else {
+      setWhisper(null);
+    }
+  };
+
+  const handlePickAccount = (provider: Harness, accountId: string) => {
+    const targetAccount = accountsForProvider(provider).find(
+      (a) => a.id === accountId,
+    );
+    selectAccountForProvider(provider, accountId);
+    if (targetAccount) setUsageOpen(false);
+  };
+
+  // Loading / error state
+  if (!catalog || !choice) {
     return (
       <SettingsPage>
         <View style={styles.loading}>
@@ -299,185 +539,844 @@ export function ModelList({
         </View>
       </SettingsPage>
     );
+  }
 
-  return (
-    <SettingsPage
-      onRefresh={providerAccounts.length > 0 ? usage.refresh : undefined}
-      refreshing={usage.refreshing}
+  const activeHarnessInfo = catalog.harnesses.find(
+    (h) => h.id === choice.harness,
+  );
+  const fastOn = fast ? settingValue(choice, fast.setting) === fast.on : false;
+  const currentEffortValue = effort ? settingValue(choice, effort) : undefined;
+  const activeRefreshing = !!(
+    activeUsageProvider &&
+    multiUsage.byProvider[activeUsageProvider]?.refreshing
+  );
+
+  // Filtered models for search, Saved tab, or active provider tab
+  const searchMatches = needle
+    ? catalog.models.filter((entry) => {
+        const harnessLabel =
+          catalog.harnesses.find((h) => h.id === entry.harness)?.label ?? "";
+        return [entry.name, entry.id, entry.provider ?? "", harnessLabel].some(
+          (field) => field.toLowerCase().includes(needle),
+        );
+      })
+    : catalog.models;
+
+  const savedPinned = favorites
+    .map((id) => catalog.models.find((m) => m.id === id))
+    .filter((m): m is CatalogModel => !!m);
+  const savedRecents = recents
+    .filter((id) => !favorites.includes(id))
+    .map((id) => catalog.models.find((m) => m.id === id))
+    .filter((m): m is CatalogModel => !!m);
+
+  const tabModels = catalog.models.filter((m) => m.harness === activeTab);
+  const groupedTabModels = groupModelsForDisplay(activeTab, tabModels);
+
+  const scrollBody = (
+    <ScrollView
+      keyboardShouldPersistTaps="handled"
+      showsVerticalScrollIndicator={false}
+      refreshControl={
+        usageProviders.length > 0 && activeUsageProvider ? (
+          <RefreshControl
+            refreshing={activeRefreshing}
+            onRefresh={() => multiUsage.refresh(activeUsageProvider)}
+            tintColor={colors.muted}
+            colors={[colors.muted]}
+          />
+        ) : undefined
+      }
+      contentContainerStyle={[
+        styles.scrollContent,
+        { paddingBottom: insets.bottom + 36 },
+      ]}
     >
-      <View style={styles.body}>
-        {!searching && providerAccounts.length > 0 ? (
-          <View style={styles.block}>
-            <Text style={[styles.heading, styles.cardHeading]}>Account</Text>
-            <AccountPicker
-              key={choice.harness}
-              accounts={providerAccounts}
-              value={accountId}
+      {/* Compact Quota Pill bar when rendered without the custom sheet header (e.g. Mono profile) */}
+      {!showHeader && !searching && headerUsageSummary ? (
+        <View style={styles.embeddedUsageHeader}>
+          <Text style={styles.sectionHeading}>Usage &amp; Accounts</Text>
+          <UsageHeaderPill
+            summary={headerUsageSummary}
+            open={usageOpen}
+            onPress={() => setUsageOpen((current) => !current)}
+          />
+        </View>
+      ) : null}
+
+      {/* Expandable Slidable Multi-Provider Usage Deck */}
+      {!searching && usageSlides.length > 0 && activeUsageProvider ? (
+        <Collapsible open={usageOpen}>
+          <View style={styles.usageDeckSlot}>
+            <UsageDeck
+              slides={usageSlides}
+              activeProviderId={activeUsageProvider}
+              activeModelHarness={choice.harness}
               existingSession={!!sessionId}
-              onPick={selectAccount}
-              usage={usage}
+              onChangeProvider={(provider) =>
+                setUsageOverride({ forHarness: choiceHarness, provider })
+              }
+              onPickAccount={handlePickAccount}
+              onRefreshProvider={(provider) => multiUsage.refresh(provider)}
+              onBrowseProviderModels={(provider) => {
+                setUsageOpen(false);
+                handleSelectTab(provider);
+              }}
             />
           </View>
-        ) : null}
-        {searching || options.length === 0 ? null : (
-          <View style={styles.block}>
-            <Text style={[styles.heading, styles.cardHeading]}>
-              Selected provider
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Options for ${model?.name ?? choice.model}: ${summary}`}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onOpenOptions();
-              }}
-              style={({ pressed }) => [
-                styles.optionsButton,
-                pressed && styles.pressed,
-              ]}
-            >
-              <ProviderLogo harness={choice.harness} size={20} />
-              <View style={styles.rowText}>
-                <Text style={styles.currentName} numberOfLines={1}>
-                  {model?.name ?? choice.model}
-                </Text>
+        </Collapsible>
+      ) : null}
+
+      {/* Pinned Active Model Command Deck (Inline Effort + Fast + Access + Other Settings) */}
+      {!searching ? (
+        <View style={styles.activeDeck}>
+          {/* Row 1: Identity + Fast Mode Tactile Pill */}
+          <View style={styles.deckIdentity}>
+            <View style={styles.deckLogoBox}>
+              <ProviderLogo harness={choice.harness} size={19} />
+            </View>
+            <View style={styles.deckNameCol}>
+              <Text style={styles.deckModelName} numberOfLines={1}>
+                {model?.name ?? choice.model}
+              </Text>
+              <Text style={styles.deckModelSub} numberOfLines={1}>
+                {model?.provider
+                  ? `${model.provider} via ${shortHarnessLabel(choice.harness, activeHarnessInfo?.label ?? choice.harness)}`
+                  : (activeHarnessInfo?.label ?? choice.harness)}
+              </Text>
+            </View>
+            {fast ? (
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityLabel="Fast mode"
+                accessibilityState={{ checked: fastOn }}
+                onPress={() => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  setSetting(fast.setting.id, fastOn ? fast.off : fast.on);
+                  setDirty(true);
+                }}
+                style={({ pressed }) => [
+                  styles.fastPill,
+                  fastOn && {
+                    backgroundColor: withAlpha(colors.caution, 0.16),
+                    borderColor: withAlpha(colors.caution, 0.4),
+                  },
+                  pressed && styles.pressedScale,
+                ]}
+              >
+                <Icon
+                  name="automation"
+                  size={13}
+                  color={fastOn ? colors.caution : colors.muted}
+                />
                 <Text
                   style={[
-                    styles.rowHint,
-                    fullAccess && { color: colors.caution },
+                    styles.fastPillLabel,
+                    fastOn && { color: colors.caution },
                   ]}
-                  numberOfLines={1}
                 >
-                  {summary || "Options"}
+                  Fast
                 </Text>
-              </View>
-              <Text style={styles.optionsLabel}>Options</Text>
-              <Icon name="chevronRight" size={14} color={colors.muted} />
-            </Pressable>
+              </Pressable>
+            ) : null}
           </View>
-        )}
 
-        {sections.length === 0 ? (
-          <Text style={[styles.muted, styles.empty]}>No matching models.</Text>
-        ) : null}
-        <View>
-          {sections.map((section, sectionIndex) => {
-            const open = isOpen(section.id);
+          {/* Row 2: Tactile Thermal Effort Scrubber */}
+          {effort && currentEffortValue !== undefined ? (
+            <EffortScrubber
+              label={effort.label}
+              options={effort.options}
+              value={currentEffortValue}
+              whisper={whisper}
+              onChange={(next) => {
+                setSetting(effort.id, next);
+                setDirty(true);
+              }}
+            />
+          ) : null}
+
+          {/* Row 3: Compact Inline 4-Mode Access Control Strip */}
+          {showAccess ? (
+            <InlineAccessBar
+              value={access}
+              onChange={(next) => {
+                if (next === "full-access") {
+                  void Haptics.notificationAsync(
+                    Haptics.NotificationFeedbackType.Warning,
+                  );
+                } else {
+                  void Haptics.selectionAsync();
+                }
+                pickAccess(next);
+                setDirty(true);
+              }}
+            />
+          ) : null}
+
+          {/* Optional model-specific extra settings (compact inline chips) */}
+          {others.map((setting) => {
+            const currentVal = settingValue(choice, setting);
             return (
-              <Fragment key={section.id}>
-                {/* Folded sections are split by a line; an open one is a
-                    card, which stands apart by itself. */}
-                {sectionIndex > 0 &&
-                !open &&
-                !isOpen(sections[sectionIndex - 1].id) ? (
-                  <View style={styles.providerDivider} />
-                ) : null}
-                <View
-                  style={[styles.providerBlock, open && styles.providerCard]}
+              <View key={setting.id} style={styles.otherSettingBlock}>
+                <Text style={styles.otherSettingLabel}>{setting.label}</Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.otherChipsRow}
                 >
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded: open }}
-                    disabled={searching}
-                    onPress={() => toggle(section.id)}
-                    style={styles.providerRow}
-                  >
-                    <ProviderLogo harness={section.id} size={18} />
-                    <Text style={styles.providerLabel}>{section.label}</Text>
-                    {/* Folded, a section says how much it holds. */}
-                    {open ? null : (
-                      <Text style={styles.providerCount}>
-                        {section.models.length}
-                      </Text>
-                    )}
-                    <View style={styles.spacer} />
-                    {searching ? null : (
-                      <View style={open ? styles.chevronOpen : undefined}>
-                        <Icon
-                          name="chevronDown"
-                          size={16}
-                          color={colors.muted}
-                        />
-                      </View>
-                    )}
-                  </Pressable>
-                  {open ? (
-                    <View>
-                      <View style={styles.divider} />
-                      {section.models.length === 0 ? (
-                        <Text style={[styles.muted, styles.groupEmpty]}>
-                          No models from this provider yet.
+                  {setting.options.map((opt) => {
+                    const selected = opt.value === currentVal;
+                    return (
+                      <Pressable
+                        key={opt.value}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected }}
+                        onPress={() => {
+                          if (selected) return;
+                          void Haptics.selectionAsync();
+                          setSetting(setting.id, opt.value);
+                          setDirty(true);
+                        }}
+                        style={({ pressed }) => [
+                          styles.otherChip,
+                          selected && styles.otherChipSelected,
+                          pressed && styles.pressedScale,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.otherChipLabel,
+                            selected && styles.otherChipLabelSelected,
+                          ]}
+                        >
+                          {opt.label}
                         </Text>
-                      ) : (
-                        section.models.map((entry, index) => {
-                          const selected = entry.id === choice.model;
-                          return (
-                            <Fragment key={entry.id}>
-                              {index > 0 ? (
-                                <View style={styles.divider} />
-                              ) : null}
-                              <Pressable
-                                accessibilityRole="button"
-                                accessibilityState={{ selected }}
-                                onPress={() => pick(entry)}
-                                style={({ pressed }) => [
-                                  styles.row,
-                                  pressed && styles.pressed,
-                                ]}
-                              >
-                                <View style={styles.rowText}>
-                                  <View style={styles.rowTitle}>
-                                    <Text
-                                      style={[
-                                        styles.rowLabel,
-                                        selected && styles.rowLabelSelected,
-                                      ]}
-                                      numberOfLines={1}
-                                    >
-                                      {entry.name}
-                                    </Text>
-                                    {entry.id === defaultModel?.pick.model ? (
-                                      <View style={styles.badge}>
-                                        <Text style={styles.badgeLabel}>
-                                          Default
-                                        </Text>
-                                      </View>
-                                    ) : null}
-                                  </View>
-                                  {entry.provider ? (
-                                    <Text
-                                      style={styles.rowHint}
-                                      numberOfLines={1}
-                                    >
-                                      {entry.provider}
-                                    </Text>
-                                  ) : null}
-                                </View>
-                                {selected ? (
-                                  <Icon
-                                    name="check"
-                                    size={18}
-                                    color={colors.accent}
-                                  />
-                                ) : null}
-                              </Pressable>
-                            </Fragment>
-                          );
-                        })
-                      )}
-                    </View>
-                  ) : null}
-                </View>
-              </Fragment>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              </View>
             );
           })}
         </View>
+      ) : null}
+
+      {/* Horizontal Provider Rail (★ Saved + Providers) */}
+      {!searching ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.providerRail}
+        >
+          {railTabs.map((tab) => {
+            const active = activeTab === tab.id;
+            const hasSelected = !tab.isSaved && tab.id === choice.harness;
+            return (
+              <Pressable
+                key={tab.id}
+                accessibilityRole="tab"
+                accessibilityLabel={tab.fullLabel}
+                accessibilityState={{ selected: active }}
+                onPress={() => handleSelectTab(tab.id)}
+                style={({ pressed }) => [
+                  styles.providerTab,
+                  active && styles.providerTabActive,
+                  pressed && styles.pressedScale,
+                ]}
+              >
+                {tab.isSaved ? (
+                  <Icon
+                    name="star"
+                    size={14}
+                    color={active ? colors.inverse : colors.caution}
+                  />
+                ) : (
+                  <ProviderLogo
+                    harness={tab.id as Harness}
+                    size={15}
+                    color={active ? colors.inverse : colors.content}
+                  />
+                )}
+                <Text
+                  style={[
+                    styles.providerTabLabel,
+                    active && styles.providerTabLabelActive,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {tab.label}
+                </Text>
+                {hasSelected ? (
+                  <View
+                    style={[
+                      styles.providerActiveDot,
+                      active && {
+                        backgroundColor: colors.inverse,
+                        opacity: 0.55,
+                      },
+                    ]}
+                  />
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      ) : null}
+
+      {/* Model List Pane (Search / ★ Saved / Active Provider) */}
+      {searching ? (
+        <View style={styles.listPane}>
+          {searchMatches.length === 0 ? (
+            <View style={styles.emptyBox}>
+              <Text style={styles.muted}>No matching models.</Text>
+              {showHeader && inlineQuery ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setInlineQuery("")}
+                  style={styles.clearSearchBtn}
+                >
+                  <Text style={styles.clearSearchLabel}>Clear search</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : (
+            <>
+              <Text style={styles.groupHeading}>
+                {needle
+                  ? `${searchMatches.length} ${searchMatches.length === 1 ? "match" : "matches"} across providers`
+                  : "All providers"}
+              </Text>
+              {searchMatches.map((entry) => (
+                <ModelRow
+                  key={entry.id}
+                  entry={entry}
+                  selected={entry.id === choice.model}
+                  isDefault={entry.id === defaultModel?.pick.model}
+                  starred={isFavorite(entry.id)}
+                  showLogo
+                  harnessLabel={
+                    catalog.harnesses.find((h) => h.id === entry.harness)?.label
+                  }
+                  onSelect={() => handlePickModel(entry)}
+                  onToggleStar={() => toggleFavorite(entry.id)}
+                />
+              ))}
+            </>
+          )}
+        </View>
+      ) : activeTab === "saved" ? (
+        <Animated.View
+          key="pane:saved"
+          entering={
+            reducedMotion
+              ? undefined
+              : slideDirection === "right"
+                ? FadeInLeft.duration(180).reduceMotion(ReduceMotion.System)
+                : FadeIn.duration(160).reduceMotion(ReduceMotion.System)
+          }
+          style={styles.listPane}
+        >
+          {savedPinned.length > 0 ? (
+            <>
+              <Text style={styles.groupHeading}>Pinned favorites</Text>
+              {savedPinned.map((entry) => (
+                <ModelRow
+                  key={entry.id}
+                  entry={entry}
+                  selected={entry.id === choice.model}
+                  isDefault={entry.id === defaultModel?.pick.model}
+                  starred
+                  showLogo
+                  harnessLabel={
+                    catalog.harnesses.find((h) => h.id === entry.harness)?.label
+                  }
+                  onSelect={() => handlePickModel(entry)}
+                  onToggleStar={() => toggleFavorite(entry.id)}
+                />
+              ))}
+            </>
+          ) : null}
+
+          {savedRecents.length > 0 ? (
+            <>
+              <Text style={styles.groupHeading}>Recently used</Text>
+              {savedRecents.map((entry) => (
+                <ModelRow
+                  key={entry.id}
+                  entry={entry}
+                  selected={entry.id === choice.model}
+                  isDefault={entry.id === defaultModel?.pick.model}
+                  starred={false}
+                  showLogo
+                  harnessLabel={
+                    catalog.harnesses.find((h) => h.id === entry.harness)?.label
+                  }
+                  onSelect={() => handlePickModel(entry)}
+                  onToggleStar={() => toggleFavorite(entry.id)}
+                />
+              ))}
+            </>
+          ) : null}
+
+          {savedPinned.length === 0 && savedRecents.length === 0 ? (
+            <View style={styles.emptyBox}>
+              <Text style={styles.muted}>
+                Star models to pin your go-to lineup here.
+              </Text>
+            </View>
+          ) : null}
+        </Animated.View>
+      ) : (
+        <Animated.View
+          key={`pane:${activeTab}`}
+          entering={
+            reducedMotion || !slideDirection
+              ? undefined
+              : slideDirection === "left"
+                ? FadeInRight.duration(180).reduceMotion(ReduceMotion.System)
+                : FadeInLeft.duration(180).reduceMotion(ReduceMotion.System)
+          }
+          style={styles.listPane}
+        >
+          {tabModels.length === 0 ? (
+            <View style={styles.emptyBox}>
+              <Text style={styles.muted}>No models from this provider yet.</Text>
+            </View>
+          ) : (
+            groupedTabModels.map((group) => (
+              <Fragment key={group.name || "all"}>
+                {group.name ? (
+                  <Text style={styles.groupHeading}>{group.name}</Text>
+                ) : null}
+                {group.models.map((entry) => (
+                  <ModelRow
+                    key={entry.id}
+                    entry={entry}
+                    selected={entry.id === choice.model}
+                    isDefault={entry.id === defaultModel?.pick.model}
+                    starred={isFavorite(entry.id)}
+                    onSelect={() => handlePickModel(entry)}
+                    onToggleStar={() => toggleFavorite(entry.id)}
+                  />
+                ))}
+              </Fragment>
+            ))
+          )}
+        </Animated.View>
+      )}
+    </ScrollView>
+  );
+
+  if (!showHeader) {
+    return <View style={styles.fill}>{scrollBody}</View>;
+  }
+
+  return (
+    <View style={styles.sheetRoot}>
+      {/* Unified Inline Sheet Header (Model + Quota Ring Pill + Search + Done/Close) */}
+      <View style={styles.sheetHeader}>
+        {searchingInline ? (
+          <>
+            <View style={styles.searchBar}>
+              <Icon name="search" size={15} color={colors.muted} />
+              <TextInput
+                ref={searchInputRef}
+                value={inlineQuery}
+                onChangeText={setInlineQuery}
+                placeholder="Find across all providers…"
+                placeholderTextColor={colors.muted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                returnKeyType="search"
+                style={styles.searchInput}
+              />
+              {inlineQuery ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Clear search"
+                  hitSlop={6}
+                  onPress={() => setInlineQuery("")}
+                  style={styles.searchClear}
+                >
+                  <Icon name="close" size={11} color={colors.muted} />
+                </Pressable>
+              ) : null}
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setSearchingInline(false);
+                setInlineQuery("");
+                void Haptics.selectionAsync();
+              }}
+              style={({ pressed }) => [
+                styles.searchCancelBtn,
+                pressed && styles.pressedOpacity,
+              ]}
+            >
+              <Text style={styles.searchCancelLabel}>Cancel</Text>
+            </Pressable>
+          </>
+        ) : (
+          <>
+            <Text style={styles.sheetTitle}>Model</Text>
+            {headerUsageSummary ? (
+              <UsageHeaderPill
+                summary={headerUsageSummary}
+                open={usageOpen}
+                onPress={() => setUsageOpen((current) => !current)}
+              />
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Find a model"
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setUsageOpen(false);
+                setSearchingInline(true);
+                setTimeout(() => searchInputRef.current?.focus(), 60);
+              }}
+              style={({ pressed }) => [
+                styles.hdrCircleBtn,
+                pressed && styles.pressedScale,
+              ]}
+            >
+              <Icon name="search" size={15} color={colors.content} />
+            </Pressable>
+            {dirty ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Done"
+                onPress={() => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  (onClose ?? (() => router.back()))();
+                }}
+                style={({ pressed }) => [
+                  styles.hdrDoneBtn,
+                  pressed && styles.pressedScale,
+                ]}
+              >
+                <Text style={styles.hdrDoneLabel}>Done</Text>
+              </Pressable>
+            ) : (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close"
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  (onClose ?? (() => router.back()))();
+                }}
+                style={({ pressed }) => [
+                  styles.hdrCircleBtn,
+                  pressed && styles.pressedScale,
+                ]}
+              >
+                <Icon name="close" size={15} color={colors.content} />
+              </Pressable>
+            )}
+          </>
+        )}
       </View>
-    </SettingsPage>
+
+      {scrollBody}
+    </View>
   );
 }
 
-/** The picker's options screen: every option of the chosen model, and access, each with its choices. */
+/** Inline 4-mode Access Control Bar with sliding spring thumb and live description line. */
+function InlineAccessBar({
+  value,
+  onChange,
+}: {
+  value: RuntimeMode;
+  onChange: (next: RuntimeMode) => void;
+}) {
+  const colors = useColors();
+  const styles = useStyles();
+  const reducedMotion = useReducedMotion();
+
+  const selectedIndex = Math.max(
+    0,
+    ACCESS_MODES.findIndex((mode) => mode.id === value),
+  );
+  const activeMode = ACCESS_MODES[selectedIndex] ?? ACCESS_MODES[0];
+  const isFull = activeMode.id === "full-access";
+
+  const [barWidth, setBarWidth] = useState(0);
+  const thumbX = useSharedValue(0);
+  const innerWidth = Math.max(0, barWidth - 6);
+  const segWidth = innerWidth > 0 ? (innerWidth - 9) / ACCESS_MODES.length : 0;
+
+  useEffect(() => {
+    if (segWidth <= 0) return;
+    const target = selectedIndex * (segWidth + 3);
+    if (reducedMotion) {
+      thumbX.set(target);
+    } else {
+      thumbX.set(
+        withSpring(target, {
+          duration: 240,
+          dampingRatio: 0.9,
+          reduceMotion: ReduceMotion.System,
+        }),
+      );
+    }
+  }, [selectedIndex, segWidth, reducedMotion, thumbX]);
+
+  const thumbStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: thumbX.get() }],
+    opacity: segWidth > 0 ? 1 : 0,
+  }));
+
+  return (
+    <View style={styles.accessSection}>
+      <View
+        onLayout={(event: LayoutChangeEvent) => {
+          const w = event.nativeEvent.layout.width;
+          if (w > 0 && Math.abs(w - barWidth) > 0.5) {
+            setBarWidth(w);
+            const sw = (w - 6 - 9) / ACCESS_MODES.length;
+            thumbX.set(selectedIndex * (sw + 3));
+          }
+        }}
+        style={styles.accessBar}
+      >
+        {segWidth > 0 ? (
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.accessThumb,
+              { width: segWidth },
+              isFull && {
+                backgroundColor: withAlpha(colors.caution, 0.16),
+                borderColor: withAlpha(colors.caution, 0.42),
+              },
+              thumbStyle,
+            ]}
+          />
+        ) : null}
+
+        {ACCESS_MODES.map((mode) => {
+          const selected = mode.id === value;
+          const warm = mode.id === "full-access";
+          const tint =
+            selected && warm
+              ? colors.caution
+              : selected
+                ? colors.content
+                : colors.muted;
+          return (
+            <Pressable
+              key={mode.id}
+              accessibilityRole="button"
+              accessibilityLabel={`Access: ${mode.label}`}
+              accessibilityState={{ selected }}
+              onPress={() => {
+                if (!selected) onChange(mode.id);
+              }}
+              style={({ pressed }) => [
+                styles.accessSeg,
+                pressed && styles.pressedScale,
+              ]}
+            >
+              <Icon name={mode.icon} size={11} color={tint} />
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.accessSegLabel,
+                  { color: tint },
+                  selected && styles.accessSegLabelActive,
+                ]}
+              >
+                {ACCESS_SHORT_LABELS[mode.id]}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      <Text
+        style={[styles.accessHint, isFull && { color: colors.caution }]}
+        numberOfLines={2}
+      >
+        {activeMode.hint}
+      </Text>
+    </View>
+  );
+}
+
+/** Crafted model list row with tactile press scale, capability meta, and spring star pin. */
+function ModelRow({
+  entry,
+  selected,
+  isDefault,
+  starred,
+  showLogo = false,
+  harnessLabel,
+  onSelect,
+  onToggleStar,
+}: {
+  entry: CatalogModel;
+  selected: boolean;
+  isDefault: boolean;
+  starred: boolean;
+  showLogo?: boolean;
+  harnessLabel?: string;
+  onSelect: () => void;
+  onToggleStar: () => void;
+}) {
+  const colors = useColors();
+  const styles = useStyles();
+  const reducedMotion = useReducedMotion();
+
+  const rowScale = useSharedValue(1);
+  const starScale = useSharedValue(1);
+
+  const rowAnim = useAnimatedStyle(() => ({
+    transform: [{ scale: rowScale.get() }],
+  }));
+  const starAnim = useAnimatedStyle(() => ({
+    transform: [{ scale: starScale.get() }],
+  }));
+
+  const effort = effortSetting(entry);
+  const fast = fastSetting(entry);
+  const metaParts: string[] = [];
+  if (entry.provider) metaParts.push(entry.provider);
+  else if (showLogo && harnessLabel) metaParts.push(harnessLabel);
+  if (effort) metaParts.push(`${effort.options.length} effort levels`);
+
+  return (
+    <Animated.View style={rowAnim}>
+      <View style={[styles.modelRow, selected && styles.modelRowSelected]}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={entry.name}
+          accessibilityState={{ selected }}
+          onPressIn={() => {
+            rowScale.set(
+              withTiming(0.985, {
+                duration: 100,
+                easing: EASE_OUT,
+                reduceMotion: ReduceMotion.System,
+              }),
+            );
+          }}
+          onPressOut={() => {
+            rowScale.set(
+              withTiming(1, {
+                duration: 140,
+                easing: EASE_OUT,
+                reduceMotion: ReduceMotion.System,
+              }),
+            );
+          }}
+          onPress={onSelect}
+          style={styles.modelRowMainBtn}
+        >
+          {showLogo ? (
+            <View style={styles.modelRowLogo}>
+              <ProviderLogo harness={entry.harness} size={14} />
+            </View>
+          ) : null}
+          <View style={styles.rowText}>
+            <View style={styles.rowTitle}>
+              <Text
+                style={[styles.rowLabel, selected && styles.rowLabelSelected]}
+                numberOfLines={1}
+              >
+                {entry.name}
+              </Text>
+              {isDefault ? (
+                <View style={styles.badge}>
+                  <Text style={styles.badgeLabel}>Default</Text>
+                </View>
+              ) : null}
+            </View>
+            {metaParts.length > 0 || fast ? (
+              <View style={styles.rowMeta}>
+                {fast ? (
+                  <Icon name="automation" size={11} color={colors.caution} />
+                ) : null}
+                {metaParts.length > 0 ? (
+                  <Text style={styles.rowHint} numberOfLines={1}>
+                    {metaParts.join(" · ")}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+          {selected ? (
+            <Icon name="check" size={18} color={colors.accent} />
+          ) : null}
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${starred ? "Unpin" : "Pin"} ${entry.name}`}
+          accessibilityState={{ selected: starred }}
+          hitSlop={6}
+          onPress={() => {
+            if (starred) {
+              void Haptics.selectionAsync();
+            } else {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            }
+            if (!reducedMotion) {
+              starScale.set(
+                withSequence(
+                  withTiming(0.8, { duration: 70 }),
+                  withSpring(1, {
+                    duration: 240,
+                    dampingRatio: 0.65,
+                    reduceMotion: ReduceMotion.System,
+                  }),
+                ),
+              );
+            }
+            onToggleStar();
+          }}
+          style={styles.starBtn}
+        >
+          <Animated.View style={starAnim}>
+            <Icon
+              name="star"
+              size={15}
+              color={starred ? colors.caution : colors.faint}
+            />
+          </Animated.View>
+        </Pressable>
+      </View>
+    </Animated.View>
+  );
+}
+
+/** Splits Antigravity Gemini vs third-party models cleanly, mirroring desktop ModelPicker. */
+function groupModelsForDisplay(
+  tab: RailTab,
+  models: CatalogModel[],
+): { name: string; models: CatalogModel[] }[] {
+  if (tab === "antigravity") {
+    const gemini: CatalogModel[] = [];
+    const thirdParty: CatalogModel[] = [];
+    for (const entry of models) {
+      const bare = entry.id.replace(/^antigravity:/, "");
+      if (bare.startsWith("gemini-")) gemini.push(entry);
+      else thirdParty.push(entry);
+    }
+    if (gemini.length > 0 && thirdParty.length > 0) {
+      return [
+        { name: "Gemini", models: gemini },
+        { name: "Third-party", models: thirdParty },
+      ];
+    }
+  }
+  return [{ name: "", models }];
+}
+
+/**
+ * Legacy/deep-linked Options screen (`/models/options` and Mono profile model options),
+ * upgraded to use the tactile `EffortScrubber` so every options route shares the new craft.
+ */
 export function ModelOptions({
   projectId,
   sessionId,
@@ -490,7 +1389,7 @@ export function ModelOptions({
   const { options } = useModelPicker(projectId, sessionId);
   return (
     <SettingsPage>
-      <View style={styles.body}>
+      <View style={styles.optionsBody}>
         {options.map((option) =>
           option.control === "slider" ? (
             <View key={option.id} style={[styles.card, styles.control]}>
@@ -510,20 +1409,25 @@ export function ModelOptions({
                 <Icon name="automation" size={18} color={colors.content} />
                 <View style={styles.rowText}>
                   <Text style={styles.rowLabel}>{option.label}</Text>
-                  <Text style={styles.rowHint}>{option.choices[1]?.hint}</Text>
+                  <Text style={styles.rowHint}>
+                    {option.value === option.choices[1]?.value
+                      ? option.choices[1]?.hint
+                      : option.choices[0]?.hint}
+                  </Text>
                 </View>
                 <Switch
                   value={option.value === option.choices[1]?.value}
-                  onValueChange={(on) =>
-                    option.onPick(option.choices[on ? 1 : 0].value)
-                  }
+                  onValueChange={(on) => {
+                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                    option.onPick(option.choices[on ? 1 : 0].value);
+                  }}
                   trackColor={{ true: colors.accent }}
                 />
               </View>
             </View>
           ) : (
             <View key={option.id} style={styles.block}>
-              <Text style={styles.heading}>{option.label}</Text>
+              <Text style={styles.groupHeading}>{option.label}</Text>
               {option.description ? (
                 <Text style={styles.pageNote}>{option.description}</Text>
               ) : null}
@@ -539,12 +1443,18 @@ export function ModelOptions({
                         accessibilityState={{ selected }}
                         onPress={() => {
                           if (selected) return;
-                          void Haptics.selectionAsync();
+                          if (entry.warm) {
+                            void Haptics.notificationAsync(
+                              Haptics.NotificationFeedbackType.Warning,
+                            );
+                          } else {
+                            void Haptics.selectionAsync();
+                          }
                           option.onPick(entry.value);
                         }}
                         style={({ pressed }) => [
-                          styles.row,
-                          pressed && styles.pressed,
+                          styles.legacyRow,
+                          pressed && styles.pressedOpacity,
                         ]}
                       >
                         {entry.icon ? (
@@ -580,7 +1490,7 @@ export function ModelOptions({
   );
 }
 
-/** The effort slider, its level named on the right and warming past high. */
+/** Exported EffortControl used by Settings → Providers → Models as well as ModelOptions. */
 export function EffortControl({
   label,
   options,
@@ -592,205 +1502,427 @@ export function EffortControl({
   value: string;
   onChange: (value: string) => void;
 }) {
-  const colors = useColors();
-  const styles = useStyles();
-  const index = Math.max(
-    0,
-    options.findIndex((option) => option.value === value),
-  );
-  const hot = HOT_EFFORT.test(options[index]?.value ?? "");
-  const pick = (next: number) => {
-    const option = options[Math.round(next)];
-    if (!option || option.value === value) return;
-    void Haptics.selectionAsync();
-    onChange(option.value);
-  };
   return (
-    <View style={styles.effort}>
-      <View style={styles.effortHeader}>
-        <Text style={styles.rowLabel}>{label}</Text>
-        <Text style={[styles.effortValue, hot && { color: colors.caution }]}>
-          {options[index]?.label}
-        </Text>
-      </View>
-      {/* The native slider, so a drag along it is not taken by the scroll.
-          SwiftUI's has no Android view, so Android takes the universal one. */}
-      {Platform.OS === "android" ? (
-        <UniversalHost style={styles.effortSlider}>
-          <UniversalSlider
-            value={index}
-            min={0}
-            max={options.length - 1}
-            step={1}
-            onValueChange={pick}
-          />
-        </UniversalHost>
-      ) : <Host style={styles.effortSlider}>
-        <Slider
-          value={index}
-          min={0}
-          max={options.length - 1}
-          step={1}
-          onValueChange={pick}
-          modifiers={[
-            tint(hot ? colors.caution : colors.accent),
-            accessibilityLabel(label),
-          ]}
-        />
-      </Host>}
-    </View>
+    <EffortScrubber
+      label={label}
+      options={options}
+      value={value}
+      onChange={onChange}
+    />
   );
 }
 
 const useStyles = themedStyles((colors) => ({
+  fill: {
+    flex: 1,
+  },
+  sheetRoot: {
+    flex: 1,
+    backgroundColor: colors.sheet,
+  },
+  sheetHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingTop: Platform.OS === "android" ? 12 : 20,
+    paddingBottom: 10,
+    minHeight: 54,
+  },
+  sheetTitle: {
+    color: colors.content,
+    fontSize: 20,
+    fontWeight: "600",
+    letterSpacing: -0.4,
+    marginRight: "auto",
+  },
+  hdrCircleBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+    backgroundColor: withAlpha(colors.content, 0.065),
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  hdrDoneBtn: {
+    height: 32,
+    paddingHorizontal: 14,
+    borderRadius: 16,
+    backgroundColor: colors.accent,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  hdrDoneLabel: {
+    color: "#ffffff",
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  searchBar: {
+    flex: 1,
+    height: 36,
+    borderRadius: 12,
+    borderCurve: "continuous",
+    backgroundColor: withAlpha(colors.content, 0.065),
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: withAlpha(colors.content, 0.14),
+    paddingHorizontal: 11,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  searchInput: {
+    flex: 1,
+    color: colors.content,
+    fontSize: 15,
+    paddingVertical: 0,
+  },
+  searchClear: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: colors.fill,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  searchCancelBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 6,
+  },
+  searchCancelLabel: {
+    color: colors.accent,
+    fontSize: 15,
+    fontWeight: "500",
+  },
+  scrollContent: {
+    paddingHorizontal: 16,
+    paddingTop: 4,
+    gap: 12,
+  },
+  embeddedUsageHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 2,
+  },
+  sectionHeading: {
+    color: colors.muted,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  usageDeckSlot: {
+    paddingBottom: 2,
+  },
+  activeDeck: {
+    borderRadius: 20,
+    borderCurve: "continuous",
+    backgroundColor: withAlpha(colors.content, 0.065),
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+    padding: 13,
+    gap: 11,
+  },
+  deckIdentity: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  deckLogoBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    borderCurve: "continuous",
+    backgroundColor: colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  deckNameCol: {
+    flex: 1,
+    gap: 1,
+  },
+  deckModelName: {
+    color: colors.content,
+    fontSize: 16,
+    fontWeight: "600",
+    letterSpacing: -0.3,
+  },
+  deckModelSub: {
+    color: colors.muted,
+    fontSize: 12,
+  },
+  fastPill: {
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+    backgroundColor: colors.surface,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  fastPillLabel: {
+    color: colors.muted,
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+  accessSection: {
+    gap: 5,
+  },
+  accessBar: {
+    position: "relative",
+    flexDirection: "row",
+    gap: 3,
+    padding: 3,
+    borderRadius: 11,
+    borderCurve: "continuous",
+    backgroundColor: colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+  },
+  accessThumb: {
+    position: "absolute",
+    top: 3,
+    bottom: 3,
+    left: 3,
+    borderRadius: 8,
+    borderCurve: "continuous",
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: withAlpha(colors.content, 0.14),
+  },
+  accessSeg: {
+    flex: 1,
+    height: 29,
+    borderRadius: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 3,
+    zIndex: 2,
+    paddingHorizontal: 2,
+  },
+  accessSegLabel: {
+    fontSize: 11,
+    fontWeight: "500",
+    letterSpacing: -0.2,
+  },
+  accessSegLabelActive: {
+    fontWeight: "600",
+  },
+  accessHint: {
+    color: colors.muted,
+    fontSize: 11.5,
+    lineHeight: 16,
+    paddingHorizontal: 3,
+  },
+  otherSettingBlock: {
+    gap: 6,
+  },
+  otherSettingLabel: {
+    color: colors.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    paddingHorizontal: 2,
+  },
+  otherChipsRow: {
+    gap: 6,
+  },
+  otherChip: {
+    height: 30,
+    paddingHorizontal: 11,
+    borderRadius: 9,
+    backgroundColor: colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  otherChipSelected: {
+    backgroundColor: withAlpha(colors.accent, 0.15),
+    borderColor: withAlpha(colors.accent, 0.36),
+  },
+  otherChipLabel: {
+    color: colors.muted,
+    fontSize: 12.5,
+    fontWeight: "500",
+  },
+  otherChipLabelSelected: {
+    color: colors.accent,
+    fontWeight: "600",
+  },
+  providerRail: {
+    gap: 6,
+    paddingVertical: 2,
+  },
+  providerTab: {
+    height: 34,
+    paddingHorizontal: 11,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+    backgroundColor: withAlpha(colors.content, 0.04),
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  providerTabActive: {
+    backgroundColor: colors.content,
+    borderColor: colors.content,
+  },
+  providerTabLabel: {
+    color: colors.muted,
+    fontSize: 13,
+    fontWeight: "500",
+  },
+  providerTabLabelActive: {
+    color: colors.inverse,
+    fontWeight: "600",
+  },
+  providerActiveDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 3,
+    backgroundColor: colors.accent,
+  },
+  listPane: {
+    gap: 4,
+  },
+  groupHeading: {
+    color: colors.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    paddingHorizontal: 6,
+    paddingTop: 6,
+    paddingBottom: 2,
+  },
+  modelRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 14,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "transparent",
+    paddingLeft: 10,
+    paddingRight: 4,
+  },
+  modelRowSelected: {
+    backgroundColor: withAlpha(colors.accent, 0.11),
+    borderColor: withAlpha(colors.accent, 0.24),
+  },
+  modelRowMainBtn: {
+    flex: 1,
+    minHeight: 52,
+    paddingVertical: 9,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  modelRowLogo: {
+    width: 24,
+    height: 24,
+    borderRadius: 7,
+    backgroundColor: withAlpha(colors.content, 0.06),
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  rowText: {
+    flex: 1,
+    gap: 2,
+  },
+  rowTitle: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  rowLabel: {
+    color: colors.content,
+    fontSize: 15.5,
+    fontWeight: "500",
+    flexShrink: 1,
+  },
+  rowLabelSelected: {
+    fontWeight: "600",
+  },
+  rowMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  rowHint: {
+    color: colors.muted,
+    fontSize: 12.5,
+  },
+  badge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 5,
+    backgroundColor: withAlpha(colors.accent, 0.16),
+  },
+  badgeLabel: {
+    color: colors.accent,
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  starBtn: {
+    width: 36,
+    height: 36,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  emptyBox: {
+    paddingVertical: 32,
+    alignItems: "center",
+    gap: 10,
+  },
+  clearSearchBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: withAlpha(colors.content, 0.08),
+  },
+  clearSearchLabel: {
+    color: colors.content,
+    fontSize: 13,
+    fontWeight: "500",
+  },
   loading: {
     paddingTop: 40,
     alignItems: "center",
   },
-  body: {
+  muted: {
+    color: colors.muted,
+    fontSize: 14.5,
+    textAlign: "center",
+  },
+  pressedScale: {
+    opacity: 0.78,
+    transform: [{ scale: 0.97 }],
+  },
+  pressedOpacity: {
+    opacity: 0.55,
+  },
+  // Legacy ModelOptions styles
+  optionsBody: {
     gap: 20,
   },
   block: {
     gap: 8,
-  },
-  heading: {
-    color: colors.muted,
-    fontSize: 13,
-    fontWeight: "600",
-    paddingHorizontal: 4,
-  },
-  cardHeading: {
-    paddingHorizontal: 12,
-  },
-  optionsButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    minHeight: 64,
-    paddingHorizontal: 12,
-    paddingVertical: 12,
-    borderRadius: 18,
-    borderCurve: "continuous",
-    backgroundColor: withAlpha(colors.content, 0.07),
-  },
-  optionsLabel: {
-    color: colors.muted,
-    fontSize: 15,
   },
   pageNote: {
     color: colors.muted,
     fontSize: 14,
     paddingHorizontal: 4,
   },
-  // A section is always laid out as a card, only drawn when open, so its
-  // heading stays put as it opens and the models join it in one card.
-  providerBlock: {
-    marginVertical: 4,
-    paddingHorizontal: 8,
-    borderRadius: 18,
-    borderCurve: "continuous",
-  },
-  providerCard: {
-    backgroundColor: withAlpha(colors.content, 0.07),
-  },
-  providerDivider: {
-    height: StyleSheet.hairlineWidth,
-    marginHorizontal: 12,
-    backgroundColor: colors.stroke,
-  },
-  currentName: {
-    color: colors.content,
-    fontSize: 17,
-    fontWeight: "600",
-  },
-  providerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    minHeight: 52,
-    paddingHorizontal: 4,
-  },
-  providerLabel: {
-    color: colors.content,
-    fontSize: 15,
-    fontWeight: "600",
-  },
-  providerCount: {
-    color: colors.muted,
-    fontSize: 13,
-    fontVariant: ["tabular-nums"],
-  },
-  spacer: {
-    flex: 1,
-  },
-  chevronOpen: {
-    transform: [{ rotate: "180deg" }],
-  },
-  empty: {
-    textAlign: "center",
-    paddingTop: 24,
-  },
-  // Lined up with the headings above, as the rows are.
-  groupEmpty: {
-    paddingHorizontal: 4,
-    paddingVertical: 12,
-  },
-  row: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    minHeight: 52,
-    paddingHorizontal: 4,
-    paddingVertical: 10,
-  },
-  rowTitle: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  rowLabelSelected: {
-    fontWeight: "600",
-  },
-  badge: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: withAlpha(colors.accent, 0.16),
-  },
-  badgeLabel: {
-    color: colors.accent,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  pressed: {
-    opacity: 0.5,
-  },
-  rowText: {
-    flex: 1,
-    gap: 2,
-  },
-  rowLabel: {
-    color: colors.content,
-    fontSize: 16,
-  },
-  rowHint: {
-    color: colors.muted,
-    fontSize: 13,
-  },
-  divider: {
-    height: StyleSheet.hairlineWidth,
-    marginHorizontal: 4,
-    backgroundColor: colors.stroke,
-  },
-  // The options screen's controls and choices, each in a card as the open
-  // providers are, its rows inset by its padding and their own.
   card: {
     paddingHorizontal: 12,
     borderRadius: 18,
     borderCurve: "continuous",
     backgroundColor: withAlpha(colors.content, 0.07),
   },
-  // A card holding a control rather than rows.
   control: {
     paddingVertical: 14,
     paddingHorizontal: 16,
@@ -801,24 +1933,17 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     gap: 12,
   },
-  effort: {
-    gap: 8,
-  },
-  effortHeader: {
+  legacyRow: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
+    gap: 12,
+    minHeight: 52,
+    paddingHorizontal: 4,
+    paddingVertical: 10,
   },
-  effortSlider: {
-    height: 44,
-  },
-  effortValue: {
-    color: colors.accent,
-    fontSize: 15,
-    fontWeight: "600",
-  },
-  muted: {
-    color: colors.muted,
-    fontSize: 15,
+  divider: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: 4,
+    backgroundColor: colors.stroke,
   },
 }));
