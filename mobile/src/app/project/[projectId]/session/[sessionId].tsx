@@ -1,5 +1,7 @@
 import { Redirect, useLocalSearchParams } from "expo-router";
+import { useState } from "react";
 
+import { useConnection } from "@/features/connection/ConnectionProvider";
 import { SessionFrame } from "@/features/sessions/SessionScreen";
 import { ProjectScreen } from "@/features/workspace/ProjectScreen";
 import { projectForRoute } from "@/features/workspace/routing";
@@ -16,9 +18,13 @@ export default function SessionRoute() {
     leadId?: string;
     openAgents?: string;
   }>();
+  const desktop = useConnection().pairing?.desktop.fingerprint;
+  const [routeDesktop] = useState(desktop);
+  const hostChanged = Boolean(routeDesktop && desktop && routeDesktop !== desktop);
   const { projects, chats } = useWorkspace();
   const project = projectForRoute(projects, projectId, chats);
   const headerHeight = useNativeHeaderHeight();
+  if (hostChanged) return null;
   if (!project) return <Redirect href="/" />;
   return (
     <SessionFrame nativeHeaderHeight={headerHeight}>

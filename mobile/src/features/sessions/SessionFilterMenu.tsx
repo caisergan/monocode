@@ -64,19 +64,30 @@ export function SessionFilterMenu({
   value,
   onChange,
   harnesses,
+  isChats = false,
 }: {
   value: SessionFilter;
   onChange: (value: SessionFilter) => void;
   /** The agents the list has sessions from. */
   harnesses: Harness[];
+  /** True when filtering project-independent Chats (~) sessions. */
+  isChats?: boolean;
 }) {
   const colors = useColors();
   const on = value.status !== "all" || !!value.harness;
+  const allLabel = isChats ? "All chats" : "All sessions";
+  const menuLabel = isChats
+    ? on
+      ? "Filter chats, on"
+      : "Filter chats"
+    : on
+      ? "Filter sessions, on"
+      : "Filter sessions";
   // The SwiftUI menu has no Android view, so Android lists both groups in a sheet.
   if (Platform.OS === "android") return (
-    <ChoiceMenu label={on ? "Filter sessions, on" : "Filter sessions"} title="Filter" sections={[
+    <ChoiceMenu label={menuLabel} title="Filter" sections={[
       [
-        { label: "All sessions", icon: "inbox", selected: value.status === "all", onPress: () => onChange({ ...value, status: "all" }) },
+        { label: allLabel, icon: "inbox", selected: value.status === "all", onPress: () => onChange({ ...value, status: "all" }) },
         { label: "Working now", icon: "automation", selected: value.status === "working", onPress: () => onChange({ ...value, status: "working" }) },
         { label: "Needs you", icon: "notifications", selected: value.status === "needsYou", onPress: () => onChange({ ...value, status: "needsYou" }) },
       ],
@@ -103,7 +114,7 @@ export function SessionFilterMenu({
           the button's size, as in WorkspaceMenu. */}
       <Host style={StyleSheet.absoluteFill}>
         <Menu
-          modifiers={[accessibilityLabel(on ? "Filter sessions, on" : "Filter sessions")]}
+          modifiers={[accessibilityLabel(menuLabel)]}
           label={
             <HStack
               modifiers={[
@@ -122,7 +133,7 @@ export function SessionFilterMenu({
             }
             modifiers={[pickerStyle("inline")]}
           >
-            <Label title="All sessions" systemImage="tray.full" modifiers={[tag("all")]} />
+            <Label title={allLabel} systemImage="tray.full" modifiers={[tag("all")]} />
             <Label title="Working now" systemImage="bolt" modifiers={[tag("working")]} />
             <Label title="Needs you" systemImage="exclamationmark.circle" modifiers={[tag("needsYou")]} />
           </Picker>

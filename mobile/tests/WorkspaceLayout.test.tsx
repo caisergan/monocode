@@ -58,6 +58,8 @@ const app = vi.hoisted(() => ({
   replace: vi.fn(),
   push: vi.fn(),
   close: vi.fn(),
+  alert: vi.fn(),
+  frameCalls: [] as Record<string, unknown>[],
   switchTo: vi.fn(async () => {}),
   params: { projectId: "/work/project", sessionId: "session-1" } as {
     projectId?: string;
@@ -98,7 +100,7 @@ vi.mock("react-native", () => {
   };
   return {
     Platform: { get OS() { return app.os; } },
-    Alert: { alert: vi.fn() },
+    Alert: { alert: app.alert },
     useWindowDimensions: () => ({ width: 1000, height: 800 }),
     View,
     ScrollView: View,
@@ -181,7 +183,10 @@ vi.mock("@expo/ui/swift-ui", () => ({
 vi.mock("@expo/ui/swift-ui/modifiers", () => ({
   accessibilityLabel: () => ({}),
   contentShape: () => ({}),
-  frame: () => ({}),
+  frame: (params: Record<string, unknown>) => {
+    app.frameCalls.push(params);
+    return { frame: params };
+  },
   pickerStyle: () => ({}),
   shapes: { circle: () => ({}), capsule: () => ({}) },
   tag: (value: string) => ({ tag: value }),
@@ -313,6 +318,8 @@ afterEach(() => {
   app.replace.mockClear();
   app.push.mockClear();
   app.close.mockClear();
+  app.alert.mockClear();
+  app.frameCalls = [];
   app.switchTo.mockReset().mockResolvedValue(undefined);
   app.insets.left = app.insets.right = 0;
   app.params = { projectId: "/work/project", sessionId: "session-1" };
@@ -710,9 +717,9 @@ it("renders the Host Selector in WorkspaceDrawer header and switches hosts on An
     remoteOption.click();
     await Promise.resolve();
   });
-  expect(app.close).toHaveBeenCalledTimes(1);
   expect(app.switchTo).toHaveBeenCalledWith("fp-remote");
-  expect(app.replace).toHaveBeenCalledWith("/");
+  expect(app.close).toHaveBeenCalledTimes(1);
+  expect(app.replace).not.toHaveBeenCalled();
 
   const manageOption = [...hostMenu.querySelectorAll("button")].find(
     (b) => b.textContent === "Manage connections…",
@@ -720,21 +727,72 @@ it("renders the Host Selector in WorkspaceDrawer header and switches hosts on An
   act(() => manageOption.click());
   expect(app.push).toHaveBeenCalledWith("/settings");
 
+  // Failed switchTo leaves the drawer open and shows an alert.
+  app.close.mockClear();
+  app.alert.mockClear();
+  app.switchTo.mockRejectedValueOnce(new Error("Pair with devbox-linux again."));
+  await act(async () => {
+    remoteOption.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(app.close).not.toHaveBeenCalled();
+  expect(app.alert).toHaveBeenCalledWith(
+    "Could not switch",
+    "Error: Pair with devbox-linux again.",
+  );
+
   // iOS SwiftUI Menu host switcher in header
-  app.switchTo.mockClear();
+  app.switchTo.mockReset().mockResolvedValue(undefined);
   app.replace.mockClear();
+  app.frameCalls = [];
   app.os = "ios";
   act(() => root.render(<WorkspaceDrawer />));
   const iosSelector = container.querySelector('[data-testid="drawer-host-selector"]')!;
   expect(iosSelector).not.toBeNull();
   expect(iosSelector.querySelector('[data-sf-symbol="desktopcomputer"]')?.textContent).toBe("Studio Mac");
   expect(iosSelector.querySelector('[data-sf-symbol="server.rack"]')?.textContent).toBe("devbox-linux");
+
+  // SwiftUI FrameModifier drops maxWidth when height is also present — never mix them.
+  for (const params of app.frameCalls) {
+    expect("maxWidth" in params && "height" in params).toBe(false);
+  }
+  expect(app.frameCalls).toContainEqual({
+    maxWidth: Infinity,
+    minHeight: 44,
+    maxHeight: 44,
+  });
+
+  // Once the pill lays out, the Menu label uses its exact measured { width, height }.
+  app.frameCalls = [];
+  act(() =>
+    app.layouts.get("drawer-host-selector")!({
+      nativeEvent: { layout: { width: 156, height: 44 } },
+    }),
+  );
+  expect(app.frameCalls).toContainEqual({ width: 156, height: 44 });
+
   const iosPickRemote = iosSelector.querySelector<HTMLButtonElement>('[data-ios-pick="fp-remote"]')!;
   await act(async () => {
     iosPickRemote.click();
     await Promise.resolve();
   });
   expect(app.switchTo).toHaveBeenCalledWith("fp-remote");
+  expect(app.replace).not.toHaveBeenCalled();
+});
+
+it("falls back to Projects header in WorkspaceSidebar when connections have no host names", () => {
+  app.chats = null;
+  app.pairing = null;
+  app.connections = [
+    { name: "", fingerprint: "fp-unnamed", addresses: [], deviceId: "d1" },
+  ];
+  act(() => root.render(<WorkspaceLayout><span>Chat</span></WorkspaceLayout>));
+  resize(1000, 740);
+  const sidebar = container.querySelector('[data-testid="workspace-sidebar"]')!;
+  expect(sidebar.querySelector('[data-testid="drawer-host-selector"]')).toBeNull();
+  expect(sidebar.querySelector('[data-choice-menu]')).toBeNull();
+  expect(sidebar.textContent).toContain("Projects");
 });
 
 it("pins Chats at the top of WorkspaceSidebar and includes Chats in Recent sessions", () => {

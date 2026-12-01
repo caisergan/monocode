@@ -20,6 +20,8 @@ export function WorkspaceGate({ children }: { children: ReactNode }) {
       </View>
     );
   if (!connection.pairing) return <ConnectScreen />;
-  if (connection.selection === null) return <WorkspacePicker />;
+  if (connection.selection === null) {
+    return <WorkspacePicker key={connection.pairing.desktop.fingerprint} />;
+  }
   return children;
 }

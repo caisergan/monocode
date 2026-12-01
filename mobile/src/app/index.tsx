@@ -8,9 +8,11 @@ import { useConnectionStyles } from "@/features/connection/ConnectScreen";
 import { useMonoOnlyLayout } from "@/features/settings/monoOnly";
 import { MonoHome } from "@/features/workspace/MonoHome";
 export default function Index() {
-  const [monoOnly] = useMonoOnlyLayout();
+  const [monoOnlyPref] = useMonoOnlyLayout();
+  const isMachine = Boolean(useConnection().pairing?.desktop.machine);
   // Monos only: the list of them, each chat pushed over it.
-  if (monoOnly)
+  // Remote machines don't have Monos, so always land on the workspace index.
+  if (monoOnlyPref && !isMachine)
     return <MonoHome />;
   return <WorkspaceIndex />;
 }

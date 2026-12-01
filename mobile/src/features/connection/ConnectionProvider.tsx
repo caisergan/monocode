@@ -11,6 +11,7 @@ import {
 } from "react";
 import { AppState, Platform } from "react-native";
 import Constants from "expo-constants";
+import { useNavigationContainerRef } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import Storage from "expo-sqlite/kv-store";
 import type {
@@ -37,6 +38,7 @@ import {
 } from "./nativeLink";
 import type { MachineInvitation } from "./invitation";
 import { normalizeSelection, type MobileSelection } from "./selection";
+import { resetWorkspaceStack } from "./workspaceNavigation";
 
 export type Catalog = {
   projects: Project[];
@@ -110,6 +112,11 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
   const lastCatalog = useRef<string | null>(null);
   const pairingNow = useRef(false);
   const generation = useRef(0);
+  const navigation = useNavigationContainerRef();
+  const navigationRef = useRef(navigation);
+  useLayoutEffect(() => {
+    navigationRef.current = navigation;
+  }, [navigation]);
   /** Makes `desktop` the connection in use, with its saved choices and workspace. */
   const activate = useCallback(async (desktop: Desktop, identity?: Identity) => {
     const value: Pairing = desktop.machine
@@ -124,14 +131,24 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       Storage.getItem(key(desktop.fingerprint, "selection")),
       Storage.getItem(key(desktop.fingerprint, "catalog")),
     ]);
+    const nextSelection = chosen ? normalizeSelection(JSON.parse(chosen)) : null;
+    const nextCatalog: Catalog = saved ? JSON.parse(saved) : EMPTY;
+    const wasPaired = active.current !== null;
     generation.current++;
     active.current = value;
     lastCatalog.current = null;
+    // Reset the inner workspace <Stack> atomically with the state swap when
+    // LinkedWorkspace remains mounted so the old host's routes never render
+    // against the new host. When nextSelection is null, WorkspaceGate unmounts
+    // LinkedWorkspace cleanly (clearing the stack on unmount).
+    if (wasPaired && nextSelection !== null) {
+      resetWorkspaceStack(navigationRef.current);
+    }
     setPairing(value);
     setConnected(false);
     setError(null);
-    setSelection(chosen ? normalizeSelection(JSON.parse(chosen)) : null);
-    setCatalog(saved ? JSON.parse(saved) : EMPTY);
+    setSelection(nextSelection);
+    setCatalog(nextCatalog);
     await Storage.setItem(PAIRING, JSON.stringify(desktop));
     return value;
   }, []);
@@ -298,8 +315,8 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     const previous = active.current?.desktop.fingerprint;
     if (previous && lastCatalog.current)
       await Storage.setItem(key(previous, "catalog"), lastCatalog.current);
-    await remember([desktop, ...connectionsRef.current.filter((entry) => entry !== desktop)]);
     await activate(desktop);
+    await remember([desktop, ...connectionsRef.current.filter((entry) => entry !== desktop)]);
     void refresh();
   }, [activate, refresh, remember]);
   const select = useCallback(async (value: MobileSelection) => {

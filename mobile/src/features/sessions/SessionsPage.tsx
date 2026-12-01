@@ -191,7 +191,12 @@ export function SessionsPage({
           onChange={setQuery}
           placeholder={chats ? "Search chats" : "Search sessions"}
           accessory={
-            <SessionFilterMenu value={filter} onChange={setFilter} harnesses={harnesses} />
+            <SessionFilterMenu
+              value={filter}
+              onChange={setFilter}
+              harnesses={harnesses}
+              isChats={chats}
+            />
           }
         />
       </View>

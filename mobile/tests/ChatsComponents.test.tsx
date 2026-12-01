@@ -17,6 +17,9 @@ const state = vi.hoisted(() => ({
   sessions: [] as SessionSummary[],
   pagesReady: true,
   searchPlaceholder: "",
+  filterMenuIsChats: undefined as boolean | undefined,
+  monoOnly: false,
+  isMachine: false,
   push: vi.fn(),
 }));
 
@@ -137,26 +140,34 @@ vi.mock("@/features/files/FileSearchBar", () => ({
     value,
     onChange,
     placeholder,
+    accessory,
   }: {
     value: string;
     onChange: (next: string) => void;
     placeholder: string;
+    accessory?: ReactNode;
   }) => {
     state.searchPlaceholder = placeholder;
     return (
-      <input
-        data-search
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-      />
+      <div>
+        <input
+          data-search
+          value={value}
+          placeholder={placeholder}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        {accessory}
+      </div>
     );
   },
 }));
 vi.mock("@/features/sessions/SessionFilterMenu", () => ({
   NO_FILTER: { status: "all", harness: null },
   filterSessions: (items: SessionSummary[]) => items,
-  SessionFilterMenu: () => null,
+  SessionFilterMenu: ({ isChats }: { isChats?: boolean }) => {
+    state.filterMenuIsChats = isChats;
+    return null;
+  },
 }));
 vi.mock("@/features/sessions/useArrivals", () => ({
   ARRIVE_MS: 200,
@@ -190,15 +201,26 @@ vi.mock("@/features/sessions/useSessionPages", () => ({
       : recent,
 }));
 vi.mock("@/features/connection/ConnectionProvider", () => ({
-  useConnection: () => ({ pairing: { desktop: { fingerprint: "fp-1" } } }),
+  useConnection: () => ({
+    pairing: {
+      desktop: {
+        fingerprint: "fp-1",
+        ...(state.isMachine
+          ? { machine: { url: "https://devbox.ts.net", environmentId: "env-1" } }
+          : {}),
+      },
+    },
+  }),
 }));
 vi.mock("@/features/connection/ConnectScreen", () => ({
   useConnectionStyles: () => ({}),
 }));
 vi.mock("@/features/settings/monoOnly", () => ({
-  useMonoOnlyLayout: () => [false],
+  useMonoOnlyLayout: () => [state.monoOnly],
 }));
-vi.mock("@/features/workspace/MonoHome", () => ({ MonoHome: () => null }));
+vi.mock("@/features/workspace/MonoHome", () => ({
+  MonoHome: () => <div data-testid="mono-home" />,
+}));
 vi.mock("@/features/workspace/lastPlace", () => ({
   readLastPlace: () => state.lastPlace,
 }));
@@ -252,6 +274,9 @@ describe("Chats screen components and WorkspaceIndex fallback", () => {
     state.sessions = [];
     state.pagesReady = true;
     state.searchPlaceholder = "";
+    state.filterMenuIsChats = undefined;
+    state.monoOnly = false;
+    state.isMachine = false;
     state.push.mockClear();
     container = document.createElement("div");
     root = createRoot(container);
@@ -293,6 +318,7 @@ describe("Chats screen components and WorkspaceIndex fallback", () => {
       ),
     );
     expect(state.searchPlaceholder).toBe("Search chats");
+    expect(state.filterMenuIsChats).toBe(true);
     expect(container.textContent).toContain("No chats yet.");
 
     state.sessions = [
@@ -377,5 +403,25 @@ describe("Chats screen components and WorkspaceIndex fallback", () => {
     act(() => root.render(<Index />));
     expect(container.querySelector("[data-redirect]")).toBeNull();
     expect(container.textContent).toContain("Choose workspace");
+  });
+
+  it("ignores monoOnly on remote machine hosts so switching to a machine never strands on empty MonoHome", () => {
+    state.monoOnly = true;
+    state.chats = chatsProject;
+
+    // Desktop host honors monoOnly.
+    state.isMachine = false;
+    act(() => root.render(<Index />));
+    expect(container.querySelector('[data-testid="mono-home"]')).not.toBeNull();
+    expect(container.querySelector("[data-redirect]")).toBeNull();
+
+    // Remote machine host falls back to WorkspaceIndex (landing on Chats / projects).
+    state.isMachine = true;
+    act(() => root.render(<Index />));
+    expect(container.querySelector('[data-testid="mono-home"]')).toBeNull();
+    expect(JSON.parse(container.querySelector("[data-redirect]")!.textContent!)).toEqual({
+      pathname: "/project/[projectId]",
+      params: { projectId: "~" },
+    });
   });
 });

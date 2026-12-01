@@ -7,7 +7,7 @@ import {
   shapes,
   tag,
 } from "@expo/ui/swift-ui/modifiers";
-import { router } from "expo-router";
+import { useRef, useState } from "react";
 import { Alert, Platform, StyleSheet, Text, View } from "react-native";
 
 import { useConnection } from "@/features/connection/ConnectionProvider";
@@ -46,6 +46,9 @@ export function DrawerHostSelector({
   const connected = connection?.connected ?? false;
   const switchTo = connection?.switchTo;
 
+  const [pillWidth, setPillWidth] = useState(0);
+  const switchingRef = useRef(false);
+
   const hosts =
     connections.length > 0
       ? connections
@@ -53,7 +56,11 @@ export function DrawerHostSelector({
         ? [pairing.desktop]
         : [];
   const activeFingerprint = pairing?.desktop.fingerprint ?? hosts[0]?.fingerprint ?? "";
-  const hostName = pairing?.desktop.name || fallbackName || hosts[0]?.name || "";
+  const hostName =
+    pairing?.desktop.name ||
+    fallbackName ||
+    hosts.find((entry) => Boolean(entry.name))?.name ||
+    "";
 
   if (!hostName) return null;
 
@@ -63,15 +70,18 @@ export function DrawerHostSelector({
   const triggerLabel = `Host: ${hostName}`;
 
   const handleSelect = (fingerprint: string) => {
-    if (!fingerprint || fingerprint === activeFingerprint) return;
-    onSwitchHost?.();
-    void Promise.resolve(switchTo?.(fingerprint))
-      .then(() => {
-        router.replace("/");
-      })
-      .catch((reason) => {
+    if (!fingerprint || fingerprint === activeFingerprint || switchingRef.current) return;
+    switchingRef.current = true;
+    void (async () => {
+      try {
+        await switchTo?.(fingerprint);
+        onSwitchHost?.();
+      } catch (reason) {
         Alert?.alert?.("Could not switch", String(reason));
-      });
+      } finally {
+        switchingRef.current = false;
+      }
+    })();
   };
 
   const pill = (
@@ -120,7 +130,14 @@ export function DrawerHostSelector({
   }
 
   return (
-    <View testID="drawer-host-selector" style={styles.trigger}>
+    <View
+      testID="drawer-host-selector"
+      style={styles.trigger}
+      onLayout={(event) => {
+        const width = event.nativeEvent.layout.width;
+        if (width > 0 && width !== pillWidth) setPillWidth(width);
+      }}
+    >
       {pill}
       <Host style={StyleSheet.absoluteFill}>
         <Menu
@@ -128,7 +145,11 @@ export function DrawerHostSelector({
           label={
             <HStack
               modifiers={[
-                frame({ maxWidth: Infinity, height }),
+                frame(
+                  pillWidth > 0
+                    ? { width: pillWidth, height }
+                    : { maxWidth: Infinity, minHeight: height, maxHeight: height },
+                ),
                 contentShape(shapes.capsule()),
               ]}
             >

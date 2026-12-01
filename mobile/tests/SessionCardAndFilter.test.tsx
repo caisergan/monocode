@@ -572,4 +572,61 @@ describe("SessionFilterMenu Needs you filter", () => {
     act(() => iosSelect.click());
     expect(onChange).toHaveBeenCalledWith({ status: "needsYou", harness: null });
   });
+
+  it("labels the status reset choice All chats when isChats is true and All sessions otherwise", () => {
+    const onChange = vi.fn<(next: SessionFilter) => void>();
+
+    // Android Chats menu
+    runtime.os = "android";
+    act(() =>
+      root.render(
+        <SessionFilterMenu
+          value={{ status: "working", harness: null }}
+          onChange={onChange}
+          harnesses={["claude"]}
+          isChats
+        />,
+      ),
+    );
+    const chatsTrigger = host.querySelector(
+      "button[aria-label='Filter chats, on']",
+    ) as HTMLButtonElement;
+    expect(chatsTrigger).not.toBeNull();
+    act(() => chatsTrigger.click());
+    const allChatsBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent === "All chats",
+    )!;
+    expect(allChatsBtn).not.toBeUndefined();
+    expect(host.textContent).not.toContain("All sessions");
+    act(() => allChatsBtn.click());
+    expect(onChange).toHaveBeenCalledWith({ status: "all", harness: null });
+
+    // iOS Chats menu
+    runtime.os = "ios";
+    act(() =>
+      root.render(
+        <SessionFilterMenu
+          value={NO_FILTER}
+          onChange={onChange}
+          harnesses={["claude"]}
+          isChats
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("All chats");
+    expect(host.textContent).not.toContain("All sessions");
+
+    // Regular project menu keeps "All sessions"
+    act(() =>
+      root.render(
+        <SessionFilterMenu
+          value={NO_FILTER}
+          onChange={onChange}
+          harnesses={["claude"]}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("All sessions");
+    expect(host.textContent).not.toContain("All chats");
+  });
 });

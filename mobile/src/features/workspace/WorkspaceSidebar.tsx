@@ -34,7 +34,7 @@ export function WorkspaceSidebar() {
   const hasHost = Boolean(
     connection?.pairing?.desktop.name ||
       chats?.machine ||
-      (connection?.connections?.length ?? 0) > 0,
+      connection?.connections?.some((entry) => Boolean(entry.name)),
   );
   const params = useGlobalSearchParams<{ projectId?: string; sessionId?: string; monoId?: string }>();
   const selected = projectForRoute(projects, params.projectId, chats);

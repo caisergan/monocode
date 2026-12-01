@@ -1,5 +1,5 @@
 import { Redirect, useLocalSearchParams, useNavigation } from "expo-router";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { useConnection } from "@/features/connection/ConnectionProvider";
 import { SessionFrame } from "@/features/sessions/SessionScreen";
@@ -27,12 +27,19 @@ export default function ProjectRoute() {
     () => onProjectPick((id) => navigation.setParams({ projectId: id })),
     [navigation],
   );
-  // Where the app opens next time.
+  // Where the app opens next time. Lock this route instance to the host it
+  // mounted on so switching hosts can never record Host A's route (e.g. "~")
+  // as Host B's lastPlace.
   const desktop = useConnection().pairing?.desktop.fingerprint;
+  const [routeDesktop] = useState(desktop);
+  const hostChanged = Boolean(routeDesktop && desktop && routeDesktop !== desktop);
   const placeId = project?.id;
   useEffect(() => {
-    if (placeId) rememberPlace(desktop, { kind: "project", id: placeId });
-  }, [desktop, placeId]);
+    if (!hostChanged && placeId) {
+      rememberPlace(desktop, { kind: "project", id: placeId });
+    }
+  }, [desktop, hostChanged, placeId]);
+  if (hostChanged) return null;
   if (!project) return <Redirect href="/" />;
   return (
     <Timed id="project screen">
