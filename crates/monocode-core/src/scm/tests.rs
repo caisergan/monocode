@@ -6,24 +6,25 @@ fn tmp() -> tempfile::TempDir {
 }
 
 fn git(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .args([
-            "-c",
-            "user.name=MonoCode",
-            "-c",
-            "user.email=monocode@test",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "MonoCode")
-        .env("GIT_AUTHOR_EMAIL", "monocode@test")
-        .env("GIT_COMMITTER_NAME", "MonoCode")
-        .env("GIT_COMMITTER_EMAIL", "monocode@test")
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    let mut cmd = Command::new("git");
+    crate::git::isolate_test_git_env(&mut cmd);
+    cmd.args([
+        "-c",
+        "user.name=MonoCode",
+        "-c",
+        "user.email=monocode@test",
+        "-c",
+        "commit.gpgsign=false",
+    ])
+    .args(args)
+    .current_dir(dir)
+    .env("GIT_AUTHOR_NAME", "MonoCode")
+    .env("GIT_AUTHOR_EMAIL", "monocode@test")
+    .env("GIT_COMMITTER_NAME", "MonoCode")
+    .env("GIT_COMMITTER_EMAIL", "monocode@test")
+    .status()
+    .map(|status| status.success())
+    .unwrap_or(false)
 }
 
 fn init_git(dir: &Path, branch: &str) -> bool {

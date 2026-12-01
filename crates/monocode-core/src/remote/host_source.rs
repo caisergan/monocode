@@ -110,6 +110,7 @@ fn run_with_timeout(
 }
 
 fn git(mut command: Command, dir: Option<&Path>) -> Command {
+    crate::git::scrub_git_env(&mut command);
     if let Some(dir) = dir {
         command.arg("-C").arg(dir);
     }

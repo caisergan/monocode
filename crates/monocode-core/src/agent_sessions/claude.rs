@@ -811,15 +811,11 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        crate::git::scrub_git_env(&mut command);
+        let status = command
             .args(args)
             .current_dir(dir)
-            // A pre-push hook exports these; they would aim every command at
-            // the repository being pushed instead of the temp folder.
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "t")

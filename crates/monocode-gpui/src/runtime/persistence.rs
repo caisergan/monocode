@@ -338,7 +338,9 @@ mod tests {
                 "Initial",
             ],
         ] {
-            let result = std::process::Command::new("git")
+            let mut command = std::process::Command::new("git");
+            monocode_core::git::isolate_test_git_env(&mut command);
+            let result = command
                 .current_dir(&repo)
                 .args(args)
                 .output()

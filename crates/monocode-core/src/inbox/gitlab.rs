@@ -903,6 +903,7 @@ fn encode_path_component(value: &str) -> String {
 
 fn gitlab_repo_for(root: &Path, gitlab_url: &str) -> Result<String, String> {
     let mut cmd = Command::new("git");
+    crate::git::scrub_git_env(&mut cmd);
     crate::process::configure_child(&mut cmd);
     crate::scm::shell::apply_gui_env(&mut cmd);
     let output = cmd

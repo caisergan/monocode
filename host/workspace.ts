@@ -12,6 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { cleanGitEnv } from "./git-env";
 import type {
   GitChangedFile,
   GitDiffIndex,
@@ -67,7 +68,7 @@ async function git(root: string, args: string[], maxBuffer = 4 * 1024 * 1024) {
       timeout: 10_000,
       maxBuffer,
       encoding: "utf8",
-      env: { ...process.env, LC_ALL: "C" },
+      env: cleanGitEnv({ LC_ALL: "C" }),
     })
   ).stdout;
 }
@@ -80,6 +81,7 @@ function gitWithInput(
   return new Promise((resolve, reject) => {
     const child = spawn("git", ["-c", "core.pager=cat", ...args], {
       cwd: root,
+      env: cleanGitEnv(),
       stdio: ["pipe", "pipe", "pipe"],
     });
     const stdout: Buffer[] = [];

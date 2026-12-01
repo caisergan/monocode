@@ -3,12 +3,14 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { cleanGitEnv } from "./git-env";
 
 const exec = promisify(execFile);
 const options = (cwd: string) => ({
   cwd,
   timeout: 10_000,
   maxBuffer: 1024 * 1024,
+  env: cleanGitEnv(),
 });
 
 function available(path: string): boolean {

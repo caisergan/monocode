@@ -856,7 +856,9 @@ mod tests {
     fn list_dir_marks_ignored_with_git_semantics() {
         let dir = tmp();
         let dir = dir.path();
-        let init = Command::new("git").args(["init"]).current_dir(dir).output();
+        let mut init_cmd = Command::new("git");
+        crate::git::isolate_test_git_env(&mut init_cmd);
+        let init = init_cmd.args(["init"]).current_dir(dir).output();
         let Ok(init) = init else { return };
         if !init.status.success() {
             return;

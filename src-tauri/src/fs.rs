@@ -4786,11 +4786,48 @@ fn git_cmd() -> Command {
     git_cmd_on(crate::harness::cached_gui_search_path())
 }
 
+pub(crate) const GIT_REPO_ENV_VARS: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_QUARANTINE_PATH",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+pub(crate) fn scrub_git_env(command: &mut Command) -> &mut Command {
+    for key in GIT_REPO_ENV_VARS {
+        command.env_remove(key);
+    }
+    command
+}
+
+#[cfg(test)]
+pub(crate) fn isolate_test_git_env(command: &mut Command) -> &mut Command {
+    scrub_git_env(command)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+}
+
 /// No `background_work::configure_child` here: its `pre_exec` hook forces a
 /// fork of the whole app for every git call, and status and branch refreshes
 /// make many. Background reads already run on a utility-QoS thread.
 fn git_cmd_on(path: String) -> Command {
     let mut cmd = Command::new(crate::harness::program_in_path("git", &path));
+    scrub_git_env(&mut cmd);
     crate::hide_window_console(&mut cmd);
     cmd.env("PATH", path);
     cmd
@@ -7596,10 +7633,9 @@ mod tests {
     #[test]
     fn list_dir_marks_ignored_with_git_semantics() {
         let dir = tmp("list-dir-git");
-        let init = Command::new("git")
-            .args(["init"])
-            .current_dir(&dir.0)
-            .output();
+        let mut init_cmd = Command::new("git");
+        scrub_git_env(&mut init_cmd);
+        let init = init_cmd.args(["init"]).current_dir(&dir.0).output();
         let Ok(init) = init else { return };
         if !init.status.success() {
             return;
@@ -7651,15 +7687,16 @@ mod tests {
         std::fs::create_dir_all(dir.0.join("node_modules")).unwrap();
         std::fs::write(dir.0.join("node_modules").join("pkg.js"), "x\n").unwrap();
 
-        let init = Command::new("git")
-            .args(["init"])
-            .current_dir(&dir.0)
-            .output();
+        let mut init_cmd = Command::new("git");
+        scrub_git_env(&mut init_cmd);
+        let init = init_cmd.args(["init"]).current_dir(&dir.0).output();
         let Ok(init) = init else { return };
         if !init.status.success() {
             return;
         }
-        let add = Command::new("git")
+        let mut add_cmd = Command::new("git");
+        scrub_git_env(&mut add_cmd);
+        let add = add_cmd
             .args(["add", "tracked.ts", ".gitignore"])
             .current_dir(&dir.0)
             .status();
@@ -7702,24 +7739,13 @@ mod tests {
     }
 
     fn init_git(dir: &Path, branch: &str, origin: Option<&str>) -> bool {
-        let init = Command::new("git").args(["init"]).current_dir(dir).output();
-        let Ok(init) = init else { return false };
-        if !init.status.success() {
-            return false;
-        }
-        let head = Command::new("git")
-            .args(["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
-            .current_dir(dir)
-            .status();
-        if head.map(|status| !status.success()).unwrap_or(true) {
+        if !git(dir, &["init"])
+            || !git(dir, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
+        {
             return false;
         }
         if let Some(url) = origin {
-            let remote = Command::new("git")
-                .args(["remote", "add", "origin", url])
-                .current_dir(dir)
-                .status();
-            if remote.map(|status| !status.success()).unwrap_or(true) {
+            if !git(dir, &["remote", "add", "origin", url]) {
                 return false;
             }
         }
@@ -7759,7 +7785,9 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> bool {
-        Command::new("git")
+        let mut command = Command::new("git");
+        isolate_test_git_env(&mut command);
+        command
             .args([
                 "-c",
                 "user.name=MonoCode",
@@ -8822,13 +8850,7 @@ mod tests {
         if !init_git_commit(&repo.0, &[("a.txt", "alpha\n")]) {
             return;
         }
-        if Command::new("git")
-            .args(["init", "--bare"])
-            .current_dir(&origin.0)
-            .status()
-            .map(|status| !status.success())
-            .unwrap_or(true)
-        {
+        if !git(&origin.0, &["init", "--bare"]) {
             return;
         }
         let origin_url = origin.0.to_string_lossy().into_owned();
@@ -8856,13 +8878,7 @@ mod tests {
         if !init_git_commit(&repo.0, &[("a.txt", "alpha\n")]) {
             return;
         }
-        if Command::new("git")
-            .args(["init", "--bare"])
-            .current_dir(&origin.0)
-            .status()
-            .map(|status| !status.success())
-            .unwrap_or(true)
-        {
+        if !git(&origin.0, &["init", "--bare"]) {
             return;
         }
         let origin_url = origin.0.to_string_lossy().into_owned();
@@ -8893,13 +8909,7 @@ mod tests {
         if !init_git_commit(&repo.0, &[("a.txt", "alpha\n")]) {
             return;
         }
-        if Command::new("git")
-            .args(["init", "--bare"])
-            .current_dir(&origin.0)
-            .status()
-            .map(|status| !status.success())
-            .unwrap_or(true)
-        {
+        if !git(&origin.0, &["init", "--bare"]) {
             return;
         }
         let origin_url = origin.0.to_string_lossy().into_owned();
@@ -8929,25 +8939,14 @@ mod tests {
         if !init_git_commit(&a.0, &[("a.txt", "alpha\n")]) {
             return;
         }
-        if Command::new("git")
-            .args(["init", "--bare"])
-            .current_dir(&origin.0)
-            .status()
-            .map(|status| !status.success())
-            .unwrap_or(true)
-        {
+        if !git(&origin.0, &["init", "--bare"]) {
             return;
         }
         let origin_url = origin.0.to_string_lossy().into_owned();
         if !git(&a.0, &["remote", "add", "origin", &origin_url])
             || !git(&a.0, &["push", "-u", "origin", "main"])
             || !git(&origin.0, &["symbolic-ref", "HEAD", "refs/heads/main"])
-            || Command::new("git")
-                .args(["clone", "-b", "main", &origin_url, "."])
-                .current_dir(&b.0)
-                .status()
-                .map(|status| !status.success())
-                .unwrap_or(true)
+            || !git(&b.0, &["clone", "-b", "main", &origin_url, "."])
             || !git(&b.0, &["config", "user.name", "MonoCode"])
             || !git(&b.0, &["config", "user.email", "monocode@test"])
             || !git(&b.0, &["config", "commit.gpgsign", "false"])
@@ -10254,13 +10253,7 @@ mod tests {
         if !init_git_commit(&repo.0, &[("a.txt", "alpha\n")]) {
             return;
         }
-        if Command::new("git")
-            .args(["init", "--bare"])
-            .current_dir(&origin.0)
-            .status()
-            .map(|status| !status.success())
-            .unwrap_or(true)
-        {
+        if !git(&origin.0, &["init", "--bare"]) {
             return;
         }
         let origin_url = origin.0.to_string_lossy().into_owned();

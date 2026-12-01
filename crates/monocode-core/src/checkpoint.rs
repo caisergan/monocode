@@ -900,14 +900,7 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("PATH", crate::scm::shell::cached_gui_search_path());
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-    ] {
-        command.env_remove(name);
-    }
+    crate::git::scrub_git_env(&mut command);
     command
 }
 

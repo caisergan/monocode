@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  buildChildEnv,
+  buildTestStepEnv,
   collapseRustFilters,
   deriveRustModuleFilter,
+  detectNonNpmArtifacts,
   parseArgs,
   planChecks,
   resolveDefaultBase,
   resolveSharedCargoTargetDir,
+  stepUsesNodeModules,
 } from "./test-changed.mjs";
 
 function fakeFs(entries = {}) {
@@ -307,4 +311,74 @@ test("resolveDefaultBase picks the closest remote branch merge-base when no upst
     return "";
   };
   assert.equal(resolveDefaultBase("/repo", "HEAD", gitExec), "mb-dev");
+});
+
+test("buildChildEnv strips Git hook repo-local env vars while preserving step overrides", () => {
+  const env = buildChildEnv(
+    {
+      PATH: "/usr/bin",
+      GIT_DIR: "/repo/.git/worktrees/wt-1",
+      GIT_WORK_TREE: "/repo/.worktrees/wt-1",
+      GIT_COMMON_DIR: "/repo/.git",
+      GIT_INDEX_FILE: "/repo/.git/worktrees/wt-1/index",
+      GIT_PREFIX: "",
+      GIT_QUARANTINE_PATH: "/tmp/quarantine",
+      GIT_CONFIG_PARAMETERS: "'core.bare=true'",
+      KEEP_ME: "1",
+    },
+    { CARGO_TARGET_DIR: "/repo/crates/monocode-gpui/target" },
+  );
+
+  assert.equal(env.PATH, "/usr/bin");
+  assert.equal(env.KEEP_ME, "1");
+  assert.equal(env.CARGO_TARGET_DIR, "/repo/crates/monocode-gpui/target");
+  assert.equal("GIT_DIR" in env, false);
+  assert.equal("GIT_WORK_TREE" in env, false);
+  assert.equal("GIT_COMMON_DIR" in env, false);
+  assert.equal("GIT_INDEX_FILE" in env, false);
+  assert.equal("GIT_PREFIX" in env, false);
+  assert.equal("GIT_QUARANTINE_PATH" in env, false);
+  assert.equal("GIT_CONFIG_PARAMETERS" in env, false);
+
+  const unixTestEnv = buildTestStepEnv(
+    { GIT_DIR: "/repo/.git" },
+    { CARGO_TARGET_DIR: "/target" },
+    "darwin",
+  );
+  assert.equal("GIT_DIR" in unixTestEnv, false);
+  assert.equal(unixTestEnv.GIT_CONFIG_NOSYSTEM, "1");
+  assert.equal(unixTestEnv.GIT_CONFIG_GLOBAL, "/dev/null");
+  assert.equal(unixTestEnv.CARGO_TARGET_DIR, "/target");
+
+  const winTestEnv = buildTestStepEnv({}, undefined, "win32");
+  assert.equal(winTestEnv.GIT_CONFIG_GLOBAL, "NUL");
+});
+
+test("detectNonNpmArtifacts flags pnpm/yarn/bun install artifacts and stepUsesNodeModules scopes it", () => {
+  const cleanFs = fakeFs({
+    "/repo/package-lock.json": "{}",
+    "/repo/node_modules/vitest/vitest.mjs": "",
+  });
+  assert.deepEqual(detectNonNpmArtifacts("/repo", cleanFs), []);
+
+  const poisonedFs = fakeFs({
+    "/repo/pnpm-lock.yaml": "lockfileVersion: '9.0'",
+    "/repo/node_modules/.pnpm/lock.yaml": "",
+  });
+  assert.deepEqual(detectNonNpmArtifacts("/repo", poisonedFs), [
+    "node_modules/.pnpm",
+    "pnpm-lock.yaml",
+  ]);
+
+  assert.equal(
+    stepUsesNodeModules({ command: process.execPath, args: ["node_modules/vitest/vitest.mjs"] }),
+    true,
+  );
+  assert.equal(stepUsesNodeModules({ command: process.execPath, args: ["host/build.mjs"] }), true);
+  assert.equal(stepUsesNodeModules({ command: "npx", args: ["tsc", "--noEmit"] }), true);
+  assert.equal(stepUsesNodeModules({ command: "cargo", args: ["test"] }), false);
+  assert.equal(
+    stepUsesNodeModules({ command: process.execPath, args: ["--test", "scripts/enforce-npm.test.mjs"] }),
+    false,
+  );
 });

@@ -471,7 +471,9 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> bool {
-        Command::new("git")
+        let mut command = Command::new("git");
+        crate::fs::isolate_test_git_env(&mut command);
+        command
             .args(args)
             .current_dir(dir)
             .status()

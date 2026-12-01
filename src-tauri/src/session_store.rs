@@ -3442,10 +3442,9 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let init = std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(&dir)
-            .output();
+        let mut init_cmd = std::process::Command::new("git");
+        crate::fs::isolate_test_git_env(&mut init_cmd);
+        let init = init_cmd.args(["init"]).current_dir(&dir).output();
         let Ok(init) = init else {
             let _ = std::fs::remove_dir_all(&dir);
             return;
@@ -3454,7 +3453,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let head = std::process::Command::new("git")
+        let mut head_cmd = std::process::Command::new("git");
+        crate::fs::isolate_test_git_env(&mut head_cmd);
+        let head = head_cmd
             .args(["symbolic-ref", "HEAD", "refs/heads/fix-sidebar"])
             .current_dir(&dir)
             .status();
@@ -3462,7 +3463,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let origin = std::process::Command::new("git")
+        let mut origin_cmd = std::process::Command::new("git");
+        crate::fs::isolate_test_git_env(&mut origin_cmd);
+        let origin = origin_cmd
             .args([
                 "remote",
                 "add",

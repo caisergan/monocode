@@ -52,11 +52,56 @@ pub struct Snapshot {
     pub branches: Vec<Branch>,
     pub worktrees: Vec<Worktree>,
 }
+/// Git repository-local environment variables exported by hooks (such as
+/// `GIT_DIR` in linked worktrees) that override `current_dir` / `-C` and can
+/// redirect `git` commands into the wrong repository.
+pub const GIT_REPO_ENV_VARS: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_QUARANTINE_PATH",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+/// Remove repository-local `GIT_*` overrides so a `git` child discovers the
+/// repository from its working directory / `-C` argument instead of an
+/// inherited hook environment.
+pub fn scrub_git_env(command: &mut Command) -> &mut Command {
+    for key in GIT_REPO_ENV_VARS {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// Isolate a test `git` command from both hook-exported repo overrides and the
+/// developer's global/system git config (`core.hooksPath`, `commit.gpgsign`,
+/// etc.) so TempDir tests stay deterministic.
+pub fn isolate_test_git_env(command: &mut Command) -> &mut Command {
+    scrub_git_env(command)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+}
+
 pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     if crate::files::remote::is_remote(cwd) {
         return Err("This isn’t available for projects on another machine yet.".into());
     }
     let mut command = Command::new("git");
+    scrub_git_env(&mut command);
     command
         .current_dir(cwd)
         .args(args)
@@ -729,5 +774,25 @@ mod tests {
             "origin/remote-feature"
         );
         assert!(create_branch(&cwd, "--orphan").is_err());
+    }
+
+    #[test]
+    fn scrub_git_env_removes_repo_local_overrides() {
+        let mut command = Command::new("git");
+        command.env("GIT_DIR", "/wrong/.git");
+        command.env("GIT_WORK_TREE", "/wrong");
+        command.env("GIT_COMMON_DIR", "/wrong/.git");
+        command.env("GIT_INDEX_FILE", "/wrong/.git/index");
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        scrub_git_env(&mut command);
+
+        let envs: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))
+            .collect();
+        for key in GIT_REPO_ENV_VARS {
+            assert_eq!(envs.get(*key), Some(&false), "{key} should be removed");
+        }
+        assert_eq!(envs.get("GIT_TERMINAL_PROMPT"), Some(&true));
     }
 }
