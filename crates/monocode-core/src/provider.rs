@@ -705,6 +705,13 @@ impl Protocol {
                                 last["cachedInputTokens"].as_u64().unwrap_or(0);
                             self.metrics.cache_write_tokens +=
                                 last["cacheWriteInputTokens"].as_u64().unwrap_or(0);
+                            // OpenAI/Codex `outputTokens` already includes
+                            // `reasoningOutputTokens`; record the reasoning
+                            // share separately without double-counting output.
+                            self.metrics.reasoning_tokens += last["reasoningOutputTokens"]
+                                .as_u64()
+                                .or_else(|| last["reasoning_output_tokens"].as_u64())
+                                .unwrap_or(0);
                             if (last.get("cachedInputTokens").is_some()
                                 || last.get("cacheWriteInputTokens").is_some())
                                 && self.metrics.input_tokens > 0
@@ -2483,6 +2490,109 @@ mod tests {
             used: Some(2050),
             window: Some(200000)
         }));
+    }
+    #[test]
+    fn codex_token_usage_records_reasoning_output_tokens_without_double_counting_output() {
+        let mut codex = protocol(Kind::Codex);
+        let first = codex
+            .frame(
+                json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "tokenUsage": {
+                            "last": {
+                                "totalTokens": 42_000,
+                                "inputTokens": 40_000,
+                                "cachedInputTokens": 30_000,
+                                "cacheWriteInputTokens": 0,
+                                "outputTokens": 2_000,
+                                "reasoningOutputTokens": 500
+                            },
+                            "total": { "totalTokens": 42_000 },
+                            "modelContextWindow": 272_000
+                        }
+                    }
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let m1 = first
+            .iter()
+            .find_map(|e| match e {
+                Event::Metrics(m) => Some(*m),
+                _ => None,
+            })
+            .expect("first codex metrics");
+        assert_eq!(
+            (
+                m1.input_tokens,
+                m1.output_tokens,
+                m1.cache_read_tokens,
+                m1.reasoning_tokens,
+                m1.cache_hit_percent
+            ),
+            (40_000, 2_000, 30_000, 500, Some(75.))
+        );
+
+        // Duplicate total is ignored; second distinct step accumulates without
+        // folding reasoningOutputTokens into outputTokens.
+        let dup = codex
+            .frame(
+                json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "tokenUsage": {
+                            "last": {
+                                "totalTokens": 42_000,
+                                "inputTokens": 40_000,
+                                "outputTokens": 2_000,
+                                "reasoningOutputTokens": 500
+                            },
+                            "total": { "totalTokens": 42_000 }
+                        }
+                    }
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(!dup.iter().any(|e| matches!(e, Event::Metrics(_))));
+
+        let second = codex
+            .frame(
+                json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "tokenUsage": {
+                            "last": {
+                                "totalTokens": 45_000,
+                                "inputTokens": 44_000,
+                                "cachedInputTokens": 40_000,
+                                "outputTokens": 1_000,
+                                "reasoningOutputTokens": 300
+                            },
+                            "total": { "totalTokens": 87_000 }
+                        }
+                    }
+                }),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let m2 = second
+            .iter()
+            .find_map(|e| match e {
+                Event::Metrics(m) => Some(*m),
+                _ => None,
+            })
+            .expect("accumulated codex metrics");
+        assert_eq!(
+            (
+                m2.input_tokens,
+                m2.output_tokens,
+                m2.cache_read_tokens,
+                m2.reasoning_tokens
+            ),
+            (84_000, 3_000, 70_000, 800)
+        );
     }
     #[test]
     fn claude_replayed_task_notification_result_does_not_end_the_turn() {

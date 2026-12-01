@@ -346,12 +346,15 @@ export type TurnModel = {
 export type TurnMetrics = {
   inputTokens?: number;
   outputTokens?: number;
+  reasoningTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   /** Provider-normalized share of input served from cache, as a percentage. */
   cacheHitPercent?: number;
   /** How long the provider keeps the prompt cache this turn wrote, in seconds. */
   cacheTtlSeconds?: number;
+  /** Provider-reported or estimated list cost for this turn, in USD. */
+  costUsd?: number;
 };
 
 export type Block = {
@@ -365,6 +368,8 @@ export type Block = {
   startedAt?: number;
   /** How long the agent worked on this user turn, in ms. */
   durationMs?: number;
+  /** Measured active-writing speed for this user turn, in tokens per second. */
+  outputRate?: number;
   /** Epoch ms when this message joined a turn that was already running. */
   sentAt?: number;
   /** Stable model label for this turn. Present on newly created user blocks. */

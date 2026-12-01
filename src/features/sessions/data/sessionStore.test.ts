@@ -574,30 +574,44 @@ describe("sanitizeSessionForPersist", () => {
     ]);
   });
 
-  it("persists provider metrics recorded on a user turn", () => {
+  it("persists provider metrics and measured outputRate recorded on a user turn", () => {
     const session = newSession("claude", "/tmp/project");
     session.blocks = [
       {
         id: "u1",
         role: "user",
         text: "remember this",
+        outputRate: 62.4,
         turnMetrics: {
           inputTokens: 100,
           outputTokens: 20,
+          reasoningTokens: 15,
           cacheReadTokens: 80,
           cacheHitPercent: 40,
           cacheTtlSeconds: 3600,
+          costUsd: 0.0047,
         },
+      },
+      {
+        id: "u2",
+        role: "user",
+        text: "invalid rate stripped",
+        outputRate: 0,
       },
     ];
 
-    expect(sanitizeSessionForPersist(session).blocks[0]?.turnMetrics).toEqual({
+    const sanitized = sanitizeSessionForPersist(session);
+    expect(sanitized.blocks[0]?.outputRate).toBe(62.4);
+    expect(sanitized.blocks[0]?.turnMetrics).toEqual({
       inputTokens: 100,
       outputTokens: 20,
+      reasoningTokens: 15,
       cacheReadTokens: 80,
       cacheHitPercent: 40,
       cacheTtlSeconds: 3600,
+      costUsd: 0.0047,
     });
+    expect(sanitized.blocks[1]?.outputRate).toBeUndefined();
   });
 
   it("persists a canonical GitHub work-item identity", () => {

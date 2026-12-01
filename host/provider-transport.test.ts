@@ -411,15 +411,16 @@ describe("existing providers over headless process I/O", () => {
     });
 
     // Wait until prompt 1's early end_turn has been received and its segment
-    // metrics have been flushed to SQLite, proving the turn stayed running
-    // across prompt 1's early end_turn while waiting for prompt 2.
+    // metrics have been flushed to SQLite on the root user block, proving the
+    // turn stayed running across prompt 1's early end_turn while waiting for
+    // prompt 2 without splitting metrics onto the mid-turn steer block.
     await vi.waitFor(
       () => {
         const snapshot = store.session(sessionId);
-        const steeredUser = snapshot.session.blocks.find(
-          (block) => block.id === "antigravity-steer-followup",
+        const rootUser = snapshot.session.blocks.find(
+          (block) => block.id === "antigravity-steer-initial",
         );
-        expect(steeredUser?.turnMetrics?.inputTokens).toBe(100);
+        expect(rootUser?.turnMetrics?.inputTokens).toBe(100);
       },
       { timeout: 4_000 },
     );
@@ -436,12 +437,15 @@ describe("existing providers over headless process I/O", () => {
     expect(readCalls().some((call) => call.acpFinalEnd != null)).toBe(true);
 
     const finalState = store.session(sessionId).session;
+    const rootBlock = finalState.blocks.find(
+      (block) => block.id === "antigravity-steer-initial",
+    );
     const steeredBlock = finalState.blocks.find(
       (block) => block.id === "antigravity-steer-followup",
     );
-    expect(steeredBlock).toMatchObject({
+    expect(rootBlock).toMatchObject({
       role: "user",
-      text: "Pivot to steered path",
+      text: "STEER_HOLD",
       turnMetrics: {
         inputTokens: 150,
         outputTokens: 50,
@@ -450,6 +454,11 @@ describe("existing providers over headless process I/O", () => {
         cacheHitPercent: 50,
       },
     });
+    expect(steeredBlock).toMatchObject({
+      role: "user",
+      text: "Pivot to steered path",
+    });
+    expect(steeredBlock?.turnMetrics).toBeUndefined();
     expect(
       finalState.blocks.some(
         (block) =>

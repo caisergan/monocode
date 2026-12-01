@@ -56,59 +56,100 @@ export function dayStamp(at: number, now = Date.now()): [string, string] {
 type Metrics = {
   inputTokens?: number;
   outputTokens?: number;
+  reasoningTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   cacheHitPercent?: number;
+  costUsd?: number;
 };
 
+/** Return `rate` only when it is a finite positive number. */
+export function validTokenRate(rate: number | null | undefined): number | undefined {
+  return typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? rate : undefined;
+}
+
+/**
+ * Format a positive token rate as a numeric string matching desktop & native:
+ * `< 10` keeps 1 decimal (`0.04 -> "0.1"`, `0.4 -> "0.4"`, `9.94 -> "9.9"`),
+ * values rounding to `>= 10` switch to integer rounding (`9.96 -> "10"`), and
+ * `>= 10_000` uses compact suffixes (`"12.3K"`).
+ */
+export function formatTokenRateNumber(rate: number): string | undefined {
+  const valid = validTokenRate(rate);
+  if (valid === undefined) return undefined;
+  const tenths = Math.round(valid * 10) / 10;
+  if (tenths < 10) return Math.max(0.1, tenths).toFixed(1);
+  const rounded = Math.round(valid);
+  return rounded < 10_000 ? String(rounded) : formatMetricCount(rounded);
+}
+
 /** As the desktop's TurnMetricsBadge: whether there is anything to show. */
-export function hasTurnMetrics(metrics: Metrics | undefined): metrics is Metrics {
+export function hasTurnMetrics(metrics: Metrics | undefined, outputRate?: number): boolean {
+  if (validTokenRate(outputRate) != null) return true;
   return (
     !!metrics &&
-    (metrics.cacheHitPercent != null ||
+    ((metrics.cacheHitPercent != null && Number.isFinite(metrics.cacheHitPercent)) ||
       (metrics.inputTokens ?? 0) > 0 ||
       (metrics.outputTokens ?? 0) > 0 ||
+      (metrics.reasoningTokens ?? 0) > 0 ||
       (metrics.cacheReadTokens ?? 0) > 0 ||
-      (metrics.cacheWriteTokens ?? 0) > 0)
+      (metrics.cacheWriteTokens ?? 0) > 0 ||
+      (metrics.costUsd != null && Number.isFinite(metrics.costUsd) && metrics.costUsd >= 0))
   );
+}
+
+/** Matching desktop & GPUI list-price cost formatting (`"≈ $0.0047 list"` / `"free"`). */
+export function formatTurnCost(dollars: number): string {
+  if (dollars >= 0.995) return `≈ $${dollars.toFixed(2)} list`;
+  if (dollars >= 0.01) return `≈ $${dollars.toFixed(3)} list`;
+  if (dollars > 0) return `≈ $${dollars.toFixed(4)} list`;
+  return "free";
 }
 
 export type MetricStat = { label: string; value: string; unit?: string };
 
 /**
  * The metrics sheet: the turn's rates up top (cache hit, output speed, how
- * long it took), then each token count in full.
+ * long it took, list cost), then each token count in full.
  */
 export function turnMetricsSheet(
-  metrics: Metrics,
+  metrics: Metrics | undefined,
   elapsedMs: number | null,
+  outputRate?: number,
 ): { highlights: MetricStat[]; tokens: MetricStat[] } {
-  const outputRate =
-    metrics.outputTokens != null && elapsedMs != null && elapsedMs > 0
-      ? metrics.outputTokens / (elapsedMs / 1000)
-      : undefined;
+  const resolvedOutputRate =
+    validTokenRate(outputRate) ??
+    (metrics?.outputTokens != null && elapsedMs != null && elapsedMs > 0
+      ? validTokenRate(metrics.outputTokens / (elapsedMs / 1000))
+      : undefined);
+  const formattedRate =
+    resolvedOutputRate != null ? formatTokenRateNumber(resolvedOutputRate) : undefined;
   const elapsed = formatElapsed(elapsedMs);
   const highlights: MetricStat[] = [];
-  if (metrics.cacheHitPercent != null) {
+  if (metrics?.cacheHitPercent != null && Number.isFinite(metrics.cacheHitPercent)) {
     highlights.push({
       label: "Cache hit",
       value: String(Math.round(metrics.cacheHitPercent)),
       unit: "%",
     });
   }
-  if (outputRate != null) {
-    highlights.push({ label: "Output speed", value: formatMetricCount(outputRate), unit: "tok/s" });
+  if (formattedRate != null) {
+    highlights.push({ label: "Output speed", value: formattedRate, unit: "tok/s" });
   }
   if (elapsed != null) highlights.push({ label: "Duration", value: elapsed });
+  if (metrics?.costUsd != null && Number.isFinite(metrics.costUsd) && metrics.costUsd >= 0) {
+    highlights.push({ label: "Cost", value: formatTurnCost(metrics.costUsd) });
+  }
 
   const tokens: MetricStat[] = [];
   const count = (label: string, value: number | undefined) => {
     if (value != null) tokens.push({ label, value: groupDigits(value) });
   };
-  count("Input", metrics.inputTokens);
-  count("Output", metrics.outputTokens);
-  count("Cache read", metrics.cacheReadTokens);
-  count("Cache write", metrics.cacheWriteTokens);
+  count("Input", metrics?.inputTokens);
+  count("Output", metrics?.outputTokens);
+  if ((metrics?.reasoningTokens ?? 0) > 0) count("Reasoning", metrics?.reasoningTokens);
+  count("Cache read", metrics?.cacheReadTokens);
+  count("Cache write", metrics?.cacheWriteTokens);
   return { highlights, tokens };
 }
 

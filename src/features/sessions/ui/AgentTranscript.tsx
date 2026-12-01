@@ -89,6 +89,10 @@ import {
   isSearchTool,
   stubFilePreview,
 } from "../../../integrations/harness/core/preview";
+import {
+  formatTokenRateNumber,
+  validTokenRate,
+} from "../../../integrations/harness/core/streamSpeed";
 import { copyMessage } from "../../../platform/tauri/clipboard";
 import type { Attachment } from "../model/session";
 import { visibleUserPrompt } from "../../orchestration/model/orchestration";
@@ -1727,6 +1731,9 @@ function AgentTranscriptComponent({
                     standaloneReply ? (agentName ?? habit?.name) : undefined
                   }
                   metrics={hideTurnMetrics ? undefined : userBlock?.turnMetrics}
+                  outputRate={
+                    hideTurnMetrics ? undefined : userBlock?.outputRate
+                  }
                   labelHidden={showFoldLine}
                   modelName={turnModelName}
                   completedAt={
@@ -1952,6 +1959,7 @@ function TurnDuration({
   elapsedMs,
   label: completionLabel,
   metrics,
+  outputRate,
   labelHidden = false,
   modelName,
   harness,
@@ -1969,6 +1977,7 @@ function TurnDuration({
   elapsedMs: number | null;
   label?: string;
   metrics?: TurnMetrics;
+  outputRate?: number;
   /** True when the fold line above already keeps the time for this turn. */
   labelHidden?: boolean;
   modelName?: string;
@@ -2035,7 +2044,11 @@ function TurnDuration({
             excludeFromModel
           />
         ) : null}
-        <TurnMetricsBadge metrics={metrics} elapsedMs={elapsedMs} />
+        <TurnMetricsBadge
+          metrics={metrics}
+          elapsedMs={elapsedMs}
+          outputRate={outputRate}
+        />
       </span>
       {labelHidden ? null : (
         <span className="flex min-w-0 items-center gap-2.5">
@@ -2065,38 +2078,52 @@ function TurnDuration({
 function TurnMetricsBadge({
   metrics,
   elapsedMs,
+  outputRate,
 }: {
   metrics?: TurnMetrics;
   elapsedMs: number | null;
+  outputRate?: number;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [hovered, setHovered] = useState(false);
-  if (!metrics || !hasTurnMetrics(metrics)) return null;
+  if (!hasTurnMetrics(metrics, outputRate)) return null;
 
-  const outputRate =
-    metrics.outputTokens != null && elapsedMs != null && elapsedMs > 0
-      ? metrics.outputTokens / (elapsedMs / 1000)
+  const resolvedOutputRate =
+    validTokenRate(outputRate) ??
+    (metrics?.outputTokens != null && elapsedMs != null && elapsedMs > 0
+      ? validTokenRate(metrics.outputTokens / (elapsedMs / 1000))
+      : undefined);
+  const formattedRate =
+    resolvedOutputRate != null
+      ? formatTokenRateNumber(resolvedOutputRate)
       : undefined;
   const headline =
     [
-      metrics.cacheHitPercent != null
+      metrics?.cacheHitPercent != null &&
+      Number.isFinite(metrics.cacheHitPercent)
         ? `Cache hit ${Math.round(metrics.cacheHitPercent)}%`
         : null,
-      outputRate != null
-        ? `Output ${formatMetricCount(outputRate)} tok/s`
-        : null,
+      formattedRate != null ? `Output ${formattedRate} tok/s` : null,
     ]
       .filter(Boolean)
       .join(" · ") || "Turn tokens";
   const detail = [
-    metrics.inputTokens != null
+    metrics?.inputTokens != null
       ? `${formatMetricCount(metrics.inputTokens)} input`
       : null,
-    metrics.outputTokens != null
+    metrics?.outputTokens != null
       ? `${formatMetricCount(metrics.outputTokens)} output`
       : null,
-    metrics.cacheReadTokens != null
+    metrics?.reasoningTokens != null && metrics.reasoningTokens > 0
+      ? `${formatMetricCount(metrics.reasoningTokens)} reasoning`
+      : null,
+    metrics?.cacheReadTokens != null
       ? `${formatMetricCount(metrics.cacheReadTokens)} cached`
+      : null,
+    metrics?.costUsd != null &&
+    Number.isFinite(metrics.costUsd) &&
+    metrics.costUsd >= 0
+      ? formatTurnCost(metrics.costUsd)
       : null,
   ]
     .filter(Boolean)
@@ -2140,14 +2167,31 @@ function TurnMetricsBadge({
   );
 }
 
-function hasTurnMetrics(metrics: TurnMetrics): boolean {
+function hasTurnMetrics(
+  metrics: TurnMetrics | undefined,
+  outputRate?: number,
+): boolean {
+  if (validTokenRate(outputRate) != null) return true;
   return (
-    metrics.cacheHitPercent != null ||
-    (metrics.inputTokens ?? 0) > 0 ||
-    (metrics.outputTokens ?? 0) > 0 ||
-    (metrics.cacheReadTokens ?? 0) > 0 ||
-    (metrics.cacheWriteTokens ?? 0) > 0
+    !!metrics &&
+    ((metrics.cacheHitPercent != null &&
+      Number.isFinite(metrics.cacheHitPercent)) ||
+      (metrics.inputTokens ?? 0) > 0 ||
+      (metrics.outputTokens ?? 0) > 0 ||
+      (metrics.reasoningTokens ?? 0) > 0 ||
+      (metrics.cacheReadTokens ?? 0) > 0 ||
+      (metrics.cacheWriteTokens ?? 0) > 0 ||
+      (metrics.costUsd != null &&
+        Number.isFinite(metrics.costUsd) &&
+        metrics.costUsd >= 0))
   );
+}
+
+function formatTurnCost(dollars: number): string {
+  if (dollars >= 0.995) return `≈ $${dollars.toFixed(2)} list`;
+  if (dollars >= 0.01) return `≈ $${dollars.toFixed(3)} list`;
+  if (dollars > 0) return `≈ $${dollars.toFixed(4)} list`;
+  return "free";
 }
 
 function formatMetricCount(value: number): string {

@@ -230,4 +230,37 @@ describe("mobile transcript", () => {
     });
     expect(monoNotice?.type === "notice" && monoNotice.text).not.toContain("on desktop");
   });
+
+  it("forwards measured outputRate on settled session turns and omits it for Monos", () => {
+    const [sessionTurn] = mobileTranscript(
+      session([
+        prompt("u", "Explain", {
+          outputRate: 73.2,
+          turnMetrics: {
+            inputTokens: 500,
+            outputTokens: 120,
+            reasoningTokens: 40,
+          },
+        }),
+        reply("a", "Here it is."),
+      ]),
+      { busy: false },
+    );
+    expect(sessionTurn.outputRate).toBe(73.2);
+    expect(sessionTurn.metrics).toEqual({
+      inputTokens: 500,
+      outputTokens: 120,
+      reasoningTokens: 40,
+    });
+
+    const [monoTurn] = mobileTranscript(
+      session([
+        prompt("u", "Explain", { outputRate: 73.2 }),
+        reply("a", "Here it is."),
+      ]),
+      { busy: false, mono: { name: "Pip" } },
+    );
+    expect(monoTurn.outputRate).toBeUndefined();
+    expect(monoTurn.metrics).toBeUndefined();
+  });
 });

@@ -307,6 +307,8 @@ export type Turn = {
   copyText?: string;
   /** Token accounting for the footer's metrics button; Monos leave it out. */
   metrics?: TurnMetrics;
+  /** Measured active-writing speed for this turn, in tokens per second. */
+  outputRate?: number;
   durationMs?: number;
 };
 
@@ -314,9 +316,11 @@ export type Turn = {
 export type TurnMetrics = {
   inputTokens?: number;
   outputTokens?: number;
+  reasoningTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   cacheHitPercent?: number;
+  costUsd?: number;
 };
 
 /** Desktop-owned usage recovery state; mobile only renders these capabilities. */

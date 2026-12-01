@@ -27,6 +27,14 @@ struct TurnInput {
     prompt: String,
     settings: Settings,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LiveSpeedSnapshot {
+    pub(crate) reading: f64,
+    pub(crate) average: Option<f64>,
+    pub(crate) actively_writing: bool,
+    pub(crate) tool_running: bool,
+}
+
 pub(crate) struct Update {
     pub(crate) worktree_cwd: Option<String>,
     pub(crate) commands: Option<Vec<provider::NativeCommand>>,
@@ -50,6 +58,11 @@ pub(crate) struct Update {
     pub(crate) provider_title: Option<String>,
     pub(crate) context: Option<monocode_core::context::Usage>,
     pub(crate) metrics: Option<monocode_core::agent::TurnMetrics>,
+    /// Worker-measured active-writing token rate for the settled turn.
+    pub(crate) output_rate: Option<f64>,
+    /// Live worker-measured speed snapshot during local streaming, or `None`
+    /// before the first reading and on remote updates.
+    pub(crate) live_speed: Option<LiveSpeedSnapshot>,
     pub(crate) usage_limit: Option<monocode_core::usage::Limit>,
     /// The tasks a yielded turn still waits on, when that changed.
     pub(crate) background: Option<Vec<provider::BackgroundTask>>,
@@ -90,6 +103,92 @@ pub(crate) fn locked(store: &Database) -> Result<std::sync::MutexGuard<'_, Store
     store
         .lock()
         .map_err(|_| "Native session store unavailable".into())
+}
+
+/// Event-driven active-writing token-rate tracker for a single worker turn.
+/// Counts assistant text, reasoning, and growing tool-call input arguments
+/// while immediately pausing on tool execution, approvals, questions, and
+/// interjection/steer boundaries so sub-1.5s waits never inflate writing time.
+#[derive(Default)]
+struct TurnSpeedTracker {
+    speed: monocode_core::speed::StreamSpeed,
+    total_tokens: f64,
+    tool_tokens: std::collections::HashMap<String, f64>,
+    running_tools: std::collections::HashSet<String>,
+}
+
+impl TurnSpeedTracker {
+    fn on_text(&mut self, text: &str, now: std::time::Instant) {
+        let delta = monocode_core::speed::estimate_tokens(text);
+        if delta > 0.0 {
+            self.total_tokens += delta;
+            self.speed.sample(self.total_tokens, now);
+        }
+    }
+
+    fn on_tool(&mut self, tool: &monocode_core::tool::ToolCall, now: std::time::Instant) {
+        if tool.is_compaction() {
+            self.running_tools.remove(&tool.id);
+            self.speed.pause();
+            return;
+        }
+        if tool.state == monocode_core::tool::ToolState::Running {
+            self.running_tools.insert(tool.id.clone());
+        } else {
+            self.running_tools.remove(&tool.id);
+        }
+        let already_seen = self.tool_tokens.contains_key(&tool.id);
+        let tokens = monocode_core::speed::tool_input_tokens(tool);
+        if already_seen
+            && (tool.state != monocode_core::tool::ToolState::Running || !tool.output.is_empty())
+        {
+            self.speed.pause();
+            if let Some(prev) = self.tool_tokens.get_mut(&tool.id)
+                && tokens > *prev
+            {
+                self.total_tokens += tokens - *prev;
+                *prev = tokens;
+            }
+            return;
+        }
+        let prev = self.tool_tokens.entry(tool.id.clone()).or_insert(0.0);
+        if tokens > *prev {
+            self.total_tokens += tokens - *prev;
+            *prev = tokens;
+            self.speed.sample(self.total_tokens, now);
+            if tool.state != monocode_core::tool::ToolState::Running || !tool.output.is_empty() {
+                self.speed.pause();
+            }
+        } else {
+            self.speed.pause();
+        }
+    }
+
+    fn pause(&mut self) {
+        self.speed.pause();
+    }
+
+    fn live_reading(&self) -> Option<LiveSpeedSnapshot> {
+        let reading = self
+            .speed
+            .reading()
+            .and_then(monocode_core::speed::valid_rate)?;
+        Some(LiveSpeedSnapshot {
+            reading,
+            average: self
+                .speed
+                .average()
+                .and_then(monocode_core::speed::valid_rate),
+            actively_writing: self.speed.is_actively_writing(),
+            tool_running: !self.running_tools.is_empty(),
+        })
+    }
+
+    fn finish(&mut self, now: std::time::Instant) -> Option<f64> {
+        self.speed
+            .finish(Some(self.total_tokens), now)
+            .and_then(monocode_core::speed::valid_rate)
+    }
 }
 
 pub(crate) fn run_turn(
@@ -164,6 +263,7 @@ fn run_turn_using(
         .unwrap_or_default();
     let mut usage_limit = None;
     let mut saw_active_swarm = false;
+    let mut turn_speed = TurnSpeedTracker::default();
     let result = (|| {
         if let Some(reason) = locked(&store)?.edit_recovery_reason(summary.id)? {
             return Err(reason);
@@ -265,6 +365,8 @@ fn run_turn_using(
                 provider_title: None,
                 context: None,
                 metrics: None,
+                output_rate: None,
+                live_speed: None,
                 usage_limit: None,
                 background: None,
                 swarm: None,
@@ -326,6 +428,8 @@ fn run_turn_using(
                     provider_title: None,
                     context: None,
                     metrics: None,
+                    output_rate: None,
+                    live_speed: None,
                     usage_limit: None,
                     background: None,
                     swarm: None,
@@ -380,6 +484,8 @@ fn run_turn_using(
                     provider_title: None,
                     context: None,
                     metrics: None,
+                    output_rate: None,
+                    live_speed: None,
                     usage_limit: None,
                     background: None,
                     swarm: None,
@@ -446,6 +552,8 @@ fn run_turn_using(
                     provider_title: None,
                     context: None,
                     metrics: None,
+                    output_rate: None,
+                    live_speed: None,
                     usage_limit: None,
                     background: None,
                     swarm: None,
@@ -752,6 +860,7 @@ fn run_turn_using(
                             }
                         }
                         Event::FollowUp(message) => {
+                            turn_speed.pause();
                             let at = transcript.begin(if message.internal {
                                 "mono-system"
                             } else {
@@ -807,6 +916,7 @@ fn run_turn_using(
                             }
                         }
                         Event::Text(text) => {
+                            turn_speed.on_text(&text, std::time::Instant::now());
                             if transcript.rows.last().is_none_or(|r| r.role != "assistant") {
                                 start = start.min(transcript.begin("assistant"));
                             }
@@ -818,6 +928,7 @@ fn run_turn_using(
                             if text.is_empty() {
                                 continue;
                             }
+                            turn_speed.on_text(&text, std::time::Instant::now());
                             if transcript.rows.last().is_none_or(|r| r.role != "reasoning") {
                                 start = start.min(transcript.begin("reasoning"));
                             }
@@ -826,6 +937,7 @@ fn run_turn_using(
                             pending.changed(at);
                         }
                         Event::Tool(tool) => {
+                            turn_speed.on_tool(&tool, std::time::Instant::now());
                             if tool.is_compaction() {
                                 status = if tool.state == monocode_core::tool::ToolState::Running {
                                     "Compacting context…"
@@ -917,6 +1029,7 @@ fn run_turn_using(
                             custom_type,
                             severity,
                         } => {
+                            turn_speed.pause();
                             let note = monocode_core::transcript::Interjection {
                                 text,
                                 custom_type,
@@ -941,6 +1054,7 @@ fn run_turn_using(
                             pending.context_changed();
                         }
                         Event::Approval(approval) => {
+                            turn_speed.pause();
                             status = "Waiting for approval".into();
                             approvals.push(approval);
                             boundary = true;
@@ -950,6 +1064,7 @@ fn run_turn_using(
                             boundary = true;
                         }
                         Event::Question(question) => {
+                            turn_speed.pause();
                             status = "Waiting for your answer".into();
                             questions.push(question);
                             boundary = true;
@@ -968,6 +1083,7 @@ fn run_turn_using(
                         }
                         Event::UsageLimited(limit) => usage_limit = Some(limit),
                         Event::Done => {
+                            turn_speed.pause();
                             status = "Ready".into();
                             boundary = true;
                         }
@@ -1009,6 +1125,8 @@ fn run_turn_using(
                             provider_title,
                             context: context_changed.then_some(context),
                             metrics,
+                            output_rate: None,
+                            live_speed: turn_speed.live_reading(),
                             usage_limit: None,
                             background,
                             swarm,
@@ -1170,6 +1288,7 @@ fn run_turn_using(
             .unwrap_or_else(|error| format!("Saving failed: {error}"));
         (final_start, transcript.rows[final_start..].to_vec(), status)
     };
+    let worker_output_rate = turn_speed.finish(std::time::Instant::now());
     // Settle provenance in storage before notifying the view, including when
     // its window has closed or the provider was cancelled.
     if let Some((turn, mut info)) = turn_receipt {
@@ -1177,6 +1296,7 @@ fn run_turn_using(
         info.duration_ms = info.started_at.map_or(0, |at| completed.saturating_sub(at));
         info.duration_known = true;
         info.completed_at = info.started_at.map(|_| completed);
+        info.output_rate = worker_output_rate;
         info.stopped = cancelled;
         if let Err(error) = persistence::save_turn_receipt(&store, summary.id, turn, info) {
             status = format!("{status} · Saving turn metadata failed: {error}");
@@ -1223,6 +1343,8 @@ fn run_turn_using(
         provider_title: None,
         context: None,
         metrics: None,
+        output_rate: worker_output_rate,
+        live_speed: None,
         usage_limit: if cancelled { None } else { usage_limit },
         background: None,
         swarm: final_swarm,
@@ -1427,5 +1549,281 @@ mod edited_paths_tests {
             ),
         ];
         assert_eq!(edited_paths(&rows), ["/repo/a.rs", "relative.rs"]);
+    }
+}
+
+#[cfg(test)]
+mod turn_speed_tests {
+    use super::TurnSpeedTracker;
+    use monocode_core::tool::{ToolCall, ToolState};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn worker_tracker_counts_text_reasoning_and_tool_inputs_while_pausing_sub_idle_tools() {
+        let mut tracker = TurnSpeedTracker::default();
+        let mut at = Instant::now();
+        // 100 tok/s text stream (40 ASCII chars = 10 tokens every 100 ms).
+        let chunk = "a".repeat(40);
+        for _ in 0..6 {
+            tracker.on_text(&chunk, at);
+            at += Duration::from_millis(100);
+        }
+        // Stream growing tool input arguments at 100 tok/s too (40 ASCII chars = 10 tok).
+        let mut tool = ToolCall::new("tool-1", "Edit");
+        tool.input = "b".repeat(36); // "Edit" (1 tok) + 36 chars (9 tok) = 10 tok
+        tracker.on_tool(&tool, at);
+        at += Duration::from_millis(100);
+        tool.input.push_str(&"b".repeat(40)); // +10 tok
+        tracker.on_tool(&tool, at);
+
+        // Tool executes for 700ms (< 1.5s IDLE) and completes with massive output.
+        at += Duration::from_millis(700);
+        tool.output = "x".repeat(50_000);
+        tool.state = ToolState::Completed;
+        tracker.on_tool(&tool, at);
+
+        // Approval pause (600ms) followed by more writing at 100 tok/s.
+        at += Duration::from_millis(600);
+        tracker.pause();
+        at += Duration::from_millis(100);
+        for _ in 0..5 {
+            tracker.on_text(&chunk, at);
+            at += Duration::from_millis(100);
+        }
+
+        let rate = tracker.finish(at).expect("worker rate measured");
+        assert!(
+            (rate - 100.0).abs() < 1e-6,
+            "sub-1.5s tool execution or output corrupted worker rate: got {rate}"
+        );
+    }
+
+    #[test]
+    fn worker_tracker_ignores_compaction_and_measures_fast_250ms_reply() {
+        let mut tracker = TurnSpeedTracker::default();
+        let t0 = Instant::now();
+        let compaction = ToolCall::new("c1", "contextCompaction");
+        tracker.on_tool(&compaction, t0);
+        let t1 = t0 + Duration::from_secs(4);
+        tracker.on_text(&"a".repeat(32), t1); // 8 tok
+        let t2 = t1 + Duration::from_millis(250);
+        tracker.on_text(&"a".repeat(48), t2); // +12 tok -> 12 / 0.25s = 48 tok/s
+        let rate = tracker.finish(t2).expect("fast reply rate");
+        assert!((rate - 48.0).abs() < 1e-6, "got {rate}");
+    }
+
+    #[test]
+    fn worker_live_reading_streams_during_chunks_and_pauses_immediately_on_tool_run() {
+        let mut tracker = TurnSpeedTracker::default();
+        let t0 = Instant::now();
+
+        // Single opening chunk has no rate yet.
+        tracker.on_text(&"a".repeat(32), t0); // 8 tok
+        assert_eq!(tracker.live_reading(), None);
+
+        // Fast 300ms burst (+18 tok -> 60 tok/s) emits live Writing reading long before finish().
+        let t1 = t0 + Duration::from_millis(150);
+        tracker.on_text(&"a".repeat(36), t1); // +9 tok
+        let t2 = t0 + Duration::from_millis(300);
+        tracker.on_text(&"a".repeat(36), t2); // +9 tok -> 18 / 0.30s = 60 tok/s
+        let snap = tracker
+            .live_reading()
+            .expect("live reading during 300ms streaming burst");
+        assert!(
+            snap.actively_writing,
+            "must report actively writing during streaming"
+        );
+        assert!(!snap.tool_running);
+        assert!((snap.reading - 60.0).abs() < 1e-6, "got {}", snap.reading);
+        assert!((snap.average.unwrap() - 60.0).abs() < 1e-6);
+
+        // Tool call starts executing with output (or completes in a single shot):
+        // input tokens are credited BEFORE pausing, and live_reading immediately flips to Paused.
+        let t3 = t2 + Duration::from_millis(100);
+        let mut tool = ToolCall::new("tool-run-1", "Bash");
+        tool.input = "b".repeat(20); // "Bash" (1 tok) + 20 chars (5 tok) = 6 tok over 0.1s = 60 tok/s
+        tool.output = "running...".into();
+        tool.state = ToolState::Running;
+        tracker.on_tool(&tool, t3);
+        let paused = tracker
+            .live_reading()
+            .expect("live reading stays visible while tool runs");
+        assert!(
+            !paused.actively_writing,
+            "live_reading must immediately report paused when tool starts running"
+        );
+        assert!(paused.tool_running);
+        assert!((paused.reading - 60.0).abs() < 1e-6, "got {}", paused.reading);
+        assert!((paused.average.unwrap() - 60.0).abs() < 1e-6);
+
+        // Single-shot completed tool call right after a single opening chunk must ALSO
+        // sample its input tokens before pausing instead of dropping the burst to None.
+        let mut single_shot = TurnSpeedTracker::default();
+        single_shot.on_text(&"a".repeat(32), t0); // 8 tok anchor
+        let mut completed = ToolCall::new("tool-done-1", "Read");
+        completed.input = "c".repeat(44); // "Read" (1 tok) + 44 chars (11 tok) = 12 tok over 0.25s = 48 tok/s
+        completed.output = "file contents".into();
+        completed.state = ToolState::Completed;
+        single_shot.on_tool(&completed, t0 + Duration::from_millis(250));
+        let shot = single_shot
+            .live_reading()
+            .expect("single-shot completed tool call must credit tokens before pausing");
+        assert!(!shot.actively_writing);
+        assert!(!shot.tool_running);
+        assert!((shot.reading - 48.0).abs() < 1e-6, "got {}", shot.reading);
+        assert!((shot.average.unwrap() - 48.0).abs() < 1e-6);
+
+        // Running tool whose input stabilizes on the next update also flips immediately to Paused.
+        let mut streaming_tool = TurnSpeedTracker::default();
+        streaming_tool.on_text(&"a".repeat(32), t0); // 8 tok
+        let mut edit = ToolCall::new("tool-edit-1", "Edit");
+        edit.input = "d".repeat(56); // "Edit" (1 tok) + 56 chars (14 tok) = 15 tok over 0.25s = 60 tok/s
+        streaming_tool.on_tool(&edit, t0 + Duration::from_millis(250));
+        let edit_snap = streaming_tool.live_reading().unwrap();
+        assert!(edit_snap.actively_writing);
+        assert!(edit_snap.tool_running);
+        assert!(
+            (edit_snap.reading - 60.0).abs() < 1e-6,
+            "got {}",
+            edit_snap.reading
+        );
+        assert!((edit_snap.average.unwrap() - 60.0).abs() < 1e-6);
+        // Same input on subsequent Running update -> input stabilized, tool is executing -> Paused.
+        streaming_tool.on_tool(&edit, t0 + Duration::from_millis(400));
+        let edit_paused = streaming_tool.live_reading().unwrap();
+        assert!(!edit_paused.actively_writing);
+        assert!(edit_paused.tool_running);
+        assert!(
+            (edit_paused.reading - 60.0).abs() < 1e-6,
+            "got {}",
+            edit_paused.reading
+        );
+        assert!((edit_paused.average.unwrap() - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn worker_snapshot_populates_distinct_reading_average_and_tracks_concurrent_tools() {
+        let mut tracker = TurnSpeedTracker::default();
+        let mut at = Instant::now();
+
+        // Burst 1: 100 tok/s for 1.0s (100 written over 1.0s).
+        for _ in 0..=10 {
+            tracker.on_text(&"a".repeat(40), at); // 10 tok
+            at += Duration::from_millis(100);
+        }
+        let burst1 = tracker.live_reading().unwrap();
+        assert!(burst1.actively_writing);
+        assert!(!burst1.tool_running);
+        assert!((burst1.reading - 100.0).abs() < 1e-6);
+        assert!((burst1.average.unwrap() - 100.0).abs() < 1e-6);
+
+        // Two concurrent running tools keep tool_running true until both settle.
+        let mut t1 = ToolCall::new("t1", "Bash");
+        t1.input = "b".repeat(36);
+        t1.output = "out1".into();
+        t1.state = ToolState::Running;
+        tracker.on_tool(&t1, at);
+        assert!(tracker.live_reading().unwrap().tool_running);
+
+        let mut t2 = ToolCall::new("t2", "Read");
+        t2.input = "b".repeat(36);
+        t2.output = "out2".into();
+        t2.state = ToolState::Running;
+        tracker.on_tool(&t2, at);
+        assert!(tracker.live_reading().unwrap().tool_running);
+
+        t1.state = ToolState::Completed;
+        tracker.on_tool(&t1, at);
+        assert!(
+            tracker.live_reading().unwrap().tool_running,
+            "second running tool must keep tool_running true"
+        );
+        t2.state = ToolState::Completed;
+        tracker.on_tool(&t2, at);
+        assert!(!tracker.live_reading().unwrap().tool_running);
+
+        // Burst 2: faster 200 tok/s for 500ms -> sliding-window reading diverges from average.
+        at += Duration::from_millis(200);
+        for _ in 0..=5 {
+            tracker.on_text(&"a".repeat(80), at); // 20 tok every 100ms = 200 tok/s
+            at += Duration::from_millis(100);
+        }
+        let burst2 = tracker.live_reading().unwrap();
+        assert!(burst2.actively_writing);
+        assert!(!burst2.tool_running);
+        assert!(
+            (burst2.reading - 200.0).abs() < 1e-6,
+            "got reading={}",
+            burst2.reading
+        );
+        let avg = burst2.average.expect("turn average populated");
+        assert!(
+            avg < 160.0 && avg > 110.0,
+            "cumulative average must reflect both 100 and 200 tok/s bursts, got {avg}"
+        );
+    }
+
+    #[test]
+    fn worker_tracker_late_tool_input_on_completion_does_not_leak_sub_idle_wait() {
+        let mut tracker = TurnSpeedTracker::default();
+        let t0 = Instant::now();
+
+        // Burst 1: exact 100 tok/s over 500ms (50 written / 0.50s).
+        for step in 0..=5 {
+            tracker.on_text(&"a".repeat(40), t0 + Duration::from_millis(step * 100));
+        }
+
+        // Running tool arrives with empty input ("Bash" = 1 tok over 10ms = 100 tok/s).
+        let t_tool_start = t0 + Duration::from_millis(510);
+        let mut tool = ToolCall::new("late-tool-1", "Bash");
+        tool.state = ToolState::Running;
+        tracker.on_tool(&tool, t_tool_start);
+        assert!(tracker.live_reading().unwrap().tool_running);
+
+        // Tool executes for 800ms (< 1500ms IDLE) and completes with populated input.
+        let t_tool_done = t_tool_start + Duration::from_millis(800);
+        tool.input = "c".repeat(80); // +20 late tokens arriving only on completion
+        tool.output = "command succeeded".into();
+        tool.state = ToolState::Completed;
+        tracker.on_tool(&tool, t_tool_done);
+
+        let paused = tracker.live_reading().unwrap();
+        assert!(!paused.actively_writing);
+        assert!(!paused.tool_running);
+        assert!(
+            (paused.average.unwrap() - 100.0).abs() < 1e-6,
+            "800ms tool execution wait leaked on late input completion: got {:?}",
+            paused.average
+        );
+
+        // Also verify a previously-seen running tool receiving output + late input while still
+        // Running after 700ms (< IDLE) does not leak that wait either.
+        let t_burst2 = t_tool_done + Duration::from_millis(100);
+        for step in 0..=5 {
+            tracker.on_text(&"a".repeat(40), t_burst2 + Duration::from_millis(step * 100));
+        }
+        let t_tool2_start = t_burst2 + Duration::from_millis(510);
+        let mut tool2 = ToolCall::new("late-tool-2", "Bash");
+        tool2.state = ToolState::Running;
+        tracker.on_tool(&tool2, t_tool2_start);
+        tool2.input = "d".repeat(60);
+        tool2.output = "streaming stdout".into();
+        tracker.on_tool(&tool2, t_tool2_start + Duration::from_millis(700));
+        let paused2 = tracker.live_reading().unwrap();
+        assert!(!paused2.actively_writing);
+        assert!(paused2.tool_running);
+        assert!(
+            (paused2.average.unwrap() - 100.0).abs() < 1e-6,
+            "700ms wait leaked on running output+late input: got {:?}",
+            paused2.average
+        );
+
+        let final_rate = tracker
+            .finish(t_tool2_start + Duration::from_millis(750))
+            .expect("final rate measured");
+        assert!(
+            (final_rate - 100.0).abs() < 1e-6,
+            "sub-IDLE wait leaked into final worker rate: got {final_rate}"
+        );
     }
 }

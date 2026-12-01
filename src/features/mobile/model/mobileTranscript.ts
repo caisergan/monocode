@@ -39,6 +39,7 @@ import {
   workSummaryLine,
   type ActivityPhaseKind,
 } from "../../sessions/model/transcriptActivity";
+import { validTokenRate } from "../../../integrations/harness/core/streamSpeed";
 import { TranscriptTurnCache } from "../../sessions/model/transcriptTurnCache";
 
 // The phone renders what AgentTranscript would, from turns the desktop has
@@ -119,6 +120,8 @@ export type MobileTurn = {
   copyText?: string;
   /** Token accounting for the footer's metrics button; Monos leave it out. */
   metrics?: TurnMetrics;
+  /** Measured active-writing speed for this turn, in tokens per second. */
+  outputRate?: number;
   durationMs?: number;
 };
 
@@ -430,6 +433,9 @@ export function mobileTranscript(
             ...(durationMs != null ? { durationMs } : {}),
             ...(!inlineWork && userBlock?.turnMetrics
               ? { metrics: userBlock.turnMetrics }
+              : {}),
+            ...(!inlineWork && validTokenRate(userBlock?.outputRate) != null
+              ? { outputRate: validTokenRate(userBlock?.outputRate) }
               : {}),
           }
         : {}),

@@ -1,6 +1,49 @@
 //! RemoteSession.tsx's host observation and composer restrictions.
 use super::*;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+
+fn same_turn_identity(
+    existing: &monocode_core::agent::TurnInfo,
+    incoming: &monocode_core::agent::TurnInfo,
+) -> bool {
+    if let (Some(a), Some(b)) = (&existing.provider_turn_id, &incoming.provider_turn_id)
+        && a != b
+    {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (existing.started_at, incoming.started_at)
+        && a != b
+    {
+        return false;
+    }
+    if incoming.joined_turn.is_some()
+        && existing.joined_turn.is_none()
+        && existing.started_at.is_some()
+    {
+        return false;
+    }
+    true
+}
+
+fn preserve_turn_output_rates(
+    turns: &mut HashMap<usize, monocode_core::agent::TurnInfo>,
+    sources: &[&HashMap<usize, monocode_core::agent::TurnInfo>],
+) {
+    for (&turn, info) in turns.iter_mut() {
+        if let Some(rate) = info.output_rate.and_then(monocode_core::speed::valid_rate) {
+            info.output_rate = Some(rate);
+            continue;
+        }
+        info.output_rate = sources.iter().find_map(|existing| {
+            existing
+                .get(&turn)
+                .filter(|old| same_turn_identity(old, info))
+                .and_then(|old| old.output_rate)
+                .and_then(monocode_core::speed::valid_rate)
+        });
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -230,18 +273,54 @@ impl Conversation {
                                 .filter_map(|v| v.as_str().map(str::to_owned))
                                 .collect();
                         }
-                        if settings.revision > this.settings.revision
-                            || (initial && settings.revision >= this.settings.revision)
-                        {
-                            this.settings = settings;
-                            this.model = this.settings.model.clone();
-                        }
-                        if let Some((history, turns)) = history {
-                            this.settings.turns = turns.clone();
-                            this.transcript.update(cx, |view, cx| {
-                                view.set_turns(turns);
-                                view.install_prepared_history(history, cx);
-                            });
+                        let update_settings = settings.revision > this.settings.revision
+                            || (initial && settings.revision >= this.settings.revision);
+                        if update_settings || history.is_some() {
+                            let existing_transcript_turns = this.transcript.read(cx).window_turns();
+                            let existing_settings_turns = this.settings.turns.clone();
+                            if update_settings {
+                                this.settings = settings;
+                                preserve_turn_output_rates(
+                                    &mut this.settings.turns,
+                                    &[&existing_transcript_turns, &existing_settings_turns],
+                                );
+                                this.model = this.settings.model.clone();
+                            }
+                            if let Some((history, mut turns)) = history {
+                                let sources = [
+                                    &existing_transcript_turns,
+                                    &existing_settings_turns,
+                                    &this.settings.turns,
+                                ];
+                                preserve_turn_output_rates(&mut turns, &sources);
+                                for source in sources {
+                                    for (&turn, old) in source {
+                                        let same_prompt = match (
+                                            old.started_at,
+                                            history.turn_prompt_sent_at(turn),
+                                        ) {
+                                            (Some(a), Some(b)) => a == b,
+                                            _ => true,
+                                        };
+                                        if !turns.contains_key(&turn)
+                                            && history.has_turn(turn)
+                                            && same_prompt
+                                            && let Some(rate) = old
+                                                .output_rate
+                                                .and_then(monocode_core::speed::valid_rate)
+                                        {
+                                            let mut preserved = old.clone();
+                                            preserved.output_rate = Some(rate);
+                                            turns.insert(turn, preserved);
+                                        }
+                                    }
+                                }
+                                this.settings.turns = turns.clone();
+                                this.transcript.update(cx, |view, cx| {
+                                    view.set_turns(turns);
+                                    view.install_prepared_history(history, cx);
+                                });
+                            }
                         }
                         this.loaded = true;
                         this.history_unloaded = false;

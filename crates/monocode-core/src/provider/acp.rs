@@ -82,6 +82,16 @@ pub(super) struct State {
     /// Whether any usage object in this Antigravity turn reported cache fields,
     /// so `cache_hit_percent` is recomputed across accumulated prompt parts.
     usage_cache_reported: bool,
+    /// Accumulated turn metrics from prior non-cumulative `usage_update` steps
+    /// plus the latest step snapshot, so multi-step tool turns never wipe
+    /// earlier steps while cumulative updates are never double-counted.
+    usage_committed: TurnMetrics,
+    usage_last: Option<TurnMetrics>,
+    usage_update_cache_reported: bool,
+    /// Whether model output or a new tool call occurred since the last
+    /// `usage_update`, allowing per-step providers to distinguish a fresh step
+    /// with identical counters from an immediate duplicate frame.
+    usage_step_advanced: bool,
     /// Latest context window reported by `usage_update` (e.g. Antigravity's
     /// `size` field), reused as a fallback for subagent context rings.
     pub(super) context_window: Option<u64>,
@@ -388,6 +398,10 @@ impl Protocol {
         self.acp.cancelling = false;
         self.acp.trailing.clear();
         self.acp.usage_cache_reported = false;
+        self.acp.usage_committed = TurnMetrics::default();
+        self.acp.usage_last = None;
+        self.acp.usage_update_cache_reported = false;
+        self.acp.usage_step_advanced = false;
         self.acp.options.clear();
         self.acp.settings_applied = false;
         self.acp.spent_effort = false;
@@ -1494,10 +1508,17 @@ impl Protocol {
                         }
                     }
                 }
+                if !text.is_empty() {
+                    self.acp.usage_step_advanced = true;
+                }
                 self.text(&key, &text, kind == "agent_message", events)
             }
             "agent_thought_chunk" | "agent_thought" => {
-                events.push(Event::Reasoning(content_text(&update["content"])))
+                let thought = content_text(&update["content"]);
+                if !thought.is_empty() {
+                    self.acp.usage_step_advanced = true;
+                }
+                events.push(Event::Reasoning(thought))
             }
             "tool_call" | "tool_call_update" | "tool_call_content_chunk" => {
                 let tool = update
@@ -1711,13 +1732,14 @@ impl Protocol {
                 }
                 if is_new {
                     self.acp.message += 1;
+                    self.acp.usage_step_advanced = true;
                 }
             }
             "usage_update" => {
                 if let Some(window) = usage_window(update) {
                     self.acp.context_window = Some(window);
                 }
-                usage_events(update, events);
+                self.acp_record_usage_update(update, events);
             }
             // agy names the conversation during its first turn, at no cost.
             "session_info_update" if self.request.kind == Kind::Antigravity => {
@@ -1822,6 +1844,65 @@ impl Protocol {
         self.metrics.cache_hit_percent = (self.acp.usage_cache_reported && total > 0)
             .then(|| self.metrics.cache_read_tokens as f64 / total as f64 * 100.);
         events.push(Event::Metrics(self.metrics));
+    }
+    /// Record a `usage_update` notification's context and turn metrics.
+    ///
+    /// Per-step providers (Devin / `cognition.ai/*` metadata) emit one
+    /// non-cumulative snapshot per LLM inference step: any distinct frame (or
+    /// frame after a message/thought/tool step boundary) commits the prior step
+    /// even when all counters are monotonically larger, while immediate
+    /// identical duplicates never double-count. Other ACP providers (Grok / Fx)
+    /// may emit cumulative running totals or progressive intra-step frames:
+    /// monotonically non-decreasing frames update the active segment in place,
+    /// and any counter drop commits the prior segment.
+    fn acp_record_usage_update(&mut self, update: &Value, events: &mut Vec<Event>) {
+        if let Some(context) = usage_context_event(update) {
+            events.push(context);
+        }
+        let usage = usage_object(update);
+        let meta = &update["_meta"];
+        let Some(incoming) = usage_metrics(usage, meta) else {
+            return;
+        };
+        let per_step = self.request.kind == Kind::Devin || has_devin_usage_meta(meta);
+        if incoming.cache_hit_percent.is_some()
+            || usage_has_cache_fields(usage)
+            || meta["cognition.ai/cachedReadTokens"].as_u64().is_some()
+        {
+            self.acp.usage_update_cache_reported = true;
+        }
+        if let Some(prev) = self.acp.usage_last {
+            let same = same_usage_counters(incoming, prev);
+            let monotonic = incoming.input_tokens >= prev.input_tokens
+                && incoming.output_tokens >= prev.output_tokens
+                && incoming.cache_read_tokens >= prev.cache_read_tokens
+                && incoming.cache_write_tokens >= prev.cache_write_tokens
+                && incoming.reasoning_tokens >= prev.reasoning_tokens;
+            let commit_prev = if per_step {
+                !same || self.acp.usage_step_advanced
+            } else {
+                !monotonic
+            };
+            if commit_prev {
+                self.acp.usage_committed.input_tokens += prev.input_tokens;
+                self.acp.usage_committed.output_tokens += prev.output_tokens;
+                self.acp.usage_committed.cache_read_tokens += prev.cache_read_tokens;
+                self.acp.usage_committed.cache_write_tokens += prev.cache_write_tokens;
+                self.acp.usage_committed.reasoning_tokens += prev.reasoning_tokens;
+            }
+        }
+        self.acp.usage_last = Some(incoming);
+        self.acp.usage_step_advanced = false;
+        let mut total = self.acp.usage_committed;
+        total.input_tokens += incoming.input_tokens;
+        total.output_tokens += incoming.output_tokens;
+        total.cache_read_tokens += incoming.cache_read_tokens;
+        total.cache_write_tokens += incoming.cache_write_tokens;
+        total.reasoning_tokens += incoming.reasoning_tokens;
+        let prompt = total.input_tokens + total.cache_read_tokens + total.cache_write_tokens;
+        total.cache_hit_percent = (self.acp.usage_update_cache_reported && prompt > 0)
+            .then(|| total.cache_read_tokens as f64 / prompt as f64 * 100.);
+        events.push(Event::Metrics(total));
     }
     /// Steers still unanswered when the turn's prompt settles: Hermes runs a
     /// late steer as a prompt of its own, and Antigravity settles the earlier
@@ -2296,20 +2377,26 @@ fn usage_window(update: &Value) -> Option<u64> {
     .filter(|window| *window > 0)
 }
 
-fn usage_events(update: &Value, events: &mut Vec<Event>) {
-    let usage = update
+fn usage_object(update: &Value) -> &Value {
+    update
         .get("usage")
         .or_else(|| update.get("tokenUsage"))
         .or_else(|| update.get("token_usage"))
-        .unwrap_or(update);
+        .unwrap_or(update)
+}
+
+fn usage_context_event(update: &Value) -> Option<Event> {
+    let usage = usage_object(update);
     let number = |keys: &[&str]| keys.iter().find_map(|key| usage[*key].as_u64());
     let meta = &update["_meta"];
     let input = meta["cognition.ai/inputTokens"]
         .as_u64()
         .or_else(|| number(&["inputTokens", "input_tokens"]));
+    let reasoning = number(&["thoughtTokens", "thought_tokens"]);
     let output = meta["cognition.ai/outputTokens"]
         .as_u64()
-        .or_else(|| number(&["outputTokens", "output_tokens"]));
+        .or_else(|| number(&["outputTokens", "output_tokens"]))
+        .or(reasoning);
     let used = number(&["totalTokens", "used", "usedTokens", "used_tokens"])
         .or_else(|| input.zip(output).map(|(i, o)| i + o));
     let window = number(&[
@@ -2320,20 +2407,47 @@ fn usage_events(update: &Value, events: &mut Vec<Event>) {
         "maxTokens",
         "max_tokens",
     ]);
-    if used.is_some() || window.is_some() {
-        events.push(Event::Context { used, window });
+    (used.is_some() || window.is_some()).then_some(Event::Context { used, window })
+}
+
+#[cfg(test)]
+fn usage_events(update: &Value, events: &mut Vec<Event>) {
+    if let Some(context) = usage_context_event(update) {
+        events.push(context);
     }
+    let usage = usage_object(update);
+    let meta = &update["_meta"];
     if let Some(metrics) = usage_metrics(usage, meta) {
         events.push(Event::Metrics(metrics));
     }
 }
 
+fn has_devin_usage_meta(meta: &Value) -> bool {
+    [
+        "cognition.ai/inputTokens",
+        "cognition.ai/outputTokens",
+        "cognition.ai/cachedReadTokens",
+    ]
+    .iter()
+    .any(|key| meta[*key].as_u64().is_some())
+}
+
+fn same_usage_counters(a: TurnMetrics, b: TurnMetrics) -> bool {
+    a.input_tokens == b.input_tokens
+        && a.output_tokens == b.output_tokens
+        && a.cache_read_tokens == b.cache_read_tokens
+        && a.cache_write_tokens == b.cache_write_tokens
+        && a.reasoning_tokens == b.reasoning_tokens
+}
+
 fn usage_has_cache_fields(usage: &Value) -> bool {
     [
         "cachedReadTokens",
+        "cached_read_tokens",
         "cacheReadTokens",
         "cache_read_input_tokens",
         "cachedWriteTokens",
+        "cached_write_tokens",
         "cacheWriteTokens",
         "cache_creation_input_tokens",
     ]
@@ -2349,22 +2463,27 @@ fn usage_metrics(usage: &Value, meta: &Value) -> Option<TurnMetrics> {
     let input = meta["cognition.ai/inputTokens"]
         .as_u64()
         .or_else(|| number(&["inputTokens", "input_tokens"]));
+    let reasoning = number(&["thoughtTokens", "thought_tokens"]);
+    // ACP outputTokens already includes thoughtTokens; fall back to
+    // thoughtTokens only when outputTokens itself was omitted.
     let output = meta["cognition.ai/outputTokens"]
         .as_u64()
-        .or_else(|| number(&["outputTokens", "output_tokens"]));
+        .or_else(|| number(&["outputTokens", "output_tokens"]))
+        .or(reasoning);
     let read = meta["cognition.ai/cachedReadTokens"].as_u64().or_else(|| {
         number(&[
             "cachedReadTokens",
+            "cached_read_tokens",
             "cacheReadTokens",
             "cache_read_input_tokens",
         ])
     });
     let write = number(&[
         "cachedWriteTokens",
+        "cached_write_tokens",
         "cacheWriteTokens",
         "cache_creation_input_tokens",
     ]);
-    let reasoning = number(&["thoughtTokens", "thought_tokens"]);
     if input.is_none()
         && output.is_none()
         && read.is_none()
@@ -5054,5 +5173,447 @@ mod tests {
             Some("gh pr create --fill")
         );
         assert_eq!(done.output, "https://github.com/acme/app/pull/77\n");
+    }
+
+    #[test]
+    fn antigravity_thought_tokens_fallback_when_output_tokens_omitted() {
+        let (mut p, mut out, prompt) = antigravity_prompting();
+        // When `outputTokens` is omitted, `output_tokens` falls back to `thoughtTokens`
+        // (matching antigravityProtocol.ts) and `reasoning_tokens` records it too.
+        let events = p
+            .frame(
+                json!({"id":prompt["id"],"result":{"stopReason":"end_turn","usage":{
+                    "inputTokens":500,"cachedReadTokens":1500,"thoughtTokens":42}}}),
+                &mut out,
+            )
+            .unwrap();
+        let metrics = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Metrics(m) => Some(*m),
+                _ => None,
+            })
+            .expect("fallback metrics");
+        assert_eq!(
+            (
+                metrics.input_tokens,
+                metrics.output_tokens,
+                metrics.cache_read_tokens,
+                metrics.reasoning_tokens,
+                metrics.cache_hit_percent
+            ),
+            (500, 42, 1500, 42, Some(75.))
+        );
+
+        // Thought-only usage (even without inputTokens) still reports output and reasoning.
+        let (mut p2, mut out2, prompt2) = antigravity_prompting();
+        let events2 = p2
+            .frame(
+                json!({"id":prompt2["id"],"result":{"stopReason":"end_turn","usage":{"thoughtTokens":18}}}),
+                &mut out2,
+            )
+            .unwrap();
+        let m2 = events2
+            .iter()
+            .find_map(|e| match e {
+                Event::Metrics(m) => Some(*m),
+                _ => None,
+            })
+            .expect("thought-only metrics");
+        assert_eq!((m2.output_tokens, m2.reasoning_tokens), (18, 18));
+        assert!(m2.reported());
+    }
+
+    #[test]
+    fn acp_usage_update_accumulates_step_updates_without_double_counting_cumulative() {
+        let metrics_of = |events: &[Event]| -> TurnMetrics {
+            events
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    Event::Metrics(m) => Some(*m),
+                    _ => None,
+                })
+                .expect("metrics event")
+        };
+
+        // 1. Multi-step non-cumulative updates (Devin): step 2 has lower output than step 1,
+        //    step 3 has lower input than step 2 -> earlier steps are accumulated, never wiped.
+        let mut devin = protocol(Kind::Devin);
+        devin.acp.stage = Stage::Prompt;
+        devin.acp.session = "s".into();
+        let mut out = Vec::new();
+        let step1 = devin
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"usage_update","used":10200,"size":200000,
+                    "_meta":{"cognition.ai/inputTokens":1000,"cognition.ai/outputTokens":200,"cognition.ai/cachedReadTokens":9000}}}}),
+                &mut out,
+            )
+            .unwrap();
+        let m1 = metrics_of(&step1);
+        assert_eq!(
+            (m1.input_tokens, m1.output_tokens, m1.cache_read_tokens),
+            (1000, 200, 9000)
+        );
+
+        let step2 = devin
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"usage_update","used":10740,"size":200000,
+                    "_meta":{"cognition.ai/inputTokens":1200,"cognition.ai/outputTokens":40,"cognition.ai/cachedReadTokens":9500}}}}),
+                &mut out,
+            )
+            .unwrap();
+        let m2 = metrics_of(&step2);
+        assert_eq!(
+            (m2.input_tokens, m2.output_tokens, m2.cache_read_tokens),
+            (2200, 240, 18500)
+        );
+
+        let step3 = devin
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"usage_update","used":10580,"size":200000,
+                    "_meta":{"cognition.ai/inputTokens":500,"cognition.ai/outputTokens":80,"cognition.ai/cachedReadTokens":10000}}}}),
+                &mut out,
+            )
+            .unwrap();
+        let m3 = metrics_of(&step3);
+        assert_eq!(
+            (m3.input_tokens, m3.output_tokens, m3.cache_read_tokens),
+            (2700, 320, 28500)
+        );
+        assert!((m3.cache_hit_percent.unwrap() - (28500.0 / 31200.0 * 100.0)).abs() < 1e-9);
+
+        // 2. Cumulative & duplicate updates (Grok / Fx): monotonic frames never double-count.
+        let mut grok = protocol(Kind::Grok);
+        grok.acp.stage = Stage::Prompt;
+        grok.acp.session = "g".into();
+        let u1 = grok
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"g","update":{
+                    "sessionUpdate":"usage_update","usage":{"inputTokens":500,"outputTokens":50}}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            (metrics_of(&u1).input_tokens, metrics_of(&u1).output_tokens),
+            (500, 50)
+        );
+        let dup = grok
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"g","update":{
+                    "sessionUpdate":"usage_update","usage":{"inputTokens":500,"outputTokens":50}}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            (metrics_of(&dup).input_tokens, metrics_of(&dup).output_tokens),
+            (500, 50)
+        );
+        let cum = grok
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"g","update":{
+                    "sessionUpdate":"usage_update","usage":{"inputTokens":1200,"outputTokens":180}}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            (metrics_of(&cum).input_tokens, metrics_of(&cum).output_tokens),
+            (1200, 180)
+        );
+
+        // 3. Mixed: progressive updates within step 1 followed by a new smaller step 2.
+        let mut fx = protocol(Kind::Fx);
+        fx.acp.stage = Stage::Prompt;
+        fx.acp.session = "f".into();
+        let _ = fx
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"f","update":{
+                    "sessionUpdate":"usage_update","usage":{"inputTokens":1000,"outputTokens":50}}}}),
+                &mut out,
+            )
+            .unwrap();
+        let _ = fx
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"f","update":{
+                    "sessionUpdate":"usage_update","usage":{"inputTokens":1000,"outputTokens":200}}}}),
+                &mut out,
+            )
+            .unwrap();
+        let after_tool = fx
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"f","update":{
+                    "sessionUpdate":"usage_update","usage":{"inputTokens":1200,"outputTokens":30}}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                metrics_of(&after_tool).input_tokens,
+                metrics_of(&after_tool).output_tokens
+            ),
+            (2200, 230)
+        );
+
+        // 4. Warm reuse resets accumulated usage_update state for the next turn.
+        let mut next = protocol(Kind::Fx);
+        next.acp = std::mem::take(&mut fx.acp);
+        next.acp_resume_warm(&mut out).unwrap();
+        next.acp.stage = Stage::Prompt;
+        let turn2 = next
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"f","update":{
+                    "sessionUpdate":"usage_update","usage":{"inputTokens":100,"outputTokens":15}}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                metrics_of(&turn2).input_tokens,
+                metrics_of(&turn2).output_tokens
+            ),
+            (100, 15)
+        );
+    }
+
+    #[test]
+    fn devin_usage_update_accumulates_strictly_increasing_steps_and_deduplicates_repeats() {
+        let metrics_of = |events: &[Event]| -> TurnMetrics {
+            events
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    Event::Metrics(m) => Some(*m),
+                    _ => None,
+                })
+                .expect("metrics event")
+        };
+
+        let devin_usage = |input: u64, output: u64, cached: u64| {
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": input + output + cached,
+                        "size": 200_000,
+                        "_meta": {
+                            "cognition.ai/inputTokens": input,
+                            "cognition.ai/outputTokens": output,
+                            "cognition.ai/cachedReadTokens": cached
+                        }
+                    }
+                }
+            })
+        };
+
+        // 1. Step 2 has strictly larger inputTokens, outputTokens, and cachedReadTokens
+        //    than step 1 -> must sum both steps rather than overwriting step 1.
+        let mut devin = protocol(Kind::Devin);
+        devin.acp.stage = Stage::Prompt;
+        devin.acp.session = "s".into();
+        let mut out = Vec::new();
+
+        let s1 = devin.frame(devin_usage(1000, 200, 9000), &mut out).unwrap();
+        let m1 = metrics_of(&s1);
+        assert_eq!(
+            (m1.input_tokens, m1.output_tokens, m1.cache_read_tokens),
+            (1000, 200, 9000)
+        );
+
+        // Immediate duplicate of step 1 (no new step boundary) must NOT double-count.
+        let dup1 = devin.frame(devin_usage(1000, 200, 9000), &mut out).unwrap();
+        let m_dup1 = metrics_of(&dup1);
+        assert_eq!(
+            (
+                m_dup1.input_tokens,
+                m_dup1.output_tokens,
+                m_dup1.cache_read_tokens
+            ),
+            (1000, 200, 9000)
+        );
+
+        // Step 2: every counter is strictly larger than step 1.
+        let s2 = devin
+            .frame(devin_usage(1500, 350, 11000), &mut out)
+            .unwrap();
+        let m2 = metrics_of(&s2);
+        assert_eq!(
+            (m2.input_tokens, m2.output_tokens, m2.cache_read_tokens),
+            (2500, 550, 20000)
+        );
+        assert!((m2.cache_hit_percent.unwrap() - (20000.0 / 22500.0 * 100.0)).abs() < 1e-9);
+
+        // Immediate duplicate of step 2 must NOT double-count.
+        let dup2 = devin
+            .frame(devin_usage(1500, 350, 11000), &mut out)
+            .unwrap();
+        let m_dup2 = metrics_of(&dup2);
+        assert_eq!(
+            (
+                m_dup2.input_tokens,
+                m_dup2.output_tokens,
+                m_dup2.cache_read_tokens
+            ),
+            (2500, 550, 20000)
+        );
+
+        // 2. A distinct step after tool/message activity whose counters happen to match
+        //    the prior step IS committed, while a repeat right after it is still deduped.
+        devin
+            .frame(
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s",
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "call-1",
+                            "title": "Read file",
+                            "kind": "read",
+                            "status": "in_progress"
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        devin
+            .frame(
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "call-1",
+                            "status": "completed"
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        devin
+            .frame(
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Done checking."}
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+
+        let s3 = devin
+            .frame(devin_usage(1500, 350, 11000), &mut out)
+            .unwrap();
+        let m3 = metrics_of(&s3);
+        assert_eq!(
+            (m3.input_tokens, m3.output_tokens, m3.cache_read_tokens),
+            (4000, 900, 31000)
+        );
+
+        let dup3 = devin
+            .frame(devin_usage(1500, 350, 11000), &mut out)
+            .unwrap();
+        let m_dup3 = metrics_of(&dup3);
+        assert_eq!(
+            (
+                m_dup3.input_tokens,
+                m_dup3.output_tokens,
+                m_dup3.cache_read_tokens
+            ),
+            (4000, 900, 31000)
+        );
+
+        // 3. Warm reuse resets `usage_step_advanced` alongside prior step totals.
+        devin
+            .frame(
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Tail"}
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        assert!(devin.acp.usage_step_advanced);
+        let mut next = protocol(Kind::Devin);
+        next.acp = std::mem::take(&mut devin.acp);
+        next.acp_resume_warm(&mut out).unwrap();
+        assert!(!next.acp.usage_step_advanced);
+        next.acp.stage = Stage::Prompt;
+        let t2_s1 = next.frame(devin_usage(500, 80, 1500), &mut out).unwrap();
+        let t2_dup = next.frame(devin_usage(500, 80, 1500), &mut out).unwrap();
+        assert_eq!(
+            (
+                metrics_of(&t2_s1).input_tokens,
+                metrics_of(&t2_s1).output_tokens,
+                metrics_of(&t2_s1).cache_read_tokens
+            ),
+            (500, 80, 1500)
+        );
+        assert_eq!(
+            (
+                metrics_of(&t2_dup).input_tokens,
+                metrics_of(&t2_dup).output_tokens,
+                metrics_of(&t2_dup).cache_read_tokens
+            ),
+            (500, 80, 1500)
+        );
+
+        // 4. Cumulative ACP providers (Grok) still never double-count monotonically
+        //    increasing running totals even across tool calls and message chunks.
+        let mut grok = protocol(Kind::Grok);
+        grok.acp.stage = Stage::Prompt;
+        grok.acp.session = "g".into();
+        let g1 = grok
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"g","update":{
+                    "sessionUpdate":"usage_update","usage":{"inputTokens":500,"outputTokens":50}}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            (metrics_of(&g1).input_tokens, metrics_of(&g1).output_tokens),
+            (500, 50)
+        );
+        grok.frame(
+            json!({"method":"session/update","params":{"sessionId":"g","update":{
+                "sessionUpdate":"tool_call","toolCallId":"g-tool","title":"Search","kind":"search","status":"completed"}}}),
+            &mut out,
+        )
+        .unwrap();
+        grok.frame(
+            json!({"method":"session/update","params":{"sessionId":"g","update":{
+                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Found it"}}}}),
+            &mut out,
+        )
+        .unwrap();
+        let g2 = grok
+            .frame(
+                json!({"method":"session/update","params":{"sessionId":"g","update":{
+                    "sessionUpdate":"usage_update","usage":{"inputTokens":1200,"outputTokens":180}}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            (metrics_of(&g2).input_tokens, metrics_of(&g2).output_tokens),
+            (1200, 180)
+        );
     }
 }

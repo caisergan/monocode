@@ -78,17 +78,43 @@ impl Store {
             self.shared_blocks(id)
         }
     }
+    /// The first block ID inside an indexed Mono's current window. Used as a
+    /// stable anchor to detect window shifts across restarts so sidecar
+    /// `settings.turns` offsets from an older window never collide with newer
+    /// turns.
+    pub(super) fn shared_window_first_block_id(
+        &self,
+        original: &str,
+        from: i64,
+    ) -> Result<Option<String>, String> {
+        sql(self
+            .conn
+            .query_row(
+                "SELECT block_id FROM mono_blocks WHERE session_id=?1 AND seq>=?2 ORDER BY seq LIMIT 1",
+                params![original, from],
+                |row| row.get::<_, String>(0),
+            )
+            .optional())
+    }
+    /// Whether any blocks precede `from` in an indexed Mono.
+    pub(super) fn shared_window_has_older_blocks(
+        &self,
+        original: &str,
+        from: i64,
+    ) -> Result<bool, String> {
+        sql(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mono_blocks WHERE session_id=?1 AND seq<?2)",
+            params![original, from],
+            |row| row.get::<_, bool>(0),
+        ))
+    }
     /// The cursor for the page before the window, if anything precedes it.
     pub(crate) fn shared_history_before(&self, id: i64) -> Result<Option<i64>, String> {
         let original = self.persisted_session_id(id)?;
         let Some(from) = self.shared_window(id, &original)? else {
             return Ok(None);
         };
-        let older = sql(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mono_blocks WHERE session_id=?1 AND seq<?2)",
-            params![original, from],
-            |row| row.get::<_, bool>(0),
-        ))?;
+        let older = self.shared_window_has_older_blocks(&original, from)?;
         Ok(older.then_some(from))
     }
     /// The turns before `before`: one page, or with `all` everything older.

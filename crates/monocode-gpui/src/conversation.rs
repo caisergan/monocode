@@ -1537,6 +1537,20 @@ impl Conversation {
                         if let Some(swarm) = update.swarm.filter(|_| !stopping || finished) {
                             this.apply_swarm_state(swarm, cx);
                         }
+                        if !finished && !stopping {
+                            if !this.is_remote() || update.live_speed.is_some() {
+                                this.live_speed
+                                    .observe_worker(update.live_speed, Instant::now());
+                            }
+                            if !update.approvals.is_empty() || !update.questions.is_empty() {
+                                if this.live_speed.is_worker_driven() {
+                                    this.live_speed.pause();
+                                } else {
+                                    let tokens = this.transcript.read(cx).live_output_tokens();
+                                    this.live_speed.sample_and_pause(tokens, Instant::now());
+                                }
+                            }
+                        }
                         if !stopping {
                             this.approvals.extend(update.approvals);
                         }
@@ -1631,8 +1645,16 @@ impl Conversation {
                             this.approvals.clear();
                             this.questions.clear();
                             this.controls = None;
+                            let final_tokens = (!remote_detached
+                                && update.output_rate.is_none()
+                                && !this.live_speed.is_worker_driven())
+                            .then(|| this.transcript.read(cx).live_output_tokens());
                             this.transcript.update(cx, |v, cx| v.streaming(false, cx));
-                            this.record_live_speed(cx);
+                            if remote_detached {
+                                let _ = this.end_live_speed(None);
+                            } else {
+                                this.record_live_speed(update.output_rate, final_tokens, cx);
+                            }
                             let model_id = turn_model_id.clone();
                             // The runtime saved the receipt's stop; settings save the
                             // view's copy next, so it must agree.
@@ -1689,7 +1711,18 @@ impl Conversation {
             .wrapping_add(1)
             .max(monocode_core::time::now_ms() & 0xffff_ffff);
         self.summary.updated_at = monocode_core::time::now_ms();
-        self.transcript.update(cx, |v, cx| v.streaming(true, cx));
+        let attaching_remote = self.is_remote()
+            && self
+                .settings
+                .remote_action
+                .as_ref()
+                .is_some_and(|action| action["type"] == "attach");
+        self.transcript.update(cx, |v, cx| {
+            v.streaming(true, cx);
+            if attaching_remote {
+                v.attach_live_turn();
+            }
+        });
         self.begin_live_speed(cx);
         self.summary.has_messages = true;
     }
@@ -2993,9 +3026,14 @@ impl Conversation {
         self.questions.clear();
         self.controls = None;
         self.status = "Ready".into();
+        let final_tokens = (!self.live_speed.is_worker_driven())
+            .then(|| self.transcript.read(cx).live_output_tokens());
         self.transcript
             .update(cx, |view, cx| view.stop_streaming(cx));
-        self.record_live_speed(cx);
+        if self.record_live_speed(None, final_tokens, cx) && !self.is_remote() {
+            self.settings.turns = self.transcript.read(cx).window_turns();
+            self.save_settings(cx);
+        }
         self.note_subagents_changed(cx);
         self.review
             .update(cx, |review, cx| review.set_busy(false, cx));
@@ -3557,18 +3595,14 @@ impl Conversation {
                             )
                         },
                     )
-                    .when_some(speed, |d, (rate, live)| {
+                    .when_some(speed, |d, (rate, state)| {
                         let shown = live_speed::speed_label(rate);
                         d.child(
                             div()
                                 .id("turn-speed")
                                 .debug_selector(|| "turn-speed".into())
                                 .role(Role::Status)
-                                .aria_label(if live {
-                                    format!("Writing {shown}")
-                                } else {
-                                    format!("Last prompt averaged {shown}")
-                                })
+                                .aria_label(state.aria_label(&shown))
                                 .flex_shrink_0()
                                 .text_size(px(11.))
                                 .line_height(px(16.))

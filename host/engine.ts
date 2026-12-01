@@ -7,6 +7,7 @@ import {
   applyHarnessEvent,
   stopStreaming,
 } from "../src/integrations/harness/core/apply";
+import { TurnSpeedTracker } from "../src/integrations/harness/core/streamSpeed";
 import { resolveModel } from "../src/features/sessions/model/models";
 import { isVisionImage } from "../src/features/sessions/model/attachments";
 import type {
@@ -452,6 +453,7 @@ export class HostEngine {
       value: HostSession;
       events: HarnessEvent[];
       timer?: ReturnType<typeof setTimeout>;
+      speed: TurnSpeedTracker;
     }
   >();
   private retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -720,6 +722,7 @@ export class HostEngine {
           await provider.stop(id);
           this.flush(id);
           const latest = this.store.session(id);
+          const outputRate = this.live.get(id)?.speed.finish(Date.now());
           if (latest.runId === runId && latest.status === "running")
             this.save(
               this.settled(
@@ -727,6 +730,8 @@ export class HostEngine {
                 "interrupted",
                 "Session storage failed during this turn. Inspect its work before continuing.",
                 latest.updatedAt,
+                undefined,
+                outputRate,
               ),
               { type: "interrupted", reason: "persistence failure" },
             );
@@ -1098,6 +1103,7 @@ export class HostEngine {
               },
             };
             const { id, cwd, model, modelSettings } = value.session;
+            this.live.get(id)?.speed.pause();
             effect = () => {
               void Promise.resolve()
                 .then(() =>
@@ -1259,7 +1265,11 @@ export class HostEngine {
     const provider = this.provider(session.harness);
     const active = { runId: runId!, done: Promise.resolve(), cancelled: false, persistenceFailed: false };
     this.running.set(session.id, active);
-    this.live.set(session.id, { value, events: [] });
+    this.live.set(session.id, {
+      value,
+      events: [],
+      speed: new TurnSpeedTracker(),
+    });
     active.done = Promise.resolve()
       .then(async () => {
         let error: string | undefined;
@@ -1289,6 +1299,7 @@ export class HostEngine {
         // a follow-up can race cleanup and have its newly spawned child killed.
         await provider.stop(session.id);
         this.flush(session.id);
+        const outputRate = this.live.get(session.id)?.speed.finish(Date.now());
         this.live.delete(session.id);
         const latest = this.store.session(session.id);
         if (latest.runId === runId) {
@@ -1308,7 +1319,14 @@ export class HostEngine {
                 ? "error"
                 : undefined;
           this.save(
-            this.settled(latest, status, message, Date.now(), noticeKind),
+            this.settled(
+              latest,
+              status,
+              message,
+              Date.now(),
+              noticeKind,
+              outputRate,
+            ),
             { type: "settled", error, cancelled: active.cancelled },
           );
         }
@@ -1334,6 +1352,7 @@ export class HostEngine {
     const live = this.live.get(id);
     if (!live || live.value.runId !== runId || live.value.status !== "running")
       return;
+    live.speed.observe(event, Date.now());
     const session = applyHarnessEvent(live.value.session, event);
     if (session === live.value.session) return;
     live.value = { ...live.value, session };
@@ -1353,8 +1372,9 @@ export class HostEngine {
     message?: string,
     endedAt = Date.now(),
     noticeKind?: "interrupt" | "error",
+    outputRate?: number,
   ): HostSession {
-    const stopped = stopStreaming(value.session, endedAt);
+    const stopped = stopStreaming(value.session, endedAt, outputRate);
     const session = {
       ...stopped,
       blocks: stopped.blocks.map((block) =>

@@ -314,4 +314,37 @@ mod tests {
             "New queued prompt"
         );
     }
+    #[test]
+    fn confirmed_rewind_drops_removed_turn_output_rate_without_leaking_to_replacement() {
+        let blocks = json!([
+            {"id":"u1","role":"user","text":"First","providerTurnId":"t1","startedAt":100,"durationMs":2000,"outputRate":42.5},
+            {"id":"a1","role":"assistant","text":"Answer 1"},
+            {"id":"u2","role":"user","text":"Second","providerTurnId":"t2","startedAt":5000,"durationMs":3000,"outputRate":99.0},
+            {"id":"a2","role":"assistant","text":"Answer 2"}
+        ]);
+        let (mut store, id) = fixture(blocks);
+        let rows = store.load(id).unwrap().rows;
+        let initial = store.agent_settings(id).unwrap().unwrap();
+        assert_eq!(initial.turns[&1].output_rate, Some(42.5));
+        assert_eq!(initial.turns[&3].output_rate, Some(99.0));
+        // Persist sidecar so it also contains turn 3's output_rate before rewind.
+        store.save_agent_settings(id, &initial).unwrap();
+
+        let edit = store.prepare_edit_last_turn(id, &rows, None).unwrap();
+        store.finish_edit_last_turn(id, &edit, "thread").unwrap();
+
+        let after_rewind = store.agent_settings(id).unwrap().unwrap();
+        assert_eq!(after_rewind.turns.len(), 1);
+        assert_eq!(after_rewind.turns[&1].output_rate, Some(42.5));
+        assert!(!after_rewind.turns.contains_key(&3));
+
+        // Appending a brand-new replacement turn at row offset 3 must not inherit 99.0.
+        let mut next = store.shared_blocks(id).unwrap();
+        next.push(json!({"id":"u2-new","role":"user","text":"Replacement","providerTurnId":"t3","startedAt":9000,"durationMs":1500}));
+        next.push(json!({"id":"a2-new","role":"assistant","text":"Fresh answer"}));
+        store.shared_store_blocks(id, &next).unwrap();
+        let replaced = store.agent_settings(id).unwrap().unwrap();
+        assert_eq!(replaced.turns[&1].output_rate, Some(42.5));
+        assert_eq!(replaced.turns[&3].output_rate, None);
+    }
 }

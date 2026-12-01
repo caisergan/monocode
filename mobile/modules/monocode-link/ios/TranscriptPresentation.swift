@@ -899,11 +899,17 @@ final class TranscriptRowModel {
       // A Mono's chat has no copy button or time under its replies.
       if !style.agent.isEmpty { break }
       let metrics = action["metrics"] as? [String: Any] ?? [:]
+      let hasRate = (action["outputRate"] as? Double).map { $0.isFinite && $0 > 0 } ?? false
+      let hasCacheHit = (metrics["cacheHitPercent"] as? Double).map(\.isFinite) ?? false
+      let hasCost = (metrics["costUsd"] as? Double).map { $0.isFinite && $0 >= 0 } ?? false
       let hasMetrics =
-        metrics["cacheHitPercent"] is NSNumber
-        || ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"].contains {
-          (metrics[$0] as? Double ?? 0) > 0
-        }
+        hasRate
+        || hasCacheHit
+        || hasCost
+        || ["inputTokens", "outputTokens", "reasoningTokens", "cacheReadTokens", "cacheWriteTokens"]
+          .contains {
+            (metrics[$0] as? Double ?? 0) > 0
+          }
       var x: CGFloat = 16
       for (name, enabled) in [
         ("copy", !(action["copyText"] as? String ?? "").isEmpty), ("metrics", hasMetrics),

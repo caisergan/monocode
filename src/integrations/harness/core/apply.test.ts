@@ -1295,15 +1295,203 @@ describe("applyHarnessEvent turn metrics", () => {
       type: "turn.metrics",
       inputTokens: 1_000,
       outputTokens: 250,
+      reasoningTokens: 120,
       cacheReadTokens: 800,
       cacheHitPercent: 44.4,
+      costUsd: 0.0125,
     });
     expect(session.blocks[0]?.turnMetrics).toEqual({
       inputTokens: 1_000,
       outputTokens: 250,
+      reasoningTokens: 120,
       cacheReadTokens: 800,
       cacheHitPercent: 44.4,
+      costUsd: 0.0125,
     });
+  });
+
+  it("keeps steered-turn turnMetrics, durationMs, and outputRate on the root user block", () => {
+    let session = appendUser(newSession("codex", "/repo"), "Root prompt");
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "First part",
+    });
+    session = appendSteerUser(session, "Pivot mid-turn");
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "Second part",
+    });
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      inputTokens: 400,
+      outputTokens: 180,
+      reasoningTokens: 50,
+      costUsd: 0.008,
+    });
+    const endedAt = (session.blocks[0].startedAt ?? 0) + 12_000;
+    session = stopStreaming(session, endedAt, 84.5);
+
+    const rootUser = session.blocks[0];
+    const steeredUser = session.blocks.find(
+      (block) => block.role === "user" && block.sentAt != null,
+    );
+    expect(rootUser.turnMetrics).toEqual({
+      inputTokens: 400,
+      outputTokens: 180,
+      reasoningTokens: 50,
+      costUsd: 0.008,
+    });
+    expect(rootUser.durationMs).toBe(12_000);
+    expect(rootUser.outputRate).toBe(84.5);
+    expect(steeredUser?.turnMetrics).toBeUndefined();
+    expect(steeredUser?.durationMs).toBeUndefined();
+    expect(steeredUser?.outputRate).toBeUndefined();
+
+    // A second stopStreaming call without outputRate must never wipe it.
+    const resaved = stopStreaming(session, endedAt + 5_000);
+    expect(resaved.blocks[0]?.outputRate).toBe(84.5);
+    expect(resaved.blocks[0]?.durationMs).toBe(12_000);
+  });
+
+  it("falls back to the last user block when every user block has sentAt", () => {
+    let session = newSession("codex", "/repo");
+    session = {
+      ...session,
+      blocks: [
+        { id: "u1", role: "user", text: "First", sentAt: 1000 },
+        { id: "u2", role: "user", text: "Second", sentAt: 2000 },
+      ],
+    };
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      outputTokens: 42,
+    });
+    expect(session.blocks[0]?.turnMetrics).toBeUndefined();
+    expect(session.blocks[1]?.turnMetrics).toEqual({ outputTokens: 42 });
+  });
+
+  it("attaches turnMetrics, durationMs, and outputRate to a Mono new-turn user block carrying both sentAt and startedAt", () => {
+    let session = appendUser(newSession("codex", "/repo"), "Earlier turn");
+    const turn1EndedAt = (session.blocks[0].startedAt ?? 0) + 4_000;
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "First reply",
+    });
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      outputTokens: 100,
+    });
+    session = stopStreaming(session, turn1EndedAt, 50);
+
+    // Mono new-turn acknowledgement preserves the outbox sentAt while adding startedAt.
+    const turn2StartedAt = turn1EndedAt + 2_000;
+    session = {
+      ...session,
+      busy: true,
+      blocks: [
+        ...session.blocks,
+        {
+          id: "mono-new-turn",
+          role: "user",
+          text: "Second turn from Mono outbox",
+          sentAt: turn1EndedAt + 1_000,
+          startedAt: turn2StartedAt,
+        },
+      ],
+    };
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "Second reply",
+    });
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      inputTokens: 500,
+      outputTokens: 220,
+    });
+    session = stopStreaming(session, turn2StartedAt + 7_500, 92.4);
+
+    const turn1User = session.blocks[0];
+    const turn2User = session.blocks.find(
+      (block) => block.id === "mono-new-turn",
+    );
+    expect(turn1User.turnMetrics).toEqual({ outputTokens: 100 });
+    expect(turn1User.durationMs).toBe(4_000);
+    expect(turn1User.outputRate).toBe(50);
+
+    expect(turn2User?.turnMetrics).toEqual({
+      inputTokens: 500,
+      outputTokens: 220,
+    });
+    expect(turn2User?.durationMs).toBe(7_500);
+    expect(turn2User?.outputRate).toBe(92.4);
+  });
+
+  it("skips trailing draft and queued outbox user blocks for turnMetrics, durationMs, and outputRate", () => {
+    let session = appendUser(newSession("claude", "/repo"), "Active root turn");
+    const rootStartedAt = session.blocks[0].startedAt ?? 0;
+    session = applyHarnessEvent(session, {
+      type: "message.delta",
+      text: "Working on it",
+    });
+
+    // Trailing queued outbox user bubble + trailing unsent draft user bubble.
+    session = {
+      ...session,
+      blocks: [
+        ...session.blocks,
+        {
+          id: "queued-bubble",
+          role: "user",
+          text: "Queued next prompt",
+          sentAt: rootStartedAt + 1_000,
+          startedAt: rootStartedAt + 1_000,
+        },
+        {
+          id: "draft-bubble",
+          role: "user",
+          text: "Unsent draft prompt",
+          draft: true,
+        },
+      ],
+      queuedMessages: [
+        {
+          id: "queued-msg-1",
+          blockId: "queued-bubble",
+          text: "Queued next prompt",
+          attachments: [],
+        },
+      ],
+    };
+
+    session = applyHarnessEvent(session, {
+      type: "turn.metrics",
+      inputTokens: 300,
+      outputTokens: 150,
+    });
+    session = stopStreaming(session, rootStartedAt + 9_000, 77.5);
+
+    const rootUser = session.blocks[0];
+    const queuedUser = session.blocks.find(
+      (block) => block.id === "queued-bubble",
+    );
+    const draftUser = session.blocks.find(
+      (block) => block.id === "draft-bubble",
+    );
+
+    expect(rootUser.turnMetrics).toEqual({
+      inputTokens: 300,
+      outputTokens: 150,
+    });
+    expect(rootUser.durationMs).toBe(9_000);
+    expect(rootUser.outputRate).toBe(77.5);
+
+    expect(queuedUser?.turnMetrics).toBeUndefined();
+    expect(queuedUser?.durationMs).toBeUndefined();
+    expect(queuedUser?.outputRate).toBeUndefined();
+
+    expect(draftUser?.turnMetrics).toBeUndefined();
+    expect(draftUser?.durationMs).toBeUndefined();
+    expect(draftUser?.outputRate).toBeUndefined();
   });
 });
 

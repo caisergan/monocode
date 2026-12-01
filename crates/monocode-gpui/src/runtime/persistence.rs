@@ -111,12 +111,23 @@ pub(super) fn save_turn_receipt(
     store: &Database,
     session: i64,
     turn: usize,
-    info: monocode_core::agent::TurnInfo,
+    mut info: monocode_core::agent::TurnInfo,
 ) -> Result<(), String> {
     let store = locked(store)?;
     // The picker/composer may have changed during the run. Update only its
-    // immutable turn receipts, using the latest settings revision.
+    // immutable turn receipts, using the latest settings revision, and never
+    // clobber an existing valid `output_rate` with `None`.
     let mut settings = store.agent_settings(session)?.unwrap_or_default();
+    info.output_rate = info
+        .output_rate
+        .and_then(monocode_core::speed::valid_rate)
+        .or_else(|| {
+            settings
+                .turns
+                .get(&turn)
+                .and_then(|existing| existing.output_rate)
+                .and_then(monocode_core::speed::valid_rate)
+        });
     settings.turns.insert(turn, info);
     store.save_agent_settings(session, &settings)
 }
@@ -252,6 +263,104 @@ mod tests {
         assert_eq!(saved.turns[&1].duration_ms, 9000);
         assert_eq!(saved.turns[&1].provider_turn_id.as_deref(), Some("turn-id"));
         assert_eq!(store.load(id).unwrap().rows, transcript.rows);
+    }
+
+    #[test]
+    fn save_turn_receipt_preserves_existing_valid_output_rate_when_incoming_is_none() {
+        let (store, id, _) = conversation();
+        // Initial receipt with output_rate: None, followed by a settled receipt with Some(72.5).
+        save_turn_receipt(
+            &store,
+            id,
+            1,
+            monocode_core::agent::TurnInfo {
+                output_rate: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        save_turn_receipt(
+            &store,
+            id,
+            1,
+            monocode_core::agent::TurnInfo {
+                output_rate: Some(72.5),
+                duration_ms: 4000,
+                duration_known: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = locked(&store).unwrap().agent_settings(id).unwrap().unwrap();
+        assert_eq!(saved.turns[&1].output_rate, Some(72.5));
+        // A later settlement with output_rate: None (e.g. cancelled drain after stop)
+        // must not wipe the valid rate already saved for turn 1.
+        save_turn_receipt(
+            &store,
+            id,
+            1,
+            monocode_core::agent::TurnInfo {
+                output_rate: None,
+                duration_ms: 4200,
+                duration_known: true,
+                stopped: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = locked(&store).unwrap().agent_settings(id).unwrap().unwrap();
+        assert_eq!(saved.turns[&1].output_rate, Some(72.5));
+        assert!(saved.turns[&1].stopped);
+
+        // Legacy row store (without blocks_json) also preserves existing valid output_rate
+        // against incoming None and accepts a newer valid worker rate.
+        let legacy_store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let legacy_session = legacy_store.create("codex", "/project").unwrap();
+        let legacy: Database = Arc::new(Mutex::new(legacy_store));
+        save_turn_receipt(
+            &legacy,
+            legacy_session.id,
+            1,
+            monocode_core::agent::TurnInfo {
+                output_rate: Some(72.5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        save_turn_receipt(
+            &legacy,
+            legacy_session.id,
+            1,
+            monocode_core::agent::TurnInfo {
+                output_rate: None,
+                stopped: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = locked(&legacy)
+            .unwrap()
+            .agent_settings(legacy_session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.turns[&1].output_rate, Some(72.5));
+        save_turn_receipt(
+            &legacy,
+            legacy_session.id,
+            1,
+            monocode_core::agent::TurnInfo {
+                output_rate: Some(81.0),
+                stopped: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = locked(&legacy)
+            .unwrap()
+            .agent_settings(legacy_session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.turns[&1].output_rate, Some(81.0));
     }
 
     #[test]

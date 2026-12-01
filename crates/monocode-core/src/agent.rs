@@ -255,13 +255,13 @@ pub struct ContinuedFrom {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TurnMetrics {
-    #[serde(alias = "inputTokens")]
+    #[serde(alias = "inputTokens", deserialize_with = "null_as_zero")]
     pub input_tokens: u64,
-    #[serde(alias = "outputTokens")]
+    #[serde(alias = "outputTokens", deserialize_with = "null_as_zero")]
     pub output_tokens: u64,
-    #[serde(alias = "cacheReadTokens")]
+    #[serde(alias = "cacheReadTokens", deserialize_with = "null_as_zero")]
     pub cache_read_tokens: u64,
-    #[serde(alias = "cacheWriteTokens")]
+    #[serde(alias = "cacheWriteTokens", deserialize_with = "null_as_zero")]
     pub cache_write_tokens: u64,
     #[serde(alias = "cacheHitPercent")]
     pub cache_hit_percent: Option<f64>,
@@ -269,7 +269,11 @@ pub struct TurnMetrics {
     #[serde(alias = "cacheTtlSeconds", skip_serializing_if = "Option::is_none")]
     pub cache_ttl_seconds: Option<u64>,
     /// The part of the output the model spent thinking, where the provider counts it.
-    #[serde(alias = "reasoningTokens", skip_serializing_if = "is_zero")]
+    #[serde(
+        alias = "reasoningTokens",
+        deserialize_with = "null_as_zero",
+        skip_serializing_if = "is_zero"
+    )]
     pub reasoning_tokens: u64,
     /// What the turn's tokens cost at the provider's list price, in dollars.
     #[serde(alias = "costUsd", skip_serializing_if = "Option::is_none")]
@@ -278,6 +282,12 @@ pub struct TurnMetrics {
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
+fn null_as_zero<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or(0))
+}
 impl TurnMetrics {
     pub fn reported(self) -> bool {
         self.input_tokens > 0
@@ -285,6 +295,8 @@ impl TurnMetrics {
             || self.cache_read_tokens > 0
             || self.cache_write_tokens > 0
             || self.cache_hit_percent.is_some()
+            || self.reasoning_tokens > 0
+            || self.cost_usd.is_some_and(|c| c.is_finite() && c >= 0.0)
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -333,4 +345,39 @@ pub struct Question {
 pub struct Control {
     pub id: String,
     pub decision: Decision,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_metrics_reported_accepts_zero_cost_and_rejects_invalid_cost() {
+        assert!(!TurnMetrics::default().reported());
+        assert!(TurnMetrics {
+            cost_usd: Some(0.0),
+            ..Default::default()
+        }
+        .reported());
+        assert!(TurnMetrics {
+            cost_usd: Some(0.0125),
+            ..Default::default()
+        }
+        .reported());
+        assert!(!TurnMetrics {
+            cost_usd: Some(-0.01),
+            ..Default::default()
+        }
+        .reported());
+        assert!(!TurnMetrics {
+            cost_usd: Some(f64::NAN),
+            ..Default::default()
+        }
+        .reported());
+        assert!(!TurnMetrics {
+            cost_usd: Some(f64::INFINITY),
+            ..Default::default()
+        }
+        .reported());
+    }
 }

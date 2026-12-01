@@ -598,3 +598,208 @@ fn ambiguous_legacy_requests_block_send_retry_and_restore_without_consuming_draf
         })
     });
 }
+
+#[gpui::test]
+fn remote_snapshot_refresh_preserves_measured_output_rate_and_prefers_host_rate(
+    cx: &mut TestAppContext,
+) {
+    use monocode_core::agent::TurnInfo;
+    use monocode_core::transcript::Row;
+
+    let view = conversation(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            // 1. Existing locally measured output_rate is preserved when host snapshot has None.
+            let mut existing = HashMap::new();
+            existing.insert(
+                1,
+                TurnInfo {
+                    output_rate: Some(64.5),
+                    duration_ms: 3000,
+                    duration_known: true,
+                    ..Default::default()
+                },
+            );
+            let mut projected = HashMap::new();
+            projected.insert(
+                1,
+                TurnInfo {
+                    output_rate: None,
+                    duration_ms: 3000,
+                    duration_known: true,
+                    ..Default::default()
+                },
+            );
+            preserve_turn_output_rates(&mut projected, &[&existing]);
+            assert_eq!(projected[&1].output_rate, Some(64.5));
+
+            // 2. Host-supplied valid outputRate takes precedence over local rate.
+            projected.get_mut(&1).unwrap().output_rate = Some(92.0);
+            preserve_turn_output_rates(&mut projected, &[&existing]);
+            assert_eq!(projected[&1].output_rate, Some(92.0));
+
+            // 3. Invalid host outputRate falls back to valid existing rate.
+            projected.get_mut(&1).unwrap().output_rate = Some(f64::NAN);
+            preserve_turn_output_rates(&mut projected, &[&existing]);
+            assert_eq!(projected[&1].output_rate, Some(64.5));
+
+            // 3b. A rewound/replaced turn with different started_at or provider_turn_id
+            //     must NOT inherit the previous turn's output_rate at the same row offset.
+            existing.get_mut(&1).unwrap().started_at = Some(1_000);
+            existing.get_mut(&1).unwrap().provider_turn_id = Some("turn-old".into());
+            let mut replaced = HashMap::new();
+            replaced.insert(
+                1,
+                TurnInfo {
+                    started_at: Some(9_000),
+                    provider_turn_id: Some("turn-new".into()),
+                    duration_ms: 1500,
+                    duration_known: true,
+                    ..Default::default()
+                },
+            );
+            preserve_turn_output_rates(&mut replaced, &[&existing]);
+            assert_eq!(replaced[&1].output_rate, None);
+
+            // 4. PreparedHistory::has_turn recognizes prompt turns and skips non-prompts.
+            let history = crate::transcript::PreparedHistory::new(
+                vec![
+                    Row {
+                        role: "user".into(),
+                        text: "Hello".into(),
+                        first: true,
+                        sent_at: None,
+                    },
+                    Row {
+                        role: "assistant".into(),
+                        text: "World".into(),
+                        first: true,
+                        sent_at: None,
+                    },
+                ],
+                false,
+            );
+            assert!(history.has_turn(1));
+            assert!(!history.has_turn(0));
+            assert!(!history.has_turn(2));
+            let _ = (view, cx);
+        });
+    });
+}
+
+#[gpui::test]
+fn remote_mid_turn_attach_targets_active_turn_and_seeds_baseline_and_detach_skips_stamp(
+    cx: &mut TestAppContext,
+) {
+    use monocode_core::agent::TurnInfo;
+    use monocode_core::transcript::Row;
+    use std::time::{Duration, Instant};
+
+    let row = |role: &str, text: &str| Row {
+        role: role.into(),
+        text: text.into(),
+        first: true,
+        sent_at: None,
+    };
+
+    let view = conversation(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            // Snapshot loaded with completed turn 1 + already-running turn 2 with partial reply.
+            let existing_rows = vec![
+                row("user", "Turn 1"),
+                row("assistant", "Turn 1 reply"),
+                row("user", "Turn 2 prompt"),
+                row("assistant", &"a".repeat(400)), // 100 tokens already present at attach time
+            ];
+            let mut turns = HashMap::new();
+            turns.insert(
+                1,
+                TurnInfo {
+                    duration_ms: 2000,
+                    duration_known: true,
+                    output_rate: Some(50.0),
+                    ..Default::default()
+                },
+            );
+            turns.insert(
+                3,
+                TurnInfo {
+                    started_at: Some(1_000),
+                    duration_known: false,
+                    ..Default::default()
+                },
+            );
+            view.transcript.update(cx, |t, cx| {
+                t.set_turns(turns);
+                t.install_prepared_history(
+                    crate::transcript::PreparedHistory::new(existing_rows, false),
+                    cx,
+                );
+            });
+
+            // Attach to running remote turn via begin_turn with remote_action = attach.
+            view.settings.remote_action = Some(json!({"type": "attach"}));
+            view.begin_turn(cx);
+
+            // live_start points at turn 2's prompt (row 2), NOT source.len() (4),
+            // so active_turn() is Some(3) and pre-existing text is baseline-seeded.
+            assert_eq!(view.transcript.read(cx).active_turn(), Some(3));
+            assert!((view.transcript.read(cx).live_output_tokens() - 100.0).abs() < 1e-6);
+            assert!(
+                view.speed_read_out(cx).is_none(),
+                "pre-existing partial text must not read as an instantaneous burst"
+            );
+
+            // Unchanged ticks at baseline (100 tokens) keep speed None.
+            let mut at = Instant::now();
+            at += Duration::from_millis(250);
+            view.live_speed.sample(100.0, at);
+            assert!(view.speed_read_out(cx).is_none());
+
+            // Streaming new tokens above baseline (100 -> 200 at 100 tok/s) is measured cleanly.
+            for tokens in [125.0, 150.0, 175.0, 200.0] {
+                at += Duration::from_millis(250);
+                view.live_speed.sample(tokens, at);
+            }
+            let (rate, state) = view.speed_read_out(cx).expect("post-attach live speed");
+            assert_eq!(state, live_speed::SpeedState::Writing);
+            assert!((rate - 100.0).abs() < 1e-6, "got {rate}");
+
+            // Simulate remote detach: clear live_speed WITHOUT stamping incomplete output_rate.
+            view.busy = false;
+            view.remote_state.detached = true;
+            view.transcript.update(cx, |t, cx| t.streaming(false, cx));
+            let _ = view.end_live_speed(None);
+            assert!(
+                view.transcript.read(cx).turns[&3].output_rate.is_none(),
+                "detached remote turn must not stamp an incomplete output_rate"
+            );
+            assert!(view.live_speed.reading().is_none());
+
+            // Re-attach and settle cleanly: active_turn() receives the recorded output_rate.
+            view.remote_state.detached = false;
+            view.transcript
+                .update(cx, |t, _| t.turns.get_mut(&3).unwrap().duration_known = false);
+            view.settings.remote_action = Some(json!({"type": "attach"}));
+            view.begin_turn(cx);
+            assert_eq!(view.transcript.read(cx).active_turn(), Some(3));
+            let mut at = Instant::now() - Duration::from_millis(750);
+            for tokens in [125.0, 150.0, 175.0] {
+                view.live_speed.sample(tokens, at);
+                at += Duration::from_millis(250);
+            }
+            view.transcript.update(cx, |t, cx| {
+                t.patch(3, vec![row("assistant", &"a".repeat(800))], cx);
+            });
+            let final_tokens = view.transcript.read(cx).live_output_tokens();
+            view.busy = false;
+            view.transcript.update(cx, |t, cx| t.streaming(false, cx));
+            assert!(view.record_live_speed(None, Some(final_tokens), cx));
+            let stamped = view.transcript.read(cx).turns[&3]
+                .output_rate
+                .expect("settled attached turn records output_rate");
+            assert!(stamped > 0.0 && stamped.is_finite(), "got {stamped}");
+        });
+    });
+}
