@@ -391,6 +391,27 @@ describe("a phone working with the host's sessions", () => {
     turns[1].finish();
   });
 
+  it("sends a message that arrives as the agent finishes as the next turn", async () => {
+    const { pair, turns, project, provider, store } = await setup({ steerable: true });
+    const { call } = await pair();
+    const { sessionId } = await call("session.start", { projectId: project.id, text: "Hi" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    let release!: () => void;
+    vi.mocked(provider.stop).mockImplementationOnce(
+      () => new Promise<void>((resolve) => (release = resolve)),
+    );
+    turns[0].finish();
+    await vi.waitFor(() => expect(provider.stop).toHaveBeenCalled());
+    expect(store.session(sessionId).status).toBe("running");
+    await call("conversation.send", { conversationId: sessionId, text: "One more thing" }, "late-1");
+    expect(provider.steer).not.toHaveBeenCalled();
+    release();
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    expect(turns[1].input.text).toBe("One more thing");
+    turns[1].finish();
+    await vi.waitFor(() => expect(store.session(sessionId).status).toBe("idle"));
+  });
+
   it("renames, archives and deletes sessions, and leaves Monos to the desktop", async () => {
     const { pair, turns, project, store } = await setup();
     const { call } = await pair();

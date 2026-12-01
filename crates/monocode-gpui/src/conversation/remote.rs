@@ -57,7 +57,14 @@ pub(crate) struct State {
     pub(crate) detached: bool,
     pub(super) error: Option<String>,
     rejected: Option<Value>,
-    snapshot: Option<Value>,
+    snapshot: Option<Arc<Value>>,
+    /// The machine this conversation's host session lives on, once known.
+    machine: Option<String>,
+    /// When the last refresh started; opening the conversation refreshes it
+    /// unless one just ran.
+    last_refresh: Option<std::time::Instant>,
+    /// A reload asked for while another refresh was running.
+    reload_wanted: bool,
     pub(super) capabilities: std::collections::HashSet<String>,
     /// Providers whose running turn takes another message (`sessions.steer`).
     pub(super) steer_providers: std::collections::HashSet<String>,
@@ -166,15 +173,35 @@ impl Conversation {
         }
         if !self.loaded || self.history_unloaded {
             self.refresh_remote_snapshot(cx);
+        } else if !self.busy
+            && self
+                .remote_state
+                .last_refresh
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+        {
+            // Opening a loaded conversation shows what changed since its last
+            // background refresh instead of waiting up to three seconds.
+            self.refresh_remote_snapshot(cx);
         }
     }
     pub(super) fn refresh_remote_snapshot(&mut self, cx: &mut Context<Self>) {
-        if self.remote_state.refreshing || self.busy || self.stopping {
+        let initial = !self.loaded || self.history_unloaded;
+        if self.remote_state.refreshing {
+            // The running refresh read the old state; reload once it lands.
+            self.remote_state.reload_wanted |= initial;
+            return;
+        }
+        if self.busy || self.stopping {
             return;
         }
         self.remote_state.refreshing = true;
-        let initial = !self.loaded || self.history_unloaded;
-        self.loading = initial;
+        self.remote_state.last_refresh = Some(std::time::Instant::now());
+        if initial {
+            self.loading = true;
+        }
+        // A turn launched before this refresh lands owns the conversation's
+        // state: its outbox, status and rows are newer than what this reads.
+        let generation = self.submission_generation;
         let store = self.store.clone();
         let id = self.summary.id;
         let known = self.remote_state.snapshot.clone();
@@ -194,16 +221,31 @@ impl Conversation {
             };
             let client = client.ok_or("Remote connections are unavailable")?;
             let machine = remote.machine(&client)?;
+            // A recent descriptor is reused; a later one keeps capabilities
+            // current after the host is updated.
+            let (descriptor, snapshot) = std::thread::scope(|scope| {
+                let described = scope.spawn(|| {
+                    client.describe(
+                        &machine.id,
+                        std::time::Duration::from_secs(if initial { 30 } else { 60 }),
+                    )
+                });
+                let snapshot = remote
+                    .session_id
+                    .as_deref()
+                    .map(|session| client.load_session(&machine.id, session, known.as_deref()))
+                    .transpose();
+                let described = described
+                    .join()
+                    .unwrap_or_else(|_| Err("Remote host check failed".into()));
+                (described, snapshot)
+            });
             let descriptor = if initial {
-                Some(client.request(&machine.id, "environment.describe", json!({}))?)
+                Some(descriptor?)
             } else {
-                None
+                descriptor.ok()
             };
-            let snapshot = remote
-                .session_id
-                .as_deref()
-                .map(|session| client.load_session(&machine.id, session, known.as_ref()))
-                .transpose()?;
+            let snapshot = snapshot?;
             if let Some(snapshot) = snapshot.as_ref() {
                 let store = locked(&store)?;
                 let summary = store.register_remote_summary(&remote.project, snapshot)?;
@@ -239,17 +281,45 @@ impl Conversation {
             } else {
                 None
             };
-            Ok::<_, String>((remote, settings, snapshot, history, descriptor))
+            Ok::<_, String>((remote, settings, snapshot, history, descriptor, machine.id))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.remote_state.refreshing = false;
-                this.loading = false;
+                let reload = std::mem::take(&mut this.remote_state.reload_wanted);
+                if initial {
+                    this.loading = false;
+                }
                 match result {
-                    Ok((remote, settings, snapshot, history, descriptor)) => {
+                    Ok((remote, settings, snapshot, history, descriptor, machine)) => {
                         this.remote_state.online = true;
                         this.remote_state.detached = false;
+                        this.remote_state.machine = Some(machine);
+                        if let Some(descriptor) = descriptor {
+                            this.apply_remote_descriptor(&descriptor);
+                        }
+                        let snapshot = snapshot.map(Arc::new);
+                        if this.busy || this.stopping || this.submission_generation != generation {
+                            // Its run started from this state and keeps it.
+                            if let Some(snapshot) = snapshot {
+                                this.stash_remote_snapshot(snapshot, cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if this.history_unloaded && history.is_none() {
+                            // The view released its rows while this ran; a
+                            // reload restores them from the kept copy.
+                            if let Some(snapshot) = snapshot {
+                                this.stash_remote_snapshot(snapshot, cx);
+                            }
+                            if reload {
+                                this.refresh_remote_snapshot(cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
                         this.remote_state.orchestration = remote.orchestration.clone();
                         this.remote_state.error = remote
                             .rejected
@@ -259,20 +329,6 @@ impl Conversation {
                         this.remote_state.pending = !remote.outbox.is_empty()
                             || this.remote_state.legacy_recovery_error().is_some();
                         this.summary = remote.summary;
-                        if let Some(descriptor) = descriptor {
-                            this.remote_state.capabilities = descriptor["capabilities"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect();
-                            this.remote_state.steer_providers = descriptor["steerProviders"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect();
-                        }
                         let update_settings = settings.revision > this.settings.revision
                             || (initial && settings.revision >= this.settings.revision);
                         if update_settings || history.is_some() {
@@ -344,6 +400,9 @@ impl Conversation {
                             this.install_remote_plans(snapshot, cx);
                         }
                         this.remote_state.snapshot = snapshot;
+                        if reload && this.history_unloaded {
+                            this.refresh_remote_snapshot(cx);
+                        }
                         if initial {
                             this.refresh_catalog(cx);
                             this.refresh_git(cx);
@@ -369,6 +428,43 @@ impl Conversation {
         })
         .detach();
     }
+    fn apply_remote_descriptor(&mut self, descriptor: &Value) {
+        let strings = |key: &str| {
+            descriptor[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<std::collections::HashSet<_>>()
+        };
+        if descriptor["capabilities"].is_array() {
+            self.remote_state.capabilities = strings("capabilities");
+            self.remote_state.steer_providers = strings("steerProviders");
+        }
+    }
+    /// Hands the host transcript to the connection's bounded cache, so the
+    /// next load of this session fetches only what changed.
+    fn stash_remote_snapshot(&self, snapshot: Arc<Value>, cx: &mut Context<Self>) {
+        let (Some(client), Some(machine)) = (
+            self.remote_state.client.clone(),
+            self.remote_state.machine.clone(),
+        ) else {
+            return;
+        };
+        let Some(session) = snapshot["session"]["id"].as_str().map(str::to_owned) else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move { client.remember_snapshot(&machine, &session, snapshot) })
+            .detach();
+    }
+    /// The conversation's transcript copy and its machine, for a run that
+    /// starts now: it seeds the connection's cache so the run's first sync
+    /// asks only for what changed.
+    pub(super) fn take_remote_seed(&mut self) -> Option<(String, Arc<Value>)> {
+        let machine = self.remote_state.machine.clone()?;
+        Some((machine, self.remote_state.snapshot.take()?))
+    }
     fn install_remote_draft(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
         let draft = snapshot["session"]["blocks"]
             .as_array()
@@ -388,7 +484,9 @@ impl Conversation {
             Some("Wait for this remote conversation to load.")
         } else if !self.remote_state.online {
             Some("The machine is offline. Reconnect in Settings → Connections, then Retry.")
-        } else if self.remote_state.pending {
+        } else if self.remote_state.pending && !self.busy {
+            // A running turn takes the message into its queue; its observer
+            // sends any command still waiting for a receipt first.
             Some(self.remote_state.legacy_recovery_error().unwrap_or(
                 "A remote command needs confirmation. Choose Retry before sending another message.",
             ))
@@ -541,8 +639,12 @@ impl Conversation {
             self.refresh_remote_snapshot(cx);
         }
     }
-    pub(super) fn release_remote_snapshot(&mut self) {
-        self.remote_state.snapshot = None;
+    /// Releases the transcript with the view's rows, keeping a bounded copy
+    /// in the connection so reopening asks the host only for what changed.
+    pub(super) fn release_remote_snapshot(&mut self, cx: &mut Context<Self>) {
+        if let Some(snapshot) = self.remote_state.snapshot.take() {
+            self.stash_remote_snapshot(snapshot, cx);
+        }
     }
     fn restore_remote_message(&mut self, cx: &mut Context<Self>) {
         if let Some(error) = self.remote_state.legacy_recovery_error() {

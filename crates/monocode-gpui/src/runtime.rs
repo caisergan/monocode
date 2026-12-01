@@ -42,6 +42,14 @@ pub(crate) struct Update {
     pub(crate) turn_ready: bool,
     pub(crate) follow_up_delivered: Vec<String>,
     pub(crate) follow_up_errors: Vec<(String, String)>,
+    /// Mid-turn messages the turn ended before taking. They stay queued and
+    /// go as the next turn, without an error.
+    pub(crate) follow_up_deferred: Vec<String>,
+    /// A remote send that found the host already running a turn: the message
+    /// (text, files, internal) joins the queue and steers that turn when it can.
+    pub(crate) requeue: Option<(String, Vec<std::path::PathBuf>, bool)>,
+    /// Whether remote commands still wait for a host receipt, when that changed.
+    pub(crate) outbox_pending: Option<bool>,
     pub(crate) delivered: Option<String>,
     pub(crate) start: usize,
     pub(crate) rows: Vec<Row>,
@@ -353,6 +361,9 @@ fn run_turn_using(
                 turn_ready: false,
                 follow_up_delivered: Vec::new(),
                 follow_up_errors: Vec::new(),
+                follow_up_deferred: Vec::new(),
+                requeue: None,
+                outbox_pending: None,
                 delivered: settings.mono_message_id.clone(),
                 start,
                 rows: transcript.rows[start..].to_vec(),
@@ -416,6 +427,9 @@ fn run_turn_using(
                     turn_ready: false,
                     follow_up_delivered: Vec::new(),
                     follow_up_errors: Vec::new(),
+                    follow_up_deferred: Vec::new(),
+                    requeue: None,
+                    outbox_pending: None,
                     delivered: None,
                     start: transcript.rows.len(),
                     rows: Vec::new(),
@@ -472,6 +486,9 @@ fn run_turn_using(
                     turn_ready: false,
                     follow_up_delivered: Vec::new(),
                     follow_up_errors: Vec::new(),
+                    follow_up_deferred: Vec::new(),
+                    requeue: None,
+                    outbox_pending: None,
                     delivered: None,
                     start: transfer_row,
                     rows: transcript.rows[transfer_row..].to_vec(),
@@ -540,6 +557,9 @@ fn run_turn_using(
                     turn_ready: false,
                     follow_up_delivered: Vec::new(),
                     follow_up_errors: Vec::new(),
+                    follow_up_deferred: Vec::new(),
+                    requeue: None,
+                    outbox_pending: None,
                     delivered: None,
                     start: transfer_row,
                     rows: transcript.rows[transfer_row..].to_vec(),
@@ -1113,6 +1133,9 @@ fn run_turn_using(
                             turn_ready,
                             follow_up_delivered,
                             follow_up_errors,
+                            follow_up_deferred: Vec::new(),
+                            requeue: None,
+                            outbox_pending: None,
                             delivered: None,
                             start,
                             rows: transcript.rows[start..].to_vec(),
@@ -1331,6 +1354,9 @@ fn run_turn_using(
         turn_ready: false,
         follow_up_delivered: accepted_messages,
         follow_up_errors: Vec::new(),
+        follow_up_deferred: Vec::new(),
+        requeue: None,
+        outbox_pending: None,
         delivered: initial_delivery,
         start,
         rows,
@@ -1653,7 +1679,11 @@ mod turn_speed_tests {
             "live_reading must immediately report paused when tool starts running"
         );
         assert!(paused.tool_running);
-        assert!((paused.reading - 60.0).abs() < 1e-6, "got {}", paused.reading);
+        assert!(
+            (paused.reading - 60.0).abs() < 1e-6,
+            "got {}",
+            paused.reading
+        );
         assert!((paused.average.unwrap() - 60.0).abs() < 1e-6);
 
         // Single-shot completed tool call right after a single opening chunk must ALSO
@@ -1800,7 +1830,10 @@ mod turn_speed_tests {
         // Running after 700ms (< IDLE) does not leak that wait either.
         let t_burst2 = t_tool_done + Duration::from_millis(100);
         for step in 0..=5 {
-            tracker.on_text(&"a".repeat(40), t_burst2 + Duration::from_millis(step * 100));
+            tracker.on_text(
+                &"a".repeat(40),
+                t_burst2 + Duration::from_millis(step * 100),
+            );
         }
         let t_tool2_start = t_burst2 + Duration::from_millis(510);
         let mut tool2 = ToolCall::new("late-tool-2", "Bash");

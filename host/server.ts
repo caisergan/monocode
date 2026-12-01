@@ -7,6 +7,7 @@ import { hostname, homedir } from "node:os";
 import { execFile } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
   HOST_APP_ACCESS_CAPABILITY,
@@ -109,6 +110,14 @@ function appResponse(params: Record<string, unknown>): AppResponse {
 }
 // Providers also add models server-side, without a CLI update.
 const CATALOG_MAX_AGE_MS = 5 * 60_000;
+const CATALOG_ERROR_MAX_AGE_MS = 30_000;
+const BRANCH_MAX_AGE_MS = 10_000;
+/** Responses at least this large are gzipped for clients that accept it. A
+ *  transcript sync shrinks to about a third over the SSH tunnel. */
+const GZIP_MIN_BYTES = 32 * 1024;
+/** Desktops poll every few seconds; an idle connection stays open longer than
+ *  that so each request does not open a new SSH channel. */
+const KEEP_ALIVE_MS = 30_000;
 const resolveBinary: Record<RemoteProvider, () => Promise<{ path: string }>> = {
   codex: () => resolveCodexBinary(),
   claude: () => resolveClaudeBinary(),
@@ -154,6 +163,29 @@ const discoverModels: Record<RemoteProvider, (cwd: string) => Promise<AgentModel
   antigravity: discoverAntigravityModels,
   devin: discoverDevinModels,
 };
+
+const gzipAsync = promisify(gzip);
+
+/** Writes a JSON response, gzipped when it is large and the client accepts
+ *  gzip. Compression runs off the event loop. */
+export async function respond(
+  request: IncomingMessage,
+  response: ServerResponse,
+  text: string,
+): Promise<void> {
+  const accepts = /\bgzip\b/i.test(
+    String(request.headers["accept-encoding"] ?? ""),
+  );
+  if (!accepts || text.length < GZIP_MIN_BYTES) {
+    response.end(text);
+    return;
+  }
+  const compressed = await gzipAsync(Buffer.from(text, "utf8"), { level: 1 });
+  response.setHeader("Content-Encoding", "gzip");
+  response.setHeader("Vary", "Accept-Encoding");
+  response.setHeader("Content-Length", compressed.length);
+  response.end(compressed);
+}
 
 async function body(
   request: IncomingMessage,
@@ -203,14 +235,37 @@ export function createHostServer(
 ) {
   const catalogs = new Map<
     string,
-    { binaries: string; probed: number; catalog: Promise<HostModelCatalog> }
+    {
+      binaries: string;
+      probed: number;
+      maxAge: number;
+      catalog: Promise<HostModelCatalog>;
+    }
   >();
+  // `sessions.list` is polled every few seconds; reading each worktree's branch
+  // spawns git, so a branch is reused for a short while.
+  const branches = new Map<string, { branch: string; read: number }>();
+  const branchOf = async (cwd: string) => {
+    const cached = branches.get(cwd);
+    if (cached && Date.now() - cached.read < BRANCH_MAX_AGE_MS)
+      return cached.branch;
+    const branch = await exec(
+      "git",
+      ["symbolic-ref", "--quiet", "--short", "HEAD"],
+      { cwd, timeout: 2_000 },
+    )
+      .then(({ stdout }) => stdout.trim())
+      .catch(() => "");
+    branches.set(cwd, { branch, read: Date.now() });
+    return branch;
+  };
   const transfers = new SyncTransfers();
   const workspace = new WorkspaceCommands(
     engine.store,
     (projectId, action) => engine.withIdleProject(projectId, action),
   );
-  const models = async (projectId?: unknown) => {
+  /** `refresh` re-probes now, as the model picker's refresh asks. */
+  const models = async (projectId?: unknown, refresh = false) => {
     const cwd =
       typeof projectId === "string"
         ? engine.store.project(projectId).cwd
@@ -218,11 +273,18 @@ export function createHostServer(
     const binaries = await providerBinaries(providers);
     const cached = catalogs.get(cwd);
     let catalog =
+      !refresh &&
       cached?.binaries === binaries &&
-      Date.now() - cached.probed < CATALOG_MAX_AGE_MS
+      Date.now() - cached.probed < cached.maxAge
         ? cached.catalog
         : undefined;
     if (!catalog) {
+      const entry = {
+        binaries,
+        probed: Date.now(),
+        maxAge: CATALOG_MAX_AGE_MS,
+        catalog: Promise.resolve<HostModelCatalog>({ models: {}, errors: {} }),
+      };
       catalog = (async () => {
         const result: HostModelCatalog = { models: {}, errors: {} };
         await Promise.all(
@@ -240,19 +302,20 @@ export function createHostServer(
         return result;
       })().then(
         (result) => {
-          if (
-            Object.keys(result.errors).length &&
-            catalogs.get(cwd)?.catalog === catalog
-          )
-            catalogs.delete(cwd);
+          // A provider that is signed out or whose probe fails is asked again
+          // after a short wait, not on every request: a failing probe can take
+          // seconds and would hold every model list up with it.
+          if (Object.keys(result.errors).length)
+            entry.maxAge = CATALOG_ERROR_MAX_AGE_MS;
           return result;
         },
         (error) => {
-          if (catalogs.get(cwd)?.catalog === catalog) catalogs.delete(cwd);
+          if (catalogs.get(cwd) === entry) catalogs.delete(cwd);
           throw error;
         },
       );
-      catalogs.set(cwd, { binaries, probed: Date.now(), catalog });
+      entry.catalog = catalog;
+      catalogs.set(cwd, entry);
     }
     return catalog;
   };
@@ -442,19 +505,15 @@ export function createHostServer(
             result = await engine.openProject(String(params.cwd ?? ""));
             break;
           case "models.list":
-            result = await models(params.projectId);
+            result = await models(params.projectId, params.refresh === true);
             break;
           case "sessions.list": {
             const projectId = String(params.projectId ?? "");
             const project = engine.store.project(projectId);
             const summaries = engine.store.summaries(projectId);
             const paths = [...new Set(summaries.map((session) => session.cwd ?? project.cwd))];
-            const branches = new Map(await Promise.all(paths.map(async (cwd) => {
-              const branch = await exec("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
-                cwd, timeout: 2_000,
-              }).then(({ stdout }) => stdout.trim()).catch(() => "");
-              return [cwd, branch] as const;
-            })));
+            const branches = new Map(await Promise.all(paths.map(async (cwd) =>
+              [cwd, await branchOf(cwd)] as const)));
             result = summaries.map((session) => {
               const orch = orchestration.info(session.id);
               const agentOf =
@@ -929,7 +988,7 @@ export function createHostServer(
           default:
             throw new Error("Unsupported host method");
         }
-        response.end(JSON.stringify({ result }));
+        await respond(request, response, JSON.stringify({ result }));
       } catch (error) {
         if (!response.destroyed)
           response.writeHead(400).end(
@@ -941,6 +1000,7 @@ export function createHostServer(
       }
     },
   );
+  server.keepAliveTimeout = KEEP_ALIVE_MS;
   // Long polls and orchestration waiters end with the server, rather than holding its close open.
   server.once("close", () => {
     phones.close();

@@ -1224,3 +1224,283 @@ fn remote_orchestration_guards_pending_hint_and_unsupported_error_detection() {
     assert!(is_placeholder_title("codex · New chat"));
     assert!(!is_placeholder_title("api: Fix login"));
 }
+
+/// Runs an attached observer for `binding` against `host`, returning its
+/// updates up to and including the finished one.
+fn observe(
+    host: &Host,
+    store: &Database,
+    binding: &RemoteSession,
+    controls: std::sync::mpsc::Receiver<Control>,
+    prompt: &str,
+    settings: Settings,
+    mut during: impl FnMut(&Update),
+) -> Vec<Update> {
+    let (tx, rx) = async_channel::unbounded();
+    let client = host.client.clone();
+    let summary = binding.summary.clone();
+    let worker_store = store.clone();
+    let prompt = prompt.to_owned();
+    let worker = thread::spawn(move || {
+        run_with_client(
+            client,
+            summary,
+            prompt,
+            settings,
+            controls,
+            worker_store,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+    });
+    let mut updates = Vec::new();
+    loop {
+        let update = receive(&rx);
+        during(&update);
+        let finished = update.finished;
+        updates.push(update);
+        if finished {
+            break;
+        }
+    }
+    worker.join().unwrap();
+    updates
+}
+
+fn attached() -> Settings {
+    Settings {
+        remote_action: Some(json!({"type":"attach"})),
+        ..Default::default()
+    }
+}
+
+fn steer_control(id: &str, text: &str) -> Control {
+    let message = monocode_core::follow_up::Message {
+        id: id.into(),
+        text: text.into(),
+        ..Default::default()
+    };
+    Control {
+        id: message.id.clone(),
+        decision: Decision::Steer(message),
+    }
+}
+
+#[test]
+fn a_steer_the_host_refuses_as_finished_goes_as_the_next_turn() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut binding = binding(&store);
+    binding.session_id = Some("host-session".into());
+    journal(&store, &binding).unwrap();
+    let mut polls = 0;
+    let host = Host::new(move |request| {
+        if request["method"] == "commands.dispatch" {
+            return Some(json!({"error": "This turn has finished. Send the message as a new turn."}));
+        }
+        polls += 1;
+        Some(json!({"kind":"snapshot","value":snapshot(if polls < 4 {"running"} else {"idle"}, polls)}))
+    });
+    let (controls_tx, controls) = std::sync::mpsc::channel();
+    let mut sent = false;
+    let updates = observe(&host, &store, &binding, controls, "", attached(), |update| {
+        if update.turn_ready && !sent {
+            sent = true;
+            controls_tx.send(steer_control("late", "One more thing")).unwrap();
+        }
+    });
+    let deferred: Vec<_> = updates
+        .iter()
+        .flat_map(|update| update.follow_up_deferred.clone())
+        .collect();
+    assert_eq!(deferred, vec!["late".to_owned()]);
+    assert!(updates.iter().all(|update| update.follow_up_errors.is_empty()));
+    assert!(updates.iter().all(|update| update.error_row.is_none()));
+    let stored = locked(&store)
+        .unwrap()
+        .remote_session(binding.summary.id)
+        .unwrap()
+        .unwrap();
+    assert!(stored.outbox.is_empty() && stored.rejected.is_none());
+}
+
+#[test]
+fn a_steer_handed_over_as_the_turn_ends_is_returned_for_the_next_turn() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut binding = binding(&store);
+    binding.session_id = Some("host-session".into());
+    journal(&store, &binding).unwrap();
+    let dispatched = Arc::new(AtomicUsize::new(0));
+    let count = dispatched.clone();
+    let mut polls = 0;
+    let host = Host::new(move |request| {
+        if request["method"] == "commands.dispatch" {
+            count.fetch_add(1, Ordering::Relaxed);
+            return Some(receipt(&request["params"]));
+        }
+        polls += 1;
+        Some(json!({"kind":"snapshot","value":snapshot(if polls < 2 {"running"} else {"idle"}, polls)}))
+    });
+    let (controls_tx, controls) = std::sync::mpsc::channel();
+    let mut sent = false;
+    // The message arrives while the observer waits for its next sync, which
+    // finds the turn over.
+    let updates = observe(&host, &store, &binding, controls, "", attached(), |update| {
+        if update.turn_ready && !sent {
+            sent = true;
+            controls_tx.send(steer_control("as-it-ends", "Also this")).unwrap();
+        }
+    });
+    let last = updates.last().unwrap();
+    assert!(last.finished);
+    assert_eq!(last.follow_up_deferred, vec!["as-it-ends".to_owned()]);
+    assert!(last.follow_up_errors.is_empty());
+    assert_eq!(dispatched.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_decision_without_an_answer_is_retried_with_its_id_and_the_turn_stays_observed() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut binding = binding(&store);
+    binding.session_id = Some("host-session".into());
+    journal(&store, &binding).unwrap();
+    let decisions = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = decisions.clone();
+    let mut polls = 0;
+    let host = Host::new(move |request| {
+        if request["method"] == "commands.dispatch" {
+            let command = request["params"].clone();
+            let mut seen = seen.lock().unwrap();
+            seen.push(command.clone());
+            // The first answer is lost on the way back.
+            return (seen.len() > 1).then(|| receipt(&command));
+        }
+        polls += 1;
+        Some(json!({"kind":"snapshot","value":snapshot(if polls < 6 {"running"} else {"idle"}, polls)}))
+    });
+    let (controls_tx, controls) = std::sync::mpsc::channel();
+    let mut sent = false;
+    let mut pending_seen = false;
+    let updates = observe(&host, &store, &binding, controls, "", attached(), |update| {
+        if update.outbox_pending == Some(true) {
+            pending_seen = true;
+        }
+        if update.turn_ready && !sent {
+            sent = true;
+            controls_tx
+                .send(Control {
+                    id: "7".into(),
+                    decision: Decision::Allow,
+                })
+                .unwrap();
+        }
+    });
+    assert!(pending_seen, "the composer is told a command waits");
+    assert!(updates.iter().all(|update| update.error_row.is_none()));
+    // Once its receipt arrives the composer hears nothing waits any more.
+    assert_eq!(
+        updates.iter().rev().find_map(|update| update.outbox_pending),
+        Some(false)
+    );
+    let decisions = decisions.lock().unwrap();
+    assert_eq!(decisions.len(), 2);
+    assert_eq!(decisions[0]["commandId"], decisions[1]["commandId"]);
+    assert_eq!(decisions[0]["type"], "approve");
+    assert_eq!(decisions[0]["requestId"], 7);
+}
+
+#[test]
+fn a_send_that_finds_the_host_running_joins_the_queue_and_observes_that_turn() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut binding = binding(&store);
+    binding.session_id = Some("host-session".into());
+    journal(&store, &binding).unwrap();
+    let mut polls = 0;
+    let host = Host::new(move |request| {
+        if request["method"] == "commands.dispatch" {
+            return Some(json!({"error": "Wait for the current turn before changing settings"}));
+        }
+        polls += 1;
+        Some(json!({"kind":"snapshot","value":snapshot(if polls < 3 {"running"} else {"idle"}, polls)}))
+    });
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let settings = Settings {
+        model: Some("fixture".into()),
+        ..Default::default()
+    };
+    let updates = observe(&host, &store, &binding, controls, "Also check the logs", settings, |_| {});
+    let requeued: Vec<_> = updates.iter().filter_map(|update| update.requeue.clone()).collect();
+    assert_eq!(
+        requeued,
+        vec![("Also check the logs".to_owned(), Vec::new(), false)]
+    );
+    assert!(updates[0].turn_ready);
+    assert!(updates.iter().all(|update| update.error_row.is_none()));
+    let stored = locked(&store)
+        .unwrap()
+        .remote_session(binding.summary.id)
+        .unwrap()
+        .unwrap();
+    assert!(stored.rejected.is_none(), "{:?}", stored.rejected);
+    assert!(stored.outbox.is_empty());
+}
+
+#[test]
+fn the_observer_keeps_a_pin_made_while_it_runs() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut binding = binding(&store);
+    binding.session_id = Some("host-session".into());
+    journal(&store, &binding).unwrap();
+    let mut polls = 0;
+    let host = Host::new(move |_| {
+        polls += 1;
+        Some(json!({"kind":"snapshot","value":snapshot(if polls < 3 {"running"} else {"idle"}, polls)}))
+    });
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let pin_store = store.clone();
+    let id = binding.summary.id;
+    let mut pinned = false;
+    observe(&host, &store, &binding, controls, "", attached(), |_| {
+        if !pinned {
+            pinned = true;
+            let store = locked(&pin_store).unwrap();
+            let mut stored = store.remote_session(id).unwrap().unwrap();
+            stored.summary.pinned = true;
+            store.save_remote_session(&stored).unwrap();
+        }
+    });
+    let stored = locked(&store).unwrap().remote_session(id).unwrap().unwrap();
+    assert!(stored.summary.pinned);
+    assert!(!stored.running);
+}
+
+#[test]
+fn a_turn_observed_after_a_refresh_asks_only_for_what_changed() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut binding = binding(&store);
+    binding.session_id = Some("host-session".into());
+    journal(&store, &binding).unwrap();
+    let revisions = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = revisions.clone();
+    let host = Host::new(move |request| {
+        seen.lock().unwrap().push(request["params"]["revision"].clone());
+        Some(json!({"kind":"snapshot","value":snapshot("idle", 5)}))
+    });
+    // The conversation's last sync, handed over as a run starts.
+    host.client
+        .remember_snapshot(&host.machine.id, "host-session", Arc::new(snapshot("running", 4)));
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    observe(&host, &store, &binding, controls, "", attached(), |_| {});
+    assert_eq!(revisions.lock().unwrap()[0], 4);
+    // The finished turn's transcript is kept for the next refresh.
+    let kept = host
+        .client
+        .recent_snapshot(&host.machine.id, "host-session", Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(kept["revision"], 5);
+}
