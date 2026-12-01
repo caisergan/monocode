@@ -1874,7 +1874,7 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
     expect(events).toContainEqual({ type: "message.completed" });
   });
 
-  it("cleans up orphaned pending questions on normal end_turn and mid-turn steer without stale wire replies", async () => {
+  it("cleans up orphaned pending questions on normal end_turn without stale wire replies", async () => {
     vi.useFakeTimers();
     try {
       // 1. Prompt ends with end_turn while a question is pending.
@@ -1906,14 +1906,30 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
       await vi.advanceTimersByTimeAsync(121_000);
       expect(events.some((e) => e.type === "status" && /quiet/i.test(e.text))).toBe(true);
 
-      // 3. Mid-turn steer promotion also settles an orphaned pending question without writing on the wire.
-      elicitation("steer-orphan");
+      finishPrompt();
+      await vi.runAllTimersAsync();
+      await turn2;
+      expect(events).toContainEqual({ type: "message.completed" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a pending question open across a mid-turn steer and sends the answer under its wire id", async () => {
+    vi.useFakeTimers();
+    try {
+      const turn = provider.send(input);
       await flush();
-      const asked2 = events.find(
+      elicitation("steer-open");
+      await flush();
+      const asked = events.find(
         (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
           e.type === "question.asked",
       )!;
-      expect(asked2).toBeDefined();
+      expect(asked).toBeDefined();
+
+      // agy settles the first prompt early and continues the same run under
+      // the steer's request id, still waiting on the elicitation.
       const firstId = promptCalls().at(-1)!.id!;
       const steer = provider.steer({
         sessionId: "thread",
@@ -1923,24 +1939,73 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
       });
       await flush();
       const secondId = promptCalls().at(-1)!.id!;
+      expect(secondId).not.toBe(firstId);
       respondPrompt(firstId, { stopReason: "end_turn" });
       await steer;
       await flush();
 
+      // The card stays actionable, nothing goes out on the wire, and the
+      // stall watchdog stays paused while the user has a question to answer.
+      expect(events.some((e) => e.type === "question.resolved")).toBe(false);
+      expect(responseMessage("steer-open")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(121_000);
+      expect(events.some((e) => e.type === "status" && /quiet/i.test(e.text))).toBe(false);
+
+      antigravityAdapter.respondQuestion!("thread", asked.requestId, {
+        kind: "answered",
+        answers: { q1: ["2"] },
+      });
+      await flush();
+      expect(response("steer-open")).toEqual({ action: "accept", content: { q1: "2" } });
+      expect(typeof responseMessage("steer-open")!.id).toBe("string");
       expect(events).toContainEqual({
         type: "question.resolved",
-        requestId: asked2.requestId,
-        decision: "skipped",
+        requestId: asked.requestId,
+        decision: "answered",
       });
-      expect(responseMessage("steer-orphan")).toBeUndefined();
 
       respondPrompt(secondId, { stopReason: "end_turn" });
       await vi.runAllTimersAsync();
-      await turn2;
+      await turn;
       expect(events).toContainEqual({ type: "message.completed" });
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("closes a question still open when the steered continuation ends, without a stale wire reply", async () => {
+    const turn = provider.send(input);
+    await waitPrompt();
+    elicitation("steer-end");
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "question.asked")).toBe(true),
+    );
+    const asked = events.find(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )!;
+
+    const firstId = promptCalls().at(-1)!.id!;
+    const steer = provider.steer({
+      sessionId: "thread",
+      cwd: "/repo",
+      model: `${provider.id}:gemini-m1`,
+      text: "continue",
+    });
+    await vi.waitFor(() => expect(promptCalls().length).toBe(2));
+    const secondId = promptCalls().at(-1)!.id!;
+    respondPrompt(firstId, { stopReason: "end_turn" });
+    await steer;
+    respondPrompt(secondId, { stopReason: "end_turn" });
+    await turn;
+
+    expect(events).toContainEqual({
+      type: "question.resolved",
+      requestId: asked.requestId,
+      decision: "skipped",
+    });
+    expect(responseMessage("steer-end")).toBeUndefined();
+    expect(events).toContainEqual({ type: "message.completed" });
   });
 
   it("allocates session-lifetime unique requestIds across numeric and string wire IDs", async () => {
