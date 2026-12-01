@@ -803,3 +803,132 @@ fn remote_mid_turn_attach_targets_active_turn_and_seeds_baseline_and_detach_skip
         });
     });
 }
+
+fn settle_refresh(view: &Entity<Conversation>, cx: &mut TestAppContext) {
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if !cx.update(|cx| view.read(cx).remote_state.refreshing) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("remote refresh did not finish");
+}
+
+#[gpui::test]
+fn a_refresh_that_lands_after_a_turn_started_leaves_that_turns_state(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.refresh_remote_snapshot(cx);
+            assert!(view.remote_state.refreshing);
+            // A send starts while the refresh is out and journals its command.
+            view.submission_generation = view.submission_generation.wrapping_add(1);
+            view.status = "Working…".into();
+        })
+    });
+    {
+        let store = host.store.lock().unwrap();
+        let mut remote = store.remote_session(host.summary.id).unwrap().unwrap();
+        remote.outbox.push(
+            json!({"type":"send","commandId":"in-flight","sessionId":"host-session","text":"Next"}),
+        );
+        store.save_remote_session(&remote).unwrap();
+    }
+    settle_refresh(&view, cx);
+    cx.update(|cx| {
+        let view = view.read(cx);
+        // The refresh read the new turn's own outbox; it must not mark the
+        // conversation as waiting for a Retry.
+        assert!(!view.remote_state.pending);
+        assert_eq!(view.status, "Working…");
+    });
+}
+
+#[gpui::test]
+fn rows_released_during_a_refresh_stay_released_and_keep_a_copy(cx: &mut TestAppContext) {
+    let host = HostFixture::new(false, false);
+    let view = host.conversation(cx);
+    host.wait(&view, cx, true);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.refresh_remote_snapshot(cx);
+            view.history_unloaded = true;
+            view.release_remote_snapshot(cx);
+        })
+    });
+    settle_refresh(&view, cx);
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.history_unloaded, "a reload must restore the rows");
+        assert!(view.remote_state.snapshot.is_none());
+    });
+    let machine = host.client.list().unwrap()[0].id.clone();
+    assert!(
+        host.client
+            .recent_snapshot(&machine, "host-session", std::time::Duration::from_secs(60))
+            .is_some(),
+        "the reload asks the host only for what changed"
+    );
+}
+
+#[gpui::test]
+fn a_command_waiting_for_its_receipt_does_not_hold_a_message_for_the_running_turn(
+    cx: &mut TestAppContext,
+) {
+    let view = conversation(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.summary.has_messages = true;
+            view.busy = true;
+            view.remote_state.pending = true;
+            view.send(cx);
+            assert_eq!(view.follow_ups.state.messages.len(), 1, "{}", view.status);
+            assert!(view.input.read(cx).content.is_empty());
+            view.busy = false;
+        })
+    });
+}
+
+#[gpui::test]
+fn a_message_the_turn_ended_before_taking_waits_for_the_next_turn(cx: &mut TestAppContext) {
+    let view = conversation(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            let mut message = view.message("Late".into(), Vec::new(), None, cx);
+            message.steer = true;
+            let id = message.id.clone();
+            view.follow_ups.state.messages.push(message);
+            view.follow_ups.sending = Some(id.clone());
+            view.defer_follow_up(&id, cx);
+            let queued = &view.follow_ups.state.messages[0];
+            assert!(!queued.steer);
+            assert!(queued.error.is_none());
+            assert!(view.follow_ups.sending.is_none());
+            assert!(!view.follow_ups.state.paused);
+        })
+    });
+}
+
+#[gpui::test]
+fn a_send_the_host_found_running_goes_first_in_the_queue(cx: &mut TestAppContext) {
+    let view = conversation(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            let queued = view.message("Queued earlier".into(), Vec::new(), None, cx);
+            view.follow_ups.state.messages.push(queued);
+            view.remote_state
+                .capabilities
+                .insert("sessions.steer".into());
+            view.remote_state.steer_providers.insert("codex".into());
+            view.requeue_remote_send("Sent while it ran".into(), Vec::new(), false, cx);
+            let messages = &view.follow_ups.state.messages;
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].text, "Sent while it ran");
+            assert!(messages[0].steer);
+            assert!(!messages[0].internal);
+        })
+    });
+}

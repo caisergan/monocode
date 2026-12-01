@@ -104,7 +104,8 @@ impl Conversation {
                     let id = self.summary.id;
                     cx.background_executor()
                         .spawn(async move {
-                            if let Ok(Some(remote)) = locked(&store).and_then(|s| s.remote_session(id))
+                            if let Ok(Some(remote)) =
+                                locked(&store).and_then(|s| s.remote_session(id))
                                 && let Some(session_id) = remote.session_id.clone()
                             {
                                 let _ = remote.host_request(
@@ -508,7 +509,10 @@ impl Conversation {
             && self.attachments.is_empty()
             && self.follow_ups.state.draft.is_none()
             && !self.settings.worktree_removed
-            && (!self.is_remote() || (self.remote_state.online && !self.remote_state.pending))
+            // A running remote turn's observer sends a command still waiting
+            // for its receipt before the update.
+            && (!self.is_remote()
+                || (self.remote_state.online && (self.busy || !self.remote_state.pending)))
     }
     /// A running turn can take a queued update now: it is busy, nothing
     /// user-interactive blocks it, and no update is already waiting its turn.
@@ -522,7 +526,8 @@ impl Conversation {
     ) -> bool {
         if self.summary.archived
             || self.settings.worktree_removed
-            || (self.is_remote() && (!self.remote_state.online || self.remote_state.pending))
+            || (self.is_remote()
+                && (!self.remote_state.online || (self.remote_state.pending && !self.busy)))
         {
             return false;
         }
