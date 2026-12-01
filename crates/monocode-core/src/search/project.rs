@@ -417,7 +417,9 @@ mod tests {
         }
     }
     fn git(root: &Path, args: &[&str]) {
-        assert!(std::process::Command::new("git")
+        let mut cmd = std::process::Command::new("git");
+        crate::git::isolate_test_git_env(&mut cmd);
+        assert!(cmd
             .current_dir(root)
             .args(args)
             .output()

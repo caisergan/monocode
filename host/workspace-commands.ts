@@ -13,6 +13,7 @@ import {
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { execFile } from "node:child_process";
+import { cleanGitEnv } from "./git-env";
 import { promisify } from "node:util";
 import type { FileMtime, FsEntry, GitPr, ProjectFile } from "../src/platform/tauri/fs";
 import { hostWorktrees } from "./git-worktrees";
@@ -491,7 +492,7 @@ export class WorkspaceCommands {
       timeout: 30_000,
       maxBuffer: 4 * 1024 * 1024,
       encoding: "utf8",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
+      env: cleanGitEnv({ GIT_TERMINAL_PROMPT: "0", ...env }),
     })).stdout;
   }
 
@@ -535,7 +536,7 @@ export class WorkspaceCommands {
     let top: string;
     try {
       top = (await exec("git", ["-C", directory, "rev-parse", "--show-toplevel"], {
-        timeout: 30_000, encoding: "utf8", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        timeout: 30_000, encoding: "utf8", env: cleanGitEnv({ GIT_TERMINAL_PROMPT: "0" }),
       })).stdout.replace(/[\r\n]+$/, "");
     } catch (error) {
       if (String(error).includes("not a git repository")) return null;
@@ -708,7 +709,7 @@ export class WorkspaceCommands {
         timeout: 30_000,
         maxBuffer: MAX_TEXT_FILE + 1024,
         encoding: "buffer",
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        env: cleanGitEnv({ GIT_TERMINAL_PROMPT: "0" }),
       });
       return { bytes: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout), tooLarge: false };
     } catch (reason) {

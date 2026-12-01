@@ -96,7 +96,9 @@ mod tests {
         let project = root.join("project");
         std::fs::create_dir(&project).unwrap();
         let run = |args: &[&str]| {
-            let output = std::process::Command::new("git")
+            let mut command = std::process::Command::new("git");
+            monocode_core::git::isolate_test_git_env(&mut command);
+            let output = command
                 .current_dir(&project)
                 .args(args)
                 .output()

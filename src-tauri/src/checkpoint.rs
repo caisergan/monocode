@@ -1022,6 +1022,7 @@ fn path_contains_symlink(root: &Path, relative: &str) -> bool {
 
 fn git_head(root: &Path) -> Result<Vec<u8>, String> {
     let mut command = Command::new("git");
+    crate::fs::scrub_git_env(&mut command);
     crate::hide_window_console(&mut command);
     let output = command
         .arg("-C")
@@ -1050,6 +1051,7 @@ fn base_intact(from_root: &Path, to_root: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let mut command = Command::new("git");
+    crate::fs::scrub_git_env(&mut command);
     crate::hide_window_console(&mut command);
     let output = command
         .arg("-C")
@@ -1070,6 +1072,7 @@ fn base_intact(from_root: &Path, to_root: &Path) -> Result<bool, String> {
 fn head_entry(root: &Path, relative: &str) -> Result<Option<(String, Vec<u8>)>, String> {
     let git = |args: &[&str]| {
         let mut command = Command::new("git");
+        crate::fs::scrub_git_env(&mut command);
         crate::hide_window_console(&mut command);
         command
             .arg("-C")
@@ -1673,7 +1676,9 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> bool {
-        Command::new("git")
+        let mut command = Command::new("git");
+        crate::fs::isolate_test_git_env(&mut command);
+        command
             .args(args)
             .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "monocode")

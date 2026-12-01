@@ -897,7 +897,9 @@ mod tests {
     }
 
     fn run_git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let mut command = Command::new("git");
+        monocode_core::git::isolate_test_git_env(&mut command);
+        let out = command
             .current_dir(dir)
             .args(["-c", "user.name=Test", "-c", "user.email=t@example.com"])
             .args(["-c", "commit.gpgsign=false"])

@@ -14,6 +14,8 @@ const SCRIPT_TEST_MAP = new Map([
   ["scripts/dev-native.test.mjs", "scripts/dev-native.test.mjs"],
   ["scripts/bundle-native-macos.sh", "scripts/bundle-native-macos.test.mjs"],
   ["scripts/bundle-native-macos.test.mjs", "scripts/bundle-native-macos.test.mjs"],
+  ["scripts/enforce-npm.mjs", "scripts/enforce-npm.test.mjs"],
+  ["scripts/enforce-npm.test.mjs", "scripts/enforce-npm.test.mjs"],
   ["scripts/package-native.mjs", "scripts/package-native.test.mjs"],
   ["scripts/package-native.test.mjs", "scripts/package-native.test.mjs"],
   ["scripts/native-release.mjs", "scripts/native-release.test.mjs"],
@@ -24,6 +26,66 @@ const SCRIPT_TEST_MAP = new Map([
   ["scripts/test-changed.test.mjs", "scripts/test-changed.test.mjs"],
   ["scripts/native-dependencies.test.mjs", "scripts/native-dependencies.test.mjs"],
 ]);
+
+export const GIT_REPO_ENV_VARS = [
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_CONFIG",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_DIR",
+  "GIT_GRAFT_FILE",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_PREFIX",
+  "GIT_QUARANTINE_PATH",
+  "GIT_REPLACE_REF_BASE",
+  "GIT_SHALLOW_FILE",
+  "GIT_WORK_TREE",
+];
+
+export const NON_NPM_ARTIFACTS = [
+  "node_modules/.pnpm",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+];
+
+export function buildChildEnv(baseEnv = process.env, stepEnv = undefined) {
+  const env = { ...baseEnv };
+  for (const key of GIT_REPO_ENV_VARS) {
+    delete env[key];
+  }
+  return stepEnv ? { ...env, ...stepEnv } : env;
+}
+
+export function buildTestStepEnv(
+  baseEnv = process.env,
+  stepEnv = undefined,
+  platform = process.platform,
+) {
+  return buildChildEnv(baseEnv, {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: platform === "win32" ? "NUL" : "/dev/null",
+    ...stepEnv,
+  });
+}
+
+export function detectNonNpmArtifacts(root, fsOps = defaultFsOps()) {
+  return NON_NPM_ARTIFACTS.filter((relPath) => fsOps.exists(join(root, relPath)));
+}
+
+export function stepUsesNodeModules(step) {
+  if (step.command === "npx") return true;
+  if (step.command === process.execPath) {
+    const entry = step.args[0] || "";
+    return entry.startsWith("node_modules/") || entry === "host/build.mjs";
+  }
+  return false;
+}
 
 function normalizePath(filePath) {
   return filePath.replaceAll("\\", "/").replace(/^\.\//, "").trim();
@@ -770,6 +832,7 @@ export function planChecks({
 function runGit(root, args) {
   const result = spawnSync("git", args, {
     cwd: root,
+    env: buildChildEnv(process.env),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -894,6 +957,21 @@ function main() {
     console.log(`[test:changed] Note: ${note}`);
   }
 
+  const nonNpmArtifacts = plan.steps.some(stepUsesNodeModules)
+    ? detectNonNpmArtifacts(root)
+    : [];
+  if (nonNpmArtifacts.length > 0) {
+    const lockfiles = nonNpmArtifacts.filter((entry) => entry !== "node_modules/.pnpm");
+    const fixCmd = lockfiles.length > 0 ? `rm -f ${lockfiles.join(" ")} && npm ci` : "npm ci";
+    const message = `[test:changed] Detected non-npm install artifact(s) (${nonNpmArtifacts.join(", ")}). MonoCode requires npm; run \`${fixCmd}\` to restore locked dependencies.`;
+    if (options.dryRun) {
+      console.warn(message);
+      process.exit(0);
+    }
+    console.error(message);
+    process.exit(1);
+  }
+
   if (options.dryRun) {
     process.exit(0);
   }
@@ -902,7 +980,7 @@ function main() {
     console.log(`\n[test:changed] ==> ${step.label}`);
     const result = spawnSync(step.command, step.args, {
       cwd: root,
-      env: step.env ? { ...process.env, ...step.env } : process.env,
+      env: buildTestStepEnv(process.env, step.env),
       stdio: "inherit",
     });
     if (result.error) {

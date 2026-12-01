@@ -33,6 +33,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     // `status` runs git-lfs on LFS files; see `fs::git_cmd`.
     let path = crate::harness::cached_gui_search_path();
     let mut command = Command::new(crate::harness::program_in_path("git", &path));
+    crate::fs::scrub_git_env(&mut command);
     crate::hide_window_console(&mut command);
     let output = command
         .arg("-C")

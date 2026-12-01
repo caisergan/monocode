@@ -1215,6 +1215,7 @@ fn resolve_repo_path(root: &Path, relative: &str) -> Result<String, String> {
 /// lacks. The cached search path finds it without waiting on the login shell.
 pub(crate) fn git_cmd() -> Command {
     let mut cmd = Command::new("git");
+    crate::git::scrub_git_env(&mut cmd);
     crate::process::configure_child(&mut cmd);
     cmd.env("PATH", shell::cached_gui_search_path())
         .env("GIT_TERMINAL_PROMPT", "0");

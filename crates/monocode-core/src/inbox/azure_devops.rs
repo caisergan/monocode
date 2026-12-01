@@ -1198,6 +1198,7 @@ fn git_unified_hunks(old: Option<&[u8]>, new: Option<&[u8]>) -> Option<(i64, i64
     let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let null_file: &Path = Path::new(null_device);
     let mut cmd = Command::new("git");
+    crate::git::scrub_git_env(&mut cmd);
     crate::process::configure_child(&mut cmd);
     crate::scm::shell::apply_gui_env(&mut cmd);
     let output = cmd
@@ -1792,6 +1793,7 @@ fn encode_segment(value: &str) -> String {
 
 fn azure_devops_repo_for(root: &Path, organization_url: &str) -> Result<String, String> {
     let mut cmd = Command::new("git");
+    crate::git::scrub_git_env(&mut cmd);
     crate::process::configure_child(&mut cmd);
     crate::scm::shell::apply_gui_env(&mut cmd);
     let output = cmd

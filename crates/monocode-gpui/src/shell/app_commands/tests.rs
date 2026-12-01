@@ -795,7 +795,9 @@ fn operator_creates_selects_and_validates_real_worktrees(cx: &mut TestAppContext
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        monocode_core::git::isolate_test_git_env(&mut command);
+        let output = command
             .args(args)
             .current_dir(&project)
             .output()
