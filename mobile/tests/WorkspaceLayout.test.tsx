@@ -51,15 +51,40 @@ const defaultSessions: SessionSummary[] = [
 ];
 
 const app = vi.hoisted(() => ({
+  os: "android" as "android" | "ios",
   layouts: new Map<string, (event: unknown) => void>(),
   insets: { top: 20, bottom: 16, left: 0, right: 0 },
   navigate: vi.fn(),
   replace: vi.fn(),
   push: vi.fn(),
-  params: { projectId: "/work/project", sessionId: "session-1" },
+  close: vi.fn(),
+  switchTo: vi.fn(async () => {}),
+  params: { projectId: "/work/project", sessionId: "session-1" } as {
+    projectId?: string;
+    sessionId?: string;
+    monoId?: string;
+  },
   pathname: "/project/encoded-project",
+  chats: null as Project | null,
   projects: [] as Project[],
   sessions: [] as SessionSummary[],
+  pairing: null as {
+    desktop: {
+      name: string;
+      fingerprint: string;
+      addresses: [];
+      deviceId: string;
+      machine?: { url: string; environmentId: string };
+    };
+  } | null,
+  connections: [] as {
+    name: string;
+    fingerprint: string;
+    addresses: [];
+    deviceId: string;
+    machine?: { url: string; environmentId: string };
+  }[],
+  connected: true,
 }));
 app.projects = defaultProjects;
 app.sessions = defaultSessions;
@@ -72,7 +97,8 @@ vi.mock("react-native", () => {
     return <div data-testid={testID} style={Array.isArray(style) ? Object.assign({}, ...style) : style}>{children}</div>;
   };
   return {
-    Platform: { OS: "android" },
+    Platform: { get OS() { return app.os; } },
+    Alert: { alert: vi.fn() },
     useWindowDimensions: () => ({ width: 1000, height: 800 }),
     View,
     ScrollView: View,
@@ -87,9 +113,18 @@ vi.mock("react-native", () => {
         onChange={(event) => onChangeText?.(event.target.value)}
       />
     ),
-    Pressable: ({ children, onPress, accessibilityLabel, accessibilityState }: {
-      children: ReactNode; onPress: () => void; accessibilityLabel: string; accessibilityState?: { selected: boolean };
-    }) => <button onClick={onPress} aria-label={accessibilityLabel} aria-current={accessibilityState?.selected}>{children}</button>,
+    Pressable: ({ children, onPress, accessibilityLabel, accessibilityState, testID }: {
+      children: ReactNode; onPress: () => void; accessibilityLabel: string; accessibilityState?: { selected: boolean }; testID?: string;
+    }) => (
+      <button
+        data-testid={testID}
+        onClick={onPress}
+        aria-label={accessibilityLabel}
+        aria-current={accessibilityState?.selected}
+      >
+        {children}
+      </button>
+    ),
     StyleSheet: {
       create: (styles: unknown) => styles,
       hairlineWidth: 1,
@@ -109,9 +144,38 @@ vi.mock("expo-router", () => ({
 vi.mock("@expo/ui/swift-ui", () => ({
   Host: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   HStack: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  Menu: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  Picker: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  Label: ({ title }: { title: string }) => <span>{title}</span>,
+  Menu: ({ children }: { children?: ReactNode }) => <div data-ios-menu>{children}</div>,
+  Picker: ({
+    children,
+    onSelectionChange,
+  }: {
+    children?: ReactNode;
+    onSelectionChange?: (next: string) => void;
+  }) => (
+    <div data-ios-picker>
+      {children}
+      {Array.isArray(children)
+        ? children.map((child: { props?: { title?: string; modifiers?: { tag?: string }[] } }, index) => {
+            const tagValue = child?.props?.modifiers?.find((m) => m?.tag)?.tag;
+            return tagValue ? (
+              <button
+                key={index}
+                data-ios-pick={tagValue}
+                onClick={() => onSelectionChange?.(tagValue)}
+              >
+                {child.props?.title}
+              </button>
+            ) : null;
+          })
+        : null}
+    </div>
+  ),
+  Label: ({ title, systemImage }: { title: string; systemImage?: string }) => (
+    <span data-sf-symbol={systemImage}>{title}</span>
+  ),
+  Button: ({ label, onPress }: { label: string; onPress?: () => void }) => (
+    <button data-ios-button onClick={onPress}>{label}</button>
+  ),
   Spacer: () => null,
 }));
 vi.mock("@expo/ui/swift-ui/modifiers", () => ({
@@ -119,8 +183,8 @@ vi.mock("@expo/ui/swift-ui/modifiers", () => ({
   contentShape: () => ({}),
   frame: () => ({}),
   pickerStyle: () => ({}),
-  shapes: { circle: () => ({}) },
-  tag: () => ({}),
+  shapes: { circle: () => ({}), capsule: () => ({}) },
+  tag: (value: string) => ({ tag: value }),
 }));
 vi.mock("@/ui/theme", () => {
   const colors = {
@@ -128,6 +192,7 @@ vi.mock("@/ui/theme", () => {
     muted: "#888",
     faint: "#555",
     accent: "#4c9ef5",
+    additions: "#6ee7b7",
     caution: "#fbbf24",
     drawer: "#131313",
     fill: "#222",
@@ -138,6 +203,7 @@ vi.mock("@/ui/theme", () => {
     radii: { card: 22, row: 12, pill: 999 },
     useColors: () => colors,
     useScheme: () => "dark",
+    withAlpha: (hex: string, alpha: number) => `rgba(${hex},${alpha})`,
     themedStyles: (factory: (c: typeof colors) => object) => () => factory(colors),
   };
 });
@@ -152,13 +218,18 @@ vi.mock("@/ui/ChoiceMenu", () => ({
     children,
   }: {
     label: string;
-    sections: { label: string; onPress: () => void }[][];
+    sections: { label: string; icon?: string; selected?: boolean; onPress: () => void }[][];
     children?: ReactNode;
   }) => (
     <div data-choice-menu={label}>
       {children}
       {sections.flat().map((item) => (
-        <button key={item.label} onClick={item.onPress}>
+        <button
+          key={item.label}
+          data-choice-icon={item.icon ?? ""}
+          aria-selected={item.selected}
+          onClick={item.onPress}
+        >
           {item.label}
         </button>
       ))}
@@ -183,7 +254,12 @@ vi.mock("@/ui/Shimmer", () => ({
   Shimmer: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
 }));
 vi.mock("@/features/connection/ConnectionProvider", () => ({
-  useConnection: () => ({ pairing: null }),
+  useConnection: () => ({
+    pairing: app.pairing,
+    connections: app.connections,
+    connected: app.connected,
+    switchTo: app.switchTo,
+  }),
   useMonoTools: () => false,
 }));
 vi.mock("@/features/mascots/PixelMascot", () => ({ PixelMascot: () => null }));
@@ -208,6 +284,7 @@ vi.mock("@/features/workspace/projectPick", () => ({
 }));
 vi.mock("@/features/workspace/WorkspaceProvider", () => ({
   useWorkspace: () => ({
+    chats: app.chats,
     projects: app.projects,
     monos: [],
     sessions: app.sessions,
@@ -215,7 +292,7 @@ vi.mock("@/features/workspace/WorkspaceProvider", () => ({
 }));
 vi.mock("@/ui/ScenePager", () => ({
   useScenePager: () => ({ get: () => 1 }),
-  useDrawerActions: () => ({ close: vi.fn(), closeThen: (fn: () => void) => fn() }),
+  useDrawerActions: () => ({ close: app.close, closeThen: (fn: () => void) => fn() }),
   useDrawerOpen: () => true,
 }));
 vi.mock("@/ui/SegmentedSwitch", () => ({ SegmentedSwitch: () => null }));
@@ -230,13 +307,22 @@ let root = createRoot(container);
 afterEach(() => {
   act(() => root.unmount());
   root = createRoot(container);
+  app.os = "android";
   app.layouts.clear();
   app.navigate.mockClear();
   app.replace.mockClear();
   app.push.mockClear();
+  app.close.mockClear();
+  app.switchTo.mockReset().mockResolvedValue(undefined);
   app.insets.left = app.insets.right = 0;
+  app.params = { projectId: "/work/project", sessionId: "session-1" };
+  app.pathname = "/project/encoded-project";
+  app.chats = null;
   app.projects = defaultProjects;
   app.sessions = defaultSessions;
+  app.pairing = null;
+  app.connections = [];
+  app.connected = true;
 });
 function resize(rootWidth: number, paneWidth: number) {
   act(() => app.layouts.get("workspace-layout")!({ nativeEvent: { layout: { width: rootWidth } } }));
@@ -469,4 +555,225 @@ it("shows caution dots on projects in WorkspaceDrawer and keeps them visible und
   act(() => workingFilter.click());
   expect(container.querySelector('[aria-label="Blocked Project, needs attention"]')).not.toBeNull();
   expect(container.querySelector('[aria-label="Idle Project"]')).toBeNull();
+});
+
+const chatsProject: Project = {
+  id: "~",
+  path: "~",
+  homePath: "/Users/ege",
+  name: "Chats",
+  machine: "Studio Mac",
+  branch: "",
+  color: "#4c9ef5",
+  isChats: true,
+  additions: 0,
+  deletions: 0,
+};
+
+it("pins Chats at the top of WorkspaceDrawer, reflects live state, filters cleanly, and hides on older backends", () => {
+  // Older backend without Chats: row is completely absent.
+  app.chats = null;
+  act(() => root.render(<WorkspaceDrawer />));
+  expect(container.querySelector('[data-testid="drawer-chats-row"]')).toBeNull();
+
+  // Backend advertising Chats: pinned at top above Projects with ~ · hostName.
+  app.chats = chatsProject;
+  app.pairing = {
+    desktop: {
+      name: "MacBook Pro",
+      fingerprint: "fp-mac",
+      addresses: [],
+      deviceId: "phone",
+    },
+  };
+  app.sessions = [
+    {
+      id: "chat-1",
+      projectId: "~",
+      title: "Quick bash check",
+      harness: "claude",
+      model: "claude:sonnet",
+      branch: "",
+      updatedAt: Date.now(),
+    },
+  ];
+  act(() => root.render(<WorkspaceDrawer />));
+  const chatsRow = container.querySelector<HTMLButtonElement>('[data-testid="drawer-chats-row"]')!;
+  expect(chatsRow).not.toBeNull();
+  expect(chatsRow.textContent).toContain("Chats");
+  expect(chatsRow.textContent).toContain("~ · MacBook Pro");
+  expect(chatsRow.querySelector('[data-icon="chat"]')).not.toBeNull();
+
+  // Tapping opens "~".
+  act(() => chatsRow.click());
+  expect(app.replace).toHaveBeenLastCalledWith({
+    pathname: "/project/[projectId]",
+    params: { projectId: "~" },
+  });
+
+  // Active highlight when viewing /project/~.
+  app.pathname = "/project/~";
+  app.params = { projectId: "~" };
+  act(() => root.render(<WorkspaceDrawer />));
+  expect(
+    container.querySelector('[data-testid="drawer-chats-row"]')?.getAttribute("aria-current"),
+  ).toBe("true");
+
+  // Working Chats sessions show "2 working" and stay visible under "Working now".
+  app.sessions = [
+    {
+      id: "chat-w1",
+      projectId: "~",
+      title: "One",
+      harness: "claude",
+      model: "claude:sonnet",
+      branch: "",
+      updatedAt: 100,
+      busy: true,
+    },
+    {
+      id: "chat-w2",
+      projectId: "~",
+      title: "Two",
+      harness: "codex",
+      model: "codex:gpt",
+      branch: "",
+      updatedAt: 200,
+      busy: true,
+    },
+  ];
+  act(() => root.render(<WorkspaceDrawer />));
+  expect(container.querySelector('[data-testid="drawer-chats-row"]')?.textContent).toContain("2 working");
+  const workingBtn = [...container.querySelectorAll("button")].find(
+    (b) => b.textContent === "Working now",
+  )!;
+  act(() => workingBtn.click());
+  expect(container.querySelector('[data-testid="drawer-chats-row"]')).not.toBeNull();
+
+  // Needs you takes precedence with caution dot.
+  app.sessions = [
+    {
+      id: "chat-q",
+      projectId: "~",
+      title: "Ask",
+      harness: "claude",
+      model: "claude:sonnet",
+      branch: "",
+      updatedAt: 300,
+      waiting: "question",
+    },
+  ];
+  act(() => root.render(<WorkspaceDrawer />));
+  expect(container.querySelector('[data-testid="drawer-chats-row"]')?.textContent).toContain("Needs you");
+  expect(container.querySelector('[data-testid="project-caution-~"]')).not.toBeNull();
+
+  // Switching Show to "Projects" hides the pinned Chats row.
+  const projectsOnlyBtn = [...container.querySelectorAll("button")].find(
+    (b) => b.textContent === "Projects",
+  )!;
+  act(() => projectsOnlyBtn.click());
+  expect(container.querySelector('[data-testid="drawer-chats-row"]')).toBeNull();
+});
+
+it("renders the Host Selector in WorkspaceDrawer header and switches hosts on Android and iOS", async () => {
+  const desktopHost = {
+    name: "Studio Mac",
+    fingerprint: "fp-desktop",
+    addresses: [] as [],
+    deviceId: "d1",
+  };
+  const remoteHost = {
+    name: "devbox-linux",
+    fingerprint: "fp-remote",
+    addresses: [] as [],
+    deviceId: "d2",
+    machine: { url: "https://devbox.ts.net", environmentId: "env-1" },
+  };
+  app.chats = chatsProject;
+  app.pairing = { desktop: desktopHost };
+  app.connections = [desktopHost, remoteHost];
+  app.connected = true;
+
+  // Android ChoiceMenu host switcher in header
+  app.os = "android";
+  act(() => root.render(<WorkspaceDrawer />));
+  const hostMenu = container.querySelector('[data-choice-menu="Host: Studio Mac"]')!;
+  expect(hostMenu).not.toBeNull();
+  expect(hostMenu.textContent).toContain("Studio Mac");
+  expect(hostMenu.querySelector('[data-testid="drawer-host-status-dot"]')).not.toBeNull();
+
+  const remoteOption = [...hostMenu.querySelectorAll("button")].find(
+    (b) => b.textContent === "devbox-linux",
+  )!;
+  expect(remoteOption.dataset.choiceIcon).toBe("globe");
+  await act(async () => {
+    remoteOption.click();
+    await Promise.resolve();
+  });
+  expect(app.close).toHaveBeenCalledTimes(1);
+  expect(app.switchTo).toHaveBeenCalledWith("fp-remote");
+  expect(app.replace).toHaveBeenCalledWith("/");
+
+  const manageOption = [...hostMenu.querySelectorAll("button")].find(
+    (b) => b.textContent === "Manage connections…",
+  )!;
+  act(() => manageOption.click());
+  expect(app.push).toHaveBeenCalledWith("/settings");
+
+  // iOS SwiftUI Menu host switcher in header
+  app.switchTo.mockClear();
+  app.replace.mockClear();
+  app.os = "ios";
+  act(() => root.render(<WorkspaceDrawer />));
+  const iosSelector = container.querySelector('[data-testid="drawer-host-selector"]')!;
+  expect(iosSelector).not.toBeNull();
+  expect(iosSelector.querySelector('[data-sf-symbol="desktopcomputer"]')?.textContent).toBe("Studio Mac");
+  expect(iosSelector.querySelector('[data-sf-symbol="server.rack"]')?.textContent).toBe("devbox-linux");
+  const iosPickRemote = iosSelector.querySelector<HTMLButtonElement>('[data-ios-pick="fp-remote"]')!;
+  await act(async () => {
+    iosPickRemote.click();
+    await Promise.resolve();
+  });
+  expect(app.switchTo).toHaveBeenCalledWith("fp-remote");
+});
+
+it("pins Chats at the top of WorkspaceSidebar and includes Chats in Recent sessions", () => {
+  app.chats = chatsProject;
+  app.pairing = {
+    desktop: {
+      name: "Studio Mac",
+      fingerprint: "fp-desktop",
+      addresses: [],
+      deviceId: "d1",
+    },
+  };
+  app.sessions = [
+    ...defaultSessions,
+    {
+      id: "chat-recent",
+      projectId: "~",
+      title: "Home folder script",
+      harness: "claude",
+      model: "claude:opus",
+      branch: "",
+      updatedAt: 99,
+      waiting: "approval",
+    },
+  ];
+  act(() => root.render(<WorkspaceLayout><span>Chat</span></WorkspaceLayout>));
+  resize(1000, 740);
+
+  const sidebar = container.querySelector('[data-testid="workspace-sidebar"]')!;
+  const chatsRow = sidebar.querySelector<HTMLButtonElement>('[data-testid="sidebar-chats-row"]')!;
+  expect(chatsRow).not.toBeNull();
+  expect(chatsRow.textContent).toContain("Chats");
+  expect(chatsRow.textContent).toContain("~");
+  expect(sidebar.querySelector('[data-testid="sidebar-project-caution-~"]')).not.toBeNull();
+  act(() => chatsRow.click());
+  expect(app.navigate).toHaveBeenLastCalledWith({
+    pathname: "/project/[projectId]",
+    params: { projectId: "~" },
+  });
+  expect(sidebar.textContent).toContain("Home folder script");
+  expect(sidebar.textContent).toContain("Chats · Needs approval");
 });

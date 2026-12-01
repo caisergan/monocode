@@ -20,10 +20,10 @@ import { ProviderLogo } from "./ProviderLogo";
  * only one the desktop no longer has can't open.
  */
 export function useOpenLaunchedSession() {
-  const { allProjects: projects } = useWorkspace();
+  const { allProjects: projects, chats } = useWorkspace();
   return useCallback(
     (projectId: string, sessionId: string, title?: string) => {
-      const project = projectForRoute(projects, projectId);
+      const project = projectForRoute(projects, projectId, chats);
       if (!project) {
         Alert.alert(
           "Open it on your desktop",
@@ -36,7 +36,7 @@ export function useOpenLaunchedSession() {
         params: { projectId: project.id, sessionId, ...(title ? { title } : {}) },
       });
     },
-    [projects],
+    [projects, chats],
   );
 }
 

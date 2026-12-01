@@ -10,7 +10,11 @@ import { hasNativeTranscript } from "@/features/connection/nativeLink";
 import { useProjectChanges } from "@/features/connection/useProjectChanges";
 import { useProjectWorktrees } from "@/features/connection/useProjectWorktrees";
 import { sessionRoute } from "@/features/workspace/routing";
-import type { Project, SessionSummary } from "@/features/workspace/types";
+import {
+  isChatsProject,
+  type Project,
+  type SessionSummary,
+} from "@/features/workspace/types";
 import { use, useCallback, useEffect, useState, type ReactNode } from "react";
 import { Alert, Platform, Pressable, StyleSheet } from "react-native";
 import Animated, {
@@ -134,7 +138,10 @@ export function ProjectScreen({
     closeAgent,
     findSession,
   } = useWorkspace();
-  const { catalog: connectionCatalog } = useConnection();
+  const isChats = isChatsProject(project);
+  const { catalog: connectionCatalog, pairing } = useConnection();
+  const hostName = pairing?.desktop.name || project.machine || "";
+  const chatsContextBranch = hostName ? `~ · ${hostName}` : "~";
   const orchestratorModes = connectionCatalog?.orchestratorModes === true;
   const [openAfterStarting] = useOpenSessionAfterStarting();
   const colors = useColors();
@@ -232,7 +239,10 @@ export function ProjectScreen({
   // A session's reads from the desktop wait for its push, so their replies
   // don't re-render it as it slides in; meanwhile it shows the last ones.
   const pushedIn = usePushedIn(!!sessionId);
-  const { worktrees, loaded } = useProjectWorktrees(project.id, pushedIn);
+  const { worktrees, loaded } = useProjectWorktrees(
+    project.id,
+    isChats ? false : pushedIn,
+  );
   const { catalog } = useModelCatalog(
     pushedIn ? project.id : undefined,
     sessionId,
@@ -250,38 +260,47 @@ export function ProjectScreen({
   // files are its project's, as it starts off HEAD. A session's is the
   // worktree the desktop says it works in, or else the project's checkout; an
   // older desktop doesn't say, so it goes by the worktree on its branch.
-  const fresh = !sessionId && workspace.mode === "worktree";
-  const sessionBranch = session?.branch || project.branch || "";
+  const fresh = !isChats && !sessionId && workspace.mode === "worktree";
+  const sessionBranch = isChats ? "" : session?.branch || project.branch || "";
   const offCheckout =
+    !isChats &&
     !!sessionId &&
     !session?.worktreePath &&
     !!sessionBranch &&
     sessionBranch !== project.branch;
-  const worktreePath = sessionId
-    ? (session?.worktreePath ??
-      (offCheckout
-        ? worktrees.find((tree) => tree.name === sessionBranch)?.path
-        : undefined))
-    : workspace.mode === "existing"
-      ? workspace.worktree.path
-      : undefined;
+  const worktreePath = isChats
+    ? undefined
+    : sessionId
+      ? (session?.worktreePath ??
+        (offCheckout
+          ? worktrees.find((tree) => tree.name === sessionBranch)?.path
+          : undefined))
+      : workspace.mode === "existing"
+        ? workspace.worktree.path
+        : undefined;
   // Read while the screen is up so the switch can mark that there are some,
   // as the desktop's Changes tab does. Guessing from its branch, a session's
   // wait for the worktree list rather than read the checkout's and throw them away.
   const changesState = useProjectChanges(
     project.id,
-    sessionId ? pushedIn && (loaded || !offCheckout) : !fresh,
+    isChats
+      ? false
+      : sessionId
+        ? pushedIn && (loaded || !offCheckout)
+        : !fresh,
     worktreePath,
   );
-  const changes = fresh ? [] : (changesState.result?.files ?? []);
-  const branch = sessionId
-    ? changesState.result?.branch || sessionBranch
-    : fresh
-      ? "new worktree"
-      : changesState.result?.branch ||
-        (workspace.mode === "existing"
-          ? workspace.worktree.name
-          : project.branch);
+  const changes = isChats || fresh ? [] : (changesState.result?.files ?? []);
+  const branch = isChats
+    ? ""
+    : sessionId
+      ? changesState.result?.branch || sessionBranch
+      : fresh
+        ? "new worktree"
+        : changesState.result?.branch ||
+          (workspace.mode === "existing"
+            ? workspace.worktree.name
+            : project.branch);
 
   const harness =
     chosen?.pick.harness ?? session?.harness ?? project.defaultHarness;
@@ -358,10 +377,10 @@ export function ProjectScreen({
             // Unpicked here or in Settings, the desktop starts it with its own
             // mode at send time.
             ...(startAccess ? { runtimeMode: startAccess } : {}),
-            ...(workspace.mode === "worktree"
+            ...(!isChats && workspace.mode === "worktree"
               ? { workspaceMode: "worktree" as const }
               : {}),
-            ...(workspace.mode === "existing"
+            ...(!isChats && workspace.mode === "existing"
               ? { worktreePath: workspace.worktree.path }
               : {}),
             ...(showModeToggle && activeMode !== "default"
@@ -436,7 +455,11 @@ export function ProjectScreen({
       onPress={drawer.open}
     >
       {/* The drawer's button, as on every screen it opens from. */}
-      <Icon name="sidebar" size={22} color={colors.content} />
+      <Icon
+        name={isChats ? "chat" : "sidebar"}
+        size={22}
+        color={colors.content}
+      />
       {unread ? <UnreadDot /> : null}
     </ProjectHeaderButton>
   );
@@ -454,9 +477,15 @@ export function ProjectScreen({
       title={
         agentParent
           ? agentParent.name || session?.title || title || "Agent"
-          : (session?.title ?? title ?? "Session")
+          : (session?.title ?? title ?? (isChats ? "Chat" : "Session"))
       }
-      subtitle={[project.name, branch].filter(Boolean).join(" · ")}
+      subtitle={
+        isChats
+          ? hostName
+            ? `Chats · ${hostName}`
+            : "Chats · ~"
+          : [project.name, branch].filter(Boolean).join(" · ")
+      }
       lineage={
         agentParent
           ? {
@@ -478,6 +507,7 @@ export function ProjectScreen({
       harness={harness}
       changed={changes.length}
       diffSummary={diffSummary}
+      hideChanges={isChats}
       orchestration={orchestration}
       agentsPanelOpen={isLead ? agentsOpen : undefined}
       onOpenAgents={isLead ? toggleAgentsPanel : undefined}
@@ -558,7 +588,7 @@ export function ProjectScreen({
         sessionId ? undefined : offline ? (
           // Nothing to pick from while the desktop can't be reached.
           <ReconnectingStatus />
-        ) : (
+        ) : isChats ? undefined : (
           <WorkspaceMenu
             value={workspace}
             worktrees={worktrees}
@@ -614,8 +644,14 @@ export function ProjectScreen({
             key={sessionId ?? project.id}
             active={focused && (sessionId != null || pages.view === "chat")}
             notice={sessionNotice}
-            context={project.name}
-            branch={sessionId ? (session?.branch ?? project.branch) : branch}
+            context={isChats ? "Chats" : project.name}
+            branch={
+              isChats
+                ? chatsContextBranch
+                : sessionId
+                  ? (session?.branch ?? project.branch)
+                  : branch
+            }
             model={model}
             effort={effort}
             effortWarm={effortWarm}
@@ -645,23 +681,31 @@ export function ProjectScreen({
                       ? sendMessage(sessionId, text, attachments, sendOptions)
                       : sendMessage(sessionId, text, attachments);
                   },
-                  workspace: (
-                    <WorkspaceLine
-                      current={!worktreePath}
-                      branch={branch}
-                      files={changes}
-                    />
-                  ),
+                  ...(isChats
+                    ? {}
+                    : {
+                        workspace: (
+                          <WorkspaceLine
+                            current={!worktreePath}
+                            branch={branch}
+                            files={changes}
+                          />
+                        ),
+                      }),
                 }
               : {
                   onSend: start,
-                  workspace: (
-                    <ComposerWorkspace
-                      value={workspace}
-                      onChange={setWorkspace}
-                      disabled={offline}
-                    />
-                  ),
+                  ...(isChats
+                    ? {}
+                    : {
+                        workspace: (
+                          <ComposerWorkspace
+                            value={workspace}
+                            onChange={setWorkspace}
+                            disabled={offline}
+                          />
+                        ),
+                      }),
                 })}
           />
           <QuickModelTray
@@ -693,7 +737,7 @@ export function ProjectScreen({
                 }
               : { headerTitle: "", headerBackVisible: !sheet }
             : {
-                headerTitle: () => <ProjectSwitch pages={pages} />,
+                headerTitle: () => <ProjectSwitch pages={pages} isChats={isChats} />,
                 ...(Platform.OS === "android"
                   ? {
                       headerTitleAlign: "center" as const,
@@ -755,8 +799,11 @@ export function ProjectScreen({
                 <SessionsPage
                   projectId={project.id}
                   active={pages.view === "sessions"}
+                  isChats={isChats}
                   worktree={
-                    workspace.mode === "existing" ? workspace.worktree : undefined
+                    !isChats && workspace.mode === "existing"
+                      ? workspace.worktree
+                      : undefined
                   }
                   onOpen={(session) => openSession(session.id)}
                 />

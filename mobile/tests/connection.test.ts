@@ -66,6 +66,42 @@ describe("mobile workspace choices", () => {
         .agentSessions?.map((s) => s.id),
     ).toEqual(["ag1"]);
   });
+  it("always preserves Chats and its sessions without duplicating Chats in regular projects", () => {
+    const withChats = {
+      projects: [
+        { id: "~", isChats: true },
+        { id: "a" },
+        { id: "b" },
+      ],
+      monos: [{ id: "m" }],
+      sessions: [
+        { id: "c1", projectId: "~" },
+        { id: "s1", projectId: "a" },
+        { id: "s2", projectId: "b" },
+      ],
+      agentSessions: [
+        { id: "ca1", projectId: "~" },
+        { id: "sa1", projectId: "b" },
+      ],
+    };
+    const emptyPicked = selectedWorkspace(withChats, { projectIds: [], monoIds: [] });
+    expect(emptyPicked.chats).toEqual({ id: "~", isChats: true });
+    expect(emptyPicked.projects).toEqual([]);
+    expect(emptyPicked.sessions.map((s) => s.id)).toEqual(["c1"]);
+    expect(emptyPicked.agentSessions?.map((s) => s.id)).toEqual(["ca1"]);
+
+    // Even if "~" is in selection.projectIds, Chats stays out of regular projects.
+    const withTildePicked = selectedWorkspace(withChats, {
+      projectIds: ["~", "a"],
+      monoIds: [],
+    });
+    expect(withTildePicked.chats).toEqual({ id: "~", isChats: true });
+    expect(withTildePicked.projects).toEqual([{ id: "a" }]);
+    expect(withTildePicked.sessions.map((s) => s.id)).toEqual(["c1", "s1"]);
+
+    // Older backends without a Chats entry keep chats null.
+    expect(selectedWorkspace(catalog, { projectIds: ["a"], monoIds: [] }).chats).toBeNull();
+  });
 });
 const invitation = {
   version: 1,

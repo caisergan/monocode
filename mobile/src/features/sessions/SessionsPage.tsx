@@ -14,7 +14,12 @@ import Animated, { FadeIn, FadeOut, LinearTransition } from "react-native-reanim
 
 import { FileSearchBar, SEARCH_BAR } from "@/features/files/FileSearchBar";
 import { sessionRoute } from "@/features/workspace/routing";
-import type { Harness, SessionSummary, Worktree } from "@/features/workspace/types";
+import {
+  CHATS_PROJECT_ID,
+  type Harness,
+  type SessionSummary,
+  type Worktree,
+} from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { GradualBlur } from "@/ui/GradualBlur";
@@ -45,15 +50,20 @@ export function SessionsPage({
   projectId,
   active,
   worktree,
+  isChats,
   onOpen,
 }: {
   projectId: string;
   active: boolean;
   worktree?: Worktree;
+  /** True when listing project-independent Chats (~) sessions. */
+  isChats?: boolean;
   onOpen: (session: SessionSummary) => void;
 }) {
   const colors = useColors();
   const styles = useStyles();
+  const chats = isChats ?? projectId === CHATS_PROJECT_ID;
+  const activeWorktree = chats ? undefined : worktree;
   const { sessions, agentSessions, edited, rememberSession } = useWorkspace();
   const { pageTop, dockBottom } = useSessionLayout();
   // Room for the search bar where the composer rests, and the blur under it.
@@ -72,15 +82,15 @@ export function SessionsPage({
     needle,
     edited,
     projectAgents,
-  ).filter((session) => inWorktree(session, worktree));
+  ).filter((session) => inWorktree(session, activeWorktree));
   const visible = filterSessions(listed, filter);
-  const scope = JSON.stringify([projectId, needle, filter, worktree?.path, !!pages]);
+  const scope = JSON.stringify([projectId, needle, filter, activeWorktree?.path, !!pages]);
   const arrivals = useArrivals(visible, scope, active);
   // The agents to filter by: those in the list, in the order first seen.
   const harnesses = [...new Set<Harness>(listed.map((session) => session.harness))];
   if (filter.harness && !harnesses.includes(filter.harness)) harnesses.push(filter.harness);
   const narrowed =
-    !!needle || filter.status !== "all" || !!filter.harness || !!worktree;
+    !!needle || filter.status !== "all" || !!filter.harness || !!activeWorktree;
 
   const actions = useSessionActions(() => {});
   const { closeOpenRow } = actions;
@@ -122,12 +132,13 @@ export function SessionsPage({
     ({ item }: { item: SessionSummary }) => (
       <SessionRow
         session={item}
+        hideBranch={chats}
         removing={removingId === item.id}
         arriving={arriving.has(item.id)}
         handlers={handlers}
       />
     ),
-    [removingId, arriving, handlers],
+    [chats, removingId, arriving, handlers],
   );
 
   return (
@@ -150,7 +161,13 @@ export function SessionsPage({
           ListEmptyComponent={
             pages ? (
               <Text style={styles.empty}>
-                {narrowed ? "No matching sessions." : "No sessions yet."}
+                {chats
+                  ? narrowed
+                    ? "No matching chats."
+                    : "No chats yet."
+                  : narrowed
+                    ? "No matching sessions."
+                    : "No sessions yet."}
               </Text>
             ) : null
           }
@@ -172,7 +189,7 @@ export function SessionsPage({
         <FileSearchBar
           value={query}
           onChange={setQuery}
-          placeholder="Search sessions"
+          placeholder={chats ? "Search chats" : "Search sessions"}
           accessory={
             <SessionFilterMenu value={filter} onChange={setFilter} harnesses={harnesses} />
           }
@@ -236,11 +253,13 @@ export function sameRow(a: SessionSummary, b: SessionSummary) {
 /** A session in the list, re-rendered only when what it shows changes. */
 const SessionRow = memo(function SessionRow({
   session,
+  hideBranch,
   removing,
   arriving,
   handlers,
 }: {
   session: SessionSummary;
+  hideBranch: boolean;
   removing: boolean;
   arriving: boolean;
   handlers: RowHandlers;
@@ -249,6 +268,7 @@ const SessionRow = memo(function SessionRow({
     <SessionCard
       session={session}
       detailed
+      hideBranch={hideBranch}
       onPress={() => handlers.open(session)}
       onOpenAgents={
         session.orchestration
@@ -265,6 +285,7 @@ const SessionRow = memo(function SessionRow({
   );
 },
 (before, after) =>
+  before.hideBranch === after.hideBranch &&
   before.removing === after.removing &&
   before.arriving === after.arriving &&
   before.handlers === after.handlers &&

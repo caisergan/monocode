@@ -11,7 +11,7 @@ import Animated, {
 } from "react-native-reanimated";
 
 import { relativeTime } from "@/features/workspace/relativeTime";
-import type { SessionSummary } from "@/features/workspace/types";
+import { CHATS_PROJECT_ID, type SessionSummary } from "@/features/workspace/types";
 import { Icon, type IconName } from "@/ui/Icon";
 import { radii, withAlpha, themedStyles, useColors } from "@/ui/theme";
 
@@ -51,6 +51,7 @@ export function SessionCard({
   entering,
   exiting,
   detailed = false,
+  hideBranch = false,
 }: {
   session: SessionSummary;
   active?: boolean;
@@ -68,6 +69,8 @@ export function SessionCard({
   exiting?: EntryOrExitLayoutType;
   /** Two lines with the time, branch and model, as on the desktop. */
   detailed?: boolean;
+  /** Hides git branch metadata (e.g. for project-independent Chats sessions). */
+  hideBranch?: boolean;
 }) {
   const colors = useColors();
   const styles = useStyles();
@@ -106,7 +109,11 @@ export function SessionCard({
       ]}
     >
       {detailed ? (
-        <SessionDetails session={session} onOpenAgents={onOpenAgents} />
+        <SessionDetails
+          session={session}
+          hideBranch={hideBranch || session.projectId === CHATS_PROJECT_ID}
+          onOpenAgents={onOpenAgents}
+        />
       ) : (
         <>
           <View style={styles.mark}>
@@ -169,13 +176,16 @@ export function SessionCard({
  */
 function SessionDetails({
   session,
+  hideBranch = false,
   onOpenAgents,
 }: {
   session: SessionSummary;
+  hideBranch?: boolean;
   onOpenAgents?: () => void;
 }) {
   const colors = useColors();
   const styles = useStyles();
+  const showBranch = !hideBranch && session.projectId !== CHATS_PROJECT_ID;
   const model = session.modelName || session.model;
   const rollup = leadRollup(session.orchestration);
   const waiting = waitingLabel(session.waiting);
@@ -219,50 +229,59 @@ function SessionDetails({
         )}
       </View>
       <View style={styles.line}>
-        <View style={styles.branchGroup}>
-          <View style={styles.branch}>
-            <Icon name="branch" size={13} color={colors.faint} />
-            <Text style={[styles.meta, !session.branch && styles.noBranch]} numberOfLines={1}>
-              {session.branch || "No branch"}
-            </Text>
+        {showBranch || agentsLabel ? (
+          <View style={styles.branchGroup}>
+            {showBranch ? (
+              <View style={styles.branch}>
+                <Icon name="branch" size={13} color={colors.faint} />
+                <Text style={[styles.meta, !session.branch && styles.noBranch]} numberOfLines={1}>
+                  {session.branch || "No branch"}
+                </Text>
+              </View>
+            ) : null}
+            {agentsLabel ? (
+              <>
+                {showBranch ? <Text style={styles.metaDot}>·</Text> : null}
+                {onOpenAgents ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Open agents for ${session.title}, ${agentsLabel}${blockedLabel ? `, ${blockedLabel}` : ""}`}
+                    hitSlop={6}
+                    onPress={(event) => {
+                      event?.stopPropagation?.();
+                      onOpenAgents();
+                    }}
+                    style={({ pressed }) => [styles.orchInline, pressed && styles.actionPressed]}
+                  >
+                    <Icon name="share" size={13} color={colors.faint} />
+                    <Text style={styles.orchInlineLabel} numberOfLines={1}>
+                      {agentsLabel}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <View style={styles.orchInline}>
+                    <Icon name="share" size={13} color={colors.faint} />
+                    <Text style={styles.orchInlineLabel} numberOfLines={1}>
+                      {agentsLabel}
+                    </Text>
+                  </View>
+                )}
+              </>
+            ) : null}
           </View>
-          {agentsLabel ? (
-            <>
-              <Text style={styles.metaDot}>·</Text>
-              {onOpenAgents ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Open agents for ${session.title}, ${agentsLabel}${blockedLabel ? `, ${blockedLabel}` : ""}`}
-                  hitSlop={6}
-                  onPress={(event) => {
-                    event?.stopPropagation?.();
-                    onOpenAgents();
-                  }}
-                  style={({ pressed }) => [styles.orchInline, pressed && styles.actionPressed]}
-                >
-                  <Icon name="share" size={13} color={colors.faint} />
-                  <Text style={styles.orchInlineLabel} numberOfLines={1}>
-                    {agentsLabel}
-                  </Text>
-                </Pressable>
-              ) : (
-                <View style={styles.orchInline}>
-                  <Icon name="share" size={13} color={colors.faint} />
-                  <Text style={styles.orchInlineLabel} numberOfLines={1}>
-                    {agentsLabel}
-                  </Text>
-                </View>
-              )}
-            </>
+        ) : null}
+        <View style={[styles.model, !showBranch && !agentsLabel && styles.modelFull]}>
+          {!showBranch && !agentsLabel ? (
+            <ProviderLogo harness={session.harness} size={14} color={colors.muted} />
           ) : null}
-        </View>
-        <View style={styles.model}>
           {model ? (
             <Text style={styles.meta} numberOfLines={1}>
               {model}
             </Text>
           ) : null}
-          <ProviderLogo harness={session.harness} size={14} color={colors.muted} />
+          {showBranch || agentsLabel ? (
+            <ProviderLogo harness={session.harness} size={14} color={colors.muted} />
+          ) : null}
         </View>
       </View>
       {parentLabel ? (
@@ -483,6 +502,9 @@ const useStyles = themedStyles((colors) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+  },
+  modelFull: {
+    maxWidth: "100%",
   },
   meta: {
     flexShrink: 1,

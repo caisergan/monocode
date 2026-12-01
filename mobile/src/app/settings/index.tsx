@@ -36,7 +36,8 @@ export default function SettingsScreen() {
   const styles = useStyles();
   // The project open under settings, whose chat background it sets.
   const { projectId } = useLocalSearchParams<{ projectId?: string }>();
-  const project = projectForRoute(useWorkspace().projects, projectId);
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats);
   const [appearance] = useAppearancePreference();
   const theme = THEMES[useTheme()].label;
   const defaultModel = useDefaultModel();

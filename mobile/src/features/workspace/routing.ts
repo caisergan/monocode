@@ -4,7 +4,15 @@
 export function projectForRoute<T extends { id: string; path: string }>(
   projects: readonly T[],
   projectId: string | undefined,
+  chats?: T | null,
 ): T | undefined {
+  if (
+    projectId !== undefined &&
+    chats &&
+    (chats.id === projectId || chats.path === projectId)
+  ) {
+    return chats;
+  }
   return (
     projects.find((project) => project.id === projectId) ??
     projects.find((project) => project.path === projectId)

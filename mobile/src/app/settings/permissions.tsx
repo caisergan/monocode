@@ -20,8 +20,8 @@ export default function PermissionsScreen() {
   const noun = useLinkNoun();
   const styles = useStyles();
   const { projectId } = useLocalSearchParams<{ projectId?: string }>();
-  const { projects } = useWorkspace();
-  const project = projectForRoute(projects, projectId) ?? projects[0];
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats) ?? projects[0] ?? chats;
   const { defaults, setRuntimeMode } = useDefaultModels();
   const chosen = defaults.runtimeMode;
   const desktopMode = project?.defaultRuntimeMode

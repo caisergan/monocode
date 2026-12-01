@@ -56,7 +56,8 @@ import {
 export default function AppearanceScreen() {
   const styles = useStyles();
   const { projectId } = useLocalSearchParams<{ projectId?: string }>();
-  const project = projectForRoute(useWorkspace().projects, projectId);
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats);
   return (
     <SettingsPage>
       {project ? (

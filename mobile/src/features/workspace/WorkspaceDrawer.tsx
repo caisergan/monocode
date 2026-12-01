@@ -16,7 +16,11 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useConnection, useMonoTools } from "@/features/connection/ConnectionProvider";
 import { PixelMascot } from "@/features/mascots/PixelMascot";
 import { ProjectMascot } from "@/features/mascots/ProjectMascot";
-import { filterTopLevelSessions, sessionNeedsYou } from "@/features/sessions/agents";
+import {
+  filterTopLevelSessions,
+  isSessionLive,
+  sessionNeedsYou,
+} from "@/features/sessions/agents";
 import { plainText } from "@/features/sessions/markdownParser";
 import { HEADER_GAP, HEADER_HEIGHT, useKeyboardLift } from "@/features/sessions/SessionScreen";
 import { MONOCODE_MARK } from "@/ui/brand";
@@ -30,8 +34,9 @@ import { isModalRoute } from "@/ui/SceneFade";
 import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { useDrawerActions, useDrawerOpen } from "@/ui/ScenePager";
 import { Shimmer } from "@/ui/Shimmer";
-import { radii, themedStyles, useColors, useScheme } from "@/ui/theme";
+import { radii, themedStyles, useColors, useScheme, withAlpha } from "@/ui/theme";
 
+import { DrawerHostSelector } from "./DrawerHostSelector";
 import { useUnreadMonos } from "./monoSeen";
 import { onMonoCreated } from "./newMono";
 import { pickProject } from "./projectPick";
@@ -73,7 +78,7 @@ export function WorkspaceDrawer() {
   const insets = useSafeAreaInsets();
   const colors = useColors();
   const styles = useStyles();
-  const { projects, monos: roster, sessions } = useWorkspace();
+  const { chats, projects, monos: roster, sessions } = useWorkspace();
   const { pairing } = useConnection();
   const tools = useMonoTools();
   const [query, setQuery] = useState("");
@@ -86,7 +91,7 @@ export function WorkspaceDrawer() {
   const onProject = pathname.startsWith("/project/");
   const activeMono = onMono ? params.monoId : undefined;
   const activeProject = onProject
-    ? projectForRoute(projects, params.projectId)?.id
+    ? projectForRoute(projects, params.projectId, chats)?.id
     : undefined;
 
   // The mono heard from last first, as a messaging app's chat list, narrowed
@@ -104,13 +109,46 @@ export function WorkspaceDrawer() {
         ),
     [roster, needle, filter, unread],
   );
+  const topLevelSessions = useMemo(
+    () => filterTopLevelSessions(sessions),
+    [sessions],
+  );
   const needsYouProjects = useMemo(() => {
     const ids = new Set<string>();
-    for (const session of filterTopLevelSessions(sessions)) {
+    for (const session of topLevelSessions) {
       if (sessionNeedsYou(session)) ids.add(session.projectId);
     }
     return ids;
-  }, [sessions]);
+  }, [topLevelSessions]);
+  const chatsSummary = useMemo(() => {
+    if (!chats) return { workingCount: 0, latestAt: 0 };
+    let workingCount = 0;
+    let latestAt = 0;
+    for (const session of topLevelSessions) {
+      if (session.projectId !== chats.id) continue;
+      if (isSessionLive(session)) workingCount++;
+      if (session.updatedAt > latestAt) latestAt = session.updatedAt;
+    }
+    return { workingCount, latestAt };
+  }, [chats, topLevelSessions]);
+  const chatsNeedsYou = chats ? needsYouProjects.has(chats.id) : false;
+  const chatsWorking = Boolean(
+    chats && (chats.busy || chatsSummary.workingCount > 0),
+  );
+  const hostName = pairing?.desktop.name || chats?.machine || "";
+  const showChats =
+    !!chats &&
+    show === "both" &&
+    (filter === "all" || (filter === "working" && (chatsWorking || chatsNeedsYou))) &&
+    (!needle ||
+      [
+        "chats",
+        "~",
+        chats.name,
+        chats.machine,
+        chats.homePath,
+        pairing?.desktop.name,
+      ].some((field) => field?.toLowerCase().includes(needle)));
   const shownProjects = projects.filter(
     (project) =>
       (!needle || project.name.toLowerCase().includes(needle)) &&
@@ -167,7 +205,7 @@ export function WorkspaceDrawer() {
   const footerTop = footerBottom + FOOTER_HEIGHT + 12;
   // The search rides the keyboard, resting just above it.
   const lift = useKeyboardLift(footerBottom - 10);
-  const nothing = !listedMonos.length && !listedProjects.length;
+  const nothing = !showChats && !listedMonos.length && !listedProjects.length;
 
   return (
     // A shut drawer's mascots hold still; they move again as it opens.
@@ -181,8 +219,22 @@ export function WorkspaceDrawer() {
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
         >
-          {listedMonos.length ? (
+          {showChats && chats ? (
             <View style={styles.list}>
+              <ChatsRow
+                chats={chats}
+                hostName={hostName}
+                active={chats.id === activeProject}
+                needsYou={chatsNeedsYou}
+                working={chatsWorking}
+                workingCount={chatsSummary.workingCount}
+                latestAt={chatsSummary.latestAt}
+                onPress={openProject}
+              />
+            </View>
+          ) : null}
+          {listedMonos.length ? (
+            <View style={[styles.list, showChats && styles.section]}>
               <Text style={styles.sectionLabel}>Monos</Text>
               {listedMonos.map((mono) => (
                 <MonoRow
@@ -196,7 +248,12 @@ export function WorkspaceDrawer() {
             </View>
           ) : null}
           {listedProjects.length ? (
-            <View style={[styles.list, listedMonos.length > 0 && styles.section]}>
+            <View
+              style={[
+                styles.list,
+                (showChats || listedMonos.length > 0) && styles.section,
+              ]}
+            >
               <Text style={styles.sectionLabel}>Projects</Text>
               {listedProjects.map((project) => (
                 <ProjectRow
@@ -227,6 +284,13 @@ export function WorkspaceDrawer() {
             style={[styles.mark, { tintColor: colors.content }]}
             accessibilityIgnoresInvertColors
           />
+          <View style={styles.headerHost}>
+            <DrawerHostSelector
+              fallbackName={chats?.machine}
+              onManageConnections={openSettings}
+              onSwitchHost={drawer.close}
+            />
+          </View>
           <View style={styles.headerActions}>
             <FilterMenu filter={filter} onFilter={setFilter} show={show} onShow={setShow} />
             {/* The older desktop app can't make a Mono from the phone. */}
@@ -362,6 +426,83 @@ const filterStyles = StyleSheet.create({
     width: HEADER_HEIGHT,
     height: HEADER_HEIGHT,
   },
+});
+
+/** Pinned project-independent Chats (~) row at the top of the drawer. */
+const ChatsRow = memo(function ChatsRow({
+  chats,
+  hostName,
+  active,
+  needsYou,
+  working,
+  workingCount,
+  latestAt,
+  onPress,
+}: {
+  chats: Project;
+  hostName: string;
+  active: boolean;
+  needsYou: boolean;
+  working: boolean;
+  workingCount: number;
+  latestAt: number;
+  onPress: (id: string) => void;
+}) {
+  const colors = useColors();
+  const styles = useStyles();
+  const shown = useDrawerOpen();
+  const hostSubtitle = hostName ? `~ · ${hostName}` : "~";
+  const workingLabel = workingCount > 1 ? `${workingCount} working` : "Working…";
+  const detail = needsYou ? "Needs you" : working ? workingLabel : hostSubtitle;
+  return (
+    <Pressable
+      testID="drawer-chats-row"
+      accessibilityRole="button"
+      accessibilityLabel={`Chats, ${detail}`}
+      accessibilityState={{ selected: active }}
+      onPress={() => onPress(chats.id)}
+      style={({ pressed }) => [styles.row, (active || pressed) && styles.rowActive]}
+    >
+      <View style={styles.chatsAvatar}>
+        <Icon name="chat" size={20} color={colors.accent} />
+      </View>
+      <View style={styles.rowText}>
+        <View style={styles.rowTop}>
+          <Text style={styles.rowLabel} numberOfLines={1}>
+            Chats
+          </Text>
+          {latestAt > 0 ? (
+            <Text style={styles.rowTime}>{when(latestAt)}</Text>
+          ) : null}
+        </View>
+        <View style={styles.rowTop}>
+          {!needsYou && working && shown ? (
+            <Shimmer style={[styles.rowDetail, styles.rowDetailFill, styles.chatsWorking]}>
+              {detail}
+            </Shimmer>
+          ) : (
+            <Text
+              style={[
+                styles.rowDetail,
+                styles.rowDetailFill,
+                needsYou && styles.rowNeedsYou,
+                !needsYou && working && styles.chatsWorking,
+              ]}
+              numberOfLines={1}
+            >
+              {detail}
+            </Text>
+          )}
+          {needsYou ? (
+            <View
+              testID={`project-caution-${chats.id}`}
+              style={styles.projectCautionDot}
+            />
+          ) : null}
+        </View>
+      </View>
+    </Pressable>
+  );
 });
 
 /** A Mono as a chat in a messaging app's list: its mascot, its name and when
@@ -504,6 +645,12 @@ const useStyles = themedStyles((colors) => ({
     justifyContent: "space-between",
     paddingHorizontal: 16,
   },
+  headerHost: {
+    flex: 1,
+    minWidth: 0,
+    marginHorizontal: 10,
+    alignItems: "flex-start",
+  },
   headerActions: {
     flexDirection: "row",
     alignItems: "center",
@@ -571,6 +718,20 @@ const useStyles = themedStyles((colors) => ({
   projectIcon: {
     width: AVATAR,
     alignItems: "center",
+  },
+  chatsAvatar: {
+    width: AVATAR,
+    height: AVATAR,
+    borderRadius: 12,
+    borderCurve: "continuous",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: withAlpha(colors.accent, 0.16),
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: withAlpha(colors.accent, 0.28),
+  },
+  chatsWorking: {
+    color: colors.accent,
   },
   rowActive: {
     backgroundColor: colors.selection,

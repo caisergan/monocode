@@ -2,6 +2,7 @@ import { router, useGlobalSearchParams } from "expo-router";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { useConnection } from "@/features/connection/ConnectionProvider";
 import { ProjectMascot } from "@/features/mascots/ProjectMascot";
 import {
   filterTopLevelSessions,
@@ -16,6 +17,7 @@ import { ProviderLogo } from "@/features/sessions/ProviderLogo";
 import { Icon } from "@/ui/Icon";
 import { themedStyles, useColors } from "@/ui/theme";
 
+import { DrawerHostSelector } from "./DrawerHostSelector";
 import { relativeTime } from "./relativeTime";
 import { projectForRoute } from "./routing";
 import { useWorkspace } from "./WorkspaceProvider";
@@ -27,16 +29,26 @@ export function WorkspaceSidebar() {
   const styles = useStyles();
   const colors = useColors();
   const insets = useSafeAreaInsets();
-  const { projects, sessions, monos } = useWorkspace();
+  const { chats, projects, sessions, monos } = useWorkspace();
+  const connection = useConnection();
+  const hasHost = Boolean(
+    connection?.pairing?.desktop.name ||
+      chats?.machine ||
+      (connection?.connections?.length ?? 0) > 0,
+  );
   const params = useGlobalSearchParams<{ projectId?: string; sessionId?: string; monoId?: string }>();
-  const selected = projectForRoute(projects, params.projectId);
+  const selected = projectForRoute(projects, params.projectId, chats);
   const topLevel = filterTopLevelSessions(sessions);
   const needsYouProjects = new Set<string>();
   for (const session of topLevel) {
     if (sessionNeedsYou(session)) needsYouProjects.add(session.projectId);
   }
   const recent = topLevel
-    .filter((session) => projects.some((project) => project.id === session.projectId))
+    .filter(
+      (session) =>
+        (chats !== null && chats !== undefined && session.projectId === chats.id) ||
+        projects.some((project) => project.id === session.projectId),
+    )
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, RECENT_LIMIT);
 
@@ -46,7 +58,17 @@ export function WorkspaceSidebar() {
       style={[styles.sidebar, { paddingTop: insets.top, paddingLeft: insets.left }]}
     >
       <View style={styles.header}>
-        <Text accessibilityRole="header" style={styles.heading}>Projects</Text>
+        {hasHost ? (
+          <View style={styles.headerHost}>
+            <DrawerHostSelector
+              fallbackName={chats?.machine}
+              onManageConnections={() => router.push("/settings")}
+              height={36}
+            />
+          </View>
+        ) : (
+          <Text accessibilityRole="header" style={styles.heading}>Projects</Text>
+        )}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Settings"
@@ -61,6 +83,50 @@ export function WorkspaceSidebar() {
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
+        {chats ? (() => {
+          const needsYou = needsYouProjects.has(chats.id);
+          return (
+            <Pressable
+              testID="sidebar-chats-row"
+              accessibilityRole="button"
+              accessibilityLabel={
+                needsYou ? "Open Chats, needs attention" : "Open Chats"
+              }
+              accessibilityState={{ selected: selected?.id === chats.id }}
+              onPress={() =>
+                router.navigate({
+                  pathname: "/project/[projectId]",
+                  params: { projectId: chats.id },
+                })
+              }
+              style={({ pressed }) => [
+                styles.row,
+                selected?.id === chats.id && styles.selected,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Icon name="chat" size={20} color={colors.accent} />
+              <Text numberOfLines={1} style={styles.title}>Chats</Text>
+              <Text style={styles.tilde}>~</Text>
+              {needsYou ? (
+                <View
+                  testID={`sidebar-project-caution-${chats.id}`}
+                  style={[styles.dot, { backgroundColor: colors.caution }]}
+                />
+              ) : null}
+              <Icon name="compose" size={16} color={colors.muted} />
+            </Pressable>
+          );
+        })() : null}
+
+        {hasHost || chats ? (
+          <Text
+            accessibilityRole="header"
+            style={[styles.section, !chats && styles.firstSection]}
+          >
+            Projects
+          </Text>
+        ) : null}
         {projects.map((project) => {
           const needsYou = needsYouProjects.has(project.id);
           return (
@@ -124,6 +190,10 @@ export function WorkspaceSidebar() {
               : rollup.running > 0
                 ? `${rollup.running} working`
                 : relativeTime(session.updatedAt));
+          const sourceName =
+            chats && session.projectId === chats.id
+              ? "Chats"
+              : projects.find((project) => project.id === session.projectId)?.name;
           return (
             <Pressable
               key={session.id}
@@ -143,7 +213,7 @@ export function WorkspaceSidebar() {
               <View style={styles.session}>
                 <Text numberOfLines={2} style={styles.sessionTitle}>{session.title || "Untitled session"}</Text>
                 <Text numberOfLines={1} style={[styles.meta, needsYou && styles.metaCaution]}>
-                  {projects.find((project) => project.id === session.projectId)?.name}
+                  {sourceName}
                   {" · "}{statusText}
                 </Text>
                 {agents || blocked ? (
@@ -176,15 +246,18 @@ export function WorkspaceSidebar() {
 
 const useStyles = themedStyles((colors) => ({
   sidebar: { flex: 1, backgroundColor: colors.drawer, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: colors.stroke },
-  header: { flexDirection: "row", alignItems: "center", paddingLeft: 20, paddingRight: 8, paddingTop: 20, minHeight: 64 },
-  heading: { flex: 1, color: colors.muted, fontSize: 12, fontWeight: "600" },
+  header: { flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 8, paddingTop: 20, minHeight: 64, gap: 8 },
+  headerHost: { flex: 1, minWidth: 0, alignItems: "flex-start" },
+  heading: { flex: 1, color: colors.muted, fontSize: 12, fontWeight: "600", paddingLeft: 4 },
   button: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
   list: { paddingHorizontal: 10 },
   section: { color: colors.muted, fontSize: 12, fontWeight: "600", marginTop: 20, marginBottom: 8, marginHorizontal: 10 },
+  firstSection: { marginTop: 6 },
   row: { minHeight: 48, padding: 10, flexDirection: "row", alignItems: "center", gap: 10, borderRadius: 10, marginBottom: 2 },
   selected: { backgroundColor: colors.selection },
   pressed: { backgroundColor: colors.fill },
   title: { flex: 1, color: colors.content, fontSize: 15, fontWeight: "500" },
+  tilde: { color: colors.muted, fontSize: 13, fontWeight: "500" },
   session: { flex: 1, gap: 4 },
   sessionTitle: { color: colors.content, fontSize: 14, lineHeight: 19 },
   meta: { color: colors.muted, fontSize: 11 },

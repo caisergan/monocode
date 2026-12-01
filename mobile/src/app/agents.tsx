@@ -10,10 +10,10 @@ export default function AgentsRoute() {
     projectId: string;
     sessionId: string;
   }>();
-  const { projects, allProjects } = useWorkspace();
+  const { projects, allProjects, chats } = useWorkspace();
   const project =
-    projectForRoute(projects, projectId) ??
-    projectForRoute(allProjects, projectId);
+    projectForRoute(projects, projectId, chats) ??
+    projectForRoute(allProjects, projectId, chats);
 
   if (!project || !sessionId) return <Redirect href="/" />;
 

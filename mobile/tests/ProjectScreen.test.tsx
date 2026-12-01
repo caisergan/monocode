@@ -11,6 +11,13 @@ import { GlassBlurTarget } from "@/ui/LiquidView";
 const desktop = vi.hoisted(() => ({
   startSession: vi.fn(),
   sendMessage: vi.fn(),
+  useProjectChanges: vi.fn(),
+  useProjectWorktrees: vi.fn(),
+  lastTitle: null as { title?: string; subtitle?: string } | null,
+  lastToolbar: null as { hideChanges?: boolean } | null,
+  lastSwitch: null as { isChats?: boolean } | null,
+  lastSessionsPage: null as { isChats?: boolean; worktree?: unknown } | null,
+  pairing: null as { desktop: { name: string; fingerprint: string } } | null,
   offline: false,
   page: "chat",
   focused: true,
@@ -41,7 +48,7 @@ vi.mock("expo-haptics", () => ({}));
 vi.mock("@/ui/useNativeHeaderHeight", () => ({ useNativeHeaderHeight: () => 0 }));
 vi.mock("@/features/settings/monoOnly", () => ({ useMonoOnlyLayout: () => [false] }));
 vi.mock("@/features/connection/ConnectionProvider", () => ({
-  useConnection: () => ({}),
+  useConnection: () => ({ pairing: desktop.pairing }),
   useMonoTools: () => false,
 }));
 vi.mock("@/features/models/useMonoModel", () => ({ useMonoModel: () => ({}) }));
@@ -148,16 +155,22 @@ vi.mock("@/features/connection/nativeLink", () => ({
   hasNativeTranscript: false,
 }));
 vi.mock("@/features/connection/useProjectChanges", () => ({
-  useProjectChanges: (_project: string, _enabled: boolean, path?: string) => ({
-    result: { branch: path ? desktop.existing.name : "main", files: [] },
-    error: null,
-  }),
+  useProjectChanges: (project: string, enabled: boolean, path?: string) => {
+    desktop.useProjectChanges(project, enabled, path);
+    return {
+      result: enabled ? { branch: path ? desktop.existing.name : "main", files: [] } : null,
+      error: null,
+    };
+  },
 }));
 vi.mock("@/features/connection/useProjectWorktrees", () => ({
-  useProjectWorktrees: () => ({ worktrees: [desktop.existing], loaded: true }),
+  useProjectWorktrees: (project: string, enabled?: boolean) => {
+    desktop.useProjectWorktrees(project, enabled);
+    return { worktrees: enabled ? [desktop.existing] : [], loaded: Boolean(enabled) };
+  },
 }));
 vi.mock("@/features/background/useEmptyBackground", () => ({
-  useEmptyBackground: vi.fn(),
+  useEmptyBackground: () => ({ background: null, settings: {} }),
 }));
 vi.mock("@/features/mascots/ProjectMascot", () => ({
   ProjectMascot: () => null,
@@ -181,14 +194,23 @@ vi.mock("@/features/settings/newSessions", () => ({
 vi.mock("@/features/sessions/Composer", () => ({
   Composer: ({
     workspace,
+    context,
+    branch,
     active,
     onSend,
   }: {
     workspace?: ReactNode;
+    context?: string;
+    branch?: string;
     active?: boolean;
     onSend: (text: string, attachments: never[]) => Promise<void>;
   }) => (
-    <section data-composer data-active={String(active)}>
+    <section
+      data-composer
+      data-active={String(active)}
+      data-context={context ?? ""}
+      data-branch={branch ?? ""}
+    >
       {workspace}
       <button onClick={() => void onSend("Build the app", [])}>Send</button>
     </section>
@@ -238,11 +260,20 @@ vi.mock("@/features/sessions/SessionScreen", () => ({
   ),
 }));
 vi.mock("@/features/sessions/SessionsPage", () => ({
-  SessionsPage: () => null,
+  SessionsPage: (props: { isChats?: boolean; worktree?: unknown }) => {
+    desktop.lastSessionsPage = props;
+    return null;
+  },
 }));
 vi.mock("@/features/sessions/SessionToolbar", () => ({
-  SessionTitle: () => null,
-  SessionToolbar: () => null,
+  SessionTitle: (props: { title?: string; subtitle?: string }) => {
+    desktop.lastTitle = props;
+    return null;
+  },
+  SessionToolbar: (props: { hideChanges?: boolean }) => {
+    desktop.lastToolbar = props;
+    return null;
+  },
 }));
 vi.mock("@/features/sessions/Transcript", () => ({
   Transcript: () => null,
@@ -250,8 +281,13 @@ vi.mock("@/features/sessions/Transcript", () => ({
 }));
 vi.mock("@/features/workspace/ProjectPages", () => ({
   useProjectPages: () => ({ progress: { get: () => 0 }, view: desktop.page }),
-  ProjectPages: () => null,
-  ProjectSwitch: () => null,
+  ProjectPages: ({ chat, sessions }: { chat?: ReactNode; sessions?: ReactNode }) => (
+    <>{chat}{sessions}</>
+  ),
+  ProjectSwitch: (props: { isChats?: boolean }) => {
+    desktop.lastSwitch = props;
+    return null;
+  },
 }));
 vi.mock("@/features/workspace/WorkspaceProvider", () => ({
   useWorkspace: () => ({
@@ -308,7 +344,9 @@ vi.mock("@/features/workspace/UnreadDot", () => ({
   UnreadDot: () => null,
   useAnyUnreadMono: () => false,
 }));
-vi.mock("@/ui/Icon", () => ({ Icon: () => null }));
+vi.mock("@/ui/Icon", () => ({
+  Icon: ({ name }: { name: string }) => <span data-icon={name} />,
+}));
 vi.mock("@/ui/LiquidView", async () => {
   const { createContext, use } = await import("react");
   const targetContext = createContext<unknown>(undefined);
@@ -398,6 +436,13 @@ describe("new session composer workspace", () => {
   beforeEach(() => {
     desktop.startSession.mockReset().mockResolvedValue("started-session");
     desktop.sendMessage.mockReset().mockResolvedValue(undefined);
+    desktop.useProjectChanges.mockReset();
+    desktop.useProjectWorktrees.mockReset();
+    desktop.lastTitle = null;
+    desktop.lastToolbar = null;
+    desktop.lastSwitch = null;
+    desktop.lastSessionsPage = null;
+    desktop.pairing = null;
     desktop.offline = false;
     desktop.page = "chat";
     desktop.focused = true;
@@ -569,5 +614,62 @@ describe("new session composer workspace", () => {
       [],
     );
     expect(desktop.startSession).not.toHaveBeenCalled();
+  });
+
+  it("renders a clean git-free Chats experience with no sub-header menu, no worktree toggle, no git RPCs, and hidden Changes", async () => {
+    const chatsProject: Project = {
+      id: "~",
+      name: "Chats",
+      path: "~",
+      homePath: "/home/ege",
+      machine: "devbox",
+      branch: "",
+      color: "#4c9ef5",
+      isChats: true,
+      additions: 0,
+      deletions: 0,
+    };
+    desktop.pairing = { desktop: { name: "devbox", fingerprint: "fp-devbox" } };
+    desktop.os = "android";
+
+    act(() =>
+      root.render(<ProjectScreen project={chatsProject} sessionId={undefined} />),
+    );
+
+    // Header: chat icon button on left, ProjectSwitch receives isChats=true, sub-header is empty (no WorkspaceMenu or host selector).
+    expect(button("Projects and monos").querySelector('[data-icon="chat"]')).not.toBeNull();
+    expect(desktop.lastSwitch?.isChats).toBe(true);
+    expect(desktop.lastSessionsPage?.isChats).toBe(true);
+    expect(desktop.lastSessionsPage?.worktree).toBeUndefined();
+    expect(container.querySelector("header")?.textContent).toBe("");
+    expect(container.querySelector("[data-workspace]")).toBeNull();
+
+    // Composer: no worktree toggle, clean context & host label.
+    expect(container.querySelector('[aria-label="Current checkout"]')).toBeNull();
+    const composer = container.querySelector<HTMLElement>("[data-composer]")!;
+    expect(composer.dataset.context).toBe("Chats");
+    expect(composer.dataset.branch).toBe("~ · devbox");
+
+    // Zero git RPCs enabled for Chats.
+    expect(desktop.useProjectWorktrees).toHaveBeenLastCalledWith("~", false);
+    expect(desktop.useProjectChanges).toHaveBeenLastCalledWith("~", false, undefined);
+
+    // Starting a chat never sends workspaceMode or worktreePath.
+    await send();
+    expect(desktop.startSession).toHaveBeenCalledWith(
+      "~",
+      "Build the app",
+      {},
+      [],
+    );
+
+    // Active chat screen: hides Changes in SessionToolbar, shows Chats · host subtitle, and omits WorkspaceLine.
+    act(() =>
+      root.render(<ProjectScreen project={chatsProject} sessionId="chat-1" />),
+    );
+    expect(desktop.lastToolbar?.hideChanges).toBe(true);
+    expect(desktop.lastTitle?.subtitle).toBe("Chats · devbox");
+    expect(desktop.useProjectWorktrees).toHaveBeenLastCalledWith("~", false);
+    expect(desktop.useProjectChanges).toHaveBeenLastCalledWith("~", false, undefined);
   });
 });

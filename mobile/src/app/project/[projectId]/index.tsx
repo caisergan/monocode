@@ -15,7 +15,8 @@ import { useNativeHeaderHeight } from "@/ui/useNativeHeaderHeight";
 // native header (see ProjectScreen).
 export default function ProjectRoute() {
   const { projectId } = useLocalSearchParams<{ projectId: string }>();
-  const project = projectForRoute(useWorkspace().projects, projectId);
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats);
   const headerHeight = useNativeHeaderHeight();
   // The project picker's pick. Its own route, so the pick lands here while
   // the picker is still over it.

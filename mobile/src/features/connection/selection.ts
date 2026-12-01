@@ -1,3 +1,5 @@
+import { isChatsProject } from "@/features/workspace/types";
+
 export type MobileSelection = { projectIds: string[]; monoIds: string[] };
 
 /**
@@ -20,7 +22,7 @@ export function normalizeSelection(value: unknown): MobileSelection | null {
 }
 export function selectedWorkspace<
   T extends {
-    projects: { id: string }[];
+    projects: { id: string; isChats?: boolean }[];
     monos: { id: string }[];
     sessions: { projectId: string; monoId?: string }[];
     agentSessions?: { projectId: string; monoId?: string }[];
@@ -28,16 +30,28 @@ export function selectedWorkspace<
 >(catalog: T, selection: MobileSelection | null) {
   const projects = new Set(selection?.projectIds ?? []);
   const monos = new Set(MONOS_ENABLED ? (selection?.monoIds ?? []) : []);
+  const chats =
+    (catalog.projects.find((project) => isChatsProject(project)) as
+      | T["projects"][number]
+      | undefined) ?? null;
   const matches = (session: { projectId: string; monoId?: string }) =>
+    (chats !== null && session.projectId === chats.id) ||
     projects.has(session.projectId) ||
     (!!session.monoId && monos.has(session.monoId));
   return {
     ...catalog,
-    projects: catalog.projects.filter((project) => projects.has(project.id)),
-    monos: catalog.monos.filter((mono) => monos.has(mono.id)),
-    sessions: catalog.sessions.filter(matches),
+    chats,
+    projects: catalog.projects.filter(
+      (project) => !isChatsProject(project) && projects.has(project.id),
+    ) as T["projects"],
+    monos: catalog.monos.filter((mono) => monos.has(mono.id)) as T["monos"],
+    sessions: catalog.sessions.filter(matches) as T["sessions"],
     ...(catalog.agentSessions
-      ? { agentSessions: catalog.agentSessions.filter(matches) }
+      ? {
+          agentSessions: catalog.agentSessions.filter(matches) as NonNullable<
+            T["agentSessions"]
+          >,
+        }
       : {}),
   };
 }

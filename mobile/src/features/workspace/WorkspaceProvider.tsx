@@ -30,24 +30,26 @@ import {
   resolveSession,
 } from "@/features/sessions/agents";
 import { toWire, type Attachment } from "@/features/sessions/attachments";
-import type {
-  AgentParentRef,
-  AgentRequest,
-  ApprovalDecision,
-  ApprovalPrompt,
-  DisplayedQuestionPrompt,
-  Message,
-  UsageLimitState,
-  Mono,
-  MonoSubsessions,
-  OrchestrationInfo,
-  Project,
-  QuestionPrompt,
-  QuestionReply,
-  SessionMode,
-  SessionSummary,
-  Turn,
-  TurnItem,
+import {
+  CHATS_PROJECT_ID,
+  isChatsProject,
+  type AgentParentRef,
+  type AgentRequest,
+  type ApprovalDecision,
+  type ApprovalPrompt,
+  type DisplayedQuestionPrompt,
+  type Message,
+  type UsageLimitState,
+  type Mono,
+  type MonoSubsessions,
+  type OrchestrationInfo,
+  type Project,
+  type QuestionPrompt,
+  type QuestionReply,
+  type SessionMode,
+  type SessionSummary,
+  type Turn,
+  type TurnItem,
 } from "./types";
 import { applyFrames, type WatchFrame } from "./watchUpdates";
 /**
@@ -79,6 +81,8 @@ type MonoEdits = Record<string, Partial<Record<MonoField, { value: unknown; from
 const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 type Workspace = {
+  /** Built-in projectless Chats (~) workspace advertised by the host, or null on older backends. */
+  chats: Project | null;
   projects: Project[];
   monos: Mono[];
   /** Top-level sessions only (child agents are exposed separately in `agentSessions`). */
@@ -627,11 +631,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const startSession = useCallback(
     async (projectId: string, text: string, choice?: StartChoice, attachments: Attachment[] = []) => {
       const at = Date.now();
+      const startChoice =
+        projectId === CHATS_PROJECT_ID && choice
+          ? (({ workspaceMode: _workspaceMode, worktreePath: _worktreePath, ...rest }) => rest)(choice)
+          : choice;
       const result = await mutate<{ sessionId: string }>("session.start", {
         projectId,
         text,
         ...(attachments.length ? { attachments: toWire(attachments) } : {}),
-        ...choice,
+        ...startChoice,
       });
       // The new route can show its first prompt immediately, before a watch's
       // first frame arrives. Keep it separate from turns so its local ID is
@@ -1015,8 +1023,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       selected.agentSessions,
     ).flatMap((session) => edited(session) ?? []);
     return {
+      chats: selected.chats,
       projects: selected.projects,
-      allProjects: catalog.projects,
+      allProjects: catalog.projects.filter((project) => !isChatsProject(project)),
       monos: selected.monos.map((mono) => {
         const edits = monoEdits[mono.id];
         if (!edits) return mono;

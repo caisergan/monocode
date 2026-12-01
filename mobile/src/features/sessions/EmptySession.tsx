@@ -11,14 +11,16 @@ import { AsciiField } from "@/features/background/AsciiField";
 import { FadingBackground } from "@/features/background/FadingBackground";
 import type { EmptyBackground } from "@/features/background/useEmptyBackground";
 import { PixelMascot } from "@/features/mascots/PixelMascot";
-import type { Project } from "@/features/workspace/types";
+import { isChatsProject, type Project } from "@/features/workspace/types";
 import { MONOCODE_MARK } from "@/ui/brand";
-import { themedStyles } from "@/ui/theme";
+import { Icon } from "@/ui/Icon";
+import { themedStyles, useColors } from "@/ui/theme";
 
 import { COMPOSER_FADE, useSessionLayout } from "./SessionScreen";
 import type { TranscriptAgent } from "./TranscriptTurn";
 
 export const EMPTY_HEADLINE = "What should we work on?";
+export const CHATS_EMPTY_HEADLINE = "Ask anything";
 
 const MARK_SIZE = 84;
 /** Dimmed, so it reads as part of the screen, including over a photo. */
@@ -51,7 +53,9 @@ export function EmptySession({
   /** Rests on top of the composer, as the working sessions' pill. */
   accessory?: ReactNode;
 }) {
+  const colors = useColors();
   const styles = useStyles();
+  const isChats = isChatsProject(project);
   // Held hidden until the insets it centres between are final, so it doesn't
   // jump up as the composer is first measured.
   const { top, bottom, settled, extraContentPadding } = useSessionLayout();
@@ -102,6 +106,13 @@ export function EmptySession({
               <PixelMascot name={mono.mascot} color={mono.color} size={MARK_SIZE} />
               <Text style={styles.headline}>Say hi to {mono.name}</Text>
             </>
+          ) : isChats ? (
+            <>
+              <View style={styles.chatsMark}>
+                <Icon name="chat" size={56} color={colors.content} />
+              </View>
+              <Text style={styles.headline}>{CHATS_EMPTY_HEADLINE}</Text>
+            </>
           ) : (
             <>
               <Image
@@ -113,8 +124,12 @@ export function EmptySession({
             </>
           )}
           {project && !mono ? (
-            <Text style={styles.projectName} numberOfLines={1}>
-              {project.name}
+            <Text
+              style={styles.projectName}
+              numberOfLines={1}
+              ellipsizeMode={isChats ? "middle" : "tail"}
+            >
+              {isChats ? `Chats · ${project.homePath || "~"}` : project.name}
             </Text>
           ) : null}
         </Animated.View>
@@ -166,6 +181,13 @@ const useStyles = themedStyles((colors) => ({
     height: MARK_SIZE,
     opacity: MARK_OPACITY,
     tintColor: colors.mark,
+  },
+  chatsMark: {
+    width: MARK_SIZE,
+    height: MARK_SIZE,
+    alignItems: "center",
+    justifyContent: "center",
+    opacity: MARK_OPACITY,
   },
   headline: {
     color: colors.content,

@@ -5,8 +5,8 @@ import { Icon } from "@/ui/Icon";
 export const PROJECT_VIEWS = ["chat", "sessions"] as const;
 export type ProjectView = (typeof PROJECT_VIEWS)[number];
 
-/** The project screen's view switch: a new session, then the project's sessions. */
-export function projectSegments() {
+/** The project screen's view switch: a new session, then the project's sessions (or Chats). */
+export function projectSegments(isChats = false) {
   return [
     {
       value: "chat" as const,
@@ -15,7 +15,7 @@ export function projectSegments() {
     },
     {
       value: "sessions" as const,
-      label: "Sessions",
+      label: isChats ? "Chats" : "Sessions",
       icon: <Icon name="list" size={18} />,
     },
   ];

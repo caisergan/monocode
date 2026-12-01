@@ -16,7 +16,8 @@ export default function SessionRoute() {
     leadId?: string;
     openAgents?: string;
   }>();
-  const project = projectForRoute(useWorkspace().projects, projectId);
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats);
   const headerHeight = useNativeHeaderHeight();
   if (!project) return <Redirect href="/" />;
   return (
