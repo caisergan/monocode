@@ -1,5 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -893,5 +903,123 @@ describe("built-in Chats space (~)", () => {
       name: "home",
     });
     expect(ws.projects[1].isChats).toBeUndefined();
+  });
+
+  it("canonicalizes symlinked $HOME and symlinked workspace roots for project.files and project.file", async () => {
+    const { pair, directory, store } = await setup({ skipDefaultProject: true });
+    const { call } = await pair();
+
+    const realHome = join(directory, "real-home");
+    const linkHome = join(directory, "link-home");
+    mkdirSync(realHome, { recursive: true });
+    writeFileSync(join(realHome, "notes.txt"), "hello from symlinked home\n");
+    symlinkSync(
+      directory,
+      join(realHome, "escape"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    symlinkSync(
+      realHome,
+      linkHome,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = linkHome;
+    cleanups.push(() => {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    });
+
+    const canonicalHome = realpathSync(realHome);
+    const ws = await call("workspace.list");
+    expect(ws.projects[0]).toMatchObject({
+      id: "~",
+      homePath: canonicalHome,
+    });
+
+    const chatsFiles = await call("project.files", { projectId: "~" });
+    expect(chatsFiles.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "notes.txt", isDir: false, ignored: false }),
+      ]),
+    );
+    const chatsFile = await call("project.file", {
+      projectId: "~",
+      path: "notes.txt",
+    });
+    expect(chatsFile.text).toBe("hello from symlinked home\n");
+
+    // Also verify a project registered directly with a symlinked root works
+    // cleanly while still blocking symlinks escaping outside the workspace.
+    const linkedProject = store.addProject(linkHome, "linked");
+    const linkedFiles = await call("project.files", { projectId: linkedProject.id });
+    expect(linkedFiles.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "notes.txt", isDir: false }),
+      ]),
+    );
+    const linkedFile = await call("project.file", {
+      projectId: linkedProject.id,
+      path: "notes.txt",
+    });
+    expect(linkedFile.text).toBe("hello from symlinked home\n");
+
+    await expect(
+      call("project.file", {
+        projectId: linkedProject.id,
+        path: "escape/host.db",
+      }),
+    ).rejects.toThrow("Path is outside the workspace");
+  });
+
+  it("keeps project.files and project.search git-free for ~ even when $HOME has a dotfiles git repo", async () => {
+    const { pair, directory } = await setup({ skipDefaultProject: true });
+    const { call } = await pair();
+
+    const fakeHome = join(directory, "dotfiles-home");
+    mkdirSync(join(fakeHome, "sub"), { recursive: true });
+    const gitEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+    );
+    execFileSync("git", ["init", "-q"], { cwd: fakeHome, env: gitEnv });
+    writeFileSync(join(fakeHome, ".gitignore"), "ignored-note.txt\nsub/\n");
+    writeFileSync(join(fakeHome, "ignored-note.txt"), "visible in chats\n");
+    writeFileSync(join(fakeHome, "sub", "nested-note.txt"), "nested content\n");
+    // Corrupt the git index so any git ls-files probe would fail.
+    writeFileSync(join(fakeHome, ".git", "index"), "broken");
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    cleanups.push(() => {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    });
+
+    const listed = await call("project.files", { projectId: "~" });
+    expect(listed.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: "ignored-note.txt",
+          isDir: false,
+          ignored: false,
+        }),
+      ]),
+    );
+
+    const searched = await call("project.search", {
+      projectId: "~",
+      query: "ignored-note",
+    });
+    expect(searched.results).toEqual([
+      { path: "ignored-note.txt", name: "ignored-note.txt" },
+    ]);
+
+    const fallbackFile = await call("project.file", {
+      projectId: "~",
+      path: "nested-note.txt",
+    });
+    expect(fallbackFile.path).toBe("sub/nested-note.txt");
+    expect(fallbackFile.text).toBe("nested content\n");
   });
 });

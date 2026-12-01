@@ -48,7 +48,7 @@ import {
 } from "../src/integrations/harness/core/preview";
 import type { AppRelay, AppResponse } from "./app-relay";
 import type { HostEngine } from "./engine";
-import type { OrchestrationAgentRecord } from "./store";
+import { isChatsProjectId, type OrchestrationAgentRecord } from "./store";
 import { createHostWorktree, hostWorktrees } from "./git-worktrees";
 
 const exec = promisify(execFile);
@@ -1302,12 +1302,18 @@ export class HostOrchestration {
   }
 
   private buildInfo(
-    _leadSessionId: string,
+    leadSessionId: string,
     enabled: boolean,
     activeRows: OrchestrationAgentRecord[],
     closedRows: OrchestrationAgentRecord[],
   ): OrchestrationInfo {
     const store = this.options.engine.store;
+    let isChats = false;
+    try {
+      isChats = isChatsProjectId(store.session(leadSessionId).projectId);
+    } catch {
+      /* lead session deleted */
+    }
     const openEntries: AgentEntry[] = [];
     const seenClosedSessionIds = new Set<string>();
     let runningCount = 0;
@@ -1354,7 +1360,7 @@ export class HostOrchestration {
         ...(modelId
           ? { modelName: resolveModel(row.harness, modelId).name }
           : {}),
-        ...(session?.session.branch ?? row.branch
+        ...(!isChats && (session?.session.branch ?? row.branch)
           ? { branch: session?.session.branch ?? row.branch }
           : {}),
         status,
@@ -1377,7 +1383,7 @@ export class HostOrchestration {
         ...(modelId
           ? { modelName: resolveModel(row.harness, modelId).name }
           : {}),
-        ...(row.branch ? { branch: row.branch } : {}),
+        ...(!isChats && row.branch ? { branch: row.branch } : {}),
         status: "closed",
         ...(row.outcome ? { outcome: row.outcome } : {}),
         updatedAt: row.updatedAt,
@@ -1687,12 +1693,18 @@ export class HostOrchestration {
 
     if (action === "worktrees.list") {
       const project = store.project(caller.projectId);
+      if (isChatsProjectId(project.id)) {
+        return { ok: true, result: { worktrees: [] } };
+      }
       const listed = await hostWorktrees(project.cwd);
       return { ok: true, result: listed };
     }
 
     if (action === "worktrees.create") {
       const project = store.project(caller.projectId);
+      if (isChatsProjectId(project.id)) {
+        throw new Error("Chats do not support git worktrees");
+      }
       const branch = input.branch;
       const base = input.base ?? "HEAD";
       const existing = input.existing ?? false;
@@ -1826,9 +1838,21 @@ export class HostOrchestration {
       );
     }
 
+    const project = store.project(lead.projectId);
+    const isChats = isChatsProjectId(project.id);
     const requestedCheckout =
       typeof input.checkout === "string" ? input.checkout : undefined;
-    if (requestedCheckout) {
+    if (isChats) {
+      if (
+        input.workspace === "worktree" ||
+        input.base !== undefined ||
+        (requestedCheckout !== undefined &&
+          !samePath(requestedCheckout, project.cwd))
+      ) {
+        throw new Error("Chats do not support git worktrees");
+      }
+    }
+    if (requestedCheckout && !isChats) {
       const conflictOpen = openAgents.find(
         (a) => a.checkout && samePath(a.checkout, requestedCheckout),
       );
@@ -1851,13 +1875,12 @@ export class HostOrchestration {
     this.starting.set(reservationKey, {
       leadId,
       name,
-      checkout: requestedCheckout,
+      checkout: isChats ? undefined : requestedCheckout,
     });
 
     let createdWorktreePath: string | undefined;
     let createdBranch: string | undefined;
     let createdSessionId: string | undefined;
-    const project = store.project(lead.projectId);
 
     try {
       // Resolve harness
@@ -1903,7 +1926,10 @@ export class HostOrchestration {
       // Resolve checkout / worktree
       let checkout = lead.session.cwd;
       let branch: string | null = null;
-      if (requestedCheckout) {
+      if (isChats) {
+        checkout = project.cwd;
+        branch = null;
+      } else if (requestedCheckout) {
         const listed = await hostWorktrees(project.cwd);
         const tree = listed.worktrees.find(
           (w) => !w.missing && samePath(w.path, requestedCheckout),
@@ -1971,7 +1997,9 @@ export class HostOrchestration {
         type: "create",
         commandId: `orch:create:${leadId}:${requestId}`,
         projectId: lead.projectId,
-        ...(samePath(checkout, project.cwd) ? {} : { worktreeCwd: checkout }),
+        ...(!isChats && !samePath(checkout, project.cwd)
+          ? { worktreeCwd: checkout }
+          : {}),
         harness,
         model: modelId,
         modelSettings,
@@ -2236,6 +2264,12 @@ export class HostOrchestration {
   private handleList(leadId: string) {
     this.dropAnswered(leadId);
     const store = this.options.engine.store;
+    let isChats = false;
+    try {
+      isChats = isChatsProjectId(store.session(leadId).projectId);
+    } catch {
+      /* lead session deleted */
+    }
     const rows = store.orchestrationAgents(leadId);
     const openRows = rows.filter((r) => r.status !== "closed");
     const closedRows = store.closedOrchestrationAgents(leadId);
@@ -2279,7 +2313,7 @@ export class HostOrchestration {
         state,
         ...(since > 0 ? { since } : {}),
         checkout: value?.session.cwd ?? row.checkout,
-        ...(value?.session.branch ?? row.branch
+        ...(!isChats && (value?.session.branch ?? row.branch)
           ? { branch: value?.session.branch ?? row.branch }
           : {}),
       };

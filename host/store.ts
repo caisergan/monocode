@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash, randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
@@ -131,9 +132,16 @@ export class HostStore {
     this.db
       .prepare("INSERT OR IGNORE INTO projects (id, cwd, name) VALUES (?, ?, ?)")
       .run(CHATS_PROJECT_ID, CHATS_PROJECT_CWD, CHATS_PROJECT_NAME);
+    const home = homedir();
+    let cwd = home;
+    try {
+      cwd = realpathSync(home);
+    } catch {
+      /* fall back to homedir() if it cannot be canonicalized */
+    }
     return {
       id: CHATS_PROJECT_ID,
-      cwd: homedir(),
+      cwd,
       name: CHATS_PROJECT_NAME,
     };
   }

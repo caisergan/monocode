@@ -1188,8 +1188,11 @@ export class PhoneLink {
   }
 
   private async files(params: Params) {
+    const projectId = String(params.projectId ?? "");
     const root = await this.root(params);
-    const entries = await listHostFiles(root, String(params.path ?? "") || ".");
+    const entries = await listHostFiles(root, String(params.path ?? "") || ".", {
+      git: !isChatsProjectId(projectId),
+    });
     return {
       entries: entries.map((entry) => ({ name: entry.name, isDir: entry.isDir, ignored: entry.ignored })),
     };
@@ -1198,6 +1201,7 @@ export class PhoneLink {
   /** A text file by its path, or as a transcript names it: shortened to its
    *  name (`Composer.tsx`) or with a line (`app.ts:12`), as desktop links find it. */
   private async file(params: Params) {
+    const projectId = String(params.projectId ?? "");
     const root = await this.root(params);
     let path = String(params.path ?? "");
     let text: string;
@@ -1212,7 +1216,11 @@ export class PhoneLink {
         );
       let found = bare && bare !== path ? await read(bare) : undefined;
       if (!found && bare) {
-        const match = (await searchHostFiles(root, bare.split("/").pop()!).catch(() => [])).find(
+        const match = (
+          await searchHostFiles(root, bare.split("/").pop()!, {
+            git: !isChatsProjectId(projectId),
+          }).catch(() => [])
+        ).find(
           (entry) => entry.path === bare || entry.path.endsWith(`/${bare}`),
         );
         if (match && match.path !== path) found = await read(match.path);
@@ -1233,10 +1241,13 @@ export class PhoneLink {
   }
 
   private async search(params: Params) {
+    const projectId = String(params.projectId ?? "");
     const root = await this.root(params);
     const query = String(params.query ?? "");
     if (!query.trim()) return { results: [] };
-    const found = await searchHostFiles(root, query);
+    const found = await searchHostFiles(root, query, {
+      git: !isChatsProjectId(projectId),
+    });
     return {
       results: found
         .filter((entry) => !entry.isDir)
