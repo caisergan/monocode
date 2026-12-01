@@ -11,7 +11,7 @@ import { useProjectChanges } from "@/features/connection/useProjectChanges";
 import { useProjectWorktrees } from "@/features/connection/useProjectWorktrees";
 import { sessionRoute } from "@/features/workspace/routing";
 import type { Project, SessionSummary } from "@/features/workspace/types";
-import { use, useCallback, useEffect, useState, type ReactNode } from "react";
+import { use, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Alert, Platform, Pressable, StyleSheet } from "react-native";
 import Animated, {
   Easing,
@@ -391,12 +391,14 @@ export function ProjectScreen({
     setAgentsOpen((was) => !was);
   }
 
-  function openParentLead() {
-    if (!agentParent) return;
-    const target = sessionRoute(project.id, agentParent.sessionId);
+  // Stable, so the brief card it opens the lead from keeps its memo.
+  const parentLeadId = agentParent?.sessionId;
+  const openParentLead = useCallback(() => {
+    if (!parentLeadId) return;
+    const target = sessionRoute(project.id, parentLeadId);
     if (typeof router.navigate === "function") router.navigate(target);
     else router.push(target);
-  }
+  }, [parentLeadId, project.id]);
 
   function selectSiblingAgent(targetSessionId: string) {
     if (!agentParent) return;
@@ -537,19 +539,27 @@ export function ProjectScreen({
     />
   ) : null;
 
-  const delegatedFrom: DelegatedBriefContext | undefined = agentParent
-    ? {
-        leadTitle,
-        model: model || undefined,
-        branch: branch || undefined,
-        statusLabel: currentSiblingEntry
-          ? agentStatusLabel(currentSiblingEntry)
-          : conversation.busy || session?.busy
-            ? "Working"
-            : undefined,
-        onOpenLead: openParentLead,
-      }
-    : undefined;
+  // Rebuilt only when what it shows changes: each new object would draw every
+  // turn of the agent's chat again as it streams.
+  const briefStatus = currentSiblingEntry
+    ? agentStatusLabel(currentSiblingEntry)
+    : conversation.busy || session?.busy
+      ? "Working"
+      : undefined;
+  const isAgentChat = !!agentParent;
+  const delegatedFrom = useMemo<DelegatedBriefContext | undefined>(
+    () =>
+      isAgentChat
+        ? {
+            leadTitle,
+            model: model || undefined,
+            branch: branch || undefined,
+            statusLabel: briefStatus,
+            onOpenLead: openParentLead,
+          }
+        : undefined,
+    [isAgentChat, leadTitle, model, branch, briefStatus, openParentLead],
+  );
 
   return (
     <SessionScreen
@@ -859,7 +869,7 @@ function SessionTranscript({
   // view is the one iOS finds to blur under the native header.
   return (
     <FileOpener value={openFile}>
-      {hasNativeTranscript ? <NativeTranscript key={sessionId} conversationId={sessionId} pushed /> : <Transcript
+      {hasNativeTranscript ? <NativeTranscript key={sessionId} conversationId={sessionId} delegatedFrom={delegatedFrom} pushed /> : <Transcript
         key={sessionId}
         pushed
         busy={busy}

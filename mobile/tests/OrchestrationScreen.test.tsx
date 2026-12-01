@@ -21,6 +21,10 @@ import type {
 } from "@/features/workspace/types";
 
 const state = vi.hoisted(() => ({
+  nativeTranscript: false,
+  nativeTranscriptProps: undefined as
+    | { delegatedFrom?: { leadTitle: string; onOpenLead?: () => void } }
+    | undefined,
   connected: true,
   offline: false,
   orchestratorModes: true,
@@ -182,7 +186,9 @@ vi.mock("@/features/connection/ConnectionProvider", () => ({
   }),
 }));
 vi.mock("@/features/connection/nativeLink", () => ({
-  hasNativeTranscript: false,
+  get hasNativeTranscript() {
+    return state.nativeTranscript;
+  },
 }));
 vi.mock("@/features/connection/useProjectChanges", () => ({
   useProjectChanges: () => ({
@@ -281,7 +287,10 @@ vi.mock("@/features/sessions/LiveSessions", () => ({
   LiveSessions: () => null,
 }));
 vi.mock("@/features/sessions/NativeTranscript", () => ({
-  NativeTranscript: () => null,
+  NativeTranscript: (props: { delegatedFrom?: DelegatedBriefContext }) => {
+    state.nativeTranscriptProps = props;
+    return null;
+  },
 }));
 vi.mock("@/features/sessions/Markdown", () => ({
   FileOpener: ({ children }: { children?: ReactNode }) => <>{children}</>,
@@ -432,6 +441,8 @@ describe("ProjectScreen orchestration AgentsDock, toolbar swap, child lineage & 
 
   beforeEach(() => {
     vi.clearAllMocks();
+    state.nativeTranscript = false;
+    state.nativeTranscriptProps = undefined;
     state.connected = true;
     state.offline = false;
     state.orchestratorModes = true;
@@ -617,6 +628,27 @@ describe("ProjectScreen orchestration AgentsDock, toolbar swap, child lineage & 
 
     await act(async () => childAgent.onClose?.());
     expect(state.closeAgent).toHaveBeenCalledWith("lead-1", "api");
+  });
+
+  it("hands the iOS native transcript the brief, steady across renders", () => {
+    state.nativeTranscript = true;
+    state.conversation.busy = true;
+    state.conversation.agentOf = { sessionId: "lead-1", name: "api" };
+    const screen = (
+      <ProjectScreen project={project} sessionId="agent-api" leadId="lead-1" />
+    );
+    act(() => root.render(screen));
+    const first = state.nativeTranscriptProps?.delegatedFrom;
+    expect(first?.leadTitle).toBe("Ship payments");
+    // A render that changes nothing it shows keeps the same object, so the
+    // transcript's turns keep their memo.
+    act(() => root.render(<ProjectScreen project={project} sessionId="agent-api" leadId="lead-1" />));
+    expect(state.nativeTranscriptProps?.delegatedFrom).toBe(first);
+    act(() => first?.onOpenLead?.());
+    expect(state.navigate).toHaveBeenCalledWith({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: { projectId: project.id, sessionId: "lead-1" },
+    });
   });
 
   it("gates composer mode chip by capabilities.orchestratorModes and sends selected mode", async () => {
