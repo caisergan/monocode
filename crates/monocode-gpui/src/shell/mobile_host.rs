@@ -94,6 +94,7 @@ struct CatalogOrchestration {
     enabled: bool,
     live: bool,
     driver: &'static str,
+    is_chats: bool,
     tasks: Vec<CatalogOrchestrationTask>,
 }
 
@@ -104,6 +105,7 @@ struct CatalogOrchestrationTask {
     harness: String,
     model: Option<String>,
     branch: Option<String>,
+    is_chats: bool,
     status: String,
     outcome: Option<String>,
     waiting: Option<&'static str>,
@@ -330,7 +332,10 @@ fn run_mobile_project_request_with_home(
                 if worktree.is_some() {
                     return Err("Chats do not support git worktrees".into());
                 }
-                let root = expand_home_with(Path::new(cwd), home);
+                let Some(home) = home else {
+                    return Err("Home directory is unavailable".into());
+                };
+                let root = expand_home_with(Path::new(cwd), Some(home));
                 match method {
                     "project.files" => project::files(&root, &path),
                     "project.file" => project::file(&root, &path),
@@ -686,6 +691,16 @@ impl Shell {
             return None;
         }
         let enabled = explicit_enabled.unwrap_or_else(|| summary.is_some());
+        let lead_is_chats = self
+            .sessions
+            .get(&lead)
+            .map(|v| is_chats_project(&v.read(cx).summary.cwd))
+            .or_else(|| {
+                self.session_summaries
+                    .get(&lead)
+                    .map(|s| is_chats_project(&s.cwd))
+            })
+            .unwrap_or(false);
         let driver = if self.is_host_orchestrated_lead(lead, cx) {
             if self.sessions.get(&lead).is_some_and(|v| {
                 let v = v.read(cx);
@@ -758,12 +773,12 @@ impl Shell {
                 let model = agent_view
                     .and_then(|v| v.read(cx).mobile_model().map(str::to_owned))
                     .or_else(|| task.model.clone());
-                let branch = agent_view.and_then(|v| {
-                    let v = v.read(cx);
-                    (!is_chats_project(&v.summary.cwd))
-                        .then(|| v.branch_name().map(str::to_owned))
-                        .flatten()
-                });
+                let task_is_chats = lead_is_chats
+                    || agent_view.is_some_and(|v| is_chats_project(&v.read(cx).summary.cwd))
+                    || agent_summary.is_some_and(|s| is_chats_project(&s.cwd));
+                let branch = (!task_is_chats)
+                    .then(|| agent_view.and_then(|v| v.read(cx).branch_name().map(str::to_owned)))
+                    .flatten();
                 let updated_at = agent_summary.map(|s| s.updated_at);
                 tasks.push(CatalogOrchestrationTask {
                     session: task.session,
@@ -772,6 +787,7 @@ impl Shell {
                     harness,
                     model,
                     branch,
+                    is_chats: task_is_chats,
                     status,
                     outcome: task.outcome.clone(),
                     waiting,
@@ -783,6 +799,7 @@ impl Shell {
             enabled,
             live: summary.is_some_and(|s| s.live),
             driver,
+            is_chats: lead_is_chats,
             tasks,
         })
     }
@@ -1244,7 +1261,7 @@ impl Shell {
                 ids.insert(sid, self.mobile_session_id(sid));
             }
         }
-        build_orchestration_json(&info, &ids, None)
+        build_orchestration_json(&info, &ids, None, info.is_chats)
     }
 
     fn mobile_agent_parent_ref(&mut self, session: i64) -> Value {
@@ -3891,7 +3908,8 @@ fn assemble_mobile_catalog(
             saved.get(&entry.id).unwrap_or(&Default::default()),
             entry.live.as_ref(),
         );
-        let branch = if is_chats_project(&entry.summary.cwd) {
+        let is_chats = is_chats_project(&entry.summary.cwd);
+        let branch = if is_chats {
             metadata.branch = None;
             metadata.worktree_cwd = None;
             String::new()
@@ -3923,7 +3941,7 @@ fn assemble_mobile_catalog(
         );
         mobile_catalog::apply_remote_mark(&mut card, entry.live.as_ref(), entry.remote_mark);
         if let Some(orch) = orchestrations.get(&entry.id) {
-            card["orchestration"] = build_orchestration_json(orch, ids, Some(saved));
+            card["orchestration"] = build_orchestration_json(orch, ids, Some(saved), is_chats);
         }
         sessions.push(card);
     }
@@ -4040,6 +4058,7 @@ fn build_orchestration_json(
     info: &CatalogOrchestration,
     ids: &HashMap<i64, String>,
     saved: Option<&HashMap<i64, monocode_core::store::MobileSessionMetadata>>,
+    hide_branch: bool,
 ) -> Value {
     let mut agents = Vec::with_capacity(info.tasks.len());
     let mut running_count = 0usize;
@@ -4064,16 +4083,20 @@ fn build_orchestration_json(
             .as_deref()
             .filter(|m| !m.is_empty())
             .or_else(|| saved_meta.and_then(|m| m.model.as_deref()));
-        let branch = task
-            .branch
-            .as_deref()
-            .filter(|b| !b.is_empty())
-            .or_else(|| {
-                saved_meta
-                    .filter(|m| !m.worktree_removed)
-                    .and_then(|m| m.branch.as_deref())
-                    .filter(|b| !b.is_empty())
-            });
+        let hide_task_branch = hide_branch || info.is_chats || task.is_chats;
+        let branch = if hide_task_branch {
+            None
+        } else {
+            task.branch
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .or_else(|| {
+                    saved_meta
+                        .filter(|m| !m.worktree_removed)
+                        .and_then(|m| m.branch.as_deref())
+                        .filter(|b| !b.is_empty())
+                })
+        };
         let mut entry = json!({
             "name": task.name,
             "title": task.title,
@@ -5250,5 +5273,194 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    #[gpui::test]
+    fn chats_orchestration_suppresses_saved_branch_while_regular_projects_preserve_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, lead, worker) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                // Case 1: Chats ("~") lead + child worker with stale saved branch.
+                shell.workspace.projects.clear();
+                let chats_paths = shell.mobile_projects(cx);
+                shell.sessions[&lead].update(cx, |v, _| {
+                    v.loaded = true;
+                    v.summary.cwd = "~".into();
+                    v.summary.has_messages = true;
+                    v.summary.title = "Quick chat".into();
+                    v.summary.updated_at = 300;
+                });
+                if let Some(summary) = shell.session_summaries.get_mut(&lead) {
+                    summary.cwd = "~".into();
+                    summary.has_messages = true;
+                    summary.title = "Quick chat".into();
+                    summary.updated_at = 300;
+                }
+                shell.sessions[&worker].update(cx, |v, _| {
+                    v.loaded = true;
+                    v.summary.cwd = "~".into();
+                    v.summary.has_messages = true;
+                    v.summary.title = "helper: Draft reply".into();
+                    v.summary.updated_at = 310;
+                });
+                if let Some(summary) = shell.session_summaries.get_mut(&worker) {
+                    summary.cwd = "~".into();
+                    summary.has_messages = true;
+                    summary.title = "helper: Draft reply".into();
+                    summary.updated_at = 310;
+                }
+                shell.orchestration_summaries.insert(
+                    lead,
+                    monocode_core::orchestration::Summary {
+                        live: true,
+                        tasks: vec![monocode_core::orchestration::SummaryTask {
+                            session: Some(worker),
+                            name: "helper".into(),
+                            title: "Draft reply".into(),
+                            provider: "codex".into(),
+                            model: None,
+                            status: "running".into(),
+                            outcome: None,
+                        }],
+                    },
+                );
+
+                let lead_wire = shell.mobile_session_id(lead);
+                let worker_wire = shell.mobile_session_id(worker);
+                let ids = HashMap::from([
+                    (lead, lead_wire.clone()),
+                    (worker, worker_wire.clone()),
+                ]);
+                let saved = HashMap::from([(
+                    worker,
+                    monocode_core::store::MobileSessionMetadata {
+                        branch: Some("dotfiles-main".into()),
+                        ..Default::default()
+                    },
+                )]);
+
+                let chats_orch = shell.capture_orchestration(lead, None, cx).unwrap();
+                assert!(chats_orch.is_chats);
+                assert!(chats_orch.tasks[0].is_chats);
+                assert!(chats_orch.tasks[0].branch.is_none());
+
+                let chats_catalog = assemble_mobile_catalog(
+                    vec![shell.mobile_project_entry("~", cx)],
+                    shell.mobile_catalog_sessions(&chats_paths, cx),
+                    shell.mobile_agent_catalog_sessions(&chats_paths, cx),
+                    &HashMap::from([(lead, chats_orch)]),
+                    &ids,
+                    &saved,
+                    Vec::new(),
+                    &HashMap::new(),
+                );
+                assert!(
+                    chats_catalog["sessions"][0]["orchestration"]["agents"][0]
+                        .get("branch")
+                        .is_none(),
+                    "Chats lead orchestration must not leak saved_meta.branch"
+                );
+                let live_chats_orch = shell.mobile_orchestration_info(lead, None, cx);
+                assert!(
+                    live_chats_orch["agents"][0].get("branch").is_none(),
+                    "live mobile_orchestration_info must not emit branch for Chats leads"
+                );
+
+                // Case 2: Regular non-"~" lead preserves saved_meta.branch when task.branch is None.
+                shell.workspace.projects = vec!["/work/repo".into()];
+                let repo_paths = shell.mobile_projects(cx);
+                shell.sessions[&lead].update(cx, |v, _| {
+                    v.summary.cwd = "/work/repo".into();
+                });
+                if let Some(summary) = shell.session_summaries.get_mut(&lead) {
+                    summary.cwd = "/work/repo".into();
+                }
+                shell.sessions[&worker].update(cx, |v, _| {
+                    v.summary.cwd = "/work/repo".into();
+                });
+                if let Some(summary) = shell.session_summaries.get_mut(&worker) {
+                    summary.cwd = "/work/repo".into();
+                }
+
+                let repo_orch = shell.capture_orchestration(lead, None, cx).unwrap();
+                assert!(!repo_orch.is_chats);
+                assert!(!repo_orch.tasks[0].is_chats);
+                let repo_catalog = assemble_mobile_catalog(
+                    vec![shell.mobile_project_entry("/work/repo", cx)],
+                    shell.mobile_catalog_sessions(&repo_paths, cx),
+                    shell.mobile_agent_catalog_sessions(&repo_paths, cx),
+                    &HashMap::from([(lead, repo_orch)]),
+                    &ids,
+                    &saved,
+                    Vec::new(),
+                    &HashMap::new(),
+                );
+                assert_eq!(
+                    repo_catalog["sessions"][0]["orchestration"]["agents"][0]["branch"],
+                    "dotfiles-main"
+                );
+
+                // Direct build_orchestration_json check with hide_branch = true vs false.
+                let plain_orch = CatalogOrchestration {
+                    enabled: true,
+                    live: true,
+                    driver: "desktop",
+                    is_chats: false,
+                    tasks: vec![CatalogOrchestrationTask {
+                        session: Some(worker),
+                        name: "helper".into(),
+                        title: "Draft reply".into(),
+                        harness: "codex".into(),
+                        model: None,
+                        branch: None,
+                        is_chats: false,
+                        status: "running".into(),
+                        outcome: None,
+                        waiting: None,
+                        updated_at: Some(310),
+                    }],
+                };
+                let hidden = build_orchestration_json(&plain_orch, &ids, Some(&saved), true);
+                assert!(hidden["agents"][0].get("branch").is_none());
+                let shown = build_orchestration_json(&plain_orch, &ids, Some(&saved), false);
+                assert_eq!(shown["agents"][0]["branch"], "dotfiles-main");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn chats_project_file_operations_error_when_home_dir_is_unavailable() {
+        assert_eq!(
+            run_mobile_project_request_with_home(
+                "project.file",
+                "~",
+                &json!({ "path": "hello.txt" }),
+                None,
+            )
+            .unwrap_err(),
+            "Home directory is unavailable"
+        );
+        assert_eq!(
+            run_mobile_project_request_with_home(
+                "project.files",
+                "~",
+                &json!({ "path": "" }),
+                None,
+            )
+            .unwrap_err(),
+            "Home directory is unavailable"
+        );
+        assert_eq!(
+            run_mobile_project_request_with_home(
+                "project.search",
+                "~",
+                &json!({ "query": "hello" }),
+                None,
+            )
+            .unwrap_err(),
+            "Home directory is unavailable"
+        );
     }
 }
