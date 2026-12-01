@@ -29,10 +29,11 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { useConnection } from "@/features/connection/ConnectionProvider";
 import { ProviderLogo } from "@/features/sessions/ProviderLogo";
 import { SettingsPage } from "@/features/settings/SettingsUI";
 import { useDefaultModel } from "@/features/settings/defaultModel";
-import { useShowUsageBar } from "@/features/settings/usageBar";
+import { useShowRemainingUsage, useShowUsageBar } from "@/features/settings/usageBar";
 import { projectForRoute } from "@/features/workspace/routing";
 import type { Harness } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
@@ -66,6 +67,8 @@ import {
 } from "./UsageDeck";
 
 const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
+/** Search rows drawn at once; each has its own press and star springs. */
+const SEARCH_LIMIT = 60;
 
 const HARNESS_SHORT_LABELS: Partial<Record<Harness, string>> = {
   claude: "Claude",
@@ -315,7 +318,8 @@ function useModelPicker(
     selectedAccountForProvider,
     selectAccountForProvider,
     resolvedProjectId: project?.id,
-    usageProjectId: project?.id ?? (mono ? (projects[0]?.id ?? sessionId) : undefined),
+    /** Usage loads for a project's sessions and a Mono's chat alike. */
+    usageEnabled: !!project || !!mono,
   };
 }
 
@@ -370,8 +374,12 @@ export function ModelList({
     accountsForProvider,
     selectedAccountForProvider,
     selectAccountForProvider,
-    usageProjectId,
+    resolvedProjectId,
+    usageEnabled,
   } = useModelPicker(projectId, sessionId);
+  const [showRemaining] = useShowRemainingUsage();
+  // Paired with a machine's host, not a desktop (see nativeLink's isMachine).
+  const machine = !!useConnection().pairing?.desktop.machine;
 
   // Local inline search when `showHeader` is enabled; falls back to `externalQuery`
   // when embedded under a native stack header (e.g. Mono profile).
@@ -424,10 +432,13 @@ export function ModelList({
       .filter((id) => reportsProviderUsage(id));
   }, [catalog, showUsageBar]);
 
-  const multiUsage = useMultiProviderUsage(
-    usageProviders.length > 0 ? usageProjectId : undefined,
-    usageProviders,
-  );
+  const multiUsage = useMultiProviderUsage(resolvedProjectId, usageProviders, {
+    enabled: usageEnabled && usageProviders.length > 0,
+    // Pi and Hermes bill through the chosen model's provider: this chat's.
+    models: choice ? { [choice.harness]: choice.model } : undefined,
+    // A desktop shows usage as its own setting says; a machine has none.
+    showRemaining: machine && showRemaining,
+  });
 
   const usageSlides = useMemo<UsageProviderSlide[]>(() => {
     if (!catalog) return [];
@@ -546,7 +557,9 @@ export function ModelList({
     multiUsage.byProvider[activeUsageProvider]?.refreshing
   );
 
-  // Filtered models for search, Saved tab, or active provider tab
+  // Filtered models for search, Saved tab, or active provider tab. An empty
+  // search lists nothing: every provider's models at once (Pi and OpenCode
+  // bring hundreds) would stall the sheet as it opens.
   const searchMatches = needle
     ? catalog.models.filter((entry) => {
         const harnessLabel =
@@ -555,7 +568,8 @@ export function ModelList({
           (field) => field.toLowerCase().includes(needle),
         );
       })
-    : catalog.models;
+    : [];
+  const shownMatches = searchMatches.slice(0, SEARCH_LIMIT);
 
   const savedPinned = favorites
     .map((id) => catalog.models.find((m) => m.id === id))
@@ -821,7 +835,13 @@ export function ModelList({
       {/* Model List Pane (Search / ★ Saved / Active Provider) */}
       {searching ? (
         <View style={styles.listPane}>
-          {searchMatches.length === 0 ? (
+          {!needle ? (
+            <View style={styles.emptyBox}>
+              <Text style={styles.muted}>
+                {`Search ${catalog.models.length} ${catalog.models.length === 1 ? "model" : "models"} across providers.`}
+              </Text>
+            </View>
+          ) : searchMatches.length === 0 ? (
             <View style={styles.emptyBox}>
               <Text style={styles.muted}>No matching models.</Text>
               {showHeader && inlineQuery ? (
@@ -837,11 +857,9 @@ export function ModelList({
           ) : (
             <>
               <Text style={styles.groupHeading}>
-                {needle
-                  ? `${searchMatches.length} ${searchMatches.length === 1 ? "match" : "matches"} across providers`
-                  : "All providers"}
+                {`${searchMatches.length} ${searchMatches.length === 1 ? "match" : "matches"} across providers`}
               </Text>
-              {searchMatches.map((entry) => (
+              {shownMatches.map((entry) => (
                 <ModelRow
                   key={entry.id}
                   entry={entry}
@@ -856,6 +874,11 @@ export function ModelList({
                   onToggleStar={() => toggleFavorite(entry.id)}
                 />
               ))}
+              {searchMatches.length > shownMatches.length ? (
+                <Text style={[styles.muted, styles.searchMore]}>
+                  {`Showing the first ${shownMatches.length}. Keep typing to narrow it down.`}
+                </Text>
+              ) : null}
             </>
           )}
         </View>
@@ -1892,6 +1915,11 @@ const useStyles = themedStyles((colors) => ({
     color: colors.muted,
     fontSize: 14.5,
     textAlign: "center",
+  },
+  searchMore: {
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    fontSize: 13,
   },
   pressedScale: {
     opacity: 0.78,

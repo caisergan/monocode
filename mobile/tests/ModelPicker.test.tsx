@@ -9,6 +9,11 @@ import {
   useSessionChoice,
 } from "@/features/models/sessionChoice";
 import type { ModelCatalog } from "@/features/models/types";
+import type { AccountUsageSnapshot } from "@/features/models/useAccountUsage";
+import {
+  summarizeProviderUsage,
+  type UsageProviderSlide,
+} from "@/features/models/UsageDeck";
 import { setShowUsageBar } from "@/features/settings/usageBar";
 import type { Project } from "@/features/workspace/types";
 
@@ -379,7 +384,8 @@ describe("model picker command deck and multi-provider usage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setShowUsageBar(true);
-    desktop.fingerprint = "model-picker-desktop";
+    // Favorites are kept per desktop fingerprint: a fresh one per test.
+    desktop.fingerprint = `model-picker-desktop-${Math.random()}`;
     desktop.deviceId = `model-picker-device-${Math.random()}`;
     desktop.listModels.mockResolvedValue(catalog);
     desktop.usage.mockImplementation(
@@ -640,6 +646,68 @@ describe("model picker command deck and multi-provider usage", () => {
     });
     expect(container.textContent).toContain("Sonnet");
     expect(container.textContent).toContain("1 match across providers");
+  });
+
+  it("lists no models for an empty search, only how many it covers", async () => {
+    await render(undefined, true);
+    click("Find a model");
+    expect(container.textContent).toContain(
+      `Search ${catalog.models.length} models across providers.`,
+    );
+    expect(container.textContent).not.toContain("All providers");
+    expect(container.textContent).not.toContain("match");
+  });
+
+  it("colours the quota ring by the provider's status, not other model groups", () => {
+    const meter = (usedPercent: number) => ({
+      title: "5h",
+      usedPercent,
+      percent: usedPercent,
+      label: `${usedPercent}% used`,
+      reset: "",
+    });
+    const slide = (
+      snapshot: Partial<AccountUsageSnapshot>,
+    ): UsageProviderSlide => ({
+      id: "antigravity",
+      label: "Antigravity",
+      shortLabel: "Antigravity",
+      accounts: [],
+      selectedAccountId: "default",
+      usage: {
+        accounts: {
+          default: {
+            status: { tone: "ready", label: "Ready", detail: null },
+            updatedAt: 1,
+            stale: false,
+            meters: [],
+            ...snapshot,
+          },
+        },
+        error: null,
+        refreshing: false,
+      },
+    });
+    // Gemini has room; the Claude group running hot doesn't turn it red.
+    const agy = summarizeProviderUsage(
+      slide({
+        meters: [meter(30)],
+        groups: [
+          { name: "Gemini", meters: [meter(30)] },
+          { name: "Claude", meters: [meter(95)] },
+        ],
+      }),
+    );
+    expect(agy).toMatchObject({ percent: 30, tone: "ready" });
+    // At 90% used the desktop still says Running low, not Exhausted.
+    expect(
+      summarizeProviderUsage(
+        slide({
+          status: { tone: "low", label: "Running low", detail: "10% left" },
+          meters: [meter(90)],
+        }),
+      ).tone,
+    ).toBe("low");
   });
 
   it("switches models and effort directly from QuickModelTray", async () => {

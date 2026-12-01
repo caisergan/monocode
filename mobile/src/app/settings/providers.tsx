@@ -10,12 +10,12 @@ import {
   View,
 } from "react-native";
 
-import { useLinkNoun } from "@/features/connection/ConnectionProvider";
+import { useConnection, useLinkNoun } from "@/features/connection/ConnectionProvider";
 import { useModelCatalog } from "@/features/models/useModelCatalog";
 import { ProviderLogo } from "@/features/sessions/ProviderLogo";
 import { useDefaultModels } from "@/features/settings/defaultModel";
 import { SettingsPage, SettingsRow } from "@/features/settings/SettingsUI";
-import { useShowUsageBar } from "@/features/settings/usageBar";
+import { useShowRemainingUsage, useShowUsageBar } from "@/features/settings/usageBar";
 import { projectForRoute } from "@/features/workspace/routing";
 import type { Harness } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
@@ -36,6 +36,9 @@ export default function ProvidersScreen() {
   const { catalog, error } = useModelCatalog(project?.id);
   const { defaults, setProvider } = useDefaultModels();
   const [showUsageBar, setShowUsageBar] = useShowUsageBar();
+  const [showRemaining, setShowRemaining] = useShowRemainingUsage();
+  // A machine's host has no settings of its own for how usage reads.
+  const machine = !!useConnection().pairing?.desktop.machine;
 
   const countFor = (harness: Harness) =>
     catalog?.models.filter((model) => model.harness === harness).length ?? 0;
@@ -127,9 +130,33 @@ export default function ProvidersScreen() {
             />
           }
         />
+        {machine ? (
+          <>
+            <View style={styles.divider} />
+            <SettingsRow
+              icon="metrics"
+              label="Show usage left"
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setShowRemaining(!showRemaining);
+              }}
+              accessory={
+                <Switch
+                  accessibilityLabel="Show usage left"
+                  value={showRemaining}
+                  onValueChange={setShowRemaining}
+                  trackColor={{ true: colors.accent }}
+                />
+              }
+            />
+          </>
+        ) : null}
       </View>
       <Text style={styles.note}>
         Turn off to hide the quota pill and usage deck from the model picker bar.
+        {machine
+          ? " Usage left counts down from 100% instead of up; a desktop sets this in its own settings."
+          : ""}
       </Text>
 
       {error ? <Text style={styles.error}>{error}</Text> : null}

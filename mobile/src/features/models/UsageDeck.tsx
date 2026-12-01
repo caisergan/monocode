@@ -81,6 +81,18 @@ function activeness(progress: number, index: number) {
 }
 
 /** Summarizes a provider's live usage for the compact header radial-ring pill and status dots. */
+/**
+ * As the desktop and host rate usage when they send no status: running low
+ * with a fifth left in any window, exhausted with none.
+ */
+function toneFromMeters(
+  meters: readonly AccountUsageMeter[],
+): UsageSummary["tone"] | null {
+  if (meters.length === 0) return null;
+  const used = Math.max(...meters.map((meter) => meter.usedPercent));
+  return used >= 100 ? "exhausted" : used >= 80 ? "low" : "ready";
+}
+
 export function summarizeProviderUsage(slide: UsageProviderSlide): UsageSummary {
   const activeAccount =
     slide.accounts.find((account) => account.id === slide.selectedAccountId) ??
@@ -90,22 +102,15 @@ export function summarizeProviderUsage(slide: UsageProviderSlide): UsageSummary 
     slide.usage.accounts.default ??
     Object.values(slide.usage.accounts)[0];
 
-  const primaryMeter =
-    snapshot?.meters[0] ?? snapshot?.groups?.[0]?.meters?.[0];
-  const allMeters = [
-    ...(snapshot?.meters ?? []),
-    ...(snapshot?.groups?.flatMap((group) => group.meters) ?? []),
-  ];
-  const maxUsed = allMeters.length
-    ? Math.max(...allMeters.map((meter) => meter.usedPercent))
-    : null;
-
+  // The provider's own limits: its windows, or for Antigravity the Gemini
+  // group's. Other model groups have limits of their own and don't colour it.
+  const primaryMeters = snapshot?.meters.length
+    ? snapshot.meters
+    : (snapshot?.groups?.[0]?.meters ?? []);
+  const primaryMeter = primaryMeters[0];
   const tone: UsageSummary["tone"] =
-    snapshot?.status.tone === "exhausted" || (maxUsed !== null && maxUsed >= 90)
-      ? "exhausted"
-      : snapshot?.status.tone === "low" || (maxUsed !== null && maxUsed >= 80)
-        ? "low"
-        : snapshot?.status.tone ?? (slide.usage.refreshing ? "checking" : "unknown");
+    snapshot?.status.tone ?? toneFromMeters(primaryMeters) ??
+    (slide.usage.refreshing ? "checking" : "unknown");
 
   const label = activeAccount
     ? activeAccount.label.split(/\s+/)[0] || slide.shortLabel

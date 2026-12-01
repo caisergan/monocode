@@ -892,6 +892,8 @@ export class PhoneLink {
     return this.usageCache.read(provider, {
       refresh: params.refresh === true,
       model,
+      // A machine has no settings of its own: the phone says how to show it.
+      showRemaining: params.showRemaining === true,
     });
   }
 

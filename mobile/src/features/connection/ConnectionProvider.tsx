@@ -35,6 +35,8 @@ import {
   type Desktop,
   type Identity,
 } from "./nativeLink";
+import { forgetModelBookmarks } from "@/features/models/modelBookmarksStore";
+
 import type { MachineInvitation } from "./invitation";
 import { normalizeSelection, type MobileSelection } from "./selection";
 
@@ -335,6 +337,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
           if (machine) void SecureStore.deleteItemAsync(tokenKey(machine.environmentId));
         });
       await Storage.removeItem(key(value.desktop.fingerprint, "catalog"));
+      await forgetModelBookmarks(value.desktop);
     }
     // Keep this installation's identity, so a new invitation can recover cleanly.
     // Carry on with the next one paired, if there is one.

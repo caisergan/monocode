@@ -1,6 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { forgetModelBookmarks } from "@/features/models/modelBookmarksStore";
 import { useModelBookmarks } from "@/features/models/modelFavorites";
 import {
   reportsProviderUsage,
@@ -40,6 +41,10 @@ vi.mock("expo-sqlite/kv-store", () => ({
     setItem: (key: string, value: string) => {
       if (storage.fail) return Promise.reject(new Error("sqlite unavailable"));
       storage.map.set(key, value);
+      return Promise.resolve();
+    },
+    removeItem: (key: string) => {
+      storage.map.delete(key);
       return Promise.resolve();
     },
   },
@@ -352,6 +357,63 @@ describe("multi-provider usage", () => {
     );
   });
 
+  it("scopes Pi and Hermes by the chosen model, loads a Mono's chat, and asks a machine for usage left", async () => {
+    desktop.command.mockImplementation(
+      async (_method: string, params: { provider: string }) =>
+        response(`${params.provider} ready`),
+    );
+    let options: Parameters<typeof useMultiProviderUsage>[2] = {
+      models: { pi: "pi:anthropic/claude-sonnet", claude: "claude-opus" },
+    };
+    function OptionsProbe({ projectId }: { projectId?: string }) {
+      multi = useMultiProviderUsage(projectId, ["pi", "claude"], options);
+      return null;
+    }
+    await act(async () => {
+      root.render(<OptionsProbe projectId="project" />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "pi",
+      model: "pi:anthropic/claude-sonnet",
+    });
+    // Claude's usage is the account's, whatever the model.
+    expect(desktop.command).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "claude",
+    });
+
+    // Another Pi provider is another bill: loaded again; Claude stays put.
+    desktop.command.mockClear();
+    options = { models: { pi: "pi:openai-codex/gpt-5", claude: "claude-sonnet" } };
+    await act(async () => {
+      root.render(<OptionsProbe projectId="project" />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(1);
+    expect(desktop.command).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "pi",
+      model: "pi:openai-codex/gpt-5",
+    });
+
+    // A Mono's chat has no project: it loads without one, never a session ID.
+    desktop.command.mockClear();
+    options = { enabled: true, showRemaining: true };
+    await act(async () => {
+      root.render(<OptionsProbe />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).toHaveBeenCalledWith("accounts.usage", {
+      provider: "claude",
+      showRemaining: true,
+    });
+    expect(multi.byProvider.claude?.accounts.default?.status.label).toBe(
+      "claude ready",
+    );
+  });
+
   it("resets cleanly and ignores late replies when the desktop fingerprint changes", async () => {
     const slowClaude = deferred<ReturnType<typeof response>>();
     desktop.command.mockImplementation((_method: string, params: { provider: string }) => {
@@ -413,7 +475,8 @@ describe("model bookmarks", () => {
   beforeEach(() => {
     storage.map.clear();
     storage.fail = false;
-    desktop.deviceId = "bookmarks-desktop-a";
+    desktop.fingerprint = "bookmarks-desktop-a";
+    desktop.deviceId = "phone-on-a";
     root = createRoot(document.createElement("div"));
   });
   afterEach(() => act(() => root.unmount()));
@@ -451,7 +514,8 @@ describe("model bookmarks", () => {
       "m:3",
     ]);
 
-    desktop.deviceId = "bookmarks-desktop-b";
+    desktop.fingerprint = "bookmarks-desktop-b";
+    desktop.deviceId = "phone-on-b";
     storage.fail = true;
     await renderBookmarks();
     expect(bookmarks.favorites).toEqual([]);
@@ -460,5 +524,29 @@ describe("model bookmarks", () => {
       bookmarks.toggleFavorite("antigravity:neon");
     });
     expect(bookmarks.isFavorite("antigravity:neon")).toBe(true);
+  });
+
+  it("keeps them by the desktop's fingerprint, reading ones saved by device ID", async () => {
+    desktop.fingerprint = "bookmarks-desktop-legacy";
+    desktop.deviceId = "phone-on-legacy";
+    storage.map.set(
+      "modelBookmarks:phone-on-legacy",
+      JSON.stringify({ favorites: ["pi:anthropic/claude"], recents: [] }),
+    );
+    await renderBookmarks();
+    expect(bookmarks.favorites).toEqual(["pi:anthropic/claude"]);
+
+    act(() => bookmarks.recordRecent("codex:gpt-5"));
+    expect(
+      JSON.parse(storage.map.get("modelBookmarks:bookmarks-desktop-legacy")!),
+    ).toEqual({ favorites: ["pi:anthropic/claude"], recents: ["codex:gpt-5"] });
+  });
+
+  it("forgets a connection's favorites under both keys", async () => {
+    storage.map.set("modelBookmarks:fp-gone", "{}");
+    storage.map.set("modelBookmarks:phone-gone", "{}");
+    storage.map.set("modelBookmarks:fp-kept", "{}");
+    await forgetModelBookmarks({ fingerprint: "fp-gone", deviceId: "phone-gone" });
+    expect([...storage.map.keys()]).toEqual(["modelBookmarks:fp-kept"]);
   });
 });

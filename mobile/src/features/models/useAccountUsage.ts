@@ -181,6 +181,14 @@ export function useAccountUsage(
 export function useMultiProviderUsage(
   projectId: string | undefined,
   providers: readonly Harness[],
+  options: {
+    /** Loads without a project too, as a Mono's chat does; else needs one. */
+    enabled?: boolean;
+    /** The chosen model per provider; Pi and Hermes bill by it. */
+    models?: Partial<Record<Harness, string>>;
+    /** Ask for meters as what is left; only machine hosts read it. */
+    showRemaining?: boolean;
+  } = {},
 ): {
   byProvider: Partial<Record<Harness, ProviderUsageState>>;
   refresh: (provider: Harness) => void;
@@ -188,6 +196,28 @@ export function useMultiProviderUsage(
 } {
   const { command, pairing } = useConnection();
   const desktop = pairing?.desktop.fingerprint;
+  const enabled = options.enabled ?? !!projectId;
+  const showRemaining = options.showRemaining === true;
+  const piModel = options.models?.pi;
+  const hermesModel = options.models?.hermes;
+  // Each provider's request and its place in the store: the model counts only
+  // where it changes whose usage it is.
+  const scopeFor = useCallback(
+    (provider: Harness) => {
+      const model =
+        provider === "pi" ? piModel : provider === "hermes" ? hermesModel : undefined;
+      return {
+        key: `${desktop}\n${projectId ?? ""}\n${provider}\n${model ?? ""}\n${showRemaining ? "left" : "used"}`,
+        params: {
+          ...(projectId ? { projectId } : {}),
+          provider,
+          ...(model ? { model } : {}),
+          ...(showRemaining ? { showRemaining: true } : {}),
+        },
+      };
+    },
+    [desktop, projectId, piModel, hermesModel, showRemaining],
+  );
 
   const eligibleSignature = useMemo(() => {
     const seen = new Set<Harness>();
@@ -225,10 +255,10 @@ export function useMultiProviderUsage(
       provider: Harness,
       refresh: boolean,
     ): Promise<void> {
-      if (!projectId || !reportsProviderUsage(provider)) {
+      if (!enabled || !reportsProviderUsage(provider)) {
         return Promise.resolve();
       }
-      const key = `${desktop}\n${projectId}\n${provider}`;
+      const { key, params } = scopeFor(provider);
       if (!activeKeysRef.current.has(key)) {
         return Promise.resolve();
       }
@@ -257,8 +287,7 @@ export function useMultiProviderUsage(
         };
       });
       const result = command<UsageResponse>("accounts.usage", {
-        projectId,
-        provider,
+        ...params,
         ...(refresh ? { refresh: true } : {}),
       })
         .then(
@@ -319,7 +348,7 @@ export function useMultiProviderUsage(
       pendingRef.current.set(key, { refresh, result });
       return result;
     },
-    [command, desktop, projectId],
+    [command, desktop, enabled, scopeFor],
   );
 
   useEffect(() => {
@@ -333,9 +362,9 @@ export function useMultiProviderUsage(
     }
 
     const desired = new Set<string>();
-    if (projectId) {
+    if (enabled) {
       for (const provider of eligibleProviders) {
-        desired.add(`${desktop}\n${projectId}\n${provider}`);
+        desired.add(scopeFor(provider).key);
       }
     }
 
@@ -350,16 +379,16 @@ export function useMultiProviderUsage(
       }
     }
 
-    if (!projectId) return;
+    if (!enabled) return;
 
     for (const provider of eligibleProviders) {
-      const key = `${desktop}\n${projectId}\n${provider}`;
+      const { key } = scopeFor(provider);
       if (!activeKeysRef.current.has(key)) {
         activeKeysRef.current.add(key);
         void loadProvider(provider, false);
       }
     }
-  }, [command, desktop, eligibleProviders, loadProvider, projectId]);
+  }, [command, desktop, eligibleProviders, loadProvider, enabled, scopeFor]);
 
   useEffect(() => {
     const activeKeys = activeKeysRef.current;
@@ -378,15 +407,14 @@ export function useMultiProviderUsage(
     const entries = store.desktop === desktop ? store.entries : {};
     const result: Partial<Record<Harness, ProviderUsageState>> = {};
     for (const provider of eligibleProviders) {
-      const key = `${desktop}\n${projectId}\n${provider}`;
-      result[provider] = entries[key] ?? {
+      result[provider] = entries[scopeFor(provider).key] ?? {
         accounts: {},
         error: null,
-        refreshing: !!projectId,
+        refreshing: enabled,
       };
     }
     return result;
-  }, [desktop, eligibleProviders, projectId, store]);
+  }, [desktop, eligibleProviders, enabled, scopeFor, store]);
 
   const refresh = useCallback(
     (provider: Harness) => {
