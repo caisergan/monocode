@@ -41,6 +41,7 @@ const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
 // applied between turns reach the provider.
 const record = value => fs.appendFileSync(path.join(__dirname, 'calls.log'), JSON.stringify(value) + '\\n');
 let heldAcpPrompt = null;
+let pendingElicitation = null;
 if (!process.argv.includes('app-server')) record({claudeArgs: process.argv.slice(2)});
 // Isolated Claude text helpers announce readiness without a control request.
 if (process.argv.includes('--no-session-persistence') && !process.argv.includes('--session-id')) send({type: 'system', subtype: 'init', session_id: 'fixture-claude'});
@@ -53,11 +54,76 @@ readline.createInterface({input: process.stdin}).on('line', line => {
   const request = JSON.parse(line);
   if (request.jsonrpc === '2.0') {
     if (request.id == null) return;
+    if (!request.method && (request.result !== undefined || request.error)) {
+      if (pendingElicitation && request.id === pendingElicitation.elicitationId) {
+        const pending = pendingElicitation;
+        pendingElicitation = null;
+        record({
+          acpElicitationReply: {
+            id: request.id,
+            idType: typeof request.id,
+            result: request.result,
+          },
+        });
+        send({jsonrpc: '2.0', method: 'session/update', params: {sessionId: 'fixture_acp', update: {sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'Antigravity question answered'}}}});
+        send({jsonrpc: '2.0', id: pending.promptId, result: {stopReason: 'end_turn'}});
+      }
+      return;
+    }
     if (request.method === 'authenticate') record({authenticate: request.params});
     if (request.method === 'session/prompt') {
       const promptText = Array.isArray(request.params?.prompt)
         ? request.params.prompt.map(block => block?.text || '').join('')
         : '';
+      if (promptText.includes('ASK_QUESTION')) {
+        pendingElicitation = { promptId: request.id, elicitationId: '1' };
+        send({
+          jsonrpc: '2.0',
+          id: '1',
+          method: 'elicitation/create',
+          params: {
+            sessionId: 'fixture_acp',
+            toolCallId: 'call_ask_1',
+            mode: 'form',
+            message: 'The agent has 2 questions.',
+            requestedSchema: {
+              type: 'object',
+              properties: {
+                q1: {
+                  type: 'string',
+                  title: 'Favorite color?',
+                  oneOf: [
+                    { const: '1', title: '(Recommended) Blue' },
+                    { const: '2', title: 'Green' },
+                  ],
+                },
+                q1_other: {
+                  type: 'string',
+                  title: 'Other',
+                  description: 'Optional free-form answer to: Favorite color?',
+                },
+                q2: {
+                  type: 'array',
+                  title: 'Pick fruits',
+                  items: {
+                    anyOf: [
+                      { const: '1', title: 'Apple' },
+                      { const: '2', title: 'Banana' },
+                      { const: '3', title: 'Cherry' },
+                    ],
+                  },
+                },
+                q2_other: {
+                  type: 'string',
+                  title: 'Other',
+                  description: 'Optional free-form answer to: Pick fruits',
+                },
+              },
+            },
+          },
+        });
+        return;
+      }
       if (promptText.includes('STEER_HOLD') && !heldAcpPrompt) {
         heldAcpPrompt = { id: request.id };
         send({jsonrpc: '2.0', method: 'session/update', params: {sessionId: 'fixture_acp', update: {sessionUpdate: 'tool_call', toolCallId: 'steer-tool', title: 'Run check', kind: 'execute', status: 'in_progress'}}});
@@ -156,6 +222,11 @@ type FixtureCall = {
   acpEarlyEnd?: number;
   acpSteerPrompt?: string;
   acpFinalEnd?: number;
+  acpElicitationReply?: {
+    id: string | number;
+    idType: string;
+    result: unknown;
+  };
 };
 
 describe("existing providers over headless process I/O", () => {
@@ -479,6 +550,108 @@ describe("existing providers over headless process I/O", () => {
         (block) => block.role === "system" && block.notice === "error",
       ),
     ).toBe(false);
+  });
+
+  it("asks and answers an antigravity elicitation question end-to-end through the host engine", async () => {
+    const project = await engine.openProject(directory);
+    const { sessionId } = engine.command({
+      type: "create",
+      commandId: "create-antigravity-question",
+      projectId: project.id,
+      harness: "antigravity",
+      model: "antigravity:gemini-4-neon",
+      runtimeMode: "supervised",
+    });
+    engine.command({
+      type: "send",
+      commandId: "antigravity-question-send",
+      sessionId,
+      text: "ASK_QUESTION",
+    });
+
+    await vi.waitFor(
+      () => {
+        const snapshot = store.session(sessionId);
+        expect(snapshot.session.pendingQuestion).toBeDefined();
+      },
+      { timeout: 4_000 },
+    );
+
+    const asking = store.session(sessionId);
+    const pending = asking.session.pendingQuestion!;
+    expect(typeof pending.requestId).toBe("number");
+    expect(pending.title).toBe("The agent has 2 questions.");
+    expect(pending.questions).toEqual([
+      {
+        id: "q1",
+        prompt: "Favorite color?",
+        multiSelect: false,
+        allowCustom: true,
+        options: [
+          { id: "1", label: "(Recommended) Blue" },
+          { id: "2", label: "Green" },
+        ],
+      },
+      {
+        id: "q2",
+        prompt: "Pick fruits",
+        multiSelect: true,
+        allowCustom: true,
+        options: [
+          { id: "1", label: "Apple" },
+          { id: "2", label: "Banana" },
+          { id: "3", label: "Cherry" },
+        ],
+      },
+    ]);
+
+    engine.command({
+      type: "answer",
+      commandId: "antigravity-question-answer",
+      sessionId,
+      runId: asking.runId!,
+      requestId: pending.requestId,
+      reply: {
+        kind: "answered",
+        answers: { q1: ["1"], q2: ["1", "3"] },
+        custom: { q2: "Mango" },
+      },
+    });
+
+    await vi.waitFor(
+      () => expect(store.session(sessionId).status).toBe("idle"),
+      { timeout: 4_000 },
+    );
+
+    const settled = store.session(sessionId).session;
+    expect(settled.pendingQuestion).toBeUndefined();
+    expect(
+      settled.blocks.some(
+        (block) =>
+          block.role === "assistant" &&
+          block.text.includes("Antigravity question answered"),
+      ),
+    ).toBe(true);
+    expect(
+      settled.blocks.some(
+        (block) => block.role === "system" && block.notice === "error",
+      ),
+    ).toBe(false);
+    const elicitationReply = readCalls().find(
+      (call) => call.acpElicitationReply != null,
+    )?.acpElicitationReply;
+    expect(elicitationReply).toEqual({
+      id: "1",
+      idType: "string",
+      result: {
+        action: "accept",
+        content: {
+          q1: "1",
+          q2: ["1", "3"],
+          q2_other: "Mango",
+        },
+      },
+    });
   });
 
   it.each([

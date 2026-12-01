@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { harnessSupportsAttachments, RUNTIME_MODES } from "../../../../features/sessions/model/session";
 import { ATTACHMENT_ONLY_PROMPT } from "../../../../features/sessions/model/attachments";
+import { CUSTOM_OPTION_ID } from "../../../../features/sessions/model/userQuestion";
 import * as antigravity from "./antigravityProtocol";
 
 const providers = [
@@ -487,5 +488,352 @@ describe("antigravity usage metrics and accumulation", () => {
       inputTokens: 100,
       outputTokens: 30,
     });
+  });
+});
+
+describe("antigravity elicitation (ask_question)", () => {
+  const sampleWireParams = {
+    sessionId: "sess-1",
+    toolCallId: "call_ask_1",
+    mode: "form",
+    message: "The agent has 2 questions.",
+    requestedSchema: {
+      type: "object",
+      properties: {
+        q1: {
+          type: "string",
+          title: "Favorite color?",
+          oneOf: [
+            { const: "1", title: "(Recommended) Blue" },
+            { const: "2", title: "Green" },
+          ],
+        },
+        q1_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: Favorite color?",
+        },
+        q2: {
+          type: "array",
+          title: "Pick fruits",
+          items: {
+            anyOf: [
+              { const: "1", title: "Apple" },
+              { const: "2", title: "Banana" },
+              { const: "3", title: "Cherry" },
+            ],
+          },
+        },
+        q2_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: Pick fruits",
+        },
+      },
+    },
+  };
+
+  it("parses single-select and multi-select elicitation forms and pairs q{n}_other siblings", () => {
+    const parsed = antigravity.elicitationRequestFromAcp(sampleWireParams);
+    expect(parsed).toEqual({
+      title: "The agent has 2 questions.",
+      callId: "call_ask_1",
+      otherKeys: { q1: "q1_other", q2: "q2_other" },
+      questions: [
+        {
+          id: "q1",
+          prompt: "Favorite color?",
+          multiSelect: false,
+          allowCustom: true,
+          options: [
+            { id: "1", label: "(Recommended) Blue" },
+            { id: "2", label: "Green" },
+          ],
+        },
+        {
+          id: "q2",
+          prompt: "Pick fruits",
+          multiSelect: true,
+          allowCustom: true,
+          options: [
+            { id: "1", label: "Apple" },
+            { id: "2", label: "Banana" },
+            { id: "3", label: "Cherry" },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("sorts q{n} numerically (q1..q10) and appends non-q{n} non-*_other properties deterministically", () => {
+    const parsed = antigravity.elicitationRequestFromAcp({
+      mode: "form",
+      tool_call_id: "call_snake",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q10: { type: "string", title: "Tenth", oneOf: [{ const: "1", title: "Ten" }] },
+          zebra: { type: "string", title: "Zebra", enum: ["Z1", "Z2"] },
+          q2: { type: "string", title: "Second", anyOf: [{ const: "a", title: "Alpha" }] },
+          q2_other: { type: "string", title: "Other" },
+          alpha: { type: "array", title: "Alpha list", items: { oneOf: [{ const: "x", title: "X" }] } },
+          alpha_other: { type: "string", title: "Other" },
+          ignored_bool: { type: "boolean", title: "Flag" },
+          orphan_other: { type: "string", title: "Orphan Other" },
+          q1: { type: "string", description: "First description", oneOf: [{ const: "1" }] },
+        },
+      },
+    });
+    expect(parsed).not.toBeNull();
+    expect(parsed!.callId).toBe("call_snake");
+    expect(parsed!.title).toBe("First description");
+    expect(parsed!.questions.map((q) => q.id)).toEqual([
+      "q1",
+      "q2",
+      "q10",
+      "alpha",
+      "zebra",
+    ]);
+    expect(parsed!.questions[0]).toEqual({
+      id: "q1",
+      prompt: "First description",
+      multiSelect: false,
+      allowCustom: false,
+      options: [{ id: "1", label: "1" }],
+    });
+    expect(parsed!.questions[1].allowCustom).toBe(true);
+    expect(parsed!.questions[2].allowCustom).toBe(false);
+    expect(parsed!.questions[3]).toEqual({
+      id: "alpha",
+      prompt: "Alpha list",
+      multiSelect: true,
+      allowCustom: true,
+      options: [{ id: "x", label: "X" }],
+    });
+    expect(parsed!.questions[4]).toEqual({
+      id: "zebra",
+      prompt: "Zebra",
+      multiSelect: false,
+      allowCustom: false,
+      options: [
+        { id: "Z1", label: "Z1" },
+        { id: "Z2", label: "Z2" },
+      ],
+    });
+    expect(parsed!.otherKeys).toEqual({ q2: "q2_other", alpha: "alpha_other" });
+  });
+
+  it("supports pure free-form questions, array items.enum, and prompt fallbacks", () => {
+    const singleFreeForm = antigravity.elicitationRequestFromAcp({
+      mode: "form",
+      message: "  What branch name?  ",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: { type: "string" },
+        },
+      },
+    });
+    expect(singleFreeForm).toEqual({
+      title: "What branch name?",
+      otherKeys: {},
+      questions: [
+        {
+          id: "q1",
+          prompt: "What branch name?",
+          multiSelect: false,
+          allowCustom: true,
+          options: [],
+        },
+      ],
+    });
+
+    const multiPromptFallback = antigravity.elicitationRequestFromAcp({
+      mode: "form",
+      message: "Answer both",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: { type: "string" },
+          q2: { type: "array", items: { enum: ["A", "B"] } },
+        },
+      },
+    });
+    expect(multiPromptFallback?.questions).toEqual([
+      {
+        id: "q1",
+        prompt: "q1",
+        multiSelect: false,
+        allowCustom: true,
+        options: [],
+      },
+      {
+        id: "q2",
+        prompt: "q2",
+        multiSelect: true,
+        allowCustom: false,
+        options: [
+          { id: "A", label: "A" },
+          { id: "B", label: "B" },
+        ],
+      },
+    ]);
+  });
+
+  it("returns null for non-form modes or empty/unsupported schemas", () => {
+    expect(antigravity.elicitationRequestFromAcp(null)).toBeNull();
+    expect(antigravity.elicitationRequestFromAcp({})).toBeNull();
+    expect(
+      antigravity.elicitationRequestFromAcp({
+        mode: "url",
+        requestedSchema: { properties: { q1: { type: "string" } } },
+      }),
+    ).toBeNull();
+    expect(
+      antigravity.elicitationRequestFromAcp({
+        mode: "form",
+        requestedSchema: { type: "object", properties: {} },
+      }),
+    ).toBeNull();
+    expect(
+      antigravity.elicitationRequestFromAcp({
+        mode: "form",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q1_other: { type: "string", title: "Other" },
+            enabled: { type: "boolean" },
+          },
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("encodes option-only, write-in-only, combined, multi-select, partial skip, free-form, and skipped replies", () => {
+    const parsed = antigravity.elicitationRequestFromAcp(sampleWireParams)!;
+
+    // Option-only (deduplicates & ignores unknown option IDs).
+    expect(
+      antigravity.elicitationResponseFromReply(
+        {
+          kind: "answered",
+          answers: { q1: ["1", "unknown"], q2: ["1", "2", "1", "99"] },
+        },
+        parsed.questions,
+        parsed.otherKeys,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: { q1: "1", q2: ["1", "2"] },
+    });
+
+    // Write-in-only (both via CUSTOM_OPTION_ID and empty answers).
+    expect(
+      antigravity.elicitationResponseFromReply(
+        {
+          kind: "answered",
+          answers: { q1: [CUSTOM_OPTION_ID] },
+          custom: { q1: "  Purple  " },
+        },
+        parsed.questions,
+        parsed.otherKeys,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: { q1_other: "Purple" },
+    });
+
+    expect(
+      antigravity.elicitationResponseFromReply(
+        {
+          kind: "answered",
+          answers: {},
+          custom: { q1: "Purple" },
+        },
+        parsed.questions,
+        parsed.otherKeys,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: { q1_other: "Purple" },
+    });
+
+    // Option + write-in on single-select and multi-select.
+    expect(
+      antigravity.elicitationResponseFromReply(
+        {
+          kind: "answered",
+          answers: { q1: ["1"], q2: ["1", "3", CUSTOM_OPTION_ID] },
+          custom: { q1: "Custom", q2: "Mango" },
+        },
+        parsed.questions,
+        parsed.otherKeys,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: {
+        q1: "1",
+        q1_other: "Custom",
+        q2: ["1", "3"],
+        q2_other: "Mango",
+      },
+    });
+
+    // Partial skip omits the unanswered question.
+    expect(
+      antigravity.elicitationResponseFromReply(
+        {
+          kind: "answered",
+          answers: { q2: ["2"] },
+        },
+        parsed.questions,
+        parsed.otherKeys,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: { q2: ["2"] },
+    });
+
+    // Pure free-form string and array questions write directly to q.id.
+    const freeForm = antigravity.elicitationRequestFromAcp({
+      mode: "form",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: { type: "string", title: "Name" },
+          q2: { type: "array", title: "Tags" },
+        },
+      },
+    })!;
+    expect(
+      antigravity.elicitationResponseFromReply(
+        {
+          kind: "answered",
+          answers: {},
+          custom: { q1: "  Alpha  ", q2: "  tag-1  " },
+        },
+        freeForm.questions,
+        freeForm.otherKeys,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: { q1: "Alpha", q2: ["tag-1"] },
+    });
+
+    // Skipped or empty effective answers decline.
+    expect(
+      antigravity.elicitationResponseFromReply(
+        { kind: "skipped" },
+        parsed.questions,
+        parsed.otherKeys,
+      ),
+    ).toEqual({ action: "decline" });
+    expect(
+      antigravity.elicitationResponseFromReply(
+        { kind: "answered", answers: { q1: [CUSTOM_OPTION_ID] }, custom: { q1: "   " } },
+        parsed.questions,
+        parsed.otherKeys,
+      ),
+    ).toEqual({ action: "decline" });
   });
 });

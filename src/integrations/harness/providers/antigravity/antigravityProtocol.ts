@@ -2,6 +2,13 @@ import { promptBlocks, type PromptContentBlock } from "../../../../features/sess
 import type { AgentModel, ModelSetting, ModelSettingChoice } from "../../../../features/sessions/model/models";
 import type { Attachment, RuntimeMode, ToolPreview, TurnMetrics } from "../../../../features/sessions/model/session";
 import { normalizeTaskListStatus } from "../../../../features/sessions/model/taskList";
+import {
+  isCustomSelection,
+  questionPromptTitle,
+  type UserQuestion,
+  type UserQuestionOption,
+  type UserQuestionReply,
+} from "../../../../features/sessions/model/userQuestion";
 import type { ApprovalDecision, HarnessEvent } from "../../core/types";
 import {
   composeToolTitle,
@@ -22,6 +29,18 @@ export type AntigravityPermissionRequest = {
   optionIds: string[];
   optionKinds: Record<string, string>;
 };
+
+export type AntigravityElicitationRequest = {
+  title: string;
+  callId?: string;
+  questions: UserQuestion[];
+  otherKeys: Record<string, string>;
+};
+
+export type AntigravityElicitationResponse =
+  | { action: "accept"; content: Record<string, string | string[]> }
+  | { action: "decline" }
+  | { action: "cancel" };
 
 export type SessionConfigOption = {
   id: string;
@@ -136,6 +155,190 @@ export function permissionRequestFromAcp(
     optionIds,
     optionKinds,
   };
+}
+
+const QUESTION_KEY_RE = /^q([1-9]\d*)$/;
+
+export function elicitationRequestFromAcp(
+  params: unknown,
+): AntigravityElicitationRequest | null {
+  const rec = asRecord(params);
+  if (!rec || rec.mode !== "form") return null;
+  const schema = asRecord(rec.requestedSchema);
+  const properties = asRecord(schema?.properties);
+  if (!properties) return null;
+
+  const numbered: Array<{ key: string; index: number }> = [];
+  const otherProps: string[] = [];
+
+  for (const key of Object.keys(properties)) {
+    const prop = asRecord(properties[key]);
+    if (!prop || (prop.type !== "string" && prop.type !== "array")) continue;
+    const match = QUESTION_KEY_RE.exec(key);
+    if (match) {
+      numbered.push({ key, index: Number(match[1]) });
+      continue;
+    }
+    if (key.endsWith("_other")) continue;
+    otherProps.push(key);
+  }
+
+  numbered.sort((a, b) => a.index - b.index);
+  otherProps.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const orderedKeys = [...numbered.map((entry) => entry.key), ...otherProps];
+  if (orderedKeys.length === 0) return null;
+
+  const message = trimmedString(rec.message);
+  const singleQuestion = orderedKeys.length === 1;
+  const questions: UserQuestion[] = [];
+  const otherKeys: Record<string, string> = {};
+
+  for (const key of orderedKeys) {
+    const prop = asRecord(properties[key]);
+    if (!prop || (prop.type !== "string" && prop.type !== "array")) continue;
+    const multiSelect = prop.type === "array";
+    const options = multiSelect
+      ? elicitationOptionsFromArray(prop)
+      : elicitationOptionsFromString(prop);
+    const candidateOther = `${key}_other`;
+    const otherSchema = asRecord(properties[candidateOther]);
+    const otherKey =
+      otherSchema &&
+      (otherSchema.type === undefined || otherSchema.type === "string")
+        ? candidateOther
+        : undefined;
+    if (otherKey) otherKeys[key] = otherKey;
+    const prompt =
+      trimmedString(prop.title) ??
+      trimmedString(prop.description) ??
+      (singleQuestion ? message : undefined) ??
+      key;
+    questions.push({
+      id: key,
+      prompt,
+      multiSelect,
+      allowCustom: Boolean(otherKey) || options.length === 0,
+      options,
+    });
+  }
+
+  if (questions.length === 0) return null;
+
+  const callId =
+    trimmedString(rec.toolCallId) ?? trimmedString(rec.tool_call_id);
+  const title = message ?? questionPromptTitle(questions);
+
+  return {
+    title,
+    ...(callId ? { callId } : {}),
+    questions,
+    otherKeys,
+  };
+}
+
+export function elicitationResponseFromReply(
+  reply: UserQuestionReply,
+  questions: UserQuestion[],
+  otherKeys: Record<string, string> = {},
+): AntigravityElicitationResponse {
+  if (reply.kind !== "answered") {
+    return { action: "decline" };
+  }
+  const content: Record<string, string | string[]> = {};
+  for (const question of questions) {
+    const seen = new Set<string>();
+    const selected: string[] = [];
+    for (const id of reply.answers[question.id] ?? []) {
+      if (
+        seen.has(id) ||
+        isCustomSelection(question, id) ||
+        !question.options.some((option) => option.id === id)
+      ) {
+        continue;
+      }
+      seen.add(id);
+      selected.push(id);
+    }
+    const custom = reply.custom?.[question.id]?.trim() ?? "";
+    if (question.options.length === 0) {
+      if (custom) {
+        content[question.id] = question.multiSelect ? [custom] : custom;
+      }
+    } else {
+      if (selected.length > 0) {
+        content[question.id] = question.multiSelect ? selected : selected[0];
+      }
+      if (custom && question.allowCustom) {
+        content[otherKeys[question.id] ?? `${question.id}_other`] = custom;
+      }
+    }
+  }
+  if (Object.keys(content).length === 0) {
+    return { action: "decline" };
+  }
+  return { action: "accept", content };
+}
+
+function elicitationOptionsFromString(
+  prop: Record<string, unknown>,
+): UserQuestionOption[] {
+  const fromOneOf = optionsFromConstSchema(prop.oneOf);
+  if (fromOneOf.length > 0) return fromOneOf;
+  const fromAnyOf = optionsFromConstSchema(prop.anyOf);
+  if (fromAnyOf.length > 0) return fromAnyOf;
+  return optionsFromEnum(prop.enum);
+}
+
+function elicitationOptionsFromArray(
+  prop: Record<string, unknown>,
+): UserQuestionOption[] {
+  const items = asRecord(prop.items);
+  if (!items) return [];
+  const fromAnyOf = optionsFromConstSchema(items.anyOf);
+  if (fromAnyOf.length > 0) return fromAnyOf;
+  const fromOneOf = optionsFromConstSchema(items.oneOf);
+  if (fromOneOf.length > 0) return fromOneOf;
+  return optionsFromEnum(items.enum);
+}
+
+function optionsFromConstSchema(raw: unknown): UserQuestionOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const options: UserQuestionOption[] = [];
+  for (const item of raw) {
+    const rec = asRecord(item);
+    if (!rec || typeof rec.const !== "string" || !rec.const.trim()) continue;
+    const id = rec.const;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const label = trimmedString(rec.title) ?? id;
+    const description = trimmedString(rec.description);
+    options.push({
+      id,
+      label,
+      ...(description ? { description } : {}),
+    });
+  }
+  return options;
+}
+
+function optionsFromEnum(raw: unknown): UserQuestionOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const options: UserQuestionOption[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    options.push({ id: item, label: item.trim() });
+  }
+  return options;
+}
+
+function trimmedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 export function eventsFromAcpUpdate(params: unknown): HarnessEvent[] {

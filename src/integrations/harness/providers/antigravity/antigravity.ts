@@ -5,7 +5,12 @@ import type {
   RuntimeMode,
   TurnMetrics,
 } from "../../../../features/sessions/model/session";
-import { AcpClient, type AcpHandlers } from "../../core/acp";
+import type { UserQuestionReply } from "../../../../features/sessions/model/userQuestion";
+import {
+  JsonRpcClient,
+  type JsonRpcHandlers,
+  type JsonRpcId,
+} from "../../core/jsonRpc";
 import {
   killChild,
   resolveAntigravityBinary,
@@ -17,6 +22,8 @@ import {
   accumulateTurnMetrics,
   autoPermissionOption,
   asRecord,
+  elicitationRequestFromAcp,
+  elicitationResponseFromReply,
   eventsFromAcpUpdate,
   extractModelConfigId,
   antigravityModeId,
@@ -61,7 +68,7 @@ type Live = {
    *  deliver stdout to or take writes from a different generation. */
   childKey: string;
   subagents: AcpSubagents;
-  acp: AcpClient;
+  acp: JsonRpcClient;
   acpSessionId: string;
   cwd: string;
   modelConfigId: string;
@@ -74,6 +81,8 @@ type Live = {
   planning: boolean;
   onEvent: (event: HarnessEvent) => void;
   approvals: Map<number, (decision: ApprovalDecision) => void>;
+  questions: Map<number, (reply: UserQuestionReply) => void>;
+  nextRequestId: number;
   /** Steered follow-up prompts waiting for the prior prompt's early `end_turn`. */
   trailingPrompts: TrailingSteer[];
   promptInFlight: boolean;
@@ -119,6 +128,7 @@ const CLIENT_CAPABILITIES = {
   // session.configOptions entirely for clients that never claim it, which
   // would silently drop model selection.
   session: { configOptions: { boolean: {} } },
+  elicitation: { form: {} },
 };
 
 const liveByThread = new Map<string, Live>();
@@ -142,7 +152,7 @@ const lifecycleByThread = new Map<string, Promise<void>>();
 // child immediately.
 const pendingSetupByThread = new Map<
   string,
-  { acp: AcpClient; childKey: string }
+  { acp: JsonRpcClient; childKey: string }
 >();
 // Turns serialize per thread, not per Live: a recycled transport must not let
 // a queued send run concurrently on the replacement.
@@ -309,6 +319,14 @@ export function respondAntigravityApproval(
   liveByThread.get(sessionId)?.approvals.get(requestId)?.(decision);
 }
 
+export function respondAntigravityQuestion(
+  sessionId: string,
+  requestId: number,
+  reply: UserQuestionReply,
+) {
+  liveByThread.get(sessionId)?.questions.get(requestId)?.(reply);
+}
+
 export async function cancelAntigravityTurn(sessionId: string): Promise<void> {
   cancelEpoch.set(sessionId, (cancelEpoch.get(sessionId) ?? 0) + 1);
   // Also retire queued/in-flight lifecycle work: a cancel before the child
@@ -325,6 +343,8 @@ export async function cancelAntigravityTurn(sessionId: string): Promise<void> {
   if (live.turnActive) live.stale = true;
   for (const resolve of live.approvals.values()) resolve("deny");
   live.approvals.clear();
+  for (const resolve of live.questions.values()) resolve({ kind: "skipped" });
+  live.questions.clear();
   rejectTrailingPrompts(live, new Error("Antigravity turn cancelled"));
   // Unwind the local turn first: a blocked stdin must not keep the UI's send
   // promise (or this cancel) wedged. The wire notify is best-effort.
@@ -412,6 +432,8 @@ function settleLive(live: Live, reason = "Antigravity session stopped"): void {
   }
   for (const resolve of live.approvals.values()) resolve("deny");
   live.approvals.clear();
+  for (const resolve of live.questions.values()) resolve({ kind: "skipped" });
+  live.questions.clear();
   rejectTrailingPrompts(live, new Error(reason));
 }
 
@@ -419,7 +441,7 @@ function settleLive(live: Live, reason = "Antigravity session stopped"): void {
  * Server silence is ambiguous — a quiet tool call and a wedged post-turn hook
  * look identical on the wire. Past STALL_NOTIFY_MS we only surface a status so
  * the user knows a stop-and-resend is the recovery path; nothing is killed.
- * Re-armed by any inbound traffic and after an approval resolves.
+ * Re-armed by any inbound traffic and after an approval or question resolves.
  */
 function noteActivity(live: Live): void {
   live.stallNotified = false;
@@ -428,7 +450,7 @@ function noteActivity(live: Live): void {
   live.watchdog = setTimeout(() => {
     live.watchdog = undefined;
     if (liveByThread.get(live.threadId) !== live) return;
-    if (!live.promptInFlight || live.approvals.size > 0) return;
+    if (!live.promptInFlight || live.approvals.size > 0 || live.questions.size > 0) return;
     if (live.stallNotified) return;
     live.stallNotified = true;
     live.onEvent({
@@ -494,8 +516,11 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
   const childKey = `${input.sessionId}#${childSeq++}`;
 
   const { path, args } = await resolveAntigravityBinary();
-  const handlers: AcpHandlers = {};
-  const acp = new AcpClient(childKey, handlers);
+  const handlers: JsonRpcHandlers = {};
+  const acp = new JsonRpcClient(childKey, handlers, {
+    includeJsonrpc: true,
+    label: "acp",
+  });
   const pendingSetup = { acp, childKey };
   pendingSetupByThread.set(input.sessionId, pendingSetup);
   const clearPending = () => {
@@ -671,6 +696,8 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       planning: input.intent === "plan",
       onEvent: input.onEvent,
       approvals: new Map(),
+      questions: new Map(),
+      nextRequestId: 1,
       trailingPrompts: [],
       promptInFlight: false,
       turnActive: false,
@@ -965,26 +992,110 @@ function handleNotification(live: Live, method: string, params: unknown) {
   }
 }
 
+function allocateRequestId(live: Live, wireId: JsonRpcId): number {
+  if (
+    typeof wireId === "number" &&
+    Number.isSafeInteger(wireId) &&
+    wireId >= 0 &&
+    !live.approvals.has(wireId) &&
+    !live.questions.has(wireId)
+  ) {
+    return wireId;
+  }
+  while (
+    live.approvals.has(live.nextRequestId) ||
+    live.questions.has(live.nextRequestId)
+  ) {
+    live.nextRequestId += 1;
+  }
+  const requestId = live.nextRequestId;
+  live.nextRequestId += 1;
+  return requestId;
+}
+
 async function handleRequest(
   live: Live,
-  id: number,
+  wireId: JsonRpcId,
   method: string,
   params: unknown,
 ) {
   if (method === "session/request_permission") {
-    await handlePermission(live, id, params);
+    await handlePermission(live, wireId, params);
+    return;
+  }
+  if (method === "elicitation/create") {
+    await handleElicitation(live, wireId, params);
     return;
   }
   // Propagate: the caller turns a failed response write into a transport
   // failure for the active generation, so the provider cannot wedge waiting
   // for a reply that never left the pipe.
-  await live.acp.respondError(id, {
+  await live.acp.respondError(wireId, {
     code: -32601,
     message: `Method not found: ${method}`,
   });
 }
 
-async function handlePermission(live: Live, id: number, params: unknown) {
+async function handleElicitation(
+  live: Live,
+  wireId: JsonRpcId,
+  params: unknown,
+) {
+  if (!live.promptInFlight || live.cancelled || live.muteUpdates) {
+    const send = live.acp.respond(wireId, { action: "cancel" });
+    if (live.cancelled) {
+      await send.catch(() => undefined);
+    } else {
+      await send;
+    }
+    return;
+  }
+  const request = elicitationRequestFromAcp(params);
+  if (!request) {
+    await live.acp.respond(wireId, { action: "decline" });
+    return;
+  }
+  const requestId = allocateRequestId(live, wireId);
+  let reply: UserQuestionReply;
+  try {
+    const pending = new Promise<UserQuestionReply>((resolve) => {
+      live.questions.set(requestId, resolve);
+    });
+    live.onEvent({
+      type: "question.asked",
+      requestId,
+      title: request.title,
+      questions: request.questions,
+      ...(request.callId ? { callId: request.callId } : {}),
+    });
+    reply = await pending;
+  } finally {
+    live.questions.delete(requestId);
+  }
+  // The question wait itself was user time; restart the stall clock.
+  noteActivity(live);
+  // Always close the prompt — even a cancelled/exited turn must not leave a
+  // pending question rendered as actionable.
+  live.onEvent({
+    type: "question.resolved",
+    requestId,
+    decision: reply.kind,
+  });
+  const response = live.cancelled
+    ? { action: "cancel" as const }
+    : elicitationResponseFromReply(reply, request.questions, request.otherKeys);
+  if (live.cancelled) {
+    await live.acp.respond(wireId, response).catch(() => undefined);
+  } else {
+    await live.acp.respond(wireId, response);
+  }
+}
+
+async function handlePermission(
+  live: Live,
+  wireId: JsonRpcId,
+  params: unknown,
+) {
   const request = permissionRequestFromAcp(params);
   // Protocol replies always flow; UI events are gated on the turn still being
   // live so a cancelled run cannot leave approval cards behind.
@@ -1021,30 +1132,31 @@ async function handlePermission(live: Live, id: number, params: unknown) {
       live.runtimeMode, request.kind, request.optionIds, request.optionKinds,
     );
     if (!optionId) {
+      const requestId = allocateRequestId(live, wireId);
       const pending = new Promise<ApprovalDecision>((resolve) => {
-        live.approvals.set(id, resolve);
+        live.approvals.set(requestId, resolve);
       });
       live.onEvent({
         type: "approval.requested",
-        requestId: id,
+        requestId,
         title: request.title,
         kind: request.kind,
         callId: request.callId,
         preview: request.preview,
       });
       const decision = await pending;
-      live.approvals.delete(id);
+      live.approvals.delete(requestId);
       // The approval wait itself was the silence; restart the stall clock.
       noteActivity(live);
       // Always close the card — even a cancelled/exited turn must not leave a
       // pending approval rendered as actionable.
-      live.onEvent({ type: "approval.resolved", requestId: id, decision });
+      live.onEvent({ type: "approval.resolved", requestId, decision });
       optionId = live.cancelled ? null : permissionOptionId(
         decision, request.optionIds, request.optionKinds,
       );
     }
   }
-  await live.acp.respond(id, {
+  await live.acp.respond(wireId, {
     outcome: optionId
       ? { outcome: "selected", optionId }
       : { outcome: "cancelled" },

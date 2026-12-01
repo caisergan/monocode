@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TurnNotReadyError, type HarnessEvent, type SendTurnInput } from "../../core/types";
 import { modelsFor, resetHarnessModelOverlays } from "../../../../features/sessions/model/models";
+import { CUSTOM_OPTION_ID } from "../../../../features/sessions/model/userQuestion";
 
 const mock = vi.hoisted(() => {
   const listeners = new Map<string, (line: string) => void>();
@@ -8,7 +9,7 @@ const mock = vi.hoisted(() => {
   return {
     listeners,
     exits,
-    sent: [] as { thread: string; id?: number; method?: string; params?: Record<string, unknown>; result?: unknown }[],
+    sent: [] as { thread: string; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown }[],
     spawn: vi.fn(async () => undefined),
     // killChild unwatches in the real bridge; mirror that so a killed
     // generation can never deliver output again.
@@ -105,13 +106,57 @@ const liveKey = () => childKeys().at(-1)!;
 const childListener = () => mock.listeners.get(liveKey())!;
 const genKey = expect.stringMatching(/^thread#\d+$/);
 
-function permission(kind = "execute", id = 100) {
+function permission(kind = "execute", id: number | string = 100) {
   childListener()(JSON.stringify({ jsonrpc: "2.0", id,
     method: "session/request_permission", params: {
       toolCall: { toolCallId: "tool-1", title: "Do work", kind },
       options: [ { optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" } ],
     },
   }));
+}
+function elicitation(
+  id: number | string = "1",
+  params: Record<string, unknown> = {
+    sessionId: "provider-session",
+    toolCallId: "call_ask_1",
+    mode: "form",
+    message: "The agent has 2 questions.",
+    requestedSchema: {
+      type: "object",
+      properties: {
+        q1: {
+          type: "string",
+          title: "Favorite color?",
+          oneOf: [
+            { const: "1", title: "(Recommended) Blue" },
+            { const: "2", title: "Green" },
+          ],
+        },
+        q1_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: Favorite color?",
+        },
+        q2: {
+          type: "array",
+          title: "Pick fruits",
+          items: {
+            anyOf: [
+              { const: "1", title: "Apple" },
+              { const: "2", title: "Banana" },
+            ],
+          },
+        },
+        q2_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: Pick fruits",
+        },
+      },
+    },
+  },
+) {
+  childListener()(JSON.stringify({ jsonrpc: "2.0", id, method: "elicitation/create", params }));
 }
 function finishPrompt() {
   const prompt = mock.sent.findLast((message) => message.method === "session/prompt")!;
@@ -120,16 +165,18 @@ function finishPrompt() {
 function promptCalls() {
   return mock.sent.filter((message) => message.method === "session/prompt");
 }
-function respondPrompt(id: number, result: Record<string, unknown> = { stopReason: "end_turn" }) {
+function respondPrompt(id: number | string, result: Record<string, unknown> = { stopReason: "end_turn" }) {
   childListener()(JSON.stringify({ jsonrpc: "2.0", id, result }));
 }
-function failPrompt(id: number, message = "steer failed", code = -32602) {
+function failPrompt(id: number | string, message = "steer failed", code = -32602) {
   childListener()(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }));
 }
 function emitUpdate(update: Record<string, unknown>) {
   childListener()(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update } }));
 }
-const response = (id = 100) => mock.sent.findLast((message) => message.id === id && message.result)?.result;
+const responseMessage = (id: number | string = 100) =>
+  mock.sent.findLast((message) => message.id === id && message.result !== undefined);
+const response = (id: number | string = 100) => responseMessage(id)?.result;
 const waitPrompt = () => vi.waitFor(() => expect(mock.sent.some((m) => m.method === "session/prompt")).toBe(true));
 const flush = async () => {
   for (let i = 0; i < 100; i++) await Promise.resolve();
@@ -1369,5 +1416,312 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
     expect(ossCalls.map((c) => c.params)).toEqual([
       expect.objectContaining({ configId: "model", value: "gpt-oss-120b-medium" }),
     ]);
+  });
+
+  it("advertises form elicitation capability in live initialize without changing catalog probe", async () => {
+    mock.autoPrompt = true;
+    await provider.send(input);
+    const liveInit = mock.sent.find(
+      (m) => m.method === "initialize" && m.thread.startsWith("thread#"),
+    );
+    expect(liveInit?.params?.clientCapabilities).toMatchObject({
+      elicitation: { form: {} },
+    });
+
+    mock.sent.length = 0;
+    await provider.refresh();
+    const probeInit = mock.sent.find(
+      (m) => m.method === "initialize" && m.thread.startsWith("monocode-antigravity-probe-"),
+    );
+    expect(probeInit?.params?.clientCapabilities).not.toHaveProperty("elicitation");
+  });
+
+  it("routes elicitation/create with string wire id through antigravityAdapter.respondQuestion for answer, write-in, and skip", async () => {
+    const turn = provider.send(input);
+    await waitPrompt();
+
+    // 1. Multi-question option + write-in answer with string wire id "1".
+    elicitation("1");
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.type === "question.asked")).toHaveLength(1),
+    );
+    const asked1 = events.find(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )!;
+    expect(typeof asked1.requestId).toBe("number");
+    expect(asked1.title).toBe("The agent has 2 questions.");
+    expect(asked1.callId).toBe("call_ask_1");
+    expect(asked1.questions).toHaveLength(2);
+    expect(responseMessage("1")).toBeUndefined();
+
+    antigravityAdapter.respondQuestion!("thread", asked1.requestId, {
+      kind: "answered",
+      answers: { q1: ["1"], q2: ["1", "2"] },
+      custom: { q2: "Mango" },
+    });
+    await vi.waitFor(() => expect(responseMessage("1")).toBeDefined());
+    const reply1 = responseMessage("1")!;
+    expect(typeof reply1.id).toBe("string");
+    expect(reply1.id).toBe("1");
+    expect(reply1.result).toEqual({
+      action: "accept",
+      content: { q1: "1", q2: ["1", "2"], q2_other: "Mango" },
+    });
+    expect(events).toContainEqual({
+      type: "question.resolved",
+      requestId: asked1.requestId,
+      decision: "answered",
+    });
+
+    // 2. Write-in-only answer with string wire id "2".
+    elicitation("2", {
+      sessionId: "provider-session",
+      mode: "form",
+      message: "The agent has a question.",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "Favorite color?",
+            oneOf: [{ const: "1", title: "Blue" }],
+          },
+          q1_other: { type: "string", title: "Other" },
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.type === "question.asked")).toHaveLength(2),
+    );
+    const asked2 = events.filter(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )[1];
+    expect(asked2.requestId).not.toBe(asked1.requestId);
+    antigravityAdapter.respondQuestion!("thread", asked2.requestId, {
+      kind: "answered",
+      answers: { q1: [CUSTOM_OPTION_ID] },
+      custom: { q1: "Purple" },
+    });
+    await vi.waitFor(() => expect(responseMessage("2")).toBeDefined());
+    const reply2 = responseMessage("2")!;
+    expect(typeof reply2.id).toBe("string");
+    expect(reply2.id).toBe("2");
+    expect(reply2.result).toEqual({
+      action: "accept",
+      content: { q1_other: "Purple" },
+    });
+
+    // 3. Skipped answer resolves with decline.
+    elicitation("3");
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.type === "question.asked")).toHaveLength(3),
+    );
+    const asked3 = events.filter(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )[2];
+    antigravityAdapter.respondQuestion!("thread", asked3.requestId, {
+      kind: "skipped",
+    });
+    await vi.waitFor(() => expect(responseMessage("3")).toBeDefined());
+    const reply3 = responseMessage("3")!;
+    expect(typeof reply3.id).toBe("string");
+    expect(reply3.id).toBe("3");
+    expect(reply3.result).toEqual({ action: "decline" });
+    expect(events).toContainEqual({
+      type: "question.resolved",
+      requestId: asked3.requestId,
+      decision: "skipped",
+    });
+
+    finishPrompt();
+    await turn;
+    expect(events).toContainEqual({ type: "message.completed" });
+  });
+
+  it("auto-cancels out-of-prompt elicitation and declines unsupported elicitation modes with exact wire id", async () => {
+    mock.autoPrompt = true;
+    await provider.send(input);
+
+    // Out-of-prompt elicitation must auto-cancel without surfacing a modal.
+    elicitation("idle-1");
+    await vi.waitFor(() => expect(responseMessage("idle-1")).toBeDefined());
+    expect(typeof responseMessage("idle-1")!.id).toBe("string");
+    expect(response("idle-1")).toEqual({ action: "cancel" });
+    expect(events.some((e) => e.type === "question.asked")).toBe(false);
+
+    // Unsupported mode during an active turn declines cleanly.
+    mock.sent.length = 0;
+    mock.autoPrompt = false;
+    const turn = provider.send(input);
+    await waitPrompt();
+    elicitation("url-1", { mode: "url", url: "https://example.com" });
+    await vi.waitFor(() => expect(responseMessage("url-1")).toBeDefined());
+    expect(typeof responseMessage("url-1")!.id).toBe("string");
+    expect(response("url-1")).toEqual({ action: "decline" });
+    expect(events.some((e) => e.type === "question.asked")).toBe(false);
+    finishPrompt();
+    await turn;
+  });
+
+  it("resolves pending questions cleanly on cancel, stop, and process exit", async () => {
+    // Cancel mid-question emits question.resolved (skipped) and replies cancel.
+    const turn1 = provider.send(input);
+    await waitPrompt();
+    elicitation("c-1");
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "question.asked")).toBe(true),
+    );
+    const asked1 = events.find(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )!;
+    await provider.cancel("thread");
+    await turn1;
+    await vi.waitFor(() => expect(responseMessage("c-1")).toBeDefined());
+    expect(typeof responseMessage("c-1")!.id).toBe("string");
+    expect(response("c-1")).toEqual({ action: "cancel" });
+    expect(events).toContainEqual({
+      type: "question.resolved",
+      requestId: asked1.requestId,
+      decision: "skipped",
+    });
+
+    // Stop mid-question resolves pending question cleanly.
+    events.length = 0;
+    mock.sent.length = 0;
+    const turn2 = provider.send(input);
+    await waitPrompt();
+    elicitation("s-1");
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "question.asked")).toBe(true),
+    );
+    const asked2 = events.find(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )!;
+    await provider.stop("thread");
+    await turn2;
+    expect(events).toContainEqual({
+      type: "question.resolved",
+      requestId: asked2.requestId,
+      decision: "skipped",
+    });
+
+    // Process exit mid-question resolves pending question cleanly.
+    events.length = 0;
+    mock.sent.length = 0;
+    const turn3 = provider.send(input);
+    await waitPrompt();
+    elicitation("e-1");
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "question.asked")).toBe(true),
+    );
+    const asked3 = events.find(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )!;
+    mock.exits.get(liveKey())!(1);
+    await turn3;
+    expect(events).toContainEqual({
+      type: "question.resolved",
+      requestId: asked3.requestId,
+      decision: "skipped",
+    });
+    expect(events).toContainEqual({ type: "session.ended", code: 1 });
+  });
+
+  it("pauses the stall watchdog while a question awaits the user and re-arms it after the answer", async () => {
+    vi.useFakeTimers();
+    try {
+      const turn = provider.send(input);
+      await flush();
+      elicitation("w-1");
+      await flush();
+      const asked = events.find(
+        (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+          e.type === "question.asked",
+      )!;
+      expect(asked).toBeDefined();
+
+      // Waiting on the user past 2 minutes must not trigger the stall banner.
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(events.some((e) => e.type === "status")).toBe(false);
+
+      // Answering re-arms the 2-minute watchdog.
+      antigravityAdapter.respondQuestion!("thread", asked.requestId, {
+        kind: "answered",
+        answers: { q1: ["1"] },
+      });
+      await flush();
+      await vi.advanceTimersByTimeAsync(119_000);
+      expect(events.some((e) => e.type === "status")).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(events.some((e) => e.type === "status" && /quiet/i.test(e.text))).toBe(true);
+
+      finishPrompt();
+      await vi.runAllTimersAsync();
+      await turn;
+      expect(events).toContainEqual({ type: "message.completed" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves string wire id on session/request_permission while allocating a numeric UI requestId", async () => {
+    const turn = provider.send(input);
+    await waitPrompt();
+    permission("execute", "perm-1");
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "approval.requested")).toBe(true),
+    );
+    const asked = events.find(
+      (e): e is Extract<HarnessEvent, { type: "approval.requested" }> =>
+        e.type === "approval.requested",
+    )!;
+    expect(typeof asked.requestId).toBe("number");
+    provider.respond("thread", asked.requestId, "allow");
+    await vi.waitFor(() => expect(responseMessage("perm-1")).toBeDefined());
+    const reply = responseMessage("perm-1")!;
+    expect(typeof reply.id).toBe("string");
+    expect(reply.id).toBe("perm-1");
+    expect(reply.result).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
+    expect(events).toContainEqual({
+      type: "approval.resolved",
+      requestId: asked.requestId,
+      decision: "allow",
+    });
+    finishPrompt();
+    await turn;
+  });
+
+  it("fails the turn when an elicitation reply cannot be written during an active turn", async () => {
+    const turn = provider.send(input);
+    await waitPrompt();
+    elicitation("write-fail-1");
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "question.asked")).toBe(true),
+    );
+    const asked = events.find(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )!;
+    mock.blockWrites = true;
+    vi.useFakeTimers();
+    try {
+      antigravityAdapter.respondQuestion!("thread", asked.requestId, {
+        kind: "answered",
+        answers: { q1: ["1"] },
+      });
+      const outcome = turn.then(() => "resolved", (e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(16_000);
+      await expect(outcome).resolves.toMatch(/timed out|not running/i);
+      expect(mock.kill).toHaveBeenCalledWith(genKey);
+    } finally {
+      vi.useRealTimers();
+      mock.blockWrites = false;
+    }
   });
 });
