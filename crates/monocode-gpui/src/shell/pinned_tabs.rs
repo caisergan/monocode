@@ -383,18 +383,30 @@ impl Shell {
                     .top(px(plate_top + TAB_PLATE_HEIGHT + 6.))
                     .max_w(px(260.))
                     .h(px(24.))
-                    .px_2()
-                    .flex()
-                    .items_center()
                     .opacity(shown)
-                    .rounded_md()
-                    .border_1()
-                    .border_color(content(0.1))
-                    .bg(pane_fill())
-                    .shadow_md()
-                    .text_size(px(12.))
-                    .text_color(content(1.))
-                    .child(div().min_w_0().truncate().child(title))
+                    .overflow_hidden()
+                    .rounded(px(6.))
+                    .shadow(crate::popover::shadow())
+                    .child(crate::modal::surface(6.))
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(content(1.))
+                            .child(div().min_w_0().truncate().child(title)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(content(0.15)),
+                    )
             });
         // The slot grows with the fan, so the strip's tabs give way to it.
         let slot_w = STRIP_LEAD + width + DOCK_GAP;

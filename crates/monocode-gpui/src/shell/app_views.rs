@@ -25,6 +25,7 @@ impl Shell {
     ) -> gpui::Stateful<gpui::Div> {
         let active = self.active_app_view == Some(view);
         let close = active || width >= TAB_CLOSE_MIN_WIDTH;
+        let tip = view.label().to_owned();
         div()
             .id(SharedString::from(format!(
                 "app-title-tab-{}",
@@ -34,6 +35,7 @@ impl Shell {
             .group("app-title-tab")
             .role(Role::Tab)
             .aria_label(view.label())
+            .tooltip(move |_, cx| cx.new(|_| project_rail::ProjectTooltip(tip.clone())).into())
             .aria_selected(active)
             .cursor_pointer()
             .w(px(width))

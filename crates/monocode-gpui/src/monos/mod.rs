@@ -1518,11 +1518,13 @@ impl Monos {
             let active = self.active.as_deref() == Some(&id);
             let selector = format!("mono-title-tab-{id}");
             let group: SharedString = selector.clone().into();
+            let tip = mono.label();
             div()
                 .id(SharedString::from(format!("mono-title-{id}")))
                 .debug_selector(move || selector.clone())
                 .role(Role::Tab)
                 .aria_label(mono.label())
+                .tooltip(move |_, cx| cx.new(|_| crate::shell::ProjectTooltip(tip.clone())).into())
                 .aria_selected(active)
                 .h(px(TITLE_BAR_HEIGHT))
                 .w(px(width))
