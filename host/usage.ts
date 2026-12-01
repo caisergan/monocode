@@ -322,7 +322,7 @@ export class HostUsageCache {
 
   async read(
     provider: UsageProvider,
-    options: { refresh?: boolean; model?: string } = {},
+    options: { refresh?: boolean; model?: string; showRemaining?: boolean } = {},
   ): Promise<MobileUsageResponse> {
     const key = cacheKey(provider, options.model);
     let entry = this.entries.get(key);
@@ -363,6 +363,7 @@ export class HostUsageCache {
             fetching: entry.inflight != null,
           },
           this.now(),
+          options.showRemaining === true,
         ),
       },
     };
@@ -562,10 +563,33 @@ async function fetchAntigravityUsage(): Promise<UsageFetchResult> {
     });
     return parseAntigravityUsage(stdout);
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Antigravity usage unavailable";
-    return unavailable(message);
+    return antigravityProbeFailure(error);
   }
+}
+
+/**
+ * As the desktop reads it: what agy printed counts whatever it exited with,
+ * a timeout leaves the last reading in place, and Node's "Command failed: …"
+ * line, with the binary's path, never reaches the phone.
+ */
+export function antigravityProbeFailure(error: unknown): UsageFetchResult {
+  const failure = (error ?? {}) as {
+    killed?: boolean;
+    signal?: string | null;
+    code?: unknown;
+    stdout?: unknown;
+  };
+  if (failure.killed || failure.signal === "SIGTERM") {
+    return failed("Antigravity usage timed out. Try refreshing.");
+  }
+  if (typeof failure.stdout === "string" && failure.stdout.trim()) {
+    return parseAntigravityUsage(failure.stdout);
+  }
+  // Exited with nothing to read.
+  if (typeof failure.code === "number") {
+    return failed("Antigravity usage came back empty.");
+  }
+  return unavailable("Antigravity CLI could not start.");
 }
 
 // MARK: Claude Code
@@ -761,6 +785,9 @@ function codexAppServerRequest(
 
     child.once("error", (error) => finish(error));
     child.once("exit", () => finish(new Error("Codex usage probe exited")));
+    // A write after Codex exits early fails with EPIPE; unheard, that error
+    // would take the host down with it.
+    child.stdin.on("error", (error) => finish(error));
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       buffer += chunk;

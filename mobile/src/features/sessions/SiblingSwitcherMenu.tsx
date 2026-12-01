@@ -16,7 +16,7 @@ import { Icon } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
 import { themedStyles, useColors, withAlpha } from "@/ui/theme";
 
-import { agentStatusLabel } from "./agents";
+import { agentIsWorking, agentNeedsYou, agentStatusLabel } from "./agents";
 import { ProviderLogo } from "./ProviderLogo";
 import { TerminalSpinner } from "./TerminalSpinner";
 
@@ -106,12 +106,13 @@ export function SiblingSwitcherMenu({
 
             <View style={styles.separator} />
 
+            {/* Every agent of the lead, this one included and ticked. */}
             <Text style={styles.kicker}>
-              {`SIBLING AGENTS (${siblings.length})`}
+              {`AGENTS (${siblings.length})`}
             </Text>
 
             {siblings.length === 0 ? (
-              <Text style={styles.empty}>No sibling agents</Text>
+              <Text style={styles.empty}>No agents</Text>
             ) : (
               <ScrollView
                 style={styles.list}
@@ -121,10 +122,9 @@ export function SiblingSwitcherMenu({
                 {siblings.map((agent, index) => {
                   const isCurrent =
                     !!agent.sessionId && agent.sessionId === currentAgentId;
-                  const isBlocked =
-                    agent.status === "blocked" || !!agent.waiting;
-                  const isRunning =
-                    agent.status === "running" || agent.status === "queued";
+                  // A closed agent keeps its last `waiting`; it no longer asks.
+                  const isBlocked = agentNeedsYou(agent);
+                  const isRunning = agentIsWorking(agent);
                   const isFailed =
                     agent.status === "failed" ||
                     (agent.status === "closed" && agent.outcome === "failed");

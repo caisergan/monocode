@@ -105,10 +105,21 @@ export function leadRollup(
  */
 export function isSessionLive(session: SessionSummary): boolean {
   if (session.busy || session.waiting) return true;
-  const orch = session.orchestration;
-  if (!orch) return false;
-  if (orch.live || orch.runningCount > 0 || orch.blockedCount > 0) return true;
-  const rollup = leadRollup(orch);
+  return leadHasLiveAgents(session.orchestration);
+}
+
+/** True while a lead's orchestration is live or any of its agents runs or waits. */
+export function leadHasLiveAgents(
+  orchestration?: OrchestrationInfo | null,
+): boolean {
+  if (!orchestration) return false;
+  if (
+    orchestration.live ||
+    orchestration.runningCount > 0 ||
+    orchestration.blockedCount > 0
+  )
+    return true;
+  const rollup = leadRollup(orchestration);
   return rollup.running > 0 || rollup.blocked > 0;
 }
 

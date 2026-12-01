@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  antigravityProbeFailure,
   HostUsageCache,
   parseAntigravityUsage,
   parseDevinUserStatus,
@@ -270,5 +271,70 @@ describe("HostUsageCache", () => {
       label: "Exhausted",
       detail: "back in 31m",
     });
+  });
+});
+
+describe("host usage probe failures", () => {
+  // execFile's errors: Node's own message names the binary and its args.
+  const execError = (extra: Record<string, unknown>) =>
+    Object.assign(
+      new Error("Command failed: /home/me/.local/bin/agy -p /usage --output-format json"),
+      extra,
+    );
+
+  it("reads what agy printed even when it exits with an error", () => {
+    const result = antigravityProbeFailure(
+      execError({ code: 1, stdout: "This account uses a Gemini API key.\n" }),
+    );
+    expect(result).toEqual({
+      ok: false,
+      unavailable: true,
+      message: "This account uses a Gemini API key.",
+    });
+  });
+
+  it("keeps the last reading on a timeout and never shows Node's message", () => {
+    const timedOut = antigravityProbeFailure(
+      execError({ killed: true, signal: "SIGTERM", code: null, stdout: "" }),
+    );
+    expect(timedOut).toEqual({
+      ok: false,
+      unavailable: false,
+      message: "Antigravity usage timed out. Try refreshing.",
+    });
+    const silent = antigravityProbeFailure(execError({ code: 2, stdout: "" }));
+    expect(silent.ok === false && silent.message).toBe(
+      "Antigravity usage came back empty.",
+    );
+    const spawn = antigravityProbeFailure(
+      Object.assign(new Error("spawn agy EACCES"), { code: "EACCES" }),
+    );
+    expect(spawn).toEqual({
+      ok: false,
+      unavailable: true,
+      message: "Antigravity CLI could not start.",
+    });
+  });
+
+  it("serializes usage left when a machine's phone asks for it", async () => {
+    const cache = new HostUsageCache(
+      async () => ({
+        ok: true,
+        snapshot: {
+          windows: [{ usedPercent: 30, minutes: 300, resetsAt: null }],
+          groups: [],
+          updatedAt: 1,
+        },
+      }),
+      () => 1_000,
+    );
+    const left = await cache.read("claude", { showRemaining: true });
+    expect(left.accounts.default.meters[0]).toMatchObject({
+      usedPercent: 30,
+      percent: 70,
+      label: "70% left",
+    });
+    const used = await cache.read("claude");
+    expect(used.accounts.default.meters[0].label).toBe("30% used");
   });
 });

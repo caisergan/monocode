@@ -542,11 +542,15 @@ describe("direct mobile orchestration bridge", () => {
     const blockedFrame = await waitBlocked;
     const latestUpdate = blockedFrame.updates.at(-1);
     expect(latestUpdate.approval).toBeUndefined();
+    // Each request names its agent's provider, so the phone draws its logo.
+    const childHarness = ws.agentSessions[0].harness;
+    expect(childHarness).toEqual(expect.any(String));
     expect(latestUpdate.agentRequests).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           sessionId: childId,
           name: "backend",
+          harness: childHarness,
           kind: "approval",
           approval: expect.objectContaining({ requestId: 11, canRemember: false }),
         }),

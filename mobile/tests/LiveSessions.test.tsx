@@ -7,6 +7,11 @@ import { WORKING_PRESENCE_MS } from "@/features/sessions/useFinishedHandoff";
 import type { FinishedSession } from "@/features/sessions/activityStore";
 import type { SessionSummary } from "@/features/workspace/types";
 
+type AlertButton = { text: string; style?: string; onPress?: () => void };
+const alerts = vi.hoisted(() => ({
+  alert: vi.fn<(title: string, message?: string, buttons?: AlertButton[]) => void>(),
+}));
+
 const activity = vi.hoisted(() => ({
   working: [] as SessionSummary[],
   finished: [] as FinishedSession[],
@@ -34,7 +39,7 @@ vi.mock("react-native", () => ({
       {children}
     </button>
   ),
-  Alert: { alert: vi.fn() },
+  Alert: { alert: alerts.alert },
 }));
 vi.mock("expo-haptics", () => ({
   notificationAsync: vi.fn(),
@@ -421,7 +426,14 @@ describe("working-to-finished pill handoff", () => {
     const stopLead = container.querySelector<HTMLButtonElement>(
       'button[aria-label="Stop"]',
     )!;
+    // It stops the agents too, so it asks first, as the session's menu does.
+    alerts.alert.mockClear();
     act(() => stopLead.click());
+    expect(activity.stop).not.toHaveBeenCalled();
+    expect(alerts.alert).toHaveBeenCalledTimes(1);
+    expect(alerts.alert.mock.calls[0][0]).toBe("Stop lead and all agents?");
+    const buttons = alerts.alert.mock.calls[0][2]!;
+    act(() => buttons.find((button) => button.text === "Stop")!.onPress!());
     expect(activity.stop).toHaveBeenCalledTimes(1);
     expect(activity.stop).toHaveBeenLastCalledWith("lead-live", "all");
 

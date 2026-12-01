@@ -25,9 +25,31 @@ struct TranscriptStyle: Equatable {
   var agentTalkRects: [TranscriptPixel] = []
   /// Reactions the user put on a Mono's replies, by the reply's first row.
   var reactions: [String: String] = [:]
+  /// A child agent's chat: the lead whose brief opened it, drawn as a card.
+  var brief: TranscriptBrief? = nil
   /// CoreText rounds fixed line heights up to whole points, so a fractional
   /// Dynamic Type scale must be rounded the same way before measuring.
   func line(_ value: CGFloat) -> CGFloat { ceil(value * scale - 0.001) }
+}
+
+/// What the card over a child agent's opening message says about its lead,
+/// as DelegatedBriefCard does on Android.
+struct TranscriptBrief: Equatable {
+  var lead: String
+  /// Its model, branch and status, joined.
+  var meta: String
+  /// Whether a tap on "From …" opens the lead.
+  var opensLead: Bool
+}
+extension TranscriptBrief {
+  init?(_ value: Any?) {
+    guard let input = value as? [String: Any], let lead = input["lead"] as? String,
+      !lead.isEmpty
+    else { return nil }
+    self.init(
+      lead: lead, meta: input["meta"] as? String ?? "",
+      opensLead: input["opensLead"] as? Bool == true)
+  }
 }
 
 extension UIColor {
@@ -329,6 +351,25 @@ final class TranscriptRowModel {
         text: value, rect: CGRect(x: x, y: y, width: max(1, width), height: height), maxLines: lines
       ))
   }
+  /// The Orchestrator mark, as the desktop's share icon; SF Symbols stand in
+  /// while the artwork has none.
+  private static func orchestratorIcon(size: CGFloat) -> UIImage? {
+    TranscriptArtwork.shared.image("icon:share")
+      ?? UIImage(
+        systemName: "point.3.connected.trianglepath.dotted",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: .medium)
+      )?.withRenderingMode(.alwaysTemplate)
+      ?? TranscriptArtwork.shared.image("icon:robot")
+  }
+  /// `box` shrunk to the image's aspect, centred, so a wide symbol isn't squashed.
+  private static func fitted(_ image: UIImage?, in box: CGRect) -> CGRect {
+    guard let size = image?.size, size.width > 0, size.height > 0 else { return box }
+    let fit = min(box.width / size.width, box.height / size.height)
+    let fitted = CGSize(width: size.width * fit, height: size.height * fit)
+    return CGRect(
+      x: box.midX - fitted.width / 2, y: box.midY - fitted.height / 2,
+      width: fitted.width, height: fitted.height)
+  }
   private func mark(_ name: String, x: CGFloat, y: CGFloat, size: CGFloat, alpha: CGFloat = 0.45) {
     marks.append(
       TranscriptMark(
@@ -487,6 +528,127 @@ final class TranscriptRowModel {
       // stacks under.
       let stacked = !style.agent.isEmpty && presentation["beforeUser"] as? Bool == true
       height = cursor + (compact || stacked ? 0 : 16)
+    case "brief":
+      // A child agent's opening message is the brief its lead wrote: framed
+      // as a card from that lead, not a bubble from the user. Later messages
+      // stay bubbles. The layout engine names the row; it's a user row below.
+      let brief = style.brief ?? TranscriptBrief(lead: "Lead session", meta: "", opensLead: false)
+      let cardX: CGFloat = 20
+      let cardWidth = max(1, style.width - 40)
+      let pad: CGFloat = 14
+      let top: CGFloat = 8
+      let innerWidth = max(1, cardWidth - pad * 2)
+      let iconSize: CGFloat = 14
+      let iconGap: CGFloat = 7
+      let chevronSize: CGFloat = 13
+      let mutedInk = UIColor.transcriptHex(style.muted)
+      let accent = UIColor.transcriptHex(style.accent)
+      let headerLine = style.line(18)
+      let headerTop = top + pad
+      let time = (action["at"] as? Double).map {
+        string(
+          TranscriptTypography.clock($0), size: 12, line: 16,
+          color: contentColor.withAlphaComponent(0.4))
+      }
+      let timeSize =
+        time.map { TranscriptTypography.measure($0, width: innerWidth, line: style.line(16)) }
+        ?? .zero
+      let from = NSMutableAttributedString(
+        attributedString: string("From ", size: 13, line: 18, color: mutedInk, medium: true))
+      from.append(string(brief.lead, size: 13, line: 18, color: contentColor, bold: true))
+      let fromX = cardX + pad + iconSize + iconGap
+      let fromRoom = max(
+        1,
+        innerWidth - iconSize - iconGap - (brief.opensLead ? chevronSize + 4 : 0)
+          - (time == nil ? 0 : timeSize.width + 8))
+      let fromWidth = min(
+        fromRoom, TranscriptTypography.measure(from, width: 1_000_000, line: headerLine).width)
+      let icon = Self.orchestratorIcon(size: iconSize)
+      marks.append(
+        TranscriptMark(
+          rect: Self.fitted(
+            icon,
+            in: CGRect(
+              x: cardX + pad, y: headerTop + (headerLine - iconSize) / 2, width: iconSize,
+              height: iconSize)),
+          image: icon, tint: accent))
+      add(from, x: fromX, y: headerTop, width: fromWidth, height: headerLine, lines: 1)
+      if brief.opensLead {
+        let chevronX = fromX + fromWidth + 4
+        marks.append(
+          TranscriptMark(
+            rect: CGRect(
+              x: chevronX, y: headerTop + (headerLine - chevronSize) / 2, width: chevronSize,
+              height: chevronSize),
+            image: TranscriptArtwork.shared.image("icon:chevronRight"), tint: accent))
+        hits.append(
+          TranscriptHit(
+            rect: CGRect(
+              x: cardX, y: top, width: chevronX + chevronSize + 8 - cardX,
+              height: pad + headerLine + 6),
+            action: ["type": "lead"], label: "From " + brief.lead))
+      }
+      if let time {
+        add(
+          time, x: cardX + cardWidth - pad - timeSize.width,
+          y: headerTop + (headerLine - timeSize.height) / 2, width: timeSize.width,
+          height: timeSize.height, lines: 1)
+      }
+      var cursor = headerTop + headerLine
+      let metaLine = style.line(16)
+      let attachments = action["attachments"] as? Int ?? 0
+      let details = [
+        brief.meta,
+        attachments > 0 ? "\(attachments) attachment\(attachments == 1 ? "" : "s")" : "",
+      ].filter { !$0.isEmpty }.joined(separator: " · ")
+      if !details.isEmpty {
+        cursor += 6
+        add(
+          string(details, size: 12, line: 16, color: mutedInk), x: cardX + pad, y: cursor,
+          width: innerWidth, height: metaLine, lines: 1)
+        cursor += metaLine
+      }
+      // Folded to its first lines, as a long message of the user's is.
+      let message = plain.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !message.isEmpty {
+        cursor += 8
+        let body = string(message, size: 15, line: 21, color: contentColor)
+        let bodyLine = style.line(21)
+        let measured = TranscriptTypography.measure(body, width: innerWidth, line: bodyLine)
+        userExpandable = measured.height > 4 * bodyLine + 0.5
+        userExpanded = action["nativeExpanded"] as? Bool == true
+        let folded = userExpandable && !userExpanded
+        let shown = folded ? 4 * bodyLine : measured.height
+        add(
+          body, x: cardX + pad, y: cursor, width: innerWidth, height: shown,
+          lines: folded ? 4 : 0)
+        cursor += shown
+        if userExpandable {
+          let more = string(
+            userExpanded ? "Show less" : "Show more", size: 13, line: 18, color: accent,
+            bold: true)
+          let moreSize = TranscriptTypography.measure(
+            more, width: innerWidth, line: style.line(18))
+          cursor += 6
+          let rect = CGRect(
+            x: cardX + pad, y: cursor, width: moreSize.width, height: moreSize.height)
+          add(more, x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+          hits.append(
+            TranscriptHit(
+              rect: rect.insetBy(dx: -8, dy: -6),
+              action: ["type": "toggle", "id": id, "open": userExpanded],
+              label: userExpanded ? "Show less" : "Show more"))
+          cursor += moreSize.height
+        }
+      }
+      cursor += pad
+      cardRect = CGRect(x: cardX, y: top, width: cardWidth, height: cursor - top)
+      surfaces.insert(
+        TranscriptSurface(
+          rect: cardRect, color: contentColor.withAlphaComponent(0.04), radius: 16,
+          border: UIColor.transcriptHex(style.stroke)),
+        at: 0)
+      height = cardRect.maxY + 8
     case "stamp":
       let at = row["action"] as? Double ?? 0
       let date = Date(timeIntervalSince1970: (row["action"] as? Double ?? 0) / 1000)
@@ -618,29 +780,13 @@ final class TranscriptRowModel {
       let headerHeight = max(iconSize, textHeight) + padY * 2
       let headerTop: CGFloat = 8
       let textTop = headerTop + (headerHeight - textHeight) / 2
-      let orchestratorIcon =
-        TranscriptArtwork.shared.image("icon:share")
-        ?? UIImage(
-          systemName: "point.3.connected.trianglepath.dotted",
-          withConfiguration: UIImage.SymbolConfiguration(pointSize: iconSize, weight: .medium)
-        )?.withRenderingMode(.alwaysTemplate)
-        ?? TranscriptArtwork.shared.image("icon:robot")
+      let orchestratorIcon = Self.orchestratorIcon(size: iconSize)
       let iconBox = CGRect(
         x: cardX + padX, y: headerTop + (headerHeight - iconSize) / 2,
         width: iconSize, height: iconSize)
-      let iconRect: CGRect
-      if let size = orchestratorIcon?.size, size.width > 0, size.height > 0 {
-        let fit = min(iconBox.width / size.width, iconBox.height / size.height)
-        let fitted = CGSize(width: size.width * fit, height: size.height * fit)
-        iconRect = CGRect(
-          x: iconBox.midX - fitted.width / 2, y: iconBox.midY - fitted.height / 2,
-          width: fitted.width, height: fitted.height)
-      } else {
-        iconRect = iconBox
-      }
       marks.append(
         TranscriptMark(
-          rect: iconRect,
+          rect: Self.fitted(orchestratorIcon, in: iconBox),
           image: orchestratorIcon,
           tint: UIColor.transcriptHex(style.accent)))
       add(kicker, x: textX, y: textTop, width: textWidth, height: kickerLine, lines: 1)

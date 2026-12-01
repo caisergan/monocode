@@ -244,6 +244,7 @@ final class NativeTranscriptView: ExpoView, UIScrollViewDelegate, UIGestureRecog
     style.stroke = input["stroke"] as? String ?? style.stroke
     style.surfaceRaised = input["surfaceRaised"] as? String ?? style.surfaceRaised
     style.reactions = input["reactions"] as? [String: String] ?? [:]
+    style.brief = TranscriptBrief(input["brief"])
     if let rects = input["agentRects"],
       let data = try? JSONSerialization.data(withJSONObject: rects)
     {
