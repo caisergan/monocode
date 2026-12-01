@@ -20,6 +20,7 @@ import {
 } from "../../core/child";
 import {
   accumulateTurnMetrics,
+  antigravityFullAccessFallbackMode,
   autoPermissionOption,
   asRecord,
   elicitationRequestFromAcp,
@@ -33,6 +34,7 @@ import {
   nearestAntigravityEffort,
   permissionOptionId,
   permissionRequestFromAcp,
+  readAvailableModes,
   readConfigOptions,
   resolveSettingConfigId,
   sessionIdFromResult,
@@ -51,6 +53,7 @@ type SessionSetupResult = {
   sessionId?: string;
   session_id?: string;
   configOptions?: unknown;
+  modes?: unknown;
 };
 
 type TrailingSteer = {
@@ -80,6 +83,8 @@ type Live = {
   cwd: string;
   modelConfigId: string;
   configOptions: SessionConfigOption[];
+  availableModes?: string[];
+  autoModeUnavailable: boolean;
   muteUpdates: boolean;
   cancelled: boolean;
   /** Server state is unknowable after a mid-prompt cancel; recycle before reuse. */
@@ -128,6 +133,13 @@ function antigravityError(error: unknown): Error {
 
 function isTimeout(error: unknown): boolean {
   return error instanceof Error && error.message.endsWith("timed out");
+}
+
+function isTransportFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b(timed out|not running|exited|closed|pipe|cancelled)\b/i.test(
+    message,
+  );
 }
 
 const CLIENT_CAPABILITIES = {
@@ -719,6 +731,7 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
     if (retired()) throw new Error("Antigravity session stopped during startup");
 
     const configOptions = readConfigOptions(setup?.configOptions);
+    const availableModes = readAvailableModes(setup?.modes);
     const live: Live = {
       threadId: input.sessionId,
       childKey,
@@ -728,6 +741,8 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       cwd: input.cwd,
       modelConfigId: extractModelConfigId(configOptions),
       configOptions,
+      availableModes,
+      autoModeUnavailable: false,
       muteUpdates: didLoad,
       cancelled: false,
       stale: false,
@@ -823,16 +838,42 @@ async function applyRuntimeMode(
   runtimeMode: RuntimeMode,
   planning = false,
 ): Promise<void> {
+  const modeId =
+    !planning && runtimeMode === "full-access" && live.autoModeUnavailable
+      ? antigravityFullAccessFallbackMode(live.availableModes)
+      : antigravityModeId(runtimeMode, planning, live.availableModes);
   // Fail closed: a rejected downgrade must not leave a prior auto mode active.
-  await live.acp
-    .request(
+  try {
+    await live.acp.request(
       "session/set_mode",
       {
         sessionId: live.acpSessionId,
-        modeId: antigravityModeId(runtimeMode, planning),
+        modeId,
       },
       CONTROL_TIMEOUT_MS,
     );
+  } catch (error) {
+    if (
+      planning ||
+      runtimeMode !== "full-access" ||
+      modeId !== "auto" ||
+      live.cancelled ||
+      isTimeout(error) ||
+      isTransportFailure(error)
+    ) {
+      throw error;
+    }
+    const fallbackMode = antigravityFullAccessFallbackMode(live.availableModes);
+    await live.acp.request(
+      "session/set_mode",
+      {
+        sessionId: live.acpSessionId,
+        modeId: fallbackMode,
+      },
+      CONTROL_TIMEOUT_MS,
+    );
+    live.autoModeUnavailable = true;
+  }
 }
 
 async function setConfigOption(

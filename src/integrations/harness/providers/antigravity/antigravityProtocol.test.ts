@@ -16,6 +16,22 @@ describe.each(providers)("$id ACP protocol", ({ id, protocol, mode, blocks, mode
     for (const runtimeMode of RUNTIME_MODES) expect(mode(runtimeMode, true)).toBe(plan);
   });
 
+  it("falls back full access to accept-edits or default when auto mode is not advertised", () => {
+    expect(protocol.readAvailableModes({
+      availableModes: [{ id: "default" }, { id: "accept-edits" }, { id: "plan" }],
+    })).toEqual(["default", "accept-edits", "plan"]);
+    expect(protocol.readAvailableModes({ availableModes: [] })).toBeUndefined();
+    expect(protocol.readAvailableModes(null)).toBeUndefined();
+
+    // When auto is advertised, behavior is unchanged.
+    expect(mode("full-access", false, ["default", "accept-edits", "auto", "plan"])).toBe("auto");
+    // When auto is omitted, only full-access falls back; auto and plan stay strict.
+    expect(mode("full-access", false, ["default", "accept-edits", "plan"])).toBe("accept-edits");
+    expect(mode("full-access", false, ["default", "plan"])).toBe("default");
+    expect(mode("auto", false, ["default", "accept-edits", "plan"])).toBe("auto");
+    expect(mode("full-access", true, ["default", "accept-edits", "plan"])).toBe("plan");
+  });
+
   it("delivers image-only prompts and leaves attachments enabled", () => {
     const image = {
       id: "image", name: "image.png", kind: "image", mimeType: "image/png",

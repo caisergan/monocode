@@ -103,6 +103,10 @@ pub(super) struct State {
     pub(super) antigravity_swarm: Option<crate::tool::swarm::SwarmReader>,
     pub(super) antigravity_swarm_poll: Option<Instant>,
     pub(super) antigravity_swarm_dirty: bool,
+    /// Set when Antigravity rejects `session/set_mode("auto")` (e.g. Windows 10
+    /// without OS terminal sandbox), so later `FullAccess` turns on the same
+    /// live process skip the failing `"auto"` probe and select the fallback.
+    antigravity_auto_unavailable: bool,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), String> {
@@ -599,15 +603,29 @@ impl Protocol {
         let kind = self.request.kind;
         let settings = &self.request.settings;
         let planning = settings.plan || settings.access == AccessMode::ReadOnly;
+        let modes = setup["modes"]["availableModes"].as_array();
         let mode = match kind {
             // `agy acp` has no mode that skips every prompt: full access runs
-            // in auto and approves what it still asks.
+            // in auto and approves what it still asks. When auto is unavailable
+            // (e.g. Windows 10 without the OS terminal sandbox), fall back to
+            // accept-edits/default — FullAccess still auto-approves every prompt.
             Kind::Antigravity => {
                 if planning {
                     "plan"
                 } else {
                     match settings.access {
-                        AccessMode::FullAccess | AccessMode::Auto => "auto",
+                        AccessMode::FullAccess => {
+                            let auto_missing = self.acp.antigravity_auto_unavailable
+                                || modes.is_some_and(|modes| {
+                                    !modes.is_empty() && !modes.iter().any(|m| m["id"] == "auto")
+                                });
+                            if auto_missing {
+                                antigravity_full_access_fallback(modes)
+                            } else {
+                                "auto"
+                            }
+                        }
+                        AccessMode::Auto => "auto",
                         AccessMode::AutoAcceptEdits => "accept-edits",
                         _ => "default",
                     }
@@ -654,7 +672,6 @@ impl Protocol {
             Kind::Cursor => "",
             _ => "",
         };
-        let modes = setup["modes"]["availableModes"].as_array();
         if !mode.is_empty()
             && (modes.is_some_and(|modes| modes.iter().any(|m| m["id"] == mode))
                 || matches!(
@@ -1024,6 +1041,32 @@ impl Protocol {
                         "Hermes could not switch to {model}; it keeps the session's model."
                     )));
                     return self.acp_next(stdin);
+                }
+                // FullAccess prefers Antigravity's `auto` mode, but `agy`
+                // rejects `auto` when the OS terminal sandbox is unavailable
+                // (e.g. Windows 10) or not rolled out. Retry with `accept-edits`
+                // / `default`; FullAccess still auto-approves every prompt, and
+                // any second rejection fails closed.
+                if kind == Kind::Antigravity
+                    && method == "session/set_mode"
+                    && self.acp.pending_params["modeId"] == "auto"
+                    && self.request.settings.access == AccessMode::FullAccess
+                    && !self.request.settings.plan
+                    && !timed_out
+                    && !["timed out", "not running", "exited", "closed", "pipe"]
+                        .iter()
+                        .any(|marker| detail.to_lowercase().contains(marker))
+                {
+                    self.acp.antigravity_auto_unavailable = true;
+                    let fallback = antigravity_full_access_fallback(
+                        self.acp.setup["modes"]["availableModes"].as_array(),
+                    );
+                    return self.acp_send(
+                        Stage::Configure,
+                        "session/set_mode",
+                        json!({"sessionId": self.acp.session, "modeId": fallback}),
+                        stdin,
+                    );
                 }
                 // Grok/fx tolerate unsupported configuration methods; broken
                 // transports and request timeouts still retire the child.
@@ -2157,6 +2200,16 @@ fn config_choices(options: &Value, choices: &mut Vec<String>) {
             config_choices(&option["options"], choices);
         }
     }
+}
+fn antigravity_full_access_fallback(modes: Option<&Vec<Value>>) -> &'static str {
+    if let Some(modes) = modes.filter(|modes| !modes.is_empty()) {
+        if !modes.iter().any(|m| m["id"] == "accept-edits")
+            && modes.iter().any(|m| m["id"] == "default")
+        {
+            return "default";
+        }
+    }
+    "accept-edits"
 }
 const DSH_RESUME_WAIT: Duration = Duration::from_secs(5);
 const DSH_SESSION_HELD: &str = "This chat's DeepSeek Harness session is open in another process (the DeepSeek Harness app or another MonoCode window). Close it there, then send again.";
@@ -3685,6 +3738,107 @@ mod tests {
             .iter()
             .find(|(_, params)| params["configId"] == "thought_level");
         assert_eq!(set.unwrap().1["value"], "xhigh");
+    }
+    #[test]
+    fn antigravity_full_access_falls_back_when_auto_mode_not_advertised() {
+        let without_auto =
+            json!({"modes":{"availableModes":[{"id":"default"},{"id":"accept-edits"},{"id":"plan"}]}});
+        let default_only = json!({"modes":{"availableModes":[{"id":"default"},{"id":"plan"}]}});
+        for (setup, access, plan, expected) in [
+            (&without_auto, AccessMode::FullAccess, false, "accept-edits"),
+            (&default_only, AccessMode::FullAccess, false, "default"),
+            (&without_auto, AccessMode::Auto, false, "auto"),
+            (&without_auto, AccessMode::FullAccess, true, "plan"),
+        ] {
+            let mut p = protocol(Kind::Antigravity);
+            p.request.settings.access = access;
+            p.request.settings.plan = plan;
+            p.acp_options(setup).unwrap();
+            assert_eq!(p.acp.mode, Some(expected), "{access:?} plan={plan}");
+        }
+    }
+    #[test]
+    fn antigravity_full_access_retries_accept_edits_when_auto_rejected_and_remembers() {
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.access = AccessMode::FullAccess;
+        p.acp.session = "s".into();
+        p.acp.setup = json!({"modes":{"availableModes":[{"id":"default"},{"id":"accept-edits"},{"id":"auto"},{"id":"plan"}]}});
+        let mut out = Vec::new();
+        p.acp_send(
+            Stage::Configure,
+            "session/set_mode",
+            json!({"sessionId":"s","modeId":"auto"}),
+            &mut out,
+        )
+        .unwrap();
+        let seq = p.acp.sequence;
+        let err = json!({"id":seq,"error":{"code":-32602,"message":"Auto mode is not available: it needs the OS terminal sandbox and may not be rolled out to you yet"}});
+        p.frame(err, &mut out).unwrap();
+        let retry = last(&mut out);
+        assert_eq!(retry["method"], "session/set_mode");
+        assert_eq!(retry["params"]["modeId"], "accept-edits");
+        assert!(p.acp.antigravity_auto_unavailable);
+
+        // Fallback succeeds -> advances to session/prompt.
+        let retry_seq = p.acp.sequence;
+        p.frame(json!({"id":retry_seq,"result":{}}), &mut out).unwrap();
+        assert_eq!(last(&mut out)["method"], "session/prompt");
+
+        // Warm resume skips the failing `auto` probe on subsequent FullAccess turns.
+        out.clear();
+        p.acp_resume_warm(&mut out).unwrap();
+        let warm_mode = last(&mut out);
+        assert_eq!(warm_mode["method"], "session/set_mode");
+        assert_eq!(warm_mode["params"]["modeId"], "accept-edits");
+
+        // If the fallback itself fails, fail closed.
+        let mut strict_fallback = protocol(Kind::Antigravity);
+        strict_fallback.request.settings.access = AccessMode::FullAccess;
+        strict_fallback.acp.session = "s".into();
+        let mut out = Vec::new();
+        strict_fallback
+            .acp_send(
+                Stage::Configure,
+                "session/set_mode",
+                json!({"sessionId":"s","modeId":"accept-edits"}),
+                &mut out,
+            )
+            .unwrap();
+        let err = json!({"id":strict_fallback.acp.sequence,"error":{"code":-32602,"message":"unsupported"}});
+        assert!(strict_fallback.frame(err, &mut out).is_err());
+
+        // Explicit `Auto` mode does not silently fall back.
+        let mut auto_only = protocol(Kind::Antigravity);
+        auto_only.request.settings.access = AccessMode::Auto;
+        auto_only.acp.session = "s".into();
+        let mut out = Vec::new();
+        auto_only
+            .acp_send(
+                Stage::Configure,
+                "session/set_mode",
+                json!({"sessionId":"s","modeId":"auto"}),
+                &mut out,
+            )
+            .unwrap();
+        let err = json!({"id":auto_only.acp.sequence,"error":{"code":-32602,"message":"Auto mode is not available"}});
+        assert!(auto_only.frame(err, &mut out).is_err());
+
+        // Timeout on `session/set_mode("auto")` does not retry.
+        let mut timeout_case = protocol(Kind::Antigravity);
+        timeout_case.request.settings.access = AccessMode::FullAccess;
+        timeout_case.acp.session = "s".into();
+        let mut out = Vec::new();
+        timeout_case
+            .acp_send(
+                Stage::Configure,
+                "session/set_mode",
+                json!({"sessionId":"s","modeId":"auto"}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(timeout_case
+            .acp_failure(&json!({"message":"session/set_mode timed out"}), true, &mut out)
+            .is_err());
     }
     #[test]
     fn antigravity_runs_gemini_claude_and_gpt_oss_models() {
