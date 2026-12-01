@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash, randomBytes } from "node:crypto";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
   CommandReceipt,
@@ -16,6 +17,14 @@ import {
 } from "../src/features/sessions/model/session";
 
 export type DeviceKind = "desktop" | "mobile";
+
+export const CHATS_PROJECT_ID = "~";
+export const CHATS_PROJECT_CWD = "~";
+export const CHATS_PROJECT_NAME = "Chats";
+
+export function isChatsProjectId(id: string): boolean {
+  return id === CHATS_PROJECT_ID;
+}
 
 export type OrchestrationLeadRecord = {
   sessionId: string;
@@ -118,7 +127,19 @@ export class HostStore {
     }
   }
 
+  ensureChatsProject(): HostProject {
+    this.db
+      .prepare("INSERT OR IGNORE INTO projects (id, cwd, name) VALUES (?, ?, ?)")
+      .run(CHATS_PROJECT_ID, CHATS_PROJECT_CWD, CHATS_PROJECT_NAME);
+    return {
+      id: CHATS_PROJECT_ID,
+      cwd: homedir(),
+      name: CHATS_PROJECT_NAME,
+    };
+  }
+
   project(id: string): HostProject {
+    if (isChatsProjectId(id)) return this.ensureChatsProject();
     const row = this.db.prepare("SELECT * FROM projects WHERE id=?").get(id);
     if (!row) throw new Error("Project is not registered on this machine");
     return row as unknown as HostProject;
@@ -126,17 +147,19 @@ export class HostStore {
 
   projects(): HostProject[] {
     return this.db
-      .prepare("SELECT * FROM projects ORDER BY name")
-      .all() as unknown as HostProject[];
+      .prepare("SELECT * FROM projects WHERE id != ? ORDER BY name")
+      .all(CHATS_PROJECT_ID) as unknown as HostProject[];
   }
 
   addProject(cwd: string, name: string): HostProject {
+    if (cwd === CHATS_PROJECT_CWD)
+      throw new Error("Choose an absolute directory path on the host");
     this.db
       .prepare("INSERT OR IGNORE INTO projects VALUES (?, ?, ?)")
       .run(randomUUID(), cwd, name);
     return this.db
-      .prepare("SELECT * FROM projects WHERE cwd=?")
-      .get(cwd) as unknown as HostProject;
+      .prepare("SELECT * FROM projects WHERE cwd=? AND id != ?")
+      .get(cwd, CHATS_PROJECT_ID) as unknown as HostProject;
   }
 
   private remember(value: HostSession): HostSession {

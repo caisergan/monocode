@@ -55,6 +55,11 @@ import type {
 } from "../src/features/connections/model/protocol";
 import type { HostEngine } from "./engine";
 import type { HostOrchestration } from "./orchestration";
+import {
+  CHATS_PROJECT_CWD,
+  CHATS_PROJECT_NAME,
+  isChatsProjectId,
+} from "./store";
 import { attachmentPath, MAX_REMOTE_ATTACHMENT_BYTES } from "./attachments";
 import {
   createHostWorktree,
@@ -418,11 +423,15 @@ export class PhoneLink {
   // MARK: the workspace
 
   private async workspace() {
-    const projects = this.engine.store.projects();
+    const projects = [
+      this.engine.store.ensureChatsProject(),
+      ...this.engine.store.projects(),
+    ];
     const sessions: ReturnType<PhoneLink["phoneSession"]>[] = [];
     const agentSessions: ReturnType<PhoneLink["phoneSession"]>[] = [];
     const listed = await Promise.all(
       projects.map(async (project) => {
+        const isChats = isChatsProjectId(project.id);
         const all = this.engine.store
           .summaries(project.id)
           .filter((summary) => !summary.archived && !summary.draft);
@@ -431,30 +440,33 @@ export class PhoneLink {
         const recent = topLevel.filter(
           (summary, index) => index < RECENT_SESSIONS || summary.status === "running",
         );
-        const [recentBranches, childBranches, projectBranch] = await Promise.all([
-          Promise.all(recent.map((summary) => this.branch(summary.cwd ?? project.cwd))),
-          Promise.all(children.map((summary) => this.branch(summary.cwd ?? project.cwd))),
-          this.branch(project.cwd),
-        ]);
+        const [recentBranches, childBranches, projectBranch] = isChats
+          ? [recent.map(() => ""), children.map(() => ""), ""]
+          : await Promise.all([
+              Promise.all(recent.map((summary) => this.branch(summary.cwd ?? project.cwd))),
+              Promise.all(children.map((summary) => this.branch(summary.cwd ?? project.cwd))),
+              this.branch(project.cwd),
+            ]);
         recent.forEach((summary, index) =>
           sessions.push(this.phoneSession(summary, project.cwd, recentBranches[index])),
         );
         children.forEach((summary, index) =>
           agentSessions.push(this.phoneSession(summary, project.cwd, childBranches[index])),
         );
-        return { project, all, topLevel, branch: projectBranch };
+        return { project, isChats, all, topLevel, branch: projectBranch };
       }),
     );
     return {
-      projects: listed.map(({ project, all, topLevel, branch }, index) => {
+      projects: listed.map(({ project, isChats, all, topLevel, branch }, index) => {
         const defaults = this.defaults(topLevel[0]);
         return {
           id: project.id,
-          path: project.cwd,
-          name: project.name || basename(project.cwd),
+          path: isChats ? CHATS_PROJECT_CWD : project.cwd,
+          ...(isChats ? { homePath: project.cwd, isChats: true as const } : {}),
+          name: isChats ? CHATS_PROJECT_NAME : (project.name || basename(project.cwd)),
           machine: this.name,
           branch,
-          color: PROJECT_COLORS[colorIndex(project.cwd, index)],
+          color: PROJECT_COLORS[colorIndex(isChats ? CHATS_PROJECT_CWD : project.cwd, index)],
           additions: 0,
           deletions: 0,
           busy: all.some((summary) => summary.status === "running"),
@@ -488,7 +500,9 @@ export class PhoneLink {
       model: summary.model ?? "",
       modelName: resolveModel(summary.harness, summary.model).name,
       branch,
-      ...(summary.cwd && summary.cwd !== projectCwd ? { worktreePath: summary.cwd } : {}),
+      ...(!isChatsProjectId(summary.projectId) && summary.cwd && summary.cwd !== projectCwd
+        ? { worktreePath: summary.cwd }
+        : {}),
       ...(summary.runtimeMode ? { runtimeMode: summary.runtimeMode } : {}),
       updatedAt: summary.updatedAt,
       busy: running,
@@ -541,6 +555,7 @@ export class PhoneLink {
   /** One page of a project's sessions, newest first, as the Sessions sheet asks. */
   private async sessionPage(params: Params) {
     const project = this.engine.store.project(String(params.projectId ?? ""));
+    const isChats = isChatsProjectId(project.id);
     const query = typeof params.query === "string" ? params.query.trim().toLowerCase() : "";
     const offset = Math.max(0, Number(params.offset) || 0);
     const limit = Math.min(SESSION_PAGE_MAX, Math.max(1, Number(params.limit) || 30));
@@ -551,14 +566,20 @@ export class PhoneLink {
       .filter((summary) => !summary.archived && !summary.draft)
       .filter((summary) => since <= 0 || summary.updatedAt >= since)
       .filter((summary) => !hidden.includes(summary.harness));
-    const uniqueCwds = [...new Set(visible.map((summary) => summary.cwd ?? project.cwd))];
-    const branchEntries = await Promise.all(
-      uniqueCwds.map(async (cwd) => [cwd, await this.branch(cwd)] as const),
-    );
-    const branchesByCwd = new Map(branchEntries);
+    const branchesByCwd = isChats
+      ? new Map<string, string>()
+      : new Map(
+          await Promise.all(
+            [...new Set(visible.map((summary) => summary.cwd ?? project.cwd))].map(
+              async (cwd) => [cwd, await this.branch(cwd)] as const,
+            ),
+          ),
+        );
     const matchesQuery = (summary: HostSessionSummary) => {
       if (!query) return true;
-      const branch = branchesByCwd.get(summary.cwd ?? project.cwd) ?? summary.branch ?? "";
+      const branch = isChats
+        ? ""
+        : (branchesByCwd.get(summary.cwd ?? project.cwd) ?? summary.branch ?? "");
       return [summary.title, summary.model ?? "", branch].some((field) =>
         field.toLowerCase().includes(query),
       );
@@ -580,14 +601,14 @@ export class PhoneLink {
         this.phoneSession(
           summary,
           project.cwd,
-          branchesByCwd.get(summary.cwd ?? project.cwd) ?? "",
+          isChats ? "" : (branchesByCwd.get(summary.cwd ?? project.cwd) ?? ""),
         ),
       ),
       agentSessions: childMatches.map((summary) =>
         this.phoneSession(
           summary,
           project.cwd,
-          branchesByCwd.get(summary.cwd ?? project.cwd) ?? "",
+          isChats ? "" : (branchesByCwd.get(summary.cwd ?? project.cwd) ?? ""),
         ),
       ),
       hasMore: offset + limit < topMatches.length,
@@ -923,6 +944,12 @@ export class PhoneLink {
 
   private async start(params: Params, commandId: string, deviceId: string) {
     const project = this.engine.store.project(String(params.projectId ?? ""));
+    if (
+      isChatsProjectId(project.id) &&
+      (params.workspaceMode === "worktree" || typeof params.worktreePath === "string")
+    ) {
+      throw new Error("Chats do not support git worktrees");
+    }
     const text = messageText(params);
     const mode = parsePhoneMode(params.mode);
     const pick = () =>
@@ -1142,6 +1169,11 @@ export class PhoneLink {
   /** The project's checkout, or one of its worktrees by the path the phone sent. */
   private async root(params: Params): Promise<string> {
     const project = this.engine.store.project(String(params.projectId ?? ""));
+    if (isChatsProjectId(project.id)) {
+      if (typeof params.worktreePath === "string")
+        throw new Error("Chats do not support git worktrees");
+      return project.cwd;
+    }
     return typeof params.worktreePath === "string"
       ? this.worktree(project.cwd, params.worktreePath)
       : project.cwd;
@@ -1214,6 +1246,8 @@ export class PhoneLink {
   }
 
   private async changes(params: Params) {
+    const project = this.engine.store.project(String(params.projectId ?? ""));
+    if (isChatsProjectId(project.id)) return { branch: "", files: [] };
     const root = await this.root(params);
     const index = await hostGitIndex(root);
     let budget = 1_000_000;
@@ -1249,6 +1283,9 @@ export class PhoneLink {
   }
 
   private async git(params: Params) {
+    const project = this.engine.store.project(String(params.projectId ?? ""));
+    if (isChatsProjectId(project.id))
+      throw new Error("Chats do not have a git repository");
     const index = await hostGitIndex(await this.root(params));
     return {
       branch: index.branch ?? "",
@@ -1267,6 +1304,8 @@ export class PhoneLink {
   /** The Changes page's actions, as the host's own Git commands run them. */
   private async gitAction(params: Params): Promise<{ message?: string; url?: string }> {
     const project = this.engine.store.project(String(params.projectId ?? ""));
+    if (isChatsProjectId(project.id))
+      throw new Error("Chats do not have a git repository");
     const root = await this.root(params);
     const paths = Array.isArray(params.paths)
       ? params.paths.filter((path): path is string => typeof path === "string")
@@ -1305,6 +1344,7 @@ export class PhoneLink {
 
   private async worktrees(params: Params) {
     const project = this.engine.store.project(String(params.projectId ?? ""));
+    if (isChatsProjectId(project.id)) return { worktrees: [] };
     const { worktrees } = await hostWorktrees(project.cwd);
     return {
       worktrees: worktrees
