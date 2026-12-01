@@ -9,6 +9,10 @@ const haptics = vi.hoisted(() => ({
 }));
 
 vi.mock("expo-haptics", () => haptics);
+// The lead's brief reads as Markdown; its parsing has tests of its own.
+vi.mock("@/features/sessions/Markdown", () => ({
+  Markdown: ({ text }: { text: string }) => <p data-markdown>{text}</p>,
+}));
 vi.mock("@/ui/Icon", () => ({
   Icon: ({ name, color }: { name: string; color?: string }) => (
     <i data-icon={name} data-color={color} />
@@ -34,8 +38,18 @@ vi.mock("react-native", () => ({
     hairlineWidth: 1,
     create: (styles: unknown) => styles,
   },
-  View: ({ children, style }: { children?: ReactNode; style?: object }) => (
-    <div style={style}>{children}</div>
+  View: ({
+    children,
+    style,
+    testID,
+  }: {
+    children?: ReactNode;
+    style?: object;
+    testID?: string;
+  }) => (
+    <div data-testid={testID} data-folded={style ? "1" : ""}>
+      {children}
+    </div>
   ),
   Text: ({
     children,
@@ -146,10 +160,10 @@ describe("DelegatedBriefCard", () => {
       ),
     );
 
-    const bodySpan = [...host.querySelectorAll("span")].find(
-      (el) => el.textContent === longBrief,
-    )!;
-    expect(bodySpan.dataset.lines).toBe("3");
+    const body = () =>
+      host.querySelector<HTMLElement>("[data-testid='brief-body']")!;
+    expect(body().querySelector("[data-markdown]")!.textContent).toBe(longBrief);
+    expect(body().dataset.folded).toBe("1");
     // No onOpenLead => disabled link and no chevronRight
     expect(findButton("From Auth refactor")!.disabled).toBe(true);
     expect(host.querySelector("[data-icon='chevronRight']")).toBeNull();
@@ -159,13 +173,13 @@ describe("DelegatedBriefCard", () => {
     expect(moreBtn.getAttribute("aria-expanded")).toBe("false");
 
     act(() => moreBtn.click());
-    expect(bodySpan.dataset.lines).toBe("");
+    expect(body().dataset.folded).toBe("");
     const lessBtn = findButton("Show less")!;
     expect(lessBtn).toBeDefined();
     expect(lessBtn.getAttribute("aria-expanded")).toBe("true");
 
     act(() => lessBtn.click());
-    expect(bodySpan.dataset.lines).toBe("3");
+    expect(body().dataset.folded).toBe("1");
     expect(findButton("Show more")).toBeDefined();
   });
 
@@ -180,10 +194,8 @@ describe("DelegatedBriefCard", () => {
       ),
     );
 
-    const bodySpan = [...host.querySelectorAll("span")].find(
-      (el) => el.textContent === multiLine,
-    )!;
-    expect(bodySpan.dataset.lines).toBe("3");
+    const body = host.querySelector<HTMLElement>("[data-testid='brief-body']")!;
+    expect(body.dataset.folded).toBe("1");
     expect(findButton("Show more")).toBeDefined();
   });
 });

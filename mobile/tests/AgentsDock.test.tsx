@@ -2,7 +2,12 @@ import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AgentsDock, type AgentsDockProps } from "@/features/sessions/AgentsDock";
+import {
+  AgentsDock,
+  mergeAgentsWithRequests,
+  settledOutcomes,
+  type AgentsDockProps,
+} from "@/features/sessions/AgentsDock";
 import type {
   AgentEntry,
   AgentRequest,
@@ -543,6 +548,86 @@ describe("AgentsDock", () => {
       onOpenChange,
     });
     expect(host.textContent).toContain("2 agents settled · 1 failed");
+  });
+
+  it("sums up only this round's agents, counting ones that finished while others still worked", () => {
+    vi.useFakeTimers();
+    const onOpenChange = vi.fn();
+    // An earlier round left two agents done and still open.
+    const earlier = [makeAgent("old-1", "completed"), makeAgent("old-2", "failed")];
+    renderDock({
+      orchestration: makeOrch([
+        ...earlier,
+        makeAgent("x", "running"),
+        makeAgent("y", "running"),
+        makeAgent("z", "running"),
+      ]),
+      onOpenChange,
+    });
+    // x finishes first, while y and z still work.
+    renderDock({
+      orchestration: makeOrch([
+        ...earlier,
+        makeAgent("x", "completed"),
+        makeAgent("y", "running"),
+        makeAgent("z", "running"),
+      ]),
+      onOpenChange,
+    });
+    renderDock({
+      orchestration: makeOrch([
+        ...earlier,
+        makeAgent("x", "completed"),
+        makeAgent("y", "completed"),
+        makeAgent("z", "stopped"),
+      ]),
+      onOpenChange,
+    });
+    // Three this round, none failed: old-2's failure isn't this round's.
+    expect(host.textContent).toContain("All 3 agents done");
+    expect(host.textContent).not.toContain("failed");
+  });
+
+  it("draws a request-only agent with the provider its request names", () => {
+    expect(
+      mergeAgentsWithRequests(
+        [],
+        [
+          {
+            sessionId: "sess-agy",
+            name: "scout",
+            title: "Scout",
+            harness: "antigravity",
+            kind: "approval",
+            approval: { requestId: 1, title: "Run tests" },
+          },
+          {
+            sessionId: "sess-old",
+            name: "legacy",
+            title: "Legacy",
+            kind: "question",
+          },
+        ],
+      ).map((agent) => [agent.name, agent.harness]),
+    ).toEqual([
+      ["scout", "antigravity"],
+      ["legacy", "claude"],
+    ]);
+  });
+
+  it("reads how a round ended from the roster, closed agents by their outcome", () => {
+    const round = [
+      makeAgent("a", "running"),
+      makeAgent("b", "running"),
+      makeAgent("c", "running"),
+    ];
+    expect(
+      settledOutcomes(round, [
+        makeAgent("a", "failed"),
+        makeAgent("b", "closed", { outcome: "stopped" }),
+        makeAgent("c", "completed"),
+      ]),
+    ).toEqual({ count: 3, failed: 1, stopped: 1 });
   });
 
   it("renders expanded panel sections (NEEDS YOU, WORKING, DONE, collapsible Past agents) and empty state", () => {

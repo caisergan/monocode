@@ -1204,7 +1204,7 @@ impl Shell {
     /// Pending approvals and questions of all open child agents of `lead`.
     /// Strictly kept out of the lead's own top-level `approval` / `question`.
     fn mobile_agent_requests(&mut self, lead: i64, cx: &App) -> Value {
-        let tasks: Vec<(i64, String, String)> = self
+        let tasks: Vec<(i64, String, String, String)> = self
             .orchestration_summaries
             .get(&lead)
             .into_iter()
@@ -1212,19 +1212,27 @@ impl Shell {
             .filter(|task| task.open())
             .filter_map(|task| {
                 let agent_id = task.session?;
+                let summary = self.session_summaries.get(&agent_id);
                 let title = if !task.title.is_empty() {
                     task.title.clone()
-                } else if let Some(summary) = self.session_summaries.get(&agent_id) {
+                } else if let Some(summary) = summary {
                     monocode_core::session_title::display_title(&summary.title, &summary.provider)
                         .to_owned()
                 } else {
                     task.name.clone()
                 };
-                Some((agent_id, task.name.clone(), title))
+                // As the roster names it, so the phone draws the right logo
+                // for an agent it only knows from its request.
+                let harness = if !task.provider.is_empty() {
+                    task.provider.clone()
+                } else {
+                    summary.map(|s| s.provider.clone()).unwrap_or_default()
+                };
+                Some((agent_id, task.name.clone(), title, harness))
             })
             .collect();
         let mut requests = Vec::new();
-        for (agent_id, name, title) in tasks {
+        for (agent_id, name, title, harness) in tasks {
             let Some(view) = self.sessions.get(&agent_id).cloned() else {
                 continue;
             };
@@ -1235,23 +1243,32 @@ impl Shell {
                 continue;
             }
             let wire_id = self.mobile_session_id(agent_id);
+            let harness = (!harness.is_empty()).then_some(harness);
             for approval in approvals {
-                requests.push(json!({
+                let mut request = json!({
                     "sessionId": wire_id,
                     "name": name,
                     "title": title,
                     "kind": "approval",
                     "approval": approval,
-                }));
+                });
+                if let Some(harness) = &harness {
+                    request["harness"] = json!(harness);
+                }
+                requests.push(request);
             }
             for question in questions {
-                requests.push(json!({
+                let mut request = json!({
                     "sessionId": wire_id,
                     "name": name,
                     "title": title,
                     "kind": "question",
                     "question": question,
-                }));
+                });
+                if let Some(harness) = &harness {
+                    request["harness"] = json!(harness);
+                }
+                requests.push(request);
             }
         }
         Value::Array(requests)

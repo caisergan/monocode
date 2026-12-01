@@ -39,9 +39,10 @@ import { radii, themedStyles, useColors, withAlpha } from "@/ui/theme";
 import {
   leadAgentCountLabel,
   leadBlockedLabel,
-  leadRollup,
+  leadHasLiveAgents,
   sessionNeedsYou,
 } from "./agents";
+import { confirmStopLeadAndAgents } from "./confirmStopLead";
 import { FinishedSessions } from "./FinishedSessions";
 import { ProviderLogo } from "./ProviderLogo";
 import { TerminalSpinner } from "./TerminalSpinner";
@@ -237,25 +238,23 @@ function NowWorking({
     onOpen(picked);
   };
   const stopSession = (picked: SessionSummary) => {
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    markStoppedHere(picked.id);
-    const rollup = leadRollup(picked.orchestration);
-    const hasLiveAgents = Boolean(
-      picked.orchestration &&
-        (picked.orchestration.live ||
-          picked.orchestration.runningCount > 0 ||
-          picked.orchestration.blockedCount > 0 ||
-          rollup.running > 0 ||
-          rollup.blocked > 0),
-    );
-    const cancel = hasLiveAgents
-      ? stopLeadAndAgents
-        ? stopLeadAndAgents(picked.id)
-        : stop(picked.id, "all")
-      : stop(picked.id);
-    cancel.catch((reason) =>
-      Alert.alert("Could not stop", String(reason)),
-    );
+    // A lead stops with its agents, which the phone asks about first, as the
+    // session's menu does.
+    const withAgents = leadHasLiveAgents(picked.orchestration);
+    const run = () => {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      markStoppedHere(picked.id);
+      const cancel = withAgents
+        ? stopLeadAndAgents
+          ? stopLeadAndAgents(picked.id)
+          : stop(picked.id, "all")
+        : stop(picked.id);
+      cancel.catch((reason) =>
+        Alert.alert("Could not stop", String(reason)),
+      );
+    };
+    if (withAgents) confirmStopLeadAndAgents(run);
+    else run();
   };
 
   return (

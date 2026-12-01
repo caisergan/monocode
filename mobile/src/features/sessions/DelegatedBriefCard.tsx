@@ -5,6 +5,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon } from "@/ui/Icon";
 import { themedStyles, useColors, withAlpha } from "@/ui/theme";
 
+import { Markdown } from "./Markdown";
 import { formatClockTime } from "./transcriptFormat";
 
 export type DelegatedBriefContext = {
@@ -17,6 +18,8 @@ export type DelegatedBriefContext = {
 
 const COLLAPSE_CHARS = 140;
 const COLLAPSE_LINES = 3;
+/** Three lines of the transcript's Markdown prose. */
+const PREVIEW_HEIGHT = COLLAPSE_LINES * 24;
 
 function exceedsPreview(text: string): boolean {
   if (text.length > COLLAPSE_CHARS) return true;
@@ -108,25 +111,21 @@ export function DelegatedBriefCard({
       ) : null}
 
       {trimmed ? (
-        <Text
-          selectable
-          style={styles.body}
-          numberOfLines={collapsible && !expanded ? COLLAPSE_LINES : undefined}
-          onTextLayout={(event) => {
-            if (expanded) return;
-            const lines = event.nativeEvent.lines;
-            const renderedChars = lines.map((line) => line.text).join("").length;
-            const rawChars = trimmed.replace(/\n/g, "").length;
-            if (
-              lines.length > COLLAPSE_LINES ||
-              (lines.length >= COLLAPSE_LINES && renderedChars < rawChars)
-            ) {
-              setMeasuredOverflow(true);
-            }
-          }}
+        // A lead writes its briefs in Markdown: lists, headings, code. Folded,
+        // the card clips it to its first lines rather than cutting the text.
+        <View
+          testID="brief-body"
+          style={collapsible && !expanded ? styles.folded : undefined}
         >
-          {trimmed}
-        </Text>
+          <View
+            onLayout={(event) => {
+              if (event.nativeEvent.layout.height > PREVIEW_HEIGHT + 1)
+                setMeasuredOverflow(true);
+            }}
+          >
+            <Markdown text={trimmed} />
+          </View>
+        </View>
       ) : null}
 
       {collapsible ? (
@@ -226,10 +225,9 @@ const useStyles = themedStyles((colors) => ({
     lineHeight: 15,
     flexShrink: 1,
   },
-  body: {
-    color: colors.content,
-    fontSize: 14.5,
-    lineHeight: 20,
+  folded: {
+    maxHeight: PREVIEW_HEIGHT,
+    overflow: "hidden",
   },
   toggle: {
     alignSelf: "flex-start",

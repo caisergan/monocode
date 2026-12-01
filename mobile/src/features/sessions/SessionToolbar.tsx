@@ -25,7 +25,13 @@ import { ChoiceMenu, type MenuAction } from "@/ui/ChoiceMenu";
 import { useContentWidth } from "@/ui/ContentPane";
 import { themedStyles, useColors, withAlpha } from "@/ui/theme";
 
-import { leadAgentCountLabel, leadBlockedLabel, leadRollup } from "./agents";
+import {
+  leadAgentCountLabel,
+  leadBlockedLabel,
+  leadHasLiveAgents,
+  leadRollup,
+} from "./agents";
+import { confirmStopLeadAndAgents } from "./confirmStopLead";
 import { useSessionActions } from "./useSessionActions";
 
 const ORCHESTRATOR_MARK = require("../../../assets/images/orchestrator-mark.png");
@@ -234,10 +240,7 @@ export function SessionToolbar({
   const canStopLeadAndAgents =
     isOrchestratedLead &&
     !!onStopLeadAndAgents &&
-    (!!session?.busy ||
-      !!orchestration?.live ||
-      rollup.running > 0 ||
-      rollup.blocked > 0);
+    (!!session?.busy || leadHasLiveAgents(orchestration));
 
   const openChanges = () =>
     router.push({
@@ -254,20 +257,8 @@ export function SessionToolbar({
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
   };
 
-  const confirmStopLeadAndAgents = () => {
-    if (!onStopLeadAndAgents) return;
-    Alert.alert(
-      "Stop lead and all agents?",
-      "This stops the lead and any running child agents.",
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Stop",
-          style: "destructive",
-          onPress: onStopLeadAndAgents,
-        },
-      ],
-    );
+  const confirmStopAll = () => {
+    if (onStopLeadAndAgents) confirmStopLeadAndAgents(onStopLeadAndAgents);
   };
 
   const handleCloseChildAgent = () => {
@@ -387,7 +378,7 @@ export function SessionToolbar({
             label: "Stop Lead & All Agents",
             icon: "close",
             destructive: true,
-            onPress: confirmStopLeadAndAgents,
+            onPress: confirmStopAll,
           },
         ]
       : [];
@@ -646,7 +637,7 @@ export function SessionToolbar({
             <Stack.Toolbar.MenuAction
               icon="stop.circle"
               destructive
-              onPress={confirmStopLeadAndAgents}
+              onPress={confirmStopAll}
             >
               Stop Lead & All Agents
             </Stack.Toolbar.MenuAction>
