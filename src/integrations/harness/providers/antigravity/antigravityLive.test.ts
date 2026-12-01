@@ -24,6 +24,8 @@ const mock = vi.hoisted(() => {
     blockWrites: false,
     resolveGates: null as Array<() => void> | null,
     setupConfigOptions: null as unknown[] | null,
+    setupModes: null as unknown,
+    failModeIds: new Map<string, string>(),
     setConfigResult: null as unknown,
   };
 });
@@ -60,6 +62,12 @@ vi.mock("../../core/child", () => ({
         }));
         return;
       }
+      if (method === "session/set_mode" && typeof message.params?.modeId === "string" && mock.failModeIds.has(message.params.modeId)) {
+        mock.listeners.get(thread)?.(JSON.stringify({ jsonrpc: "2.0", id: message.id,
+          error: { code: -32602, message: mock.failModeIds.get(message.params.modeId)! },
+        }));
+        return;
+      }
       if (method === "session/load") {
         mock.listeners.get(thread)?.(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
           params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "OLD HISTORY" } } },
@@ -67,6 +75,7 @@ vi.mock("../../core/child", () => ({
       }
       const setup = {
         sessionId: "provider-session",
+        ...(mock.setupModes != null ? { modes: mock.setupModes } : {}),
         configOptions: mock.setupConfigOptions ?? [
           { id: "model", category: "model", currentValue: "gemini-m1", options: [
             { value: "gemini-m1", name: "Model One" }, { value: "gemini-m2", name: "Model Two" },
@@ -194,6 +203,8 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
     mock.blockWrites = false;
     mock.resolveGates = null;
     mock.setupConfigOptions = null;
+    mock.setupModes = null;
+    mock.failModeIds.clear();
     mock.setConfigResult = null;
     mock.spawn.mockClear();
     mock.kill.mockClear();
@@ -278,6 +289,58 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
     await expect(provider.send(input)).rejects.toThrow("unsupported");
     expect(mock.sent.some((m) => m.method === "session/prompt")).toBe(false);
     expect(mock.kill).toHaveBeenCalledWith(genKey);
+  });
+
+  it("falls back full access to accept-edits when auto mode is unavailable and remembers it", async () => {
+    mock.failModeIds.set(
+      "auto",
+      "Auto mode is not available: it needs the OS terminal sandbox and may not be rolled out to you yet",
+    );
+    const turn = provider.send({ ...input, runtimeMode: "full-access" });
+    await waitPrompt();
+    const firstSetModes = mock.sent
+      .filter((m) => m.method === "session/set_mode")
+      .map((m) => m.params?.modeId);
+    expect(firstSetModes).toEqual(["auto", "accept-edits"]);
+    // Full access still auto-approves permission prompts after falling back.
+    permission("execute");
+    await vi.waitFor(() => expect(response()).toEqual({ outcome: { outcome: "selected", optionId: "yes" } }));
+    finishPrompt();
+    await turn;
+
+    // A subsequent full-access turn on the same live session skips the failing auto probe.
+    mock.sent.length = 0;
+    mock.autoPrompt = true;
+    await provider.send({ ...input, runtimeMode: "full-access", text: "second" });
+    expect(
+      mock.sent.filter((m) => m.method === "session/set_mode").map((m) => m.params?.modeId),
+    ).toEqual(["accept-edits"]);
+  });
+
+  it("proactively skips auto in full access when availableModes omits it", async () => {
+    mock.setupModes = {
+      availableModes: [{ id: "default" }, { id: "accept-edits" }, { id: "plan" }],
+    };
+    mock.autoPrompt = true;
+    await provider.send({ ...input, runtimeMode: "full-access" });
+    expect(
+      mock.sent.filter((m) => m.method === "session/set_mode").map((m) => m.params?.modeId),
+    ).toEqual(["accept-edits"]);
+  });
+
+  it("keeps auto mode strict when auto mode is unavailable and fails closed if fallback also fails", async () => {
+    mock.failModeIds.set(
+      "auto",
+      "Auto mode is not available: it needs the OS terminal sandbox and may not be rolled out to you yet",
+    );
+    await expect(provider.send({ ...input, runtimeMode: "auto" })).rejects.toThrow("Auto mode is not available");
+    expect(mock.sent.filter((m) => m.method === "session/set_mode").map((m) => m.params?.modeId)).toEqual(["auto"]);
+    expect(mock.sent.some((m) => m.method === "session/prompt")).toBe(false);
+
+    mock.sent.length = 0;
+    mock.fail.add("session/set_mode");
+    await expect(provider.send({ ...input, runtimeMode: "full-access" })).rejects.toThrow("unsupported");
+    expect(mock.sent.some((m) => m.method === "session/prompt")).toBe(false);
   });
 
   it.each(["resume", "load", "new"])("uses the %s branch of session recovery without replay", async (branch) => {

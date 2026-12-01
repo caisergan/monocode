@@ -59,14 +59,54 @@ export function antigravityPromptBlocks(
   return promptBlocks(text, attachments);
 }
 
+export function readAvailableModes(raw: unknown): string[] | undefined {
+  const rec = asRecord(raw);
+  const modes = rec?.availableModes;
+  if (!Array.isArray(modes)) return undefined;
+  const ids: string[] = [];
+  for (const item of modes) {
+    const id = stringField(asRecord(item) ?? {}, "id");
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids.length > 0 ? ids : undefined;
+}
+
+export function antigravityFullAccessFallbackMode(
+  availableModes?: readonly string[],
+): AntigravityModeId {
+  if (
+    availableModes &&
+    availableModes.length > 0 &&
+    !availableModes.includes("accept-edits") &&
+    availableModes.includes("default")
+  ) {
+    return "default";
+  }
+  return "accept-edits";
+}
+
 export function antigravityModeId(
   runtimeMode: RuntimeMode,
   planning = false,
+  availableModes?: readonly string[],
 ): AntigravityModeId {
   // The client still denies non-read permissions while planning.
   if (planning) return "plan";
-  // No mode skips every prompt: full access runs in auto and approves the rest.
-  if (runtimeMode === "full-access" || runtimeMode === "auto") return "auto";
+  if (runtimeMode === "full-access") {
+    // No mode skips every prompt: full access prefers auto and approves the
+    // rest. When auto is unavailable (e.g. Windows 10 without the OS terminal
+    // sandbox), fall back to accept-edits/default — full access still
+    // auto-approves every permission prompt on the client side.
+    if (
+      availableModes &&
+      availableModes.length > 0 &&
+      !availableModes.includes("auto")
+    ) {
+      return antigravityFullAccessFallbackMode(availableModes);
+    }
+    return "auto";
+  }
+  if (runtimeMode === "auto") return "auto";
   if (runtimeMode === "auto-accept-edits") return "accept-edits";
   return "default";
 }
