@@ -17,7 +17,7 @@ pub(super) struct BackgroundTasks {
 }
 
 impl Conversation {
-    pub(super) fn set_background(&mut self, tasks: Vec<BackgroundTask>, cx: &mut Context<Self>) {
+    pub(crate) fn set_background(&mut self, tasks: Vec<BackgroundTask>, cx: &mut Context<Self>) {
         let animate = !cx.reduce_motion();
         for task in &tasks {
             if !self.background.tasks.iter().any(|old| old.id == task.id) {
@@ -30,7 +30,7 @@ impl Conversation {
         cx.notify();
     }
 
-    pub(super) fn clear_background(&mut self) {
+    pub(crate) fn clear_background(&mut self) {
         self.background.tasks.clear();
     }
 

@@ -383,6 +383,27 @@ impl Conversation {
     pub(crate) fn responding(&self) -> bool {
         self.busy && !self.stopping
     }
+    /// Reason this conversation should warn before quitting, or `None` when idle.
+    pub(crate) fn active_for_quit(&self, cx: &gpui::App) -> Option<&'static str> {
+        if self.stopping {
+            return None;
+        }
+        if self.needs_approval() {
+            Some("Needs approval")
+        } else if self.responding() || self.mono_external_pending() {
+            Some("Working")
+        } else if self.preparing_worktree {
+            Some("Preparing worktree")
+        } else if !self.background.tasks.is_empty() {
+            Some("Background task")
+        } else if self.has_active_swarm() {
+            Some("Swarm running")
+        } else if self.btw.as_ref().is_some_and(|btw| btw.read(cx).is_running()) {
+            Some("Side thread")
+        } else {
+            None
+        }
+    }
     pub(crate) fn sidebar_details(&self) -> Option<(SharedString, Option<String>)> {
         self.loaded
             .then(|| (self.model_label(), self.branch.clone()))

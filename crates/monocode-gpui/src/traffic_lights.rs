@@ -112,6 +112,16 @@ pub(crate) fn hide(window: &Window) {
         window.orderOut(None);
     }
 }
+/// Brings a minimized or hidden workspace window back into view.
+#[cfg(not(test))]
+pub(crate) fn reveal(window: &Window) {
+    if let Some(window) = ns_window(window) {
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+        window.makeKeyAndOrderFront(None);
+    }
+}
 /// mono_chat.rs's floating panel: GPUI's pop-up is already a non-activating
 /// panel on every Space. Like Tauri's, it hides the window buttons, resizes,
 /// and floats at the status level instead of above menus.
