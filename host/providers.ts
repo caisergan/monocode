@@ -157,7 +157,7 @@ export const hostProviders: Record<RemoteProvider, HostProvider> = {
     stop: antigravity.forgetAntigravitySession,
     bind: antigravity.bindAntigravitySession,
     approve: antigravity.respondAntigravityApproval,
-    answer: unsupportedQuestion,
+    answer: antigravity.respondAntigravityQuestion,
   },
   devin: {
     send: devin.sendDevinTurn,

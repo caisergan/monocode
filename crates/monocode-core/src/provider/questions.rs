@@ -322,6 +322,67 @@ pub(super) fn respond(
             }
             _ => json!({"action":"decline"}),
         },
+        // ACP form elicitation for Antigravity's `ask_question`: option answers
+        // send `const` IDs under `q{n}` and optional write-ins under `q{n}_other`.
+        "antigravity-elicitation" => {
+            if !answered {
+                json!({"action":"decline"})
+            } else {
+                let mut content = serde_json::Map::new();
+                for (q, answer) in pairs {
+                    let mut matched_ids = Vec::new();
+                    let mut custom_parts = Vec::new();
+                    for raw in answer {
+                        let val = raw.trim();
+                        if val.is_empty() {
+                            continue;
+                        }
+                        if let Some(option) = q.options.iter().find(|o| o.label == val) {
+                            if !matched_ids.contains(&option.id) {
+                                matched_ids.push(option.id.clone());
+                            }
+                        } else {
+                            custom_parts.push(val.to_owned());
+                        }
+                    }
+                    if q.options.is_empty() {
+                        if !custom_parts.is_empty() {
+                            content.insert(
+                                q.id.clone(),
+                                if q.multiple {
+                                    json!(custom_parts)
+                                } else {
+                                    json!(custom_parts.join(", "))
+                                },
+                            );
+                        }
+                    } else {
+                        if !matched_ids.is_empty() {
+                            content.insert(
+                                q.id.clone(),
+                                if q.multiple {
+                                    json!(matched_ids)
+                                } else {
+                                    json!(matched_ids[0])
+                                },
+                            );
+                        }
+                        if !custom_parts.is_empty() && q.allow_custom {
+                            let other_key = request["otherKeys"][&q.id]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("{}_other", q.id));
+                            content.insert(other_key, json!(custom_parts.join(", ")));
+                        }
+                    }
+                }
+                if content.is_empty() {
+                    json!({"action":"decline"})
+                } else {
+                    json!({"action":"accept","content":content})
+                }
+            }
+        }
         "pi" => {
             return write_json(
                 stdin,
@@ -438,5 +499,267 @@ mod tests {
             assert!(p.questions.is_empty());
             assert!(!p.done);
         }
+    }
+    #[test]
+    fn antigravity_elicitation_answers_encode_option_ids_write_ins_and_skips() {
+        let two_questions = |id: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "agy-s",
+                    "toolCallId": "call_1",
+                    "mode": "form",
+                    "message": "The agent has 2 questions.",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "q1": {
+                                "type": "string",
+                                "title": "Favorite color?",
+                                "oneOf": [
+                                    {"const": "1", "title": "(Recommended) Blue"},
+                                    {"const": "2", "title": "Green"}
+                                ]
+                            },
+                            "q1_other": {
+                                "type": "string",
+                                "title": "Other",
+                                "description": "Optional free-form answer to: Favorite color?"
+                            },
+                            "q2": {
+                                "type": "array",
+                                "title": "Pick fruits",
+                                "items": {
+                                    "anyOf": [
+                                        {"const": "1", "title": "Apple"},
+                                        {"const": "2", "title": "Banana"},
+                                        {"const": "3", "title": "Cherry"}
+                                    ]
+                                }
+                            },
+                            "q2_other": {
+                                "type": "string",
+                                "title": "Other",
+                                "description": "Optional free-form answer to: Pick fruits"
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let ask = |frame: Value| {
+            let mut p = protocol(Kind::Antigravity);
+            let mut out = Vec::new();
+            p.acp_start(&mut out).unwrap();
+            loop {
+                let text = String::from_utf8(std::mem::take(&mut out)).unwrap();
+                let req: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+                if req["method"] == "session/prompt" {
+                    break;
+                }
+                let result = if req["method"] == "session/new" {
+                    json!({"sessionId": "agy-s"})
+                } else {
+                    json!({})
+                };
+                p.frame(json!({"id": req["id"], "result": result}), &mut out)
+                    .unwrap();
+            }
+            let events = p.frame(frame, &mut out).unwrap();
+            assert!(out.is_empty());
+            (p, events)
+        };
+
+        // Option-only single-select + combined multi-select option and write-in (with dedup),
+        // preserving string wire id verbatim.
+        let (mut p, events) = ask(two_questions("1"));
+        let response = answer(
+            &mut p,
+            &events[0],
+            vec![
+                vec!["(Recommended) Blue".into()],
+                vec![
+                    "Apple".into(),
+                    "Banana".into(),
+                    "Apple".into(),
+                    "  Mango  ".into(),
+                ],
+            ],
+        );
+        assert_eq!(response["id"], json!("1"));
+        assert!(response["id"].is_string());
+        assert_eq!(
+            response["result"],
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1": "1",
+                    "q2": ["1", "2"],
+                    "q2_other": "Mango"
+                }
+            })
+        );
+
+        // Numeric write-in matching an option's `const` ID ("2") must route to `q2_other`,
+        // not hijack option 2 ("Banana").
+        let (mut p, events) = ask(two_questions("1b"));
+        let response = answer(
+            &mut p,
+            &events[0],
+            vec![vec!["(Recommended) Blue".into()], vec!["2".into()]],
+        );
+        assert_eq!(response["id"], json!("1b"));
+        assert_eq!(
+            response["result"],
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1": "1",
+                    "q2_other": "2"
+                }
+            })
+        );
+
+        // Single-select numeric write-in ("1") when options are "3 retries" / "5 retries"
+        // must route to `q1_other` with no `q1`.
+        let (mut p, events) = ask(json!({
+            "jsonrpc": "2.0",
+            "id": "1c",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "agy-s",
+                "mode": "form",
+                "message": "How many retries?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "Retry count?",
+                            "oneOf": [
+                                {"const": "1", "title": "3 retries"},
+                                {"const": "2", "title": "5 retries"}
+                            ]
+                        },
+                        "q1_other": {
+                            "type": "string",
+                            "title": "Other"
+                        }
+                    }
+                }
+            }
+        }));
+        let response = answer(&mut p, &events[0], vec![vec!["1".into()]]);
+        assert_eq!(response["id"], json!("1c"));
+        assert_eq!(
+            response["result"],
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1_other": "1"
+                }
+            })
+        );
+
+        // Write-in-only on q1 (omits q1) + partial skip on q2 (omits q2 & q2_other).
+        let (mut p, events) = ask(two_questions("2"));
+        let response = answer(&mut p, &events[0], vec![vec!["Purple".into()], vec![]]);
+        assert_eq!(response["id"], json!("2"));
+        assert_eq!(
+            response["result"],
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1_other": "Purple"
+                }
+            })
+        );
+
+        // All blank / skipped answers decline cleanly.
+        let (mut p, events) = ask(two_questions("3"));
+        let response = answer(&mut p, &events[0], vec![vec!["   ".into()], vec![]]);
+        assert_eq!(response["id"], json!("3"));
+        assert_eq!(response["result"], json!({"action": "decline"}));
+
+        // Explicit dismiss / deny declines cleanly.
+        let (mut p, events) = ask(two_questions("4"));
+        let Event::Question(question) = &events[0] else {
+            panic!("expected question");
+        };
+        let mut out = Vec::new();
+        p.respond(
+            Control {
+                id: question.id.clone(),
+                decision: Decision::Deny,
+            },
+            &mut out,
+        )
+        .unwrap();
+        let response: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(response["id"], json!("4"));
+        assert_eq!(response["result"], json!({"action": "decline"}));
+
+        // Pure free-form question (no options) writes directly into q1, and array free-form into JSON array.
+        let (mut p, events) = ask(json!({
+            "jsonrpc": "2.0",
+            "id": "5",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "agy-s",
+                "mode": "form",
+                "message": "Tell me more",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {"type": "string", "title": "Project name?"},
+                        "q2": {"type": "array", "title": "Tags?"}
+                    }
+                }
+            }
+        }));
+        let response = answer(
+            &mut p,
+            &events[0],
+            vec![vec!["MonoCode".into()], vec!["rust".into(), "acp".into()]],
+        );
+        assert_eq!(response["id"], json!("5"));
+        assert_eq!(
+            response["result"],
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1": "MonoCode",
+                    "q2": ["rust", "acp"]
+                }
+            })
+        );
+
+        // Choice question without sibling `_other` (`allow_custom == false`) does not write `_other`.
+        let (mut p, events) = ask(json!({
+            "jsonrpc": "2.0",
+            "id": "6",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "agy-s",
+                "mode": "form",
+                "message": "Pick strictly",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "Confirm?",
+                            "oneOf": [{"const": "1", "title": "Yes"}]
+                        }
+                    }
+                }
+            }
+        }));
+        let response = answer(&mut p, &events[0], vec![vec!["Not an option".into()]]);
+        assert_eq!(response["id"], json!("6"));
+        assert_eq!(response["result"], json!({"action": "decline"}));
     }
 }
