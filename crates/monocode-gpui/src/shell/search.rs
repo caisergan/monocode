@@ -70,6 +70,7 @@ impl Shell {
             .group("search-title-tab")
             .role(Role::Tab)
             .aria_label("Search")
+            .tooltip(|_, cx| cx.new(|_| project_rail::ProjectTooltip("Search".to_owned())).into())
             .aria_selected(active)
             .cursor_pointer()
             .w(px(width))

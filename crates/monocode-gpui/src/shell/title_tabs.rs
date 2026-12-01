@@ -953,4 +953,64 @@ mod interaction_tests {
             })
             .unwrap();
     }
+
+    #[gpui::test]
+    fn every_title_tab_kind_shows_full_name_tooltip_on_hover(cx: &mut TestAppContext) {
+        let (window, _, first) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.classic_layout = false;
+                shell.workspace.preferences.search_panel = false;
+                shell
+                    .mono_manager()
+                    .update(cx, |m, cx| m.create(Vec::new(), w, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mono_id = window
+            .update(cx, |shell, w, cx| {
+                let mono = shell.active_title_tab(cx);
+                shell.open_title_tab(
+                    &TitleTab::App(crate::workspace::AppView::Automations),
+                    w,
+                    cx,
+                );
+                shell.open_title_tab(&TitleTab::Search, w, cx);
+                shell.open(first, w, cx);
+                match mono {
+                    Some(TitleTab::Mono { id, .. }) => id,
+                    other => panic!("expected Mono tab, got {other:?}"),
+                }
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let selectors = [
+            format!("title-tab-{first}"),
+            "app-title-tab-Automations".to_owned(),
+            "search-title-tab".to_owned(),
+            format!("mono-title-tab-{mono_id}"),
+        ];
+        for selector in selectors {
+            let bounds = visual
+                .debug_bounds(Box::leak(selector.clone().into_boxed_str()))
+                .unwrap_or_else(|| panic!("missing bounds for {selector}"));
+            visual.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+            visual.run_until_parked();
+            visual
+                .background_executor
+                .advance_clock(std::time::Duration::from_secs(1));
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            let tip = visual
+                .debug_bounds("project-tooltip")
+                .unwrap_or_else(|| panic!("expected tooltip when hovering {selector}"));
+            assert!(
+                tip.size.width > px(0.) && tip.size.height > px(0.),
+                "expected non-empty tooltip bounds for {selector}, got {tip:?}"
+            );
+        }
+    }
 }

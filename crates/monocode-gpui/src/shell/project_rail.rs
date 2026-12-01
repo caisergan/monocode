@@ -128,19 +128,34 @@ impl ProjectRailDrag {
 fn rail_shift_key(id: &str, group: bool) -> String {
     format!("{}:{id}", if group { "group" } else { "project" })
 }
-pub(super) struct ProjectTooltip(pub(super) String);
+pub(crate) struct ProjectTooltip(pub(crate) String);
 impl Render for ProjectTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(pane_fill())
-            .border_1()
-            .border_color(content(0.15))
-            .text_size(px(12.))
-            .text_color(content(1.))
-            .child(self.0.clone())
+            .debug_selector(|| "project-tooltip".into())
+            .relative()
+            .overflow_hidden()
+            .rounded(px(6.))
+            .shadow(crate::popover::shadow())
+            .child(crate::modal::surface(6.))
+            .child(
+                div()
+                    .relative()
+                    .m(px(1.))
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.))
+                    .text_color(content(1.))
+                    .child(self.0.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(content(0.15)),
+            )
     }
 }
 /// `projects` reordered by when each last had a conversation, newest first;

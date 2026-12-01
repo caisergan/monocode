@@ -32,6 +32,7 @@ mod panel_peek;
 mod picker_preferences;
 mod pinned_tabs;
 mod project_rail;
+pub(crate) use project_rail::ProjectTooltip;
 mod project_removal;
 mod project_settings;
 mod project_spaces;
@@ -8261,7 +8262,6 @@ impl Shell {
                 let group = groups.get(&TitleTab::Session(id)).cloned();
                 let group_member = group.is_some();
                 let lead_tab = group.as_ref().is_some_and(|g| g.agent.is_none());
-                let agent_tab = group.as_ref().is_some_and(|g| g.agent.is_some());
                 let tip = copy.headline.clone();
                 let plate = match &group {
                     Some(group) => group.plate(active, hovered),
@@ -8273,11 +8273,8 @@ impl Shell {
                     .group("title-tab")
                     .role(Role::Tab)
                     .aria_label(copy.headline.clone())
-                    // Folded to a mark, this is the only place its name shows.
-                    .when(agent_tab, |d| {
-                        d.tooltip(move |_, cx| {
-                            cx.new(|_| project_rail::ProjectTooltip(tip.clone())).into()
-                        })
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| project_rail::ProjectTooltip(tip.clone())).into()
                     })
                     .aria_selected(active)
                     .cursor_pointer()
