@@ -1454,6 +1454,520 @@ impl Terminal {
     pub(crate) fn agent(&self) -> Option<&'static str> {
         agent_cli(self.foreground.as_deref()?)
     }
+
+    /// Captures a thread-safe snapshot for probing whether this terminal has an
+    /// active command or build running. Reads `tcgetpgrp` synchronously while
+    /// the PTY is alive so no raw file descriptor crosses threads.
+    pub(crate) fn process_probe(
+        &self,
+        entity: gpui::WeakEntity<Terminal>,
+        project: String,
+    ) -> Option<ProcessProbe> {
+        if self.exited {
+            return None;
+        }
+        #[cfg(unix)]
+        let fg_pgrp = if self.master_fd >= 0 {
+            unsafe { libc::tcgetpgrp(self.master_fd) }
+        } else {
+            -1
+        };
+        #[cfg(not(unix))]
+        let fg_pgrp = -1;
+        Some(ProcessProbe {
+            entity,
+            project,
+            cwd: self.cwd.clone(),
+            cached_foreground: self
+                .foreground
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            shell_pid: self.shell_pid,
+            fg_pgrp,
+        })
+    }
+
+    /// Updates the cached foreground label from an on-demand quit probe.
+    pub(crate) fn sync_probed_foreground(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        if !self.exited && self.shell_pid > 0 {
+            self.set_foreground(label, cx);
+        }
+    }
+}
+
+/// Thread-safe snapshot of a live terminal used to check for active commands
+/// across every project (including hidden project docks whose 1s poll paused).
+#[derive(Clone, Debug)]
+pub(crate) struct ProcessProbe {
+    pub(crate) entity: gpui::WeakEntity<Terminal>,
+    pub(crate) project: String,
+    pub(crate) cwd: String,
+    pub(crate) cached_foreground: Option<String>,
+    pub(crate) shell_pid: u32,
+    pub(crate) fg_pgrp: i32,
+}
+
+impl ProcessProbe {
+    pub(crate) fn needs_live_probe(&self) -> bool {
+        cfg!(unix) && self.shell_pid > 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunningProcess {
+    pub(crate) project: String,
+    pub(crate) cwd: String,
+    pub(crate) command: String,
+}
+
+pub(crate) struct ProbedTerminal {
+    pub(crate) entity: gpui::WeakEntity<Terminal>,
+    pub(crate) running: Option<RunningProcess>,
+    pub(crate) live_shell: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcEntry {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    zombie: bool,
+    args: String,
+}
+
+/// Checks every probed terminal against one OS process snapshot so even
+/// inactive projects' terminals and background jobs (`cmd &`) are detected.
+pub(crate) fn probe_running_terminals(probes: &[ProcessProbe]) -> Vec<ProbedTerminal> {
+    let snapshot = if probes.iter().any(ProcessProbe::needs_live_probe) {
+        process_table_snapshot(probes)
+    } else {
+        None
+    };
+    probes
+        .iter()
+        .map(|probe| {
+            let live_shell = probe.needs_live_probe();
+            let command = if live_shell {
+                match snapshot.as_deref() {
+                    Some(procs) => detect_terminal_command(probe.shell_pid, probe.fg_pgrp, procs),
+                    None => {
+                        if probe.fg_pgrp > 0 && probe.fg_pgrp != probe.shell_pid as i32 {
+                            probe
+                                .cached_foreground
+                                .clone()
+                                .or_else(|| Some("running command".into()))
+                        } else {
+                            probe.cached_foreground.clone()
+                        }
+                    }
+                }
+            } else {
+                probe.cached_foreground.clone()
+            };
+            let running = command.map(|command| RunningProcess {
+                project: probe.project.clone(),
+                cwd: probe.cwd.clone(),
+                command,
+            });
+            ProbedTerminal {
+                entity: probe.entity.clone(),
+                running,
+                live_shell,
+            }
+        })
+        .collect()
+}
+
+/// On macOS, inspect only the terminals' own foreground groups and descendant
+/// trees directly via XNU `libproc` + `KERN_PROCARGS2`: zero subprocess spawns,
+/// sub-millisecond latency, and works even under strict macOS sandboxes where
+/// setuid `/bin/ps` is denied.
+#[cfg(target_os = "macos")]
+fn process_table_snapshot(probes: &[ProcessProbe]) -> Option<Vec<ProcEntry>> {
+    // From XNU `<sys/proc_info.h>`: `proc_listpids` returns byte counts.
+    const PROC_PGRP_ONLY: u32 = 2;
+    const PROC_PPID_ONLY: u32 = 6;
+    unsafe extern "C" {
+        fn proc_listpids(
+            kind: u32,
+            typeinfo: u32,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    fn collect_pids(kind: u32, typeinfo: u32) -> Vec<u32> {
+        let needed = unsafe { proc_listpids(kind, typeinfo, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return Vec::new();
+        }
+        // Leave headroom in case processes fork between the sizing and fill calls.
+        let count = ((needed as usize) / std::mem::size_of::<libc::pid_t>()) + 16;
+        let mut pids = vec![0 as libc::pid_t; count];
+        let bytes = unsafe {
+            proc_listpids(
+                kind,
+                typeinfo,
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        if bytes <= 0 {
+            return Vec::new();
+        }
+        let filled = (bytes as usize) / std::mem::size_of::<libc::pid_t>();
+        pids.truncate(filled.min(pids.len()));
+        pids.into_iter()
+            .filter_map(|pid| (pid > 0).then_some(pid as u32))
+            .collect()
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = std::collections::HashSet::new();
+    let enqueue = |pid: u32,
+                   queue: &mut std::collections::VecDeque<u32>,
+                   visited: &mut std::collections::HashSet<u32>| {
+        if pid > 0 && visited.insert(pid) {
+            queue.push_back(pid);
+        }
+    };
+
+    for probe in probes.iter().filter(|p| p.needs_live_probe()) {
+        enqueue(probe.shell_pid, &mut queue, &mut visited);
+        if probe.fg_pgrp > 0 && probe.fg_pgrp != probe.shell_pid as i32 {
+            for pid in collect_pids(PROC_PGRP_ONLY, probe.fg_pgrp as u32) {
+                enqueue(pid, &mut queue, &mut visited);
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(visited.len());
+    while let Some(pid) = queue.pop_front() {
+        for child in collect_pids(PROC_PPID_ONLY, pid) {
+            enqueue(child, &mut queue, &mut visited);
+        }
+        if let Some(entry) = macos_proc_entry(pid) {
+            entries.push(entry);
+        }
+    }
+    Some(entries)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_proc_entry(pid: u32) -> Option<ProcEntry> {
+    // XNU `<sys/proc.h>` `SZOMB` state value.
+    const SZOMB: u32 = 5;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if ret != size {
+        return None;
+    }
+    let zombie = info.pbi_status == SZOMB;
+    let args = macos_proc_args(pid).unwrap_or_else(|| {
+        let raw: Vec<u8> = info
+            .pbi_comm
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&raw).into_owned()
+    });
+    if args.is_empty() {
+        return None;
+    }
+    Some(ProcEntry {
+        pid,
+        ppid: info.pbi_ppid,
+        pgid: info.pbi_pgid,
+        zombie,
+        args,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_proc_args(pid: u32) -> Option<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut size: usize = 0;
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size == 0
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; size.min(256 * 1024)];
+    let mut len = buf.len();
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buf.truncate(len);
+    parse_kern_procargs2(&buf)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_kern_procargs2(buf: &[u8]) -> Option<String> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc <= 0 {
+        return None;
+    }
+    let mut pos = 4;
+    // Skip exec_path up to its terminating NUL.
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    // Skip NUL padding between exec_path and argv[0].
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    let mut argv = Vec::with_capacity((argc as usize).min(32));
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            break;
+        }
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        let arg = String::from_utf8_lossy(&buf[start..pos]).trim().to_owned();
+        if !arg.is_empty() {
+            argv.push(arg);
+        }
+        pos += 1;
+    }
+    (!argv.is_empty()).then(|| argv.join(" "))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_table_snapshot(_probes: &[ProcessProbe]) -> Option<Vec<ProcEntry>> {
+    let output = std::process::Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .args(["-axww", "-o", "pid=,ppid=,pgid=,stat=,args="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(parse_ps_entry)
+            .collect(),
+    )
+}
+
+#[cfg(not(unix))]
+fn process_table_snapshot(_probes: &[ProcessProbe]) -> Option<Vec<ProcEntry>> {
+    None
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn parse_ps_entry(line: &str) -> Option<ProcEntry> {
+    let trimmed = line.trim_start();
+    let (pid, rest) = split_field(trimmed)?;
+    let (ppid, rest) = split_field(rest)?;
+    let (pgid, rest) = split_field(rest)?;
+    let (stat, rest) = split_field(rest)?;
+    let args = rest.trim_start();
+    if args.is_empty() {
+        return None;
+    }
+    Some(ProcEntry {
+        pid: pid.parse().ok()?,
+        ppid: ppid.parse().ok()?,
+        pgid: pgid.parse().ok()?,
+        zombie: stat.starts_with('Z'),
+        args: args.to_owned(),
+    })
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn split_field(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    let end = trimmed.find(char::is_whitespace)?;
+    Some((&trimmed[..end], &trimmed[end..]))
+}
+
+/// Identifies a running command for a terminal from its foreground process
+/// group and shell descendant tree, ignoring idle shells and prompt daemons.
+fn detect_terminal_command(shell_pid: u32, fg_pgrp: i32, procs: &[ProcEntry]) -> Option<String> {
+    // 1. Check the terminal's foreground process group first.
+    if fg_pgrp > 0 && fg_pgrp != shell_pid as i32 {
+        let fg = fg_pgrp as u32;
+        let mut fg_non_shell_leader = None;
+        let mut fg_non_shell = None;
+        let mut fg_script = None;
+        for proc in procs.iter().filter(|p| !p.zombie && p.pgid == fg && p.pid != shell_pid) {
+            if let Some((label, non_shell)) = active_process_label(&proc.args) {
+                if non_shell {
+                    if proc.pid == fg {
+                        fg_non_shell_leader = Some(label);
+                        break;
+                    }
+                    if fg_non_shell.is_none() {
+                        fg_non_shell = Some(label);
+                    }
+                } else if fg_script.is_none() {
+                    fg_script = Some(label);
+                }
+            }
+        }
+        if let Some(label) = fg_non_shell_leader.or(fg_non_shell) {
+            return Some(label);
+        }
+        // A foreground script (e.g. `sh ./build.sh`) may have spawned a build tool
+        // in its own child tree; check descendants before falling back to the script name.
+        if let Some(child_non_shell) = descendant_command(shell_pid, procs, true) {
+            return Some(child_non_shell);
+        }
+        if let Some(label) = fg_script {
+            return Some(label);
+        }
+    }
+
+    // 2. Check live descendants of the shell (catches background jobs like `cargo build &`
+    //    and processes inside nested subshells).
+    descendant_command(shell_pid, procs, false)
+}
+
+fn descendant_command(shell_pid: u32, procs: &[ProcEntry], non_shell_only: bool) -> Option<String> {
+    let mut by_ppid: HashMap<u32, Vec<&ProcEntry>> = HashMap::new();
+    for proc in procs.iter().filter(|p| !p.zombie) {
+        by_ppid.entry(proc.ppid).or_default().push(proc);
+    }
+    let mut queue = std::collections::VecDeque::from([shell_pid]);
+    let mut seen = std::collections::HashSet::from([shell_pid]);
+    let mut fallback_script = None;
+    while let Some(parent) = queue.pop_front() {
+        let Some(children) = by_ppid.get(&parent) else {
+            continue;
+        };
+        for child in children {
+            if !seen.insert(child.pid) {
+                continue;
+            }
+            if let Some((label, non_shell)) = active_process_label(&child.args) {
+                if non_shell {
+                    return Some(label);
+                }
+                if !non_shell_only && fallback_script.is_none() {
+                    fallback_script = Some(label);
+                }
+            }
+            queue.push_back(child.pid);
+        }
+    }
+    if non_shell_only {
+        None
+    } else {
+        fallback_script
+    }
+}
+
+/// Returns `(label, is_non_shell)` for an active process, or `None` for idle
+/// interactive shells and known persistent shell prompt helpers.
+fn active_process_label(args: &str) -> Option<(String, bool)> {
+    let mut parts = args.split_whitespace();
+    let exe = parts.next()?;
+    let raw_base = std::path::Path::new(exe).file_name()?.to_str()?;
+    // Exiting/kernel placeholders like `(zsh)` are not active user commands.
+    if raw_base.starts_with('(') && raw_base.ends_with(')') {
+        return None;
+    }
+    let base = raw_base.trim_start_matches('-');
+    if base.is_empty() || is_idle_shell_helper(base) {
+        return None;
+    }
+    if is_shell_name(base) {
+        return shell_script_label(base, parts).map(|label| (label, false));
+    }
+    command_label(args).map(|label| (label, true))
+}
+
+/// Distinguishes a shell executing a script or `-c` command from an idle
+/// interactive/login/async-worker shell (`-zsh`, `zsh -l`, `zsh -f`, etc.).
+fn shell_script_label<'a>(
+    shell: &str,
+    mut args: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let mut after_double_dash = false;
+    while let Some(arg) = args.next() {
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg == "-o" || arg == "+o" {
+                let _ = args.next();
+                continue;
+            }
+            if let Some(flags) = arg.strip_prefix('-') {
+                if !flags.is_empty() && !flags.starts_with('-') && flags.contains('c') {
+                    // `sh -c "cargo build"` — try to label the inline command, else the shell.
+                    let inline = args
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'');
+                    let inline_label = command_label(inline).filter(|name| {
+                        !is_shell_name(name)
+                            && !is_idle_shell_helper(name)
+                            && !matches!(
+                                name.as_str(),
+                                "if" | "for" | "while" | "until" | "case" | "{" | "(" | "exec"
+                            )
+                    });
+                    return Some(inline_label.unwrap_or_else(|| shell.to_owned()));
+                }
+                continue;
+            }
+            if arg.starts_with('+') {
+                continue;
+            }
+        }
+        let name = std::path::Path::new(arg)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())?;
+        return Some(name.to_owned());
+    }
+    None
+}
+
+fn is_idle_shell_helper(name: &str) -> bool {
+    // Powerlevel10k / romkatv/gitstatus spawns a persistent background daemon
+    // under idle zsh sessions (`gitstatusd-darwin-arm64`, etc.).
+    name.starts_with("gitstatusd")
 }
 fn is_shell_name(name: &str) -> bool {
     matches!(
@@ -1711,5 +2225,194 @@ mod tests {
             }
         }
         assert!(exited);
+    }
+
+    #[test]
+    fn ps_parser_and_process_detection_cover_foreground_background_scripts_and_idle_helpers() {
+        let entry = |line: &str| parse_ps_entry(line).expect("valid ps row");
+        let shell_pid = 100u32;
+
+        // Idle login shell with Powerlevel10k gitstatusd and zsh-async worker must NOT trigger.
+        let idle = vec![
+            entry("  100     1   100 Ss   -zsh"),
+            entry("  101   100   101 SN   /Users/me/.cache/gitstatus/gitstatusd-darwin-arm64 --lock-fd=3"),
+            entry("  102   100   102 S    /bin/zsh -f"),
+            entry("  103   100   103 Z+   (cargo)"),
+        ];
+        assert_eq!(detect_terminal_command(shell_pid, 100, &idle), None);
+
+        // Foreground build command.
+        let fg_build = vec![
+            entry("  100     1   100 Ss   /bin/zsh -l"),
+            entry("  200   100   200 S+   cargo build --release"),
+        ];
+        assert_eq!(
+            detect_terminal_command(shell_pid, 200, &fg_build).as_deref(),
+            Some("cargo")
+        );
+
+        // Foreground pipeline where group leader already exited; downstream stage is still alive.
+        let pipeline = vec![
+            entry("  100     1   100 Ss   /bin/zsh -l"),
+            entry("  201   100   200 S+   tee build.log"),
+        ];
+        assert_eq!(
+            detect_terminal_command(shell_pid, 200, &pipeline).as_deref(),
+            Some("tee")
+        );
+
+        // Foreground shell script running a compiler child reports the compiler.
+        let script_with_child = vec![
+            entry("  100     1   100 Ss   /bin/zsh -l"),
+            entry("  210   100   210 S+   /bin/sh ./build.sh"),
+            entry("  211   210   210 R+   make -j8"),
+        ];
+        assert_eq!(
+            detect_terminal_command(shell_pid, 210, &script_with_child).as_deref(),
+            Some("make")
+        );
+
+        // Pure shell script with no external child still reports the script name.
+        let pure_script = vec![
+            entry("  100     1   100 Ss   /bin/zsh -l"),
+            entry("  220   100   220 S+   /bin/bash ./deploy.sh"),
+        ];
+        assert_eq!(
+            detect_terminal_command(shell_pid, 220, &pure_script).as_deref(),
+            Some("deploy.sh")
+        );
+
+        // Background job (`npm run dev &`) keeps fg_pgrp == shell_pid but is caught via descendants.
+        let background_job = vec![
+            entry("  100     1   100 Ss+  /bin/zsh -l"),
+            entry("  300   100   300 S    node /repo/node_modules/.bin/vite --port 3000"),
+        ];
+        assert_eq!(
+            detect_terminal_command(shell_pid, 100, &background_job).as_deref(),
+            Some("vite")
+        );
+
+        // macOS KERN_PROCARGS2 binary layout: argc, exec_path\0\0.., argv[0..argc]\0, envp...
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&3i32.to_ne_bytes());
+        raw.extend_from_slice(b"/usr/local/bin/node\0\0\0");
+        raw.extend_from_slice(b"node\0/repo/node_modules/.bin/vite\0--port\0PATH=/usr/bin\0");
+        assert_eq!(
+            parse_kern_procargs2(&raw).as_deref(),
+            Some("node /repo/node_modules/.bin/vite --port")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_pty_probe_detects_foreground_and_background_commands() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let size = GridSize {
+            columns: 60,
+            lines: 10,
+        };
+        let spawned = spawn(&dir, size, 2);
+        let sender = spawned.sender.expect("the shell started");
+        assert!(spawned.shell_pid > 1);
+
+        let probe_now = || {
+            let fg_pgrp = unsafe { libc::tcgetpgrp(spawned.master_fd) };
+            let probe = ProcessProbe {
+                entity: gpui::WeakEntity::new_invalid(),
+                project: "tmp".into(),
+                cwd: dir.clone(),
+                cached_foreground: None,
+                shell_pid: spawned.shell_pid,
+                fg_pgrp,
+            };
+            let procs = process_table_snapshot(&[probe]).expect("process snapshot");
+            detect_terminal_command(spawned.shell_pid, fg_pgrp, &procs)
+        };
+
+        // Wait until the login shell has booted and executed a prompt command.
+        let screen = || {
+            let term = spawned.term.lock();
+            let grid = term.grid();
+            (0..grid.screen_lines())
+                .map(|line| {
+                    (0..grid.columns())
+                        .map(|c| grid[Line(line as i32)][Column(c)].c)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let _ = sender.send(Msg::Input(Cow::Borrowed(b"printf 'probe%sready\\n' -\r")));
+        let mut ready = false;
+        for _ in 0..250 {
+            std::thread::sleep(Duration::from_millis(20));
+            if screen().contains("probe-ready") {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "shell failed to initialize:\n{}", screen());
+
+        // Once at the prompt, the shell must read as idle.
+        let mut became_idle = false;
+        for _ in 0..100 {
+            if probe_now().is_none() {
+                became_idle = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(became_idle, "login shell should become idle");
+
+        // Start a foreground command (`sleep 30`) and verify live detection.
+        let _ = sender.send(Msg::Input(Cow::Borrowed(b"sleep 30\r")));
+        let mut saw_foreground = false;
+        for _ in 0..100 {
+            if probe_now().as_deref() == Some("sleep") {
+                saw_foreground = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(saw_foreground, "expected foreground sleep to be detected");
+
+        // Interrupt foreground sleep (Ctrl-C) and confirm it returns to idle.
+        let _ = sender.send(Msg::Input(Cow::Borrowed(b"\x03")));
+        let mut returned_idle = false;
+        for _ in 0..100 {
+            if probe_now().is_none() {
+                returned_idle = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(returned_idle, "expected terminal to return to idle after Ctrl-C");
+
+        // Start a background job (`sleep 30 &`) — fg_pgrp remains the shell,
+        // yet the probe must still detect `sleep`.
+        let _ = sender.send(Msg::Input(Cow::Borrowed(b"sleep 30 &\r")));
+        let mut saw_background = false;
+        for _ in 0..100 {
+            if probe_now().as_deref() == Some("sleep") {
+                saw_background = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(saw_background, "expected background sleep to be detected");
+
+        // Clean up the background job and exit the shell.
+        let _ = sender.send(Msg::Input(Cow::Borrowed(
+            b"kill %1 2>/dev/null; wait 2>/dev/null; exit\r",
+        )));
+        for _ in 0..150 {
+            std::thread::sleep(Duration::from_millis(20));
+            if let Ok(TermEvent::ChildExit(_)) = spawned.events.try_recv() {
+                break;
+            }
+        }
+        unsafe {
+            libc::kill(-(spawned.shell_pid as i32), libc::SIGHUP);
+        }
     }
 }

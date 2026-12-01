@@ -642,11 +642,15 @@ impl ReviewPane {
         cx.emit(ReviewEvent::Changed);
         cx.notify();
     }
-    pub(crate) fn unsaved_files(&self, cx: &gpui::App) -> bool {
+    pub(crate) fn unsaved_file_count(&self, cx: &gpui::App) -> usize {
         self.sources
             .iter()
             .filter_map(|s| s.editor.as_ref())
-            .any(|e| e.read(cx).dirty || e.read(cx).saving)
+            .filter(|e| e.read(cx).dirty || e.read(cx).saving)
+            .count()
+    }
+    pub(crate) fn unsaved_files(&self, cx: &gpui::App) -> bool {
+        self.unsaved_file_count(cx) > 0
     }
     fn closing_editors(&self, cx: &gpui::App) -> Vec<Entity<FileEditor>> {
         let Some((target, others)) = self.pending_close else {

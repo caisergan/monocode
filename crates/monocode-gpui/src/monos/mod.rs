@@ -173,6 +173,51 @@ impl EventEmitter<TabOpened> for Monos {}
 impl EventEmitter<ShowDetails> for Monos {}
 impl EventEmitter<OpenPullRequest> for Monos {}
 impl Monos {
+    pub(crate) fn active_work(&self, cx: &App) -> Vec<(i64, String, &'static str)> {
+        let mut work = Vec::new();
+        let mut seen = HashSet::new();
+        for (mono_id, chat) in &self.chats {
+            let view = chat.read(cx);
+            if let Some(status) = view.active_for_quit(cx)
+                && seen.insert(view.summary.id)
+            {
+                let label = self
+                    .roster
+                    .get(mono_id)
+                    .map(|m| m.label())
+                    .unwrap_or_else(|| view.display_title());
+                work.push((view.summary.id, label, status));
+            }
+        }
+        for (&session_id, run) in &self.running {
+            if !seen.insert(session_id) {
+                continue;
+            }
+            let mono_label = self
+                .roster
+                .get(&run.mono)
+                .map(|m| m.label())
+                .unwrap_or_else(|| "Mono".into());
+            let habit_name = self
+                .habits
+                .iter()
+                .find(|h| h.id == run.habit)
+                .map(|h| h.name.trim())
+                .filter(|n| !n.is_empty());
+            let title = match habit_name {
+                Some(name) => format!("{mono_label} · {name}"),
+                None => mono_label,
+            };
+            let status = run.view.read(cx).active_for_quit(cx).unwrap_or("Habit");
+            work.push((session_id, title, status));
+        }
+        work
+    }
+    pub(crate) fn unsaved_file_count(&self, cx: &App) -> usize {
+        self.review
+            .as_ref()
+            .map_or(0, |review| review.read(cx).unsaved_file_count(cx))
+    }
     pub(crate) fn resource_sessions(
         &self,
         cx: &App,
@@ -221,7 +266,8 @@ impl Monos {
             let run = std::rc::Rc::new(move |id: &str| {
                 let _ = entity.update(&mut *app.borrow_mut(), |this, cx| {
                     if id == "quit" {
-                        cx.quit();
+                        let app: &mut App = cx;
+                        app.defer(crate::request_app_quit);
                     } else if id == "composer" {
                         // The composer is its own panel: the workspace window
                         // stays where it is, as in the Tauri menu.

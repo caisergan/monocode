@@ -101,6 +101,10 @@ unsafe fn build_classes() {
                 should_handle_reopen as extern "C" fn(&mut Object, Sel, id, bool),
             );
             decl.add_method(
+                sel!(applicationShouldTerminate:),
+                should_terminate as extern "C" fn(&mut Object, Sel, id) -> NSUInteger,
+            );
+            decl.add_method(
                 sel!(applicationWillTerminate:),
                 will_terminate as extern "C" fn(&mut Object, Sel, id),
             );
@@ -195,6 +199,8 @@ pub(crate) struct MacPlatformState {
     on_system_wake: Option<Box<dyn FnMut()>>,
     system_power_observers_registered: bool,
     quit: Option<Box<dyn FnMut() -> bool>>,
+    quit_requested: Option<Box<dyn FnMut()>>,
+    allow_terminate: bool,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
@@ -258,6 +264,8 @@ impl MacPlatform {
             find_pasteboard: Pasteboard::find(),
             reopen: None,
             quit: None,
+            quit_requested: None,
+            allow_terminate: false,
             menu_command: None,
             validate_menu_command: None,
             will_open_menu: None,
@@ -597,6 +605,7 @@ impl Platform for MacPlatform {
         // double-borrowing the app state in the `on_close` callbacks for our open windows. To solve
         // this, we make quitting the application asynchronous so that we aren't holding borrows to
         // the app state on the stack when we actually terminate the app.
+        self.0.lock().allow_terminate = true;
 
         unsafe {
             DispatchQueue::main().exec_async_f(ptr::null_mut(), quit);
@@ -1064,6 +1073,10 @@ impl Platform for MacPlatform {
         self.0.lock().quit = Some(callback);
     }
 
+    fn on_quit_requested(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().quit_requested = Some(callback);
+    }
+
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().reopen = Some(callback);
     }
@@ -1375,6 +1388,36 @@ extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_wi
             callback();
             platform.0.lock().reopen.get_or_insert(callback);
         }
+    }
+}
+
+const NS_TERMINATE_CANCEL: NSUInteger = 0;
+const NS_TERMINATE_NOW: NSUInteger = 1;
+
+extern "C" fn should_terminate(this: &mut Object, _: Sel, _: id) -> NSUInteger {
+    let platform = unsafe { get_mac_platform(this) };
+    let lock = platform.0.lock();
+    if lock.allow_terminate || lock.quit_requested.is_none() {
+        return NS_TERMINATE_NOW;
+    }
+    drop(lock);
+    let platform_ptr = platform as *const MacPlatform as *mut c_void;
+    unsafe {
+        DispatchQueue::main().exec_async_f(platform_ptr, handle_quit_requested);
+    }
+    NS_TERMINATE_CANCEL
+}
+
+extern "C" fn handle_quit_requested(context: *mut c_void) {
+    let platform = unsafe { &*(context as *const MacPlatform) };
+    let mut lock = platform.0.lock();
+    if lock.allow_terminate {
+        return;
+    }
+    if let Some(mut callback) = lock.quit_requested.take() {
+        drop(lock);
+        callback();
+        platform.0.lock().quit_requested.get_or_insert(callback);
     }
 }
 

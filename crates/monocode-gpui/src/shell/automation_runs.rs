@@ -27,6 +27,12 @@ pub(super) struct State {
     pub session_automations: HashMap<i64, String>,
 }
 
+impl State {
+    pub(super) fn running_session_ids(&self) -> Vec<i64> {
+        self.running.keys().copied().collect()
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {

@@ -113,9 +113,68 @@ use std::{
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 actions!(application, [Quit]);
+
+struct Quitting;
+impl gpui::Global for Quitting {}
+
+pub(crate) struct MainWindow(pub(crate) gpui::WindowHandle<shell::Shell>);
+impl gpui::Global for MainWindow {}
+
+#[cfg(test)]
+pub(crate) struct QuitCount(pub(crate) usize);
+#[cfg(test)]
+impl gpui::Global for QuitCount {}
+
+pub(crate) fn is_quitting(cx: &App) -> bool {
+    cx.has_global::<Quitting>()
+}
+
+/// Entry point for every app-level quit trigger (global Cmd/Ctrl-Q, macOS Dock
+/// Quit / `applicationShouldTerminate:`, Mono status bar Quit, and menu bar
+/// Quit from floating windows). Routes through the main shell's quit guard.
+pub(crate) fn request_app_quit(cx: &mut App) {
+    if is_quitting(cx) {
+        return;
+    }
+    let Some(main) = cx.try_global::<MainWindow>().map(|window| window.0) else {
+        quit(cx);
+        return;
+    };
+    if main
+        .update(cx, |shell, window, cx| shell.request_quit(window, cx))
+        .is_ok()
+    {
+        return;
+    }
+    // The main window may currently be borrowed on this stack frame (e.g. during
+    // a window update or global action dispatch). Defer rather than failing open
+    // into an unguarded quit; only quit directly if the main window is gone.
+    cx.defer(move |cx| {
+        if is_quitting(cx) {
+            return;
+        }
+        if main
+            .update(cx, |shell, window, cx| shell.request_quit(window, cx))
+            .is_err()
+            && !cx.windows().contains(&main.into())
+        {
+            quit(cx);
+        }
+    });
+}
+
 fn quit(cx: &mut App) {
     if notifications::updater::defer_quit(cx) {
         return;
+    }
+    if is_quitting(cx) {
+        return;
+    }
+    cx.set_global(Quitting);
+    #[cfg(test)]
+    {
+        let count = cx.try_global::<QuitCount>().map_or(0, |c| c.0) + 1;
+        cx.set_global(QuitCount(count));
     }
     let shutdown = cx
         .background_executor()
@@ -129,6 +188,7 @@ fn quit(cx: &mut App) {
 
 /// Quit, then relaunch the same app once this process has exited.
 fn restart(cx: &mut App) {
+    cx.set_global(Quitting);
     let shutdown = cx
         .background_executor()
         .spawn(async { monocode_core::process::shutdown_all() });
@@ -427,9 +487,9 @@ fn main() {
     app_log::init();
     let platform = gpui_platform::current_platform(false);
     let title_raster = particle_text::GlyphRaster(platform.text_system());
-    gpui::Application::with_platform(platform)
-        .with_assets(assets::Assets)
-        .run(move |cx: &mut App| {
+    let app = gpui::Application::with_platform(platform).with_assets(assets::Assets);
+    app.on_quit_requested(request_app_quit);
+    app.run(move |cx: &mut App| {
             #[cfg(debug_assertions)]
             dev_reload::install(cx);
             cx.set_global(title_raster);
@@ -457,6 +517,7 @@ fn main() {
                 "ctrl"
             };
             cx.bind_keys([KeyBinding::new(&format!("{modifier}-q"), Quit, None)]);
+            cx.on_action(|_: &Quit, cx| request_app_quit(cx));
             shell::bind_keys(cx);
             app_menu::bind(cx);
             usage_footer::bind(cx);
@@ -468,7 +529,8 @@ fn main() {
             })
             .detach();
             let bounds = workspace.window.bounds(cx);
-            cx.open_window(
+            let main_window = cx
+                .open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
                     window_min_size: Some(size(px(820.), px(520.))),
@@ -546,6 +608,7 @@ fn main() {
                 },
             )
             .expect("open GPUI window");
+            cx.set_global(MainWindow(main_window));
             cx.activate(true);
         });
 }

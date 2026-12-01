@@ -34,6 +34,7 @@ mod pinned_tabs;
 mod project_rail;
 pub(crate) use project_rail::ProjectTooltip;
 mod project_removal;
+mod quit_guard;
 mod project_settings;
 mod project_spaces;
 mod quick_composer;
@@ -806,6 +807,8 @@ pub(crate) struct Shell {
     /// The project whose colors were last painted; leaving it blends colors.
     theme_project: Option<String>,
     quit_prompted: bool,
+    quit_checking: bool,
+    quit_guard: Option<quit_guard::QuitGuardState>,
     pub(crate) menu: Option<ShellMenu>,
     background_dialog: Option<project_settings::OpenBackground>,
     backgrounds: HashMap<i64, Entity<crate::project_background::ProjectBackground>>,
@@ -1219,6 +1222,8 @@ impl Shell {
             window_glass: None,
             theme_project: None,
             quit_prompted: false,
+            quit_checking: false,
+            quit_guard: None,
             menu: None,
             background_dialog: None,
             backgrounds: HashMap::new(),
@@ -2138,9 +2143,7 @@ impl Shell {
     }
     /// The active tab's review pane, created from its saved state.
     fn unsaved_files(&self, cx: &App) -> bool {
-        self.reviews
-            .values()
-            .any(|pane| pane.read(cx).unsaved_files(cx))
+        self.unsaved_file_count(cx) > 0
     }
     /// Steps the interface scale one notch up or down, or resets it with 0.
     fn step_ui_scale(&mut self, step: i32, cx: &mut Context<Self>) {
@@ -2204,33 +2207,6 @@ impl Shell {
                 this.quit_prompted = false;
                 if matches!(answer, Ok(0)) {
                     crate::restart(cx);
-                }
-            });
-        })
-        .detach();
-    }
-    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.unsaved_files(cx) {
-            crate::quit(cx);
-            return;
-        }
-        if self.quit_prompted {
-            return;
-        }
-        self.quit_prompted = true;
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            "Quit with unsaved file edits?",
-            Some("Save your files before quitting to keep your changes."),
-            &["Quit Without Saving", "Cancel"],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            let _ = this.update(cx, |this, cx| {
-                this.quit_prompted = false;
-                if matches!(answer, Ok(0)) {
-                    crate::quit(cx);
                 }
             });
         })
@@ -8912,6 +8888,9 @@ impl Render for Shell {
             self.check_github_star(false, cx);
             let shell = cx.entity().downgrade();
             window.on_window_should_close(cx, move |window, cx| {
+                if crate::is_quitting(cx) {
+                    return true;
+                }
                 shell
                     .update(cx, |shell, cx| {
                         shell.save_window_state(window, cx);
@@ -8927,12 +8906,8 @@ impl Render for Shell {
                             crate::traffic_lights::hide(window);
                             return false;
                         }
-                        if shell.unsaved_files(cx) {
-                            shell.request_quit(window, cx);
-                            false
-                        } else {
-                            true
-                        }
+                        shell.request_quit(window, cx);
+                        false
                     })
                     .unwrap_or(true)
             });
@@ -9272,6 +9247,10 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissMenu, window, cx| {
+                if this.quit_guard.is_some() {
+                    this.dismiss_quit_guard(window, cx);
+                    return;
+                }
                 if this.cancel_project_rail_drag(cx) || this.cancel_space_drag(cx) {
                     return;
                 }
@@ -9551,6 +9530,7 @@ impl Render for Shell {
                     .as_ref()
                     .map(|(view, _)| crate::image_lightbox::overlay(view)),
             )
+            .children(self.quit_guard_modal(window, cx))
             .map(|root| {
                 #[cfg(target_os = "linux")]
                 let caption = self.client_decorations;
