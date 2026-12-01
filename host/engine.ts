@@ -10,9 +10,11 @@ import {
 import { TurnSpeedTracker } from "../src/integrations/harness/core/streamSpeed";
 import { resolveModel } from "../src/features/sessions/model/models";
 import { isVisionImage } from "../src/features/sessions/model/attachments";
-import type {
-  HarnessEvent,
-  HarnessSessionInput,
+import {
+  TurnNotReadyError,
+  type HarnessEvent,
+  type HarnessSessionInput,
+  type SteerTurnInput,
 } from "../src/integrations/harness/core/types";
 import {
   HARNESS_LABEL,
@@ -438,14 +440,48 @@ export type HostEngineHooks = {
   onUserMessage?: (sessionId: string) => void;
 };
 
+/** A mid-turn message the agent has not taken yet. */
+type HeldSteer = {
+  input: SteerTurnInput;
+  text: string;
+  attachments: Session["blocks"][number]["attachments"];
+};
+
+type ActiveRun = {
+  runId: string;
+  done: Promise<void>;
+  cancelled: boolean;
+  persistenceFailed: boolean;
+  provider: HostProvider;
+  /** The agent finished its turn; the run is only stopping its process. */
+  ended: boolean;
+  /** Messages the agent could not take yet, oldest first. */
+  held: HeldSteer[];
+  delivering: boolean;
+  retry?: ReturnType<typeof setTimeout>;
+  /** The turn's app grant, which a continuation of held messages keeps. */
+  appAccess: boolean;
+  appAccessDeviceId?: string;
+};
+
+/** A steer for a turn whose agent has finished. Clients send it as the next
+ *  turn instead; the agent would never read it. */
+export const TURN_FINISHED_ERROR =
+  "This turn has finished. Send the message as a new turn.";
+const STEER_RETRY_MS = 400;
+
+/** How long streamed output waits before it is written. A large session costs
+ *  more to serialize on each write, so it is written less often. */
+export function flushDelay(savedBytes: number): number {
+  const scaled = FLUSH_MS + Math.floor(savedBytes / 8192);
+  return Math.min(600, Math.max(FLUSH_MS, scaled));
+}
+
 export class HostEngine {
   private switchingProjects = new Set<string>();
   private projectQueues = new Map<string, Promise<unknown>>();
   private hooks?: HostEngineHooks;
-  private running = new Map<
-    string,
-    { runId: string; done: Promise<void>; cancelled: boolean; persistenceFailed: boolean }
-  >();
+  private running = new Map<string, ActiveRun>();
   /** Running sessions, including streamed events not yet written to disk. */
   private live = new Map<
     string,
@@ -601,6 +637,11 @@ export class HostEngine {
   }
 
   /** Whether a running turn of this provider can take another message. */
+  /** Resolves once the session's current run, if any, has settled. */
+  afterRun(id: string): Promise<void> {
+    return this.running.get(id)?.done ?? Promise.resolve();
+  }
+
   canSteer(id: RemoteProvider): boolean {
     return !!this.providers[id]?.steer;
   }
@@ -1082,11 +1123,15 @@ export class HostEngine {
                 .catch(() => provider.stop(command.sessionId));
             };
           } else if (command.type === "steer") {
-            const steer = provider.steer;
-            if (!steer)
+            if (!provider.steer)
               throw new Error(
                 `${HARNESS_LABEL[value.session.harness]} cannot take a message mid-turn`,
               );
+            // The agent already finished; the run is only stopping its
+            // process. Recording the message now would show it as sent
+            // while the agent never reads it.
+            if (this.running.get(command.sessionId)?.ended)
+              throw new Error(TURN_FINISHED_ERROR);
             const isInternal =
               command.internal === true || command.origin === "orchestration";
             if (!isInternal) {
@@ -1115,28 +1160,19 @@ export class HostEngine {
             };
             const { id, cwd, model, modelSettings } = value.session;
             this.live.get(id)?.speed.pause();
-            effect = () => {
-              void Promise.resolve()
-                .then(() =>
-                  steer({
-                    sessionId: id,
-                    cwd,
-                    model,
-                    modelSettings,
-                    text: command.text,
-                    attachments: providerAttachments(attachments),
-                  }),
-                )
-                .catch((reason) =>
-                  this.event(id, command.runId, {
-                    type: "session.error",
-                    message:
-                      reason instanceof Error
-                        ? reason.message
-                        : `${HARNESS_LABEL[value.session.harness]} could not take the message`,
-                  }),
-                );
-            };
+            effect = () =>
+              this.deliverSteer(id, command.runId, {
+                input: {
+                  sessionId: id,
+                  cwd,
+                  model,
+                  modelSettings,
+                  text: command.text,
+                  attachments: providerAttachments(attachments),
+                },
+                text: command.text,
+                attachments,
+              });
           } else if (command.type === "approve") {
             const pending = value.session.blocks.some(
               (block) =>
@@ -1274,7 +1310,18 @@ export class HostEngine {
   ): void {
     const { session, runId } = value;
     const provider = this.provider(session.harness);
-    const active = { runId: runId!, done: Promise.resolve(), cancelled: false, persistenceFailed: false };
+    const active: ActiveRun = {
+      runId: runId!,
+      done: Promise.resolve(),
+      cancelled: false,
+      persistenceFailed: false,
+      provider,
+      ended: false,
+      held: [],
+      delivering: false,
+      appAccess: value.appAccess === true,
+      appAccessDeviceId: value.appAccessDeviceId,
+    };
     this.running.set(session.id, active);
     this.live.set(session.id, {
       value,
@@ -1301,11 +1348,19 @@ export class HostEngine {
                 ...input,
                 text: prompt,
                 attachments: providerAttachments(attachments),
+                // From here the agent can take a message mid-turn.
+                onAccepted: () => {
+                  this.event(session.id, runId!, { type: "turn.ready" });
+                  this.drainSteers(session.id, runId!);
+                },
               });
           }
         } catch (reason) {
           error = reason instanceof Error ? reason.message : String(reason);
         }
+        // New steers are refused from here; held ones run as the next turn.
+        active.ended = true;
+        clearTimeout(active.retry);
         // Keep the session running until the old process has stopped. Otherwise
         // a follow-up can race cleanup and have its newly spawned child killed.
         await provider.stop(session.id);
@@ -1313,6 +1368,7 @@ export class HostEngine {
         const outputRate = this.live.get(session.id)?.speed.finish(Date.now());
         this.live.delete(session.id);
         const latest = this.store.session(session.id);
+        let continues = false;
         if (latest.runId === runId) {
           const message = this.closing
             ? "Host stopped. This turn was interrupted."
@@ -1329,7 +1385,7 @@ export class HostEngine {
               : error
                 ? "error"
                 : undefined;
-          this.save(
+          const saved = this.save(
             this.settled(
               latest,
               status,
@@ -1340,6 +1396,7 @@ export class HostEngine {
             ),
             { type: "settled", error, cancelled: active.cancelled },
           );
+          continues = !message && status === "idle" && !saved.session.usageLimit;
         }
         this.running.delete(session.id);
         // stop/forget releases callbacks and native resources; bind only retained
@@ -1347,6 +1404,11 @@ export class HostEngine {
         const persisted = this.store.session(session.id).session;
         if (persisted.providerSessionId)
           provider.bind(session.id, persisted.providerSessionId, persisted.cwd);
+        // Messages sent while the agent was starting or finishing never reached
+        // it. They are in the transcript already, so they run as the next turn.
+        const undelivered = active.held.splice(0);
+        if (undelivered.length && latest.runId === runId)
+          this.continueUndelivered(session.id, undelivered, active, continues);
       })
       .catch((error) => {
         clearTimeout(this.live.get(session.id)?.timer);
@@ -1357,6 +1419,135 @@ export class HostEngine {
         void provider.stop(session.id);
         this.retrySettlement(session.id, runId!, provider);
       });
+  }
+
+  /** Hands a mid-turn message to the agent after any it is still holding. */
+  private deliverSteer(id: string, runId: string, message: HeldSteer): void {
+    const active = this.running.get(id);
+    if (!active || active.runId !== runId) return;
+    active.held.push(message);
+    this.drainSteers(id, runId);
+  }
+
+  /** Delivers held messages in order. An agent that is still starting (or
+   *  between steps) refuses with TurnNotReadyError; it is asked again shortly
+   *  and when it reports the turn ready, until the turn ends. */
+  private drainSteers(id: string, runId: string): void {
+    const active = this.running.get(id);
+    if (!active || active.runId !== runId || active.delivering) return;
+    clearTimeout(active.retry);
+    active.retry = undefined;
+    const next = active.held[0];
+    if (!next || active.ended || active.cancelled) return;
+    const steer = active.provider.steer;
+    if (!steer) return;
+    active.delivering = true;
+    void Promise.resolve()
+      .then(() => steer(next.input))
+      .then(
+        () => {
+          active.delivering = false;
+          if (active.held[0] === next) active.held.shift();
+          this.drainSteers(id, runId);
+        },
+        (reason) => {
+          active.delivering = false;
+          if (reason instanceof TurnNotReadyError) {
+            // Kept for the next turn if this one ends first.
+            if (active.ended || active.cancelled) return;
+            active.retry = setTimeout(
+              () => this.drainSteers(id, runId),
+              STEER_RETRY_MS,
+            );
+            active.retry.unref?.();
+            return;
+          }
+          if (active.held[0] === next) active.held.shift();
+          const harness = this.live.get(id)?.value.session.harness;
+          this.event(id, runId, {
+            type: "session.error",
+            message:
+              reason instanceof Error
+                ? reason.message
+                : `${harness ? HARNESS_LABEL[harness] : "The agent"} could not take the message`,
+          });
+          this.drainSteers(id, runId);
+        },
+      );
+  }
+
+  /** Runs messages a finished turn never delivered as the next turn. When the
+   *  turn was stopped or failed, says they were not sent instead. */
+  private continueUndelivered(
+    id: string,
+    held: HeldSteer[],
+    grant: ActiveRun,
+    proceed: boolean,
+  ): void {
+    try {
+      const saved = this.store.transaction(() => {
+        const value = this.store.session(id);
+        // Another client started a turn first; it reads the transcript.
+        if (value.status === "running") return undefined;
+        if (!proceed) {
+          const notice: HostBlock = {
+            id: randomUUID(),
+            role: "system",
+            text:
+              held.length === 1
+                ? "Your last message arrived as the turn ended, so the agent did not read it. Send it again to continue."
+                : `${held.length} messages arrived as the turn ended, so the agent did not read them. Send them again to continue.`,
+            streaming: false,
+            notice: "interrupt",
+          };
+          this.store.save(
+            {
+              ...value,
+              revision: value.revision + 1,
+              updatedAt: Date.now(),
+              session: {
+                ...value.session,
+                blocks: [...value.session.blocks, notice],
+              },
+            },
+            { type: "undelivered", messages: held.length },
+          );
+          return undefined;
+        }
+        return this.store.save(
+          {
+            ...value,
+            revision: value.revision + 1,
+            updatedAt: Date.now(),
+            status: "running",
+            runId: randomUUID(),
+            appAccess: grant.appAccess,
+            appAccessDeviceId: grant.appAccess
+              ? grant.appAccessDeviceId
+              : undefined,
+            session: {
+              ...value.session,
+              busy: true,
+              pendingQuestion: undefined,
+              usageLimit: undefined,
+            },
+          },
+          { type: "continued", messages: held.length },
+        );
+      });
+      if (saved)
+        this.run(
+          saved,
+          held.map((message) => message.text).join("\n\n"),
+          undefined,
+          held.flatMap((message) => message.attachments ?? []),
+        );
+    } catch (error) {
+      console.error(
+        "Could not continue undelivered messages:",
+        error instanceof Error ? error.message : "unknown error",
+      );
+    }
   }
 
   private event(id: string, runId: string, event: HarnessEvent): void {
@@ -1373,7 +1564,7 @@ export class HostEngine {
     else
       live.timer ??= setTimeout(
         () => this.scheduledFlush(id, this.provider(session.harness)),
-        FLUSH_MS,
+        flushDelay(this.store.savedBytes(id)),
       );
   }
 

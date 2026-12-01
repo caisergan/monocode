@@ -3,6 +3,8 @@ import { useCallback, useSyncExternalStore } from "react";
 
 import { useConnection } from "@/features/connection/ConnectionProvider";
 
+import { legacyModelBookmarksKey, modelBookmarksKey } from "./modelBookmarksStore";
+
 type ModelBookmarks = {
   favorites: string[];
   recents: string[];
@@ -12,7 +14,7 @@ const MAX_RECENTS = 6;
 const EMPTY: ModelBookmarks = { favorites: [], recents: [] };
 
 // Per paired desktop, since each desktop has its own provider catalog.
-const storageKey = (desktop: string) => `modelBookmarks:${desktop}`;
+type Scope = { fingerprint: string; deviceId: string };
 
 const cache = new Map<string, ModelBookmarks>();
 const listeners = new Set<() => void>();
@@ -36,12 +38,15 @@ function normalizeIds(value: unknown, limit?: number): string[] {
   return result;
 }
 
-function load(desktop: string): ModelBookmarks {
-  const cached = cache.get(desktop);
+function load({ fingerprint, deviceId }: Scope): ModelBookmarks {
+  const cached = cache.get(fingerprint);
   if (cached) return cached;
   let loaded = EMPTY;
   try {
-    const raw = Storage.getItemSync(storageKey(desktop));
+    // Kept under this phone's device ID before; read once from there.
+    const raw =
+      Storage.getItemSync(modelBookmarksKey(fingerprint)) ??
+      (deviceId ? Storage.getItemSync(legacyModelBookmarksKey(deviceId)) : null);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<ModelBookmarks> | null;
       loaded = {
@@ -52,15 +57,15 @@ function load(desktop: string): ModelBookmarks {
   } catch {
     // Unreadable or unavailable storage (e.g. test environment): start empty.
   }
-  cache.set(desktop, loaded);
+  cache.set(fingerprint, loaded);
   return loaded;
 }
 
-function save(desktop: string, next: ModelBookmarks) {
-  cache.set(desktop, next);
+function save({ fingerprint }: Scope, next: ModelBookmarks) {
+  cache.set(fingerprint, next);
   try {
     void Promise.resolve(
-      Storage.setItem(storageKey(desktop), JSON.stringify(next)),
+      Storage.setItem(modelBookmarksKey(fingerprint), JSON.stringify(next)),
     ).catch(() => {});
   } catch {
     // Storage unavailable: keep in-memory state only.
@@ -76,10 +81,12 @@ export function useModelBookmarks(): {
   toggleFavorite: (modelId: string) => void;
   recordRecent: (modelId: string) => void;
 } {
-  const desktop = useConnection().pairing?.desktop.deviceId ?? "";
+  const paired = useConnection().pairing?.desktop;
+  const fingerprint = paired?.fingerprint ?? "";
+  const deviceId = paired?.deviceId ?? "";
   const bookmarks = useSyncExternalStore(
     subscribe,
-    () => load(desktop),
+    () => load({ fingerprint, deviceId }),
     () => EMPTY,
   );
 
@@ -91,27 +98,27 @@ export function useModelBookmarks(): {
   const toggleFavorite = useCallback(
     (modelId: string) => {
       if (!modelId) return;
-      const current = load(desktop);
+      const current = load({ fingerprint, deviceId });
       const favorites = current.favorites.includes(modelId)
         ? current.favorites.filter((id) => id !== modelId)
         : [modelId, ...current.favorites];
-      save(desktop, { ...current, favorites });
+      save({ fingerprint, deviceId }, { ...current, favorites });
     },
-    [desktop],
+    [fingerprint, deviceId],
   );
 
   const recordRecent = useCallback(
     (modelId: string) => {
       if (!modelId) return;
-      const current = load(desktop);
+      const current = load({ fingerprint, deviceId });
       if (current.recents[0] === modelId) return;
       const recents = [
         modelId,
         ...current.recents.filter((id) => id !== modelId),
       ].slice(0, MAX_RECENTS);
-      save(desktop, { ...current, recents });
+      save({ fingerprint, deviceId }, { ...current, recents });
     },
-    [desktop],
+    [fingerprint, deviceId],
   );
 
   return {

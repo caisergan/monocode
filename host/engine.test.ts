@@ -2,9 +2,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SendTurnInput } from "../src/integrations/harness/core/types";
+import {
+  TurnNotReadyError,
+  type SendTurnInput,
+} from "../src/integrations/harness/core/types";
 import type { HostProvider } from "./providers";
-import { HostEngine, parseCommand } from "./engine";
+import {
+  HostEngine,
+  TURN_FINISHED_ERROR,
+  flushDelay,
+  parseCommand,
+} from "./engine";
 import { HostStore } from "./store";
 import { formatSessionTitle } from "../src/features/sessions/model/session";
 import { readAttachmentChunk, writeAttachmentChunk } from "./attachments";
@@ -796,6 +804,111 @@ describe("headless session ownership", () => {
       ).toBe(true);
     });
     turns[0].finish();
+  });
+
+  it("holds messages until the agent is ready and delivers them in order", async () => {
+    const { engine, store, turns, provider, id } = setup("claude");
+    let ready = false;
+    const delivered: string[] = [];
+    provider.steer = vi.fn(async (input) => {
+      if (!ready) throw new TurnNotReadyError("No active turn to steer");
+      delivered.push(input.text);
+    });
+    engine.command({ type: "send", commandId: "send", sessionId: id, text: "Work" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    const runId = store.session(id).runId!;
+    engine.command({ type: "steer", commandId: "early", sessionId: id, runId, text: "Early" });
+    engine.command({ type: "steer", commandId: "second", sessionId: id, runId, text: "Second" });
+    await vi.waitFor(() => expect(provider.steer).toHaveBeenCalled());
+    expect(delivered).toEqual([]);
+    ready = true;
+    turns[0].input.onAccepted?.();
+    await vi.waitFor(() => expect(delivered).toEqual(["Early", "Second"]));
+    const saved = store.session(id);
+    expect(saved.session.turnReady).toBe(true);
+    expect(saved.session.blocks.some((block) => block.notice === "error")).toBe(false);
+    turns[0].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(turns).toHaveLength(1);
+  });
+
+  it("refuses a message once the agent has finished its turn", async () => {
+    const { engine, store, turns, provider, id } = setup("claude");
+    provider.steer = vi.fn(async () => {});
+    let release!: () => void;
+    vi.mocked(provider.stop).mockImplementationOnce(
+      () => new Promise<void>((resolve) => (release = resolve)),
+    );
+    engine.command({ type: "send", commandId: "send", sessionId: id, text: "Work" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    const runId = store.session(id).runId!;
+    turns[0].finish();
+    await vi.waitFor(() => expect(provider.stop).toHaveBeenCalled());
+    expect(store.session(id).status).toBe("running");
+    expect(() =>
+      engine.command({ type: "steer", commandId: "late", sessionId: id, runId, text: "Late" }),
+    ).toThrow(TURN_FINISHED_ERROR);
+    expect(store.session(id).session.blocks.some((block) => block.id === "late")).toBe(false);
+    release();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(provider.steer).not.toHaveBeenCalled();
+  });
+
+  it("runs a message the agent never took as the next turn", async () => {
+    const { engine, store, turns, provider, id } = setup("claude");
+    provider.steer = vi.fn(async () => {
+      throw new TurnNotReadyError("No active turn to steer");
+    });
+    engine.command({ type: "send", commandId: "send", sessionId: id, text: "Work" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    engine.command({
+      type: "steer",
+      commandId: "late",
+      sessionId: id,
+      runId: store.session(id).runId!,
+      text: "Then add tests",
+    });
+    await vi.waitFor(() => expect(provider.steer).toHaveBeenCalled());
+    turns[0].finish();
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    expect(turns[1].input.text).toBe("Then add tests");
+    const saved = store.session(id);
+    expect(saved.status).toBe("running");
+    // The message keeps its one transcript entry; no error is shown.
+    expect(
+      saved.session.blocks.filter((block) => block.role === "user").map((block) => block.text),
+    ).toEqual(["Work", "Then add tests"]);
+    expect(saved.session.blocks.some((block) => block.notice === "error")).toBe(false);
+    turns[1].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+  });
+
+  it("says a held message was not sent when the turn is stopped", async () => {
+    const { engine, store, turns, provider, id } = setup("claude");
+    provider.steer = vi.fn(async () => {
+      throw new TurnNotReadyError("No active turn to steer");
+    });
+    engine.command({ type: "send", commandId: "send", sessionId: id, text: "Work" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    const runId = store.session(id).runId!;
+    engine.command({ type: "steer", commandId: "held", sessionId: id, runId, text: "Held" });
+    await vi.waitFor(() => expect(provider.steer).toHaveBeenCalled());
+    engine.command({ type: "cancel", commandId: "stop", sessionId: id, runId });
+    await vi.waitFor(() =>
+      expect(
+        store.session(id).session.blocks.some((block) =>
+          block.text?.includes("did not read it"),
+        ),
+      ).toBe(true),
+    );
+    expect(store.session(id).status).toBe("idle");
+    expect(turns).toHaveLength(1);
+  });
+
+  it("writes streamed output of large sessions less often", () => {
+    expect(flushDelay(0)).toBe(120);
+    expect(flushDelay(200_000)).toBeGreaterThan(120);
+    expect(flushDelay(50_000_000)).toBe(600);
   });
 
   it("refuses a mid-turn message for an agent that cannot take one", async () => {

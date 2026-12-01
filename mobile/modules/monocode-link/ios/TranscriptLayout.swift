@@ -55,6 +55,8 @@ final class TranscriptLayoutEngine {
   private var shownReactions: [String: String] = [:]
   /// Messages shown without the reaction they have yet, and as what.
   private var staged: [String: TranscriptRowModel] = [:]
+  /// A child agent's first message, drawn as its lead's brief.
+  private var briefID: String?
 
   init() {
     layouts.countLimit = 500
@@ -160,9 +162,24 @@ final class TranscriptLayoutEngine {
       layouts.removeAllObjects()
       dirty = true
     }
+    // The brief is the chat's first message of the user's, so it's known
+    // only once no older turns are left to page in above it.
+    let olderLeft = metadata["older"] as? Bool ?? false
+    let nextBrief =
+      style.brief == nil || olderLeft
+      ? nil : order.first { sources[$0]?["kind"] as? String == "user" }
+    if nextBrief != briefID {
+      for id in [briefID, nextBrief].compactMap({ $0 }) {
+        models.removeValue(forKey: id)
+        layouts.removeObject(forKey: id as NSString)
+      }
+      briefID = nextBrief
+      dirty = true
+    }
     let all = order.compactMap { id -> TranscriptRowModel? in
       if let cached = models[id] { return cached }
-      guard let source = sources[id] else { return nil }
+      guard var source = sources[id] else { return nil }
+      if id == briefID { source["kind"] = "brief" }
       let model = TranscriptRowModel(source, style: style)
       models[id] = model
       return model

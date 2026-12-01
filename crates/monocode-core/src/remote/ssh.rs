@@ -170,7 +170,8 @@ const OPENSSH_OPTIONS: &[&str] = &[
     "-o",
     "ConnectionAttempts=1",
     "-o",
-    "ServerAliveInterval=15",
+    // A dead link (sleep, a network change) is noticed within 15 s.
+    "ServerAliveInterval=5",
     "-o",
     "ServerAliveCountMax=3",
     "-o",

@@ -134,7 +134,8 @@ impl Conversation {
     /// A pause holds unscheduled follow-ups; once none remain, clear it so the
     /// next mid-turn message is not held behind an empty queue.
     pub(super) fn clear_empty_pause(&mut self) -> bool {
-        !self.unscheduled_follow_ups() && std::mem::replace(&mut self.follow_ups.state.paused, false)
+        !self.unscheduled_follow_ups()
+            && std::mem::replace(&mut self.follow_ups.state.paused, false)
     }
     /// Deliver `id` ahead of paused messages, in FIFO order with any other
     /// explicit continuations.
@@ -345,6 +346,61 @@ impl Conversation {
             self.save_follow_ups(cx);
         }
     }
+    /// A mid-turn message the turn ended before taking: it stays in the queue,
+    /// without an error or a pause, and goes as the next turn.
+    pub(super) fn defer_follow_up(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.follow_ups.sending.as_deref() == Some(id) {
+            self.follow_ups.sending = None;
+        }
+        if self.follow_ups.requested.as_deref() == Some(id) {
+            self.follow_ups.requested = None;
+        }
+        self.follow_ups
+            .continuations
+            .retain(|message| message != id);
+        if self.follow_ups.requested.is_none() {
+            self.follow_ups.requested = self.follow_ups.continuations.front().cloned();
+        }
+        if let Some(message) = self
+            .follow_ups
+            .state
+            .messages
+            .iter_mut()
+            .find(|m| m.id == id)
+        {
+            message.steer = false;
+            message.error = None;
+            self.save_follow_ups(cx);
+        }
+    }
+    /// A remote send that found its host already running a turn this desktop
+    /// had not seen yet: the message goes first in the queue and steers that
+    /// turn when it can, or follows it.
+    pub(super) fn requeue_remote_send(
+        &mut self,
+        text: String,
+        attachments: Vec<std::path::PathBuf>,
+        internal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() && attachments.is_empty() {
+            return;
+        }
+        let mut message = self.message(text, attachments, None, cx);
+        message.internal = internal;
+        message.steer = if internal {
+            self.turn_takes_steer()
+        } else {
+            message.can_steer() && self.steers_follow_up(false, cx)
+        };
+        self.follow_ups.motion.insert(
+            &message.id,
+            self.follow_ups.state.messages.is_empty(),
+            !cx.reduce_motion(),
+        );
+        self.follow_ups.state.messages.insert(0, message);
+        self.save_follow_ups(cx);
+    }
     pub(super) fn fail_follow_up(&mut self, id: &str, error: String, cx: &mut Context<Self>) {
         if let Some(message) = self
             .follow_ups
@@ -456,6 +512,10 @@ impl Conversation {
                     .is_ok()
                 {
                     self.follow_ups.sending = Some(message.id);
+                } else if self.is_remote() {
+                    // The host turn's observer just ended; the message goes
+                    // as the next turn once this one settles.
+                    self.defer_follow_up(&message.id, cx);
                 } else {
                     self.fail_follow_up(
                         &message.id,

@@ -1430,6 +1430,7 @@ export class HostOrchestration {
             sessionId: row.agentSessionId,
             name: row.name,
             title,
+            harness: session.session.harness,
             kind: "approval",
             approval,
           });
@@ -1438,6 +1439,7 @@ export class HostOrchestration {
             sessionId: row.agentSessionId,
             name: row.name,
             title,
+            harness: session.session.harness,
             kind: "question",
             question: req.questionPrompt,
           });

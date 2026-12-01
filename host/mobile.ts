@@ -53,7 +53,7 @@ import type {
   RemoteAttachment,
   RemoteProvider,
 } from "../src/features/connections/model/protocol";
-import type { HostEngine } from "./engine";
+import { TURN_FINISHED_ERROR, type HostEngine } from "./engine";
 import type { HostOrchestration } from "./orchestration";
 import {
   CHATS_PROJECT_CWD,
@@ -913,6 +913,8 @@ export class PhoneLink {
     return this.usageCache.read(provider, {
       refresh: params.refresh === true,
       model,
+      // A machine has no settings of its own: the phone says how to show it.
+      showRemaining: params.showRemaining === true,
     });
   }
 
@@ -1030,19 +1032,45 @@ export class PhoneLink {
       this.orchestration?.setEnabled(sessionId, true);
     }
     this.engine.store.markPhoneOwned(sessionId, deviceId);
-    this.engine.command(
-      running
-        ? { type: "steer", commandId, sessionId, runId: value.runId, text, ...(attachments.length ? { attachments } : {}) }
-        : {
-            type: "send",
-            commandId,
-            sessionId,
-            text,
-            ...(attachments.length ? { attachments } : {}),
-            ...(mode ? { mode } : {}),
-            ...(mode === "plan" ? { intent: "plan" } : {}),
-          },
-    );
+    const steer = (runId: string) => ({
+      type: "steer",
+      commandId,
+      sessionId,
+      runId,
+      text,
+      ...(attachments.length ? { attachments } : {}),
+    });
+    const send = {
+      type: "send",
+      commandId,
+      sessionId,
+      text,
+      ...(attachments.length ? { attachments } : {}),
+      ...(mode ? { mode } : {}),
+      ...(mode === "plan" ? { intent: "plan" } : {}),
+    };
+    try {
+      this.engine.command(running ? steer(value.runId!) : send);
+    } catch (error) {
+      if (!running || !(error instanceof Error) || error.message !== TURN_FINISHED_ERROR)
+        throw error;
+      // The agent finished as the message arrived: it goes as the next turn
+      // once this one settles, or steers a turn that started meanwhile.
+      void this.engine
+        .afterRun(sessionId)
+        .then(() => {
+          const latest = this.engine.store.session(sessionId);
+          this.engine.command(
+            latest.status === "running" && latest.runId ? steer(latest.runId) : send,
+          );
+        })
+        .catch((reason) =>
+          console.error(
+            "Could not send a phone message after its turn ended:",
+            reason instanceof Error ? reason.message : "unknown error",
+          ),
+        );
+    }
     return { sessionId };
   }
 

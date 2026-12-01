@@ -398,7 +398,11 @@ impl Conversation {
             Some("Background task")
         } else if self.has_active_swarm() {
             Some("Swarm running")
-        } else if self.btw.as_ref().is_some_and(|btw| btw.read(cx).is_running()) {
+        } else if self
+            .btw
+            .as_ref()
+            .is_some_and(|btw| btw.read(cx).is_running())
+        {
             Some("Side thread")
         } else {
             None
@@ -1347,9 +1351,16 @@ impl Conversation {
             .is_remote()
             .then(|| self.remote_state.client.clone())
             .flatten();
+        // The run's first sync then asks the host only for what changed.
+        let remote_seed = self.is_remote().then(|| self.take_remote_seed()).flatten();
         cx.background_executor()
             .spawn(async move {
                 if let Some(client) = remote_client {
+                    if let Some((machine, snapshot)) = remote_seed
+                        && let Some(session) = snapshot["session"]["id"].as_str().map(str::to_owned)
+                    {
+                        client.remember_snapshot(&machine, &session, snapshot);
+                    }
                     crate::runtime::remote::run_with_client(
                         client, summary, prompt, settings, control_rx, store, cancel, tx,
                     );
@@ -1542,6 +1553,22 @@ impl Conversation {
                                 this.fail_follow_up(&id, error, cx);
                             }
                         }
+                        for id in update.follow_up_deferred {
+                            if this.settings.mono.is_some() {
+                                this.mono_message_failed(
+                                    id,
+                                    "The turn ended before this message was accepted".into(),
+                                );
+                            } else {
+                                this.defer_follow_up(&id, cx);
+                            }
+                        }
+                        if let Some(pending) = update.outbox_pending {
+                            this.remote_state.pending = pending;
+                        }
+                        if let Some((text, attachments, internal)) = update.requeue {
+                            this.requeue_remote_send(text, attachments, internal, cx);
+                        }
                         if let Some(id) = update.delivered {
                             if this.settings.mono.is_some() {
                                 this.mono_message_delivered(id, cx);
@@ -1653,11 +1680,17 @@ impl Conversation {
                                 }
                             }
                             if let Some(id) = this.follow_ups.sending.clone() {
-                                this.fail_follow_up(
-                                    &id,
-                                    "The turn ended before this message was accepted".into(),
-                                    cx,
-                                );
+                                if this.is_remote() {
+                                    // Its observer ended before handing it on;
+                                    // it goes as the next turn.
+                                    this.defer_follow_up(&id, cx);
+                                } else {
+                                    this.fail_follow_up(
+                                        &id,
+                                        "The turn ended before this message was accepted".into(),
+                                        cx,
+                                    );
+                                }
                             }
                             if this.status != "Ready" && this.unscheduled_follow_ups() {
                                 this.follow_ups.state.paused = true;

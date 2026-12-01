@@ -97,7 +97,7 @@ impl Conversation {
             .update(cx, |view, cx| view.suspend_history(cx));
         self.history_unloaded = suspended;
         if suspended && self.is_remote() {
-            self.release_remote_snapshot();
+            self.release_remote_snapshot(cx);
         }
         suspended
     }

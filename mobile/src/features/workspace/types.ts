@@ -160,6 +160,8 @@ export type AgentRequest = {
   sessionId: string;
   name: string;
   title: string;
+  /** The agent's provider; missing from older desktops and hosts. */
+  harness?: Harness;
   kind: "approval" | "question";
   approval?: ApprovalPrompt;
   question?: QuestionPrompt;

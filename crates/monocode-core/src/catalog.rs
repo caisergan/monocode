@@ -143,13 +143,21 @@ pub fn remember_remote_catalog(cwd: &str, catalog: &RemoteCatalog) {
     save();
 }
 
+/// The host's catalog, which the host itself keeps for a few minutes.
 pub fn remote_catalog(cwd: &str) -> Result<RemoteCatalog, String> {
-    let catalog = fetch_remote_catalog(cwd)?;
+    let catalog = fetch_remote_catalog(cwd, false)?;
+    remember_remote_catalog(cwd, &catalog);
+    Ok(catalog)
+}
+/// Asks the host to probe its provider CLIs again now, as the picker's
+/// refresh does.
+pub fn refresh_remote_catalog(cwd: &str) -> Result<RemoteCatalog, String> {
+    let catalog = fetch_remote_catalog(cwd, true)?;
     remember_remote_catalog(cwd, &catalog);
     Ok(catalog)
 }
 
-fn fetch_remote_catalog(cwd: &str) -> Result<RemoteCatalog, String> {
+fn fetch_remote_catalog(cwd: &str, refresh: bool) -> Result<RemoteCatalog, String> {
     let remote = crate::remote::parse_remote_path(cwd).ok_or("Invalid remote project")?;
     let connections = crate::remote::default_connections()?;
     let machine = connections.machine_for_environment(&remote.environment_id)?;
@@ -199,14 +207,28 @@ fn fetch_remote_catalog(cwd: &str) -> Result<RemoteCatalog, String> {
     let response = connections.request(
         &machine.id,
         "models.list",
-        json!({"projectId":project["id"]}),
+        json!({"projectId":project["id"], "refresh": refresh}),
     )?;
     remote_catalog_response(&response, providers)
 }
 
+/// A provider's models on a remote project: the kept catalog when it lists
+/// them, otherwise the host's. The picker's refresh asks the host again.
 pub fn remote_models(cwd: &str, provider: &str) -> Result<Vec<Model>, String> {
     let kind = Kind::parse(provider).ok_or("Unknown remote provider")?;
-    let mut catalog = remote_catalog(cwd)?;
+    let mut catalog = match cached_remote_catalog(cwd) {
+        Some(catalog)
+            if catalog.providers.contains(&kind)
+                && !catalog.errors.contains_key(&kind)
+                && catalog
+                    .models
+                    .get(&kind)
+                    .is_some_and(|models| !models.is_empty()) =>
+        {
+            catalog
+        }
+        _ => remote_catalog(cwd)?,
+    };
     if !catalog.providers.contains(&kind) {
         return Err(format!(
             "{} CLI is not installed on this machine",

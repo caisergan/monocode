@@ -36,6 +36,7 @@ import { AccentOverride, mix, useAccent, useColors, useScheme, useTheme } from "
 import { usePushStarted } from "@/ui/usePushedIn";
 
 import { EmptySession } from "./EmptySession";
+import type { DelegatedBriefContext } from "./DelegatedBriefCard";
 import { useOpenLaunchedSession } from "./LaunchedSessionCard";
 import { MonoMessageActions, openDocument, useMonoChoose } from "./MonoCards";
 import { FileOpener } from "./Markdown";
@@ -49,7 +50,17 @@ import { hasTurnMetrics } from "./transcriptFormat";
 
 type Handle = { scrollToEnd: () => Promise<void>; selectText: (text: string) => Promise<void> };
 type Action = {
-  type: "copy" | "metrics" | "error" | "link" | "session" | "choice" | "document" | "message";
+  type:
+    | "copy"
+    | "metrics"
+    | "error"
+    | "link"
+    | "session"
+    | "choice"
+    | "document"
+    | "message"
+    /** "From …" on a child agent's brief card. */
+    | "lead";
   /** A long-pressed message in a Mono's chat: whose it is. */
   role?: "user" | "agent";
   /** The long-pressed message's first row. */
@@ -91,10 +102,13 @@ const NativeView = hasNativeTranscript
 export function NativeTranscript({
   conversationId,
   agent,
+  delegatedFrom,
   pushed = false,
 }: {
   conversationId: string;
   agent?: TranscriptAgent;
+  /** A child agent's lead: its first message draws as the lead's brief. */
+  delegatedFrom?: DelegatedBriefContext;
   pushed?: boolean;
 }) {
   const { pairing } = useConnection();
@@ -125,6 +139,13 @@ export function NativeTranscript({
   const [held, setHeld] = useState<HeldMessage | null>(null);
   const [reactions, react] = useReactions(conversationId);
   const messageActions = use(MonoMessageActions);
+  // As DelegatedBriefCard shows them; strings, so the appearance stays put.
+  const briefLead = delegatedFrom?.leadTitle ?? "";
+  const briefMeta = [delegatedFrom?.model, delegatedFrom?.branch, delegatedFrom?.statusLabel]
+    .filter(Boolean)
+    .join(" · ");
+  const briefOpens = !!delegatedFrom?.onOpenLead;
+  const openLead = delegatedFrom?.onOpenLead;
   const configuration = useMemo(
     () =>
       pairing
@@ -185,8 +206,15 @@ export function NativeTranscript({
         scale: agent ? (fontScale * 17) / 16 : fontScale,
         pixelRatio,
         collapsed,
+        // Older dev builds ignore it and keep the message a bubble.
+        brief: briefLead
+          ? { lead: briefLead, meta: briefMeta, opensLead: briefOpens }
+          : null,
       }),
-    [colors, scheme, ink, agent, reactions, openFile, fontScale, pixelRatio, collapsed],
+    [
+      colors, scheme, ink, agent, reactions, openFile, fontScale, pixelRatio, collapsed,
+      briefLead, briefMeta, briefOpens,
+    ],
   );
   const showError = useCallback((value: SessionErrorNotice) => {
     Keyboard.dismiss();
@@ -222,6 +250,9 @@ export function NativeTranscript({
         choose?.(action.text);
       } else if (action.type === "document" && action.documentId) {
         openDocument(action.documentId, action.title);
+      } else if (action.type === "lead") {
+        void Haptics.selectionAsync();
+        openLead?.();
       } else if (action.type === "session" && action.sessionId && action.projectId) {
         openSession(action.projectId, action.sessionId, action.title);
       } else if (action.type === "link" && action.url) {
@@ -231,7 +262,7 @@ export function NativeTranscript({
           void Linking.openURL(action.url).catch(() => {});
       }
     },
-    [choose, openFile, openSession, showError],
+    [choose, openFile, openLead, openSession, showError],
   );
   useEffect(() => {
     if (!jump || !focused) return;

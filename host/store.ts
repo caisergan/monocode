@@ -60,6 +60,9 @@ export class HostStore {
   // served from memory instead of re-parsing whole transcripts. Callers must
   // treat returned values as immutable.
   private cache = new Map<string, HostSession>();
+  /** Each session's size when it was last written, which sets how often
+   *  streamed output is written. */
+  private sizes = new Map<string, number>();
   /** Told the ID of each session saved or deleted, once its write commits. */
   private listeners = new Set<(id: string) => void>();
   private closed = false;
@@ -262,6 +265,8 @@ export class HostStore {
         input.createdAt ?? previous?.createdAt ?? previous?.updatedAt ?? input.updatedAt,
       blockRevisions: blockRevisions(previous, input),
     };
+    const snapshot = JSON.stringify(value);
+    this.sizes.set(value.session.id, snapshot.length);
     this.db
       .prepare(
         "INSERT INTO sessions (id, project_id, snapshot, summary) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot, summary=excluded.summary",
@@ -269,7 +274,7 @@ export class HostStore {
       .run(
         value.session.id,
         value.projectId,
-        JSON.stringify(value),
+        snapshot,
         JSON.stringify(summary(value)),
       );
     this.db
@@ -280,6 +285,12 @@ export class HostStore {
       .run(value.session.id, value.revision - 2_000);
     this.changed(value.session.id);
     return this.remember(value);
+  }
+
+  /** UTF-16 length of the session's last written snapshot; 0 before any write
+   *  by this process. */
+  savedBytes(id: string): number {
+    return this.sizes.get(id) ?? 0;
   }
 
   /** Calls `listener` with each session's ID after it is saved or deleted;
@@ -352,6 +363,7 @@ export class HostStore {
       this.db.prepare("DELETE FROM events WHERE session_id=?").run(id);
       this.db.prepare("DELETE FROM sessions WHERE id=?").run(id);
       this.cache.delete(id);
+      this.sizes.delete(id);
       this.changed(id);
     });
   }

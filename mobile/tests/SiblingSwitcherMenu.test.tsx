@@ -222,7 +222,7 @@ describe("SiblingSwitcherMenu", () => {
 
     expect(host.textContent).toContain("Back to Lead");
     expect(host.textContent).toContain("Auth refactor");
-    expect(host.textContent).toContain("SIBLING AGENTS (4)");
+    expect(host.textContent).toContain("AGENTS (4)");
 
     const backBtn = findButton("Back to Lead, Auth refactor")!;
     expect(backBtn).toBeDefined();
@@ -311,7 +311,7 @@ describe("SiblingSwitcherMenu", () => {
         />,
       ),
     );
-    expect(host.textContent).toContain("SIBLING AGENTS (0)");
-    expect(host.textContent).toContain("No sibling agents");
+    expect(host.textContent).toContain("AGENTS (0)");
+    expect(host.textContent).toContain("No agents");
   });
 });

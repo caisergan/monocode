@@ -318,15 +318,101 @@ describe("remote host API", () => {
   });
   it("retries model discovery after a provider becomes available", async () => {
     const s = await setup();
+    modelProbe.mockClear();
     modelProbe.mockRejectedValueOnce(new Error("Login required"));
     modelProbe.mockResolvedValueOnce([{ id: "codex:test", name: "Test" }]);
     const first = await s.call("models.list", { projectId: s.project.id });
     expect(first.value.result.errors.codex).toBe("Login required");
-    const second = await s.call("models.list", { projectId: s.project.id });
+    // A refresh from the model picker asks again at once.
+    const second = await s.call("models.list", {
+      projectId: s.project.id,
+      refresh: true,
+    });
     expect(second.value.result.models.codex).toEqual([
       { id: "codex:test", name: "Test" },
     ]);
     expect(modelProbe).toHaveBeenCalledTimes(2);
+  });
+  it("waits before probing a failed provider again", async () => {
+    const s = await setup();
+    modelProbe.mockClear();
+    modelProbe.mockRejectedValueOnce(new Error("catalog probe exited"));
+    modelProbe.mockResolvedValueOnce([{ id: "codex:test", name: "Test" }]);
+    const list = async () =>
+      (await s.call("models.list", { projectId: s.project.id })).value.result;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      expect((await list()).errors.codex).toBe("catalog probe exited");
+      vi.setSystemTime(Date.now() + 10_000);
+      expect((await list()).errors.codex).toBe("catalog probe exited");
+      expect(modelProbe).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 30_000);
+      expect((await list()).models.codex).toEqual([
+        { id: "codex:test", name: "Test" },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(modelProbe).toHaveBeenCalledTimes(2);
+  });
+  it("gzips large responses for clients that accept it", async () => {
+    const s = await setup();
+    const created = await s.call("commands.dispatch", {
+      type: "create",
+      commandId: "gzip-create",
+      projectId: s.project.id,
+      harness: "codex",
+      model: "codex:test",
+      runtimeMode: "supervised",
+    });
+    const sessionId = created.value.result.sessionId;
+    const text = "a long prompt ".repeat(8_000);
+    await s.call("commands.dispatch", {
+      type: "send",
+      commandId: "gzip-send",
+      sessionId,
+      text,
+    });
+    const raw = (acceptEncoding?: string) =>
+      new Promise<{ encoding?: string; bytes: number }>((resolve, reject) => {
+        const req = request(
+          s.url,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${s.first.token}`,
+              ...(acceptEncoding ? { "Accept-Encoding": acceptEncoding } : {}),
+            },
+          },
+          (response) => {
+            let bytes = 0;
+            response.on("data", (chunk: Buffer) => (bytes += chunk.length));
+            response.on("end", () =>
+              resolve({
+                encoding: response.headers["content-encoding"],
+                bytes,
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end(
+          JSON.stringify({
+            version: 1,
+            environmentId: s.store.environmentId,
+            method: "sessions.sync",
+            params: { sessionId },
+          }),
+        );
+      });
+    const plain = await raw();
+    const compressed = await raw("gzip, deflate");
+    expect(plain.encoding).toBeUndefined();
+    expect(compressed.encoding).toBe("gzip");
+    expect(compressed.bytes * 4).toBeLessThan(plain.bytes);
+    // fetch decompresses, so ordinary callers see the same JSON.
+    const synced = await s.call("sessions.sync", { sessionId });
+    expect(synced.value.result.value.session.blocks.at(-1).text).toBe(text);
   });
   it("advertises newer providers only to desktops that request them", async () => {
     const s = await setup(["codex", "cursor"]);

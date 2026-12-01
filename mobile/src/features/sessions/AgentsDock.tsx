@@ -165,7 +165,7 @@ function findRequestForAgent(
  * Merges `orchestration.agents` with any pending `requests` so blocked requests
  * always surface in priority order even if the roster snapshot lags by a frame.
  */
-function mergeAgentsWithRequests(
+export function mergeAgentsWithRequests(
   agents: readonly AgentEntry[],
   requests: readonly AgentRequest[],
 ): AgentEntry[] {
@@ -191,7 +191,8 @@ function mergeAgentsWithRequests(
         sessionId: request.sessionId,
         name: request.name,
         title: request.title,
-        harness: "claude",
+        // Older desktops and hosts leave a request's provider out.
+        harness: request.harness ?? "claude",
         status: "blocked",
         waiting: request.kind,
       });
@@ -199,6 +200,26 @@ function mergeAgentsWithRequests(
   }
 
   return sortAgentsByPriority(merged);
+}
+
+const agentKey = (agent: AgentEntry) => agent.sessionId ?? `name:${agent.name}`;
+
+/** How a round's agents ended, read from the roster now. */
+export function settledOutcomes(
+  round: readonly AgentEntry[],
+  agents: readonly AgentEntry[],
+): Omit<SettledBannerState, "id"> {
+  const now = new Map(agents.map((agent) => [agentKey(agent), agent]));
+  let failed = 0;
+  let stopped = 0;
+  for (const agent of round) {
+    const current = now.get(agentKey(agent));
+    const outcome =
+      current?.status === "closed" ? current.outcome : current?.status;
+    if (outcome === "failed") failed += 1;
+    else if (outcome === "stopped") stopped += 1;
+  }
+  return { count: round.length, failed, stopped };
 }
 
 function settledSummaryTitle(summary: SettledBannerState): string {
@@ -299,6 +320,15 @@ export function AgentsDock({
   const [prevLiveCount, setPrevLiveCount] = useState(liveAgents.length);
   const [settled, setSettled] = useState<SettledBannerState | null>(null);
   const [settledVisible, setSettledVisible] = useState(false);
+  // Every agent live since the deck last emptied: the round the handoff sums
+  // up, including ones that finished while others still worked.
+  const [round, setRound] = useState<AgentEntry[]>(liveAgents);
+  if (liveAgents.length > 0) {
+    const base = prevLiveCount === 0 ? [] : round;
+    const known = new Set(base.map(agentKey));
+    const added = liveAgents.filter((agent) => !known.has(agentKey(agent)));
+    if (added.length > 0 || base !== round) setRound([...base, ...added]);
+  }
 
   if (liveAgents.length !== prevLiveCount) {
     const wasLive = prevLiveCount > 0;
@@ -307,10 +337,10 @@ export function AgentsDock({
       if (settled !== null) setSettled(null);
       if (settledVisible) setSettledVisible(false);
     } else if (wasLive && !open && !keyboardUp && !hasLeadBlockingCard) {
-      const count = done.length > 0 ? done.length : prevLiveCount;
-      const failed = done.filter((agent) => agent.status === "failed").length;
-      const stopped = done.filter((agent) => agent.status === "stopped").length;
-      setSettled({ id: (settled?.id ?? 0) + 1, count, failed, stopped });
+      // Only this round's agents: ones settled in earlier rounds and still
+      // open aren't part of this handoff.
+      const outcomes = settledOutcomes(round, sortedAgents);
+      setSettled({ id: (settled?.id ?? 0) + 1, ...outcomes });
       setSettledVisible(true);
     }
   }

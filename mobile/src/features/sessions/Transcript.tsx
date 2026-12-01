@@ -417,7 +417,8 @@ export function Transcript({
               <TranscriptTurn
                 turn={item}
                 agent={agent}
-                delegatedFrom={delegatedFrom}
+                // Only the opening turn reads it, so the rest keep their memo.
+                delegatedFrom={!hasOlder && index === 0 ? delegatedFrom : undefined}
                 isFirstTurn={!hasOlder && index === 0}
                 onError={showError}
               />

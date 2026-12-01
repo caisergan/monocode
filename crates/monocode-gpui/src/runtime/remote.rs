@@ -19,6 +19,9 @@ fn update(status: impl Into<String>, finished: bool) -> Update {
         turn_ready: false,
         follow_up_delivered: vec![],
         follow_up_errors: vec![],
+        follow_up_deferred: vec![],
+        requeue: None,
+        outbox_pending: None,
         delivered: None,
         start: 0,
         rows: vec![],
@@ -212,6 +215,177 @@ fn dispatch_outbox(
         commit(store, binding, durable)?;
     }
     Ok(())
+}
+/// A mid-turn message on its way to the host.
+struct PendingSteer {
+    message: String,
+    command: Value,
+    /// In the outbox; its receipt has not arrived yet.
+    attempted: bool,
+}
+fn host_rejected(error: &str) -> bool {
+    error.starts_with("Host rejected request:")
+}
+/// The host refused a steer because its turn is over; the message goes as
+/// the next turn.
+fn turn_finished(error: &str) -> bool {
+    host_rejected(error)
+        && (error.contains("has finished") || error.contains("finished or replaced turn"))
+}
+/// The host refused a send because one of its turns is running.
+fn host_turn_running(error: &str) -> bool {
+    host_rejected(error)
+        && (error.contains("already running") || error.contains("Wait for the current turn"))
+}
+/// Whether a `configure` would change nothing the host's recent sync shows.
+fn same_configuration(configure: &Value, snapshot: &Value) -> bool {
+    let session = &snapshot["session"];
+    configure["model"] == session["model"]
+        && configure["modelSettings"] == session["modelSettings"]
+        && configure["runtimeMode"] == session["runtimeMode"]
+}
+/// Writes the observer's part of a remote session into the stored record:
+/// the turn's state and the host's metadata. Local choices made meanwhile,
+/// such as a pin or an archive, stay as stored.
+fn journal_observed(store: &Database, binding: &RemoteSession) -> Result<(), String> {
+    let store = locked(store)?;
+    let mut stored = store
+        .remote_session(binding.summary.id)?
+        .unwrap_or_else(|| binding.clone());
+    stored.session_id = binding.session_id.clone();
+    stored.outbox = binding.outbox.clone();
+    stored.uploads = binding.uploads.clone();
+    stored.rejected = binding.rejected.clone();
+    stored.running = binding.running;
+    stored.needs_input = binding.needs_input;
+    stored.orchestration = binding.orchestration.clone();
+    stored.summary.title = binding.summary.title.clone();
+    stored.summary.provider_id = binding.summary.provider_id.clone();
+    stored.summary.updated_at = binding.summary.updated_at;
+    stored.summary.has_messages |= binding.summary.has_messages;
+    store.save_remote_session(&stored)
+}
+fn take_pending(pending: &mut Vec<PendingSteer>, command_id: &str) -> Option<String> {
+    let index = pending
+        .iter()
+        .position(|steer| steer.command["commandId"].as_str() == Some(command_id))?;
+    Some(pending.remove(index).message)
+}
+/// Removes a steer from both queues, returning its message.
+fn take_steer(
+    pending: &mut Vec<PendingSteer>,
+    binding: &mut RemoteSession,
+    command_id: &str,
+) -> Option<String> {
+    binding
+        .outbox
+        .retain(|queued| queued["commandId"].as_str() != Some(command_id));
+    binding
+        .uploads
+        .retain(|upload| upload.command_id != command_id);
+    take_pending(pending, command_id)
+}
+/// Sends one command and checks its receipt.
+fn dispatch_command(
+    client: &monocode_core::remote::Connections,
+    machine: &str,
+    binding: &RemoteSession,
+    command: &Value,
+) -> Result<(), String> {
+    let receipt = client.request(machine, "commands.dispatch", command.clone())?;
+    if receipt["commandId"] != command["commandId"] {
+        return Err("Host returned a receipt for another command".into());
+    }
+    if receipt["sessionId"].as_str() != binding.session_id.as_deref() {
+        return Err("Host returned a receipt for another session".into());
+    }
+    Ok(())
+}
+/// Commands an observed turn sends itself. A send waiting for its receipt is
+/// left to an explicit Retry, so observing never replays it.
+fn observer_command(command: &Value) -> bool {
+    matches!(
+        command["type"].as_str(),
+        Some("steer" | "approve" | "answer" | "cancel")
+    )
+}
+/// Sends a running turn's own queued commands in order until one gets no
+/// answer, which keeps its ID for the next sync. A refused command leaves
+/// the queue: a steer refused because the turn finished goes as the next
+/// turn, another refused steer fails, and a refused decision is moot.
+fn flush_observed(
+    client: &monocode_core::remote::Connections,
+    machine: &str,
+    binding: &mut RemoteSession,
+    pending: &mut Vec<PendingSteer>,
+    next: &mut Update,
+) {
+    let mut index = 0;
+    while let Some(command) = binding.outbox.get(index).cloned() {
+        if !observer_command(&command) {
+            index += 1;
+            continue;
+        }
+        let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
+        if binding
+            .uploads
+            .iter()
+            .any(|upload| upload.command_id == command_id)
+        {
+            break;
+        }
+        let steer = command["type"] == "steer";
+        match dispatch_command(client, machine, binding, &command) {
+            Ok(()) => {
+                binding.outbox.remove(index);
+                if steer && let Some(message) = take_pending(pending, &command_id) {
+                    next.follow_up_delivered.push(message);
+                }
+            }
+            Err(error) if host_rejected(&error) => {
+                binding.outbox.remove(index);
+                binding
+                    .uploads
+                    .retain(|upload| upload.command_id != command_id);
+                if steer && let Some(message) = take_pending(pending, &command_id) {
+                    if turn_finished(&error) {
+                        next.follow_up_deferred.push(message);
+                    } else {
+                        next.follow_up_errors.push((message, error));
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+/// Settles mid-turn messages when observation ends. One never sent goes as
+/// the next turn. One sent without an answer may have reached the agent, so
+/// it is reported instead of being sent twice.
+fn settle_unsent(
+    pending: &mut Vec<PendingSteer>,
+    binding: &mut RemoteSession,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut deferred = Vec::new();
+    let mut unconfirmed = Vec::new();
+    for steer in pending.drain(..) {
+        let command_id = steer.command["commandId"].as_str().unwrap_or_default();
+        binding
+            .outbox
+            .retain(|queued| queued["commandId"].as_str() != Some(command_id));
+        binding
+            .uploads
+            .retain(|upload| upload.command_id != command_id);
+        if steer.attempted {
+            unconfirmed.push((
+                steer.message,
+                "The host did not confirm this message before the turn ended. Check the conversation before sending it again.".into(),
+            ));
+        } else {
+            deferred.push(steer.message);
+        }
+    }
+    (deferred, unconfirmed)
 }
 const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 const ATTACHMENT_CHUNK_BYTES: usize = 512 * 1024;
@@ -712,7 +886,9 @@ pub(crate) fn run_with_client(
             // Fetch environment capabilities once. If the host is unreachable,
             // journal the command for Retry and recompute context/appAccess
             // once `environment.describe` succeeds during retry (no duplicate call).
-            let described = client.request(&machine.id, "environment.describe", json!({}));
+            // A descriptor from the last half minute is current enough; a
+            // send no longer waits for its own describe round trip.
+            let described = client.describe(&machine.id, Duration::from_secs(30));
             let host_orchestration = described.as_ref().is_ok_and(|descriptor| {
                 has_capability(
                     descriptor,
@@ -747,12 +923,15 @@ pub(crate) fn run_with_client(
                 }
                 binding.outbox.push(create);
             } else {
-                let mut configure = command("configure", binding.session_id.as_deref());
-                configure["model"] =
-                    json!(host_model(&summary.provider, settings.model.as_deref())?);
-                configure["modelSettings"] = json!(model_settings(&summary.provider, &settings));
-                configure["runtimeMode"] = json!(settings.access.id());
-                binding.outbox.push(configure);
+                let session = binding.session_id.clone().unwrap_or_default();
+                let configure = configure_command(&summary.provider, &settings, &session)?;
+                // Skip the round trip when the host's sync from moments ago
+                // already shows these settings.
+                let current =
+                    client.recent_snapshot(&machine.id, &session, Duration::from_secs(10));
+                if !current.is_some_and(|snapshot| same_configuration(&configure, &snapshot)) {
+                    binding.outbox.push(configure);
+                }
             }
             let operation = action["type"].as_str().unwrap_or("send");
             let operation = if prompt.trim() == "/compact" {
@@ -829,22 +1008,19 @@ pub(crate) fn run_with_client(
             } else if operation == "removeDraft" {
                 send["draftBlockId"] = action["draftBlockId"].clone();
             }
-            relay = send["appAccess"] == true
-                || (host_orchestration && remote_app_access(&settings));
+            relay =
+                send["appAccess"] == true || (host_orchestration && remote_app_access(&settings));
             binding.outbox.push(send);
             binding.rejected = None;
             binding.summary.has_messages = true;
             binding.summary.updated_at = monocode_core::time::now_ms();
             journal(&store, &binding)?;
             let descriptor = described?;
-            if !descriptor["providers"]
-                .as_array()
-                .is_some_and(|providers| {
-                    providers
-                        .iter()
-                        .any(|provider| provider.as_str() == Some(&summary.provider))
-                })
-            {
+            if !descriptor["providers"].as_array().is_some_and(|providers| {
+                providers
+                    .iter()
+                    .any(|provider| provider.as_str() == Some(&summary.provider))
+            }) {
                 return Err(format!(
                     "{} is not installed on this machine",
                     summary.provider
@@ -854,14 +1030,11 @@ pub(crate) fn run_with_client(
             // Recompute context/appAccess (or host orchestration mode) once
             // `environment.describe` succeeds after a disconnect before dispatch.
             let descriptor = client.request(&machine.id, "environment.describe", json!({}))?;
-            if !descriptor["providers"]
-                .as_array()
-                .is_some_and(|providers| {
-                    providers
-                        .iter()
-                        .any(|provider| provider.as_str() == Some(&summary.provider))
-                })
-            {
+            if !descriptor["providers"].as_array().is_some_and(|providers| {
+                providers
+                    .iter()
+                    .any(|provider| provider.as_str() == Some(&summary.provider))
+            }) {
                 return Err(format!(
                     "{} is not installed on this machine",
                     summary.provider
@@ -900,9 +1073,34 @@ pub(crate) fn run_with_client(
                 journal(&store, &binding)?;
             }
         }
+        let mut requeued = None;
         if !attaching {
             upload_pending(&client, &machine.id, &store, &mut binding)?;
-            dispatch_outbox(&client, &machine.id, &store, &mut binding)?;
+            if let Err(error) = dispatch_outbox(&client, &machine.id, &store, &mut binding) {
+                // The host was already running a turn this desktop had not
+                // seen (started from a phone, by the host, or before a
+                // reconnect). The message joins the queue and steers that turn
+                // instead of failing as a rejected send.
+                let plain_send = action["type"] == "send"
+                    && action.get("draftBlockId").is_none()
+                    && action.get("planBlockId").is_none()
+                    && !handed_off
+                    && prompt.trim() != "/compact";
+                if !retrying && plain_send && host_turn_running(&error) {
+                    binding.rejected = None;
+                    binding.outbox.clear();
+                    binding.uploads.clear();
+                    journal(&store, &binding)?;
+                    requeued = Some((
+                        prompt.clone(),
+                        settings.attachments.clone(),
+                        settings.internal_message,
+                    ));
+                    relay = remote_app_access(&settings);
+                } else {
+                    return Err(error);
+                }
+            }
         }
         if handed_off {
             // The host holds the recap now; the composer card goes.
@@ -919,25 +1117,32 @@ pub(crate) fn run_with_client(
             .session_id
             .clone()
             .ok_or("No remote session has been started")?;
-        let mut known = None;
+        let mut known: Option<Value> = None;
         let mut seen_approvals = HashSet::new();
         let mut seen_questions = HashSet::new();
         let mut last_revision = None;
-        let mut control_commands = Vec::<Value>::new();
         let mut stopping_run = None::<String>;
-        // Messages handed to the running turn, and the ones it refused.
-        let mut steered = Vec::<String>::new();
-        let mut steer_errors = Vec::<(String, String)>::new();
-        let mut steering = Vec::<(String, Value)>::new();
+        // Mid-turn messages on their way to the host, oldest first.
+        let mut pending_steers = Vec::<PendingSteer>::new();
+        let mut reported_outbox = None::<bool>;
+        let mut journaled = serde_json::to_string(&binding).unwrap_or_default();
         let backoff_ms: &[u64] = if cfg!(test) {
             &[10, 10, 10, 10]
         } else {
             &[250, 500, 1000, 1500]
         };
+        // The last transcript goes to the connection's cache, so the refresh
+        // after this turn asks the host only for what changed.
+        let keep = |snapshot: Option<Value>| {
+            if let Some(snapshot) = snapshot {
+                client.remember_snapshot(&machine.id, &id, Arc::new(snapshot));
+            }
+        };
         loop {
             // Cancel is explicit Stop. Dropping the desktop receiver simply
             // ends observation, leaving the host process and run untouched.
             if tx.is_closed() {
+                keep(known);
                 return Ok(());
             }
             let snapshot = {
@@ -947,6 +1152,7 @@ pub(crate) fn run_with_client(
                         Ok(snapshot) => break snapshot,
                         Err(error) => {
                             if tx.is_closed() {
+                                keep(known);
                                 return Ok(());
                             }
                             if attempt < backoff_ms.len() && !cancel.load(Ordering::Relaxed) {
@@ -960,7 +1166,12 @@ pub(crate) fn run_with_client(
                                 update(format!("Disconnected from host: {error}"), true);
                             detached.detached = true;
                             detached.start = latest_rows.len();
+                            (detached.follow_up_deferred, detached.follow_up_errors) =
+                                settle_unsent(&mut pending_steers, &mut binding);
+                            detached.outbox_pending = Some(!binding.outbox.is_empty());
+                            let _ = journal_observed(&store, &binding);
                             let _ = tx.send_blocking(detached);
+                            keep(known);
                             return Ok(());
                         }
                     }
@@ -971,11 +1182,11 @@ pub(crate) fn run_with_client(
             let current_approvals = approvals(&snapshot);
             let current_question = question(&snapshot);
             let mut next = update(if running { "Working…" } else { "Ready" }, !running);
-            // A running remote turn takes queued messages from here on.
+            // A running remote turn takes queued messages from here on. The
+            // host holds one its agent cannot take yet and retries it.
             next.turn_ready = running;
             next.start = latest_rows.len();
-            next.follow_up_delivered = std::mem::take(&mut steered);
-            next.follow_up_errors = std::mem::take(&mut steer_errors);
+            next.requeue = requeued.take();
             if let Some(orch) = snapshot
                 .get("orchestration")
                 .or_else(|| snapshot["session"].get("orchestration"))
@@ -1038,10 +1249,149 @@ pub(crate) fn run_with_client(
             binding.summary.updated_at = snapshot["updatedAt"]
                 .as_u64()
                 .unwrap_or(binding.summary.updated_at);
-            journal(&store, &binding)?;
+            // Take what the composer handed over since the last sync, even
+            // when the turn just ended, so no message is dropped here.
+            while let Ok(control) = controls.try_recv() {
+                if let Decision::Steer(message) = &control.decision {
+                    // sessions.steer: the host records the message in the
+                    // transcript and the agent reads it now.
+                    let mut steer = command("steer", Some(&id));
+                    steer["runId"] = snapshot["runId"].clone();
+                    steer["text"] = json!(message.text);
+                    if message.internal {
+                        steer["internal"] = json!(true);
+                        steer["origin"] = json!("orchestration");
+                    }
+                    match prepare_for_session(
+                        &client,
+                        &machine.id,
+                        &binding.project.environment_id,
+                        &message.attachments,
+                        steer["commandId"].as_str().unwrap_or_default(),
+                    ) {
+                        Ok((references, uploads)) => {
+                            if !references.is_empty() {
+                                steer["attachments"] = json!(references);
+                            }
+                            binding.uploads.extend(uploads);
+                            pending_steers.push(PendingSteer {
+                                message: message.id.clone(),
+                                command: steer,
+                                attempted: false,
+                            });
+                        }
+                        Err(error) => next.follow_up_errors.push((message.id.clone(), error)),
+                    }
+                    continue;
+                }
+                if !running {
+                    // The turn these answered has ended.
+                    continue;
+                }
+                let mut decision = command("approve", Some(&id));
+                decision["runId"] = snapshot["runId"].clone();
+                let Ok(request) = control.id.parse::<i64>() else {
+                    continue;
+                };
+                decision["requestId"] = json!(request);
+                match control.decision {
+                    Decision::Allow | Decision::Session => decision["decision"] = json!("allow"),
+                    Decision::Deny
+                        if current_question
+                            .as_ref()
+                            .is_some_and(|q| q.id == control.id) =>
+                    {
+                        decision["type"] = json!("answer");
+                        decision["reply"] = json!({"kind":"skipped"});
+                    }
+                    Decision::Deny => decision["decision"] = json!("deny"),
+                    Decision::Answer(answers) => {
+                        let Some(question) =
+                            current_question.as_ref().filter(|q| q.id == control.id)
+                        else {
+                            continue;
+                        };
+                        decision["type"] = json!("answer");
+                        decision["reply"] = reply(question, answers);
+                    }
+                    Decision::KeepOpen | Decision::StopAgent => continue,
+                    Decision::Steer(_) => unreachable!("steers are handled above"),
+                }
+                binding.outbox.push(decision);
+            }
+            if running {
+                if cancel.load(Ordering::Relaxed) && stopping_run.is_none() {
+                    let run_id = snapshot["runId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or("Running host session has no run identity")?;
+                    let mut stop = command("cancel", Some(&id));
+                    stop["runId"] = json!(run_id);
+                    binding.outbox.push(stop);
+                    stopping_run = Some(run_id.into());
+                }
+                // Steers go out behind any command still waiting for its
+                // receipt, in order.
+                for steer in pending_steers.iter_mut().filter(|steer| !steer.attempted) {
+                    steer.attempted = true;
+                    binding.outbox.push(steer.command.clone());
+                }
+                // A file that did not upload fails only its own message.
+                if let Err(error) = upload_pending(&client, &machine.id, &store, &mut binding) {
+                    let failed = binding
+                        .uploads
+                        .first()
+                        .map(|upload| upload.command_id.clone())
+                        .unwrap_or_default();
+                    if let Some(message) = take_steer(&mut pending_steers, &mut binding, &failed) {
+                        next.follow_up_errors.push((message, error));
+                    }
+                }
+                flush_observed(
+                    &client,
+                    &machine.id,
+                    &mut binding,
+                    &mut pending_steers,
+                    &mut next,
+                );
+            } else {
+                // The turn ended: a message it never received goes as the
+                // next turn. One sent without an answer is asked about once
+                // more; its repeated ID returns the host's first receipt.
+                flush_observed(
+                    &client,
+                    &machine.id,
+                    &mut binding,
+                    &mut pending_steers,
+                    &mut next,
+                );
+                let (deferred, unconfirmed) = settle_unsent(&mut pending_steers, &mut binding);
+                next.follow_up_deferred.extend(deferred);
+                next.follow_up_errors.extend(unconfirmed);
+                // Decisions for the ended turn are moot.
+                binding.outbox.retain(|queued| {
+                    !matches!(
+                        queued["type"].as_str(),
+                        Some("approve" | "answer" | "cancel")
+                    )
+                });
+            }
+            let outbox_pending = !binding.outbox.is_empty();
+            if reported_outbox != Some(outbox_pending) {
+                next.outbox_pending = Some(outbox_pending);
+                reported_outbox = Some(outbox_pending);
+            }
+            // The observer writes only what changed, merged into the stored
+            // record, so a pin, archive or rename meanwhile is kept.
+            let current = serde_json::to_string(&binding).unwrap_or_default();
+            if current != journaled {
+                journal_observed(&store, &binding)?;
+                journaled = current;
+            }
             tx.send_blocking(next).map_err(|_| "Window closed")?;
             last_revision = revision;
             if !running {
+                keep(Some(snapshot));
                 break;
             }
             if relay && should_poll_app_pending(&snapshot) {
@@ -1067,101 +1417,10 @@ pub(crate) fn run_with_client(
                     }
                 }
             }
-            if cancel.load(Ordering::Relaxed) && stopping_run.is_none() {
-                let run_id = snapshot["runId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or("Running host session has no run identity")?;
-                let mut stop = command("cancel", Some(&id));
-                stop["runId"] = json!(run_id);
-                control_commands.push(stop);
-                stopping_run = Some(run_id.into());
-            }
-            while let Ok(control) = controls.try_recv() {
-                if let Decision::Steer(message) = &control.decision {
-                    // sessions.steer: the host records the message in the
-                    // transcript and the agent reads it now.
-                    let mut steer = command("steer", Some(&id));
-                    steer["runId"] = snapshot["runId"].clone();
-                    steer["text"] = json!(message.text);
-                    if message.internal {
-                        steer["internal"] = json!(true);
-                        steer["origin"] = json!("orchestration");
-                    }
-                    match prepare_for_session(
-                        &client,
-                        &machine.id,
-                        &binding.project.environment_id,
-                        &message.attachments,
-                        steer["commandId"].as_str().unwrap_or_default(),
-                    ) {
-                        Ok((references, uploads)) => {
-                            if !references.is_empty() {
-                                steer["attachments"] = json!(references);
-                            }
-                            binding.uploads.extend(uploads);
-                            steering.push((message.id.clone(), steer));
-                        }
-                        Err(error) => steer_errors.push((message.id.clone(), error)),
-                    }
-                    continue;
-                }
-                let mut next = command("approve", Some(&id));
-                next["runId"] = snapshot["runId"].clone();
-                next["requestId"] = json!(
-                    control
-                        .id
-                        .parse::<i64>()
-                        .map_err(|_| "Invalid host request ID")?
-                );
-                match control.decision {
-                    Decision::Allow | Decision::Session => next["decision"] = json!("allow"),
-                    Decision::Deny
-                        if current_question
-                            .as_ref()
-                            .is_some_and(|q| q.id == control.id) =>
-                    {
-                        next["type"] = json!("answer");
-                        next["reply"] = json!({"kind":"skipped"});
-                    }
-                    Decision::Deny => next["decision"] = json!("deny"),
-                    Decision::Answer(answers) => {
-                        let question = current_question
-                            .as_ref()
-                            .filter(|q| q.id == control.id)
-                            .ok_or("Host question is no longer pending")?;
-                        next["type"] = json!("answer");
-                        next["reply"] = reply(question, answers);
-                    }
-                    Decision::KeepOpen | Decision::StopAgent => continue,
-                    Decision::Steer(_) => unreachable!("steers are handled above"),
-                }
-                control_commands.push(next);
-            }
-            for command in control_commands.drain(..) {
-                binding.outbox.push(command);
-                journal(&store, &binding)?;
-                dispatch_outbox(&client, &machine.id, &store, &mut binding)?;
-            }
-            for (message, steer) in steering.drain(..) {
-                upload_pending(&client, &machine.id, &store, &mut binding)?;
-                binding.outbox.push(steer);
-                journal(&store, &binding)?;
-                // A turn that refuses the message (it just ended, or the agent
-                // cannot take one) returns it to a paused queue.
-                match dispatch_outbox(&client, &machine.id, &store, &mut binding) {
-                    Ok(()) => steered.push(message),
-                    Err(error) => {
-                        binding.outbox.retain(|queued| queued["type"] != "steer");
-                        binding.rejected = None;
-                        journal(&store, &binding)?;
-                        steer_errors.push((message, error));
-                    }
-                }
-            }
             known = Some(snapshot);
             for _ in 0..15 {
                 if tx.is_closed() {
+                    keep(known);
                     return Ok(());
                 }
                 if cancel.load(Ordering::Relaxed) && stopping_run.is_none() {
