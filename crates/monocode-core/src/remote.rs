@@ -4,6 +4,7 @@ pub mod attachments;
 pub mod host_source;
 mod host_tools;
 pub mod protocol;
+mod snapshots;
 mod ssh;
 pub mod ssh_askpass;
 pub mod worktrees;
@@ -84,6 +85,10 @@ pub struct Connections {
     cache: Mutex<ConnectionCache>,
     tunnels: Tunnels,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
+    /// Each machine's last default `environment.describe`, for callers that can
+    /// use a recent one instead of another round trip.
+    descriptors: Mutex<HashMap<String, (Instant, Value)>>,
+    snapshots: Mutex<snapshots::Snapshots>,
 }
 
 impl Connections {
@@ -95,7 +100,64 @@ impl Connections {
             cache: Mutex::new(ConnectionCache::default()),
             tunnels: Tunnels::default(),
             jobs: Mutex::new(HashMap::new()),
+            descriptors: Mutex::new(HashMap::new()),
+            snapshots: Mutex::new(snapshots::Snapshots::default()),
         }
+    }
+
+    fn lock_snapshots(&self) -> std::sync::MutexGuard<'_, snapshots::Snapshots> {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keeps a session's latest transcript so its next load asks the host only
+    /// for what changed. The newer of the kept and given copies wins.
+    pub fn remember_snapshot(&self, machine_id: &str, session_id: &str, snapshot: Arc<Value>) {
+        if snapshot.is_object() {
+            self.lock_snapshots()
+                .insert(machine_id, session_id, snapshot);
+        }
+    }
+
+    pub(crate) fn remembered_snapshot(
+        &self,
+        machine_id: &str,
+        session_id: &str,
+    ) -> Option<Arc<Value>> {
+        self.lock_snapshots().get(machine_id, session_id)
+    }
+
+    /// The kept transcript when it was stored within `max_age`, for a caller
+    /// that needs the host's current settings rather than any base.
+    pub fn recent_snapshot(
+        &self,
+        machine_id: &str,
+        session_id: &str,
+        max_age: Duration,
+    ) -> Option<Arc<Value>> {
+        self.lock_snapshots()
+            .get_within(machine_id, session_id, max_age)
+    }
+
+    pub fn forget_snapshot(&self, machine_id: &str, session_id: &str) {
+        self.lock_snapshots().remove(machine_id, session_id);
+    }
+
+    /// The machine's descriptor when one was read within `max_age`, otherwise
+    /// a fresh `environment.describe`.
+    pub fn describe(&self, machine_id: &str, max_age: Duration) -> Result<Value, String> {
+        if let Some((read, descriptor)) = self
+            .descriptors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(machine_id)
+        {
+            if read.elapsed() < max_age {
+                return Ok(descriptor.clone());
+            }
+        }
+        self.request(machine_id, "environment.describe", json!({}))
     }
 
     fn lock_cache(&self) -> std::sync::MutexGuard<'_, ConnectionCache> {
@@ -409,6 +471,21 @@ fn rpc(
     rpc_with_timeout(endpoint, token, environment_id, method, params, timeout)
 }
 
+/// One pool for every host: through an SSH tunnel each new connection opens a
+/// new SSH channel, which costs a round trip before the request is sent.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(5))
+            .max_idle_connections_per_host(8)
+            .build()
+    })
+}
+
+const INCOMPLETE: &str = "The host request did not complete. Retry to confirm its result.";
+
 fn rpc_with_timeout(
     endpoint: &str,
     token: &str,
@@ -417,17 +494,16 @@ fn rpc_with_timeout(
     params: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(timeout)
-        .build();
-    let payload = json!({ "version": 1, "environmentId": environment_id, "method": method, "params": params });
-    let response = agent
+    let payload = json!({ "version": 1, "environmentId": environment_id, "method": method, "params": params })
+        .to_string();
+    // A pooled connection the host closed while idle is dropped or retried
+    // by ureq itself before the request is written.
+    let response = agent()
         .post(&format!("{endpoint}/rpc"))
+        .timeout(timeout)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
-        .send_string(&payload.to_string());
+        .send_string(&payload);
     let response = match response {
         Ok(response) => response,
         Err(ureq::Error::Status(_, response)) => response,
@@ -436,9 +512,7 @@ fn rpc_with_timeout(
                 "Machine is unreachable. Check the host and SSH tunnel, then reconnect.".into(),
             )
         }
-        Err(_) => {
-            return Err("The host request did not complete. Retry to confirm its result.".into())
-        }
+        Err(_) => return Err(INCOMPLETE.into()),
     };
     let status = response.status();
     let mut bytes = Vec::new();
@@ -461,6 +535,25 @@ fn rpc_with_timeout(
         .get("result")
         .cloned()
         .ok_or_else(|| "Invalid host response".into())
+}
+
+/// Whether the host answers a small request on a new connection within a few
+/// seconds, which tells a slow request from a dead SSH link.
+fn tunnel_answers(endpoint: &str, token: &str, environment_id: &str) -> bool {
+    let payload = json!({ "version": 1, "environmentId": environment_id,
+        "method": "environment.describe", "params": {"supportedProviders": protocol::supported_providers()} });
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .max_idle_connections(0)
+        .timeout_connect(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .post(&format!("{endpoint}/rpc"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .send_string(&payload.to_string())
+        // Any HTTP answer, even an error, proves the link carries requests.
+        .map_or_else(|error| matches!(error, ureq::Error::Status(..)), |_| true)
 }
 
 // Only a refused connection proves the local forwarding listener is gone.
@@ -580,7 +673,16 @@ impl Connections {
         };
         self.update_cached_machines(public_machines);
         self.tunnels.remove(machine_id);
+        self.forget_machine_state(machine_id);
         Ok(())
+    }
+
+    fn forget_machine_state(&self, machine_id: &str) {
+        self.descriptors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(machine_id);
+        self.lock_snapshots().clear_machine(machine_id);
     }
 
     /// Probes one machine's health via `environment.describe` and updates the
@@ -599,6 +701,10 @@ impl Connections {
         method: &str,
         mut params: Value,
     ) -> Result<Value, String> {
+        // Only a describe for the default providers is reused by `describe`;
+        // other lists filter `providers` differently.
+        let default_describe =
+            method == "environment.describe" && params.get("supportedProviders").is_none();
         if method == "environment.describe" {
             let values = params
                 .as_object_mut()
@@ -637,12 +743,15 @@ impl Connections {
                 method,
                 params,
             );
-            if response
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.starts_with("Machine is unreachable"))
-            {
-                if let Some(lease) = &tunnel_lease {
+            if let (Err(error), Some(lease)) = (&response, &tunnel_lease) {
+                // A refused connection means the forwarding listener is gone. A
+                // request that never completed may mean the SSH link died while
+                // ssh still listens (after sleep or a network change); ssh only
+                // notices after its keepalives fail, so ask on a new connection.
+                if error.starts_with("Machine is unreachable")
+                    || (error == INCOMPLETE
+                        && !tunnel_answers(endpoint, &machine.token, &machine.environment_id))
+                {
                     self.tunnels.invalidate(&machine.id, lease);
                 }
             }
@@ -660,6 +769,12 @@ impl Connections {
         if method == "environment.describe" {
             match &outcome {
                 Ok(result) if result.get("providers").and_then(Value::as_array).is_some() => {
+                    if default_describe {
+                        self.descriptors
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(machine.id.clone(), (Instant::now(), result.clone()));
+                    }
                     self.record_online(&machine.id, result.clone());
                 }
                 Ok(_) => {}
@@ -1248,7 +1363,10 @@ mod tests {
         let started = std::time::Instant::now();
         let script =
             upload_source_build(Path::new(&data), &target, platform, &job, &askpass).unwrap();
-        eprintln!("{platform:?}: built and uploaded in {:?}", started.elapsed());
+        eprintln!(
+            "{platform:?}: built and uploaded in {:?}",
+            started.elapsed()
+        );
         let output = ssh::run_script(&target, platform, script, &job, &askpass).unwrap();
         eprintln!("installed: {}", output.lines().last().unwrap_or(""));
     }

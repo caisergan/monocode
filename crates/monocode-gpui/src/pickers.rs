@@ -1713,9 +1713,13 @@ impl ModelList {
         }
         if let Some(project) = self.remote_project.clone() {
             self.loading = Kind::ALL.to_vec();
-            let work = cx
-                .background_executor()
-                .spawn(async move { catalog::remote_catalog(&project) });
+            let work = cx.background_executor().spawn(async move {
+                if force {
+                    catalog::refresh_remote_catalog(&project)
+                } else {
+                    catalog::remote_catalog(&project)
+                }
+            });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |this, cx| {

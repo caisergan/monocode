@@ -239,6 +239,18 @@ impl Connections {
                 self.request(machine_id, method, params)
             })
         };
+        // A copy kept from an earlier view or turn turns a full download into
+        // a delta; it is used when it is newer than the caller's.
+        let remembered = self.remembered_snapshot(machine_id, session_id);
+        let known = match (known, remembered.as_deref()) {
+            (Some(known), Some(kept))
+                if super::snapshots::revision(kept) > super::snapshots::revision(known) =>
+            {
+                Some(kept)
+            }
+            (Some(known), _) => Some(known),
+            (None, kept) => kept,
+        };
         let update = sync(
             known
                 .and_then(|value| value.get("revision"))
