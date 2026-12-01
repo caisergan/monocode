@@ -2,7 +2,13 @@ import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import { Markdown } from "@/features/sessions/Markdown";
+import {
+  FileOpener,
+  Markdown,
+  fileLinkChipName,
+  inlineFileName,
+  isFileLink,
+} from "@/features/sessions/Markdown";
 
 const clipboard = vi.hoisted(() => ({ setStringAsync: vi.fn() }));
 vi.mock("expo-clipboard", () => clipboard);
@@ -21,7 +27,9 @@ vi.mock("react-native", () => ({
   Linking: { openURL: vi.fn() },
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+  Text: ({ children, onPress }: { children?: ReactNode; onPress?: () => void }) => (
+    <span onClick={onPress}>{children}</span>
+  ),
   Pressable: ({ children, onPress, accessibilityLabel }: {
     children?: ReactNode; onPress: () => void; accessibilityLabel: string;
   }) => <button onClick={onPress} aria-label={accessibilityLabel}>{children}</button>,
@@ -117,4 +125,32 @@ it("does not confirm when the clipboard resolves false", async () => {
   expect(vi.getTimerCount()).toBe(0);
   await copy();
   expect(buttons()[0].getAttribute("aria-label")).toBe("Copied");
+});
+
+it("renders file symbols for markdown file links including :L ranges and alias citations", () => {
+  expect(inlineFileName("outcomes.py:L1337-L1372")).toBe("outcomes.py");
+  expect(inlineFileName("docs/README.md:L36")).toBe("README.md");
+  expect(isFileLink("file:///repo/outcomes.py#L1337-L1372")).toBe(true);
+  expect(isFileLink("outcomes.py:L1337-L1372")).toBe(true);
+  expect(isFileLink("https://example.com/outcomes.py")).toBe(false);
+  expect(fileLinkChipName("roadmap:L415", "file:///repo/docs/ROADMAP.md#L415")).toBe("ROADMAP.md");
+  expect(fileLinkChipName("v2.1:L42", "file:///repo/prompts/v2.1.md#L42")).toBe("v2.1.md");
+  expect(fileLinkChipName("source", "file:///repo/src/main.rs#L5")).toBeUndefined();
+
+  const opened: string[] = [];
+  act(() =>
+    root.render(
+      <FileOpener value={(path) => opened.push(path)}>
+        <Markdown
+          text={
+            "Check [outcomes.py:L1337-L1372](file:///repo/outcomes.py#L1337-L1372), [roadmap:L415](file:///repo/docs/ROADMAP.md#L415), [`schedule.rs`](file:///repo/schedule.rs#L5), and [main.rs](https://example.com/main.rs)."
+          }
+        />
+      </FileOpener>,
+    ),
+  );
+  const icons = Array.from(container.querySelectorAll("[data-file-icon]")).map((el) =>
+    el.getAttribute("data-file-icon"),
+  );
+  expect(icons).toEqual(["outcomes.py", "ROADMAP.md", "schedule.rs"]);
 });

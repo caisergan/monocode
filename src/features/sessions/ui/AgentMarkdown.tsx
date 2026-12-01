@@ -1141,30 +1141,42 @@ function hasCodeDescendant(value: ReactNode): boolean {
   return hasCodeDescendant(value.props.children);
 }
 
+const FILE_LOCATION_SUFFIX =
+  /(?::(?:\d+(?:(?::|-)\d+)?|L\d+(?::C?\d+|-L?\d+)?)|#L\d+(?:-L?\d+|(?:C|:C?)\d+)?)$/;
+
 function fileLinkChipName(label: string, filePath: string): string | undefined {
   const inline = inlineFileName(label);
   if (inline) return inline;
-  const trimmed = label
-    .trim()
-    .replace(/(?::\d+(?:(?::|-)\d+)?|#L\d+(?:-L\d+)?)$/, "");
+  const text = label.trim();
+  const hasLocation = FILE_LOCATION_SUFFIX.test(text);
+  const trimmed = text.replace(FILE_LOCATION_SUFFIX, "");
   if (!trimmed || /[/\\]$/.test(trimmed)) return undefined;
-  const labelName = trimmed.split(/[/\\]/).filter(Boolean).pop();
   const targetName = filePath.split(/[/\\]/).filter(Boolean).pop();
-  if (!labelName || !targetName || labelName !== targetName) return undefined;
-  return isExtensionlessFileName(targetName) ||
-    /\.[a-z][a-z0-9+-]{0,11}$/i.test(targetName)
-    ? targetName
-    : undefined;
+  if (!targetName) return undefined;
+  const targetIsFile =
+    isExtensionlessFileName(targetName) ||
+    /\.[a-z][a-z0-9+-]{0,11}$/i.test(targetName);
+  if (!targetIsFile) return undefined;
+  const labelName = trimmed.split(/[/\\]/).filter(Boolean).pop();
+  if (labelName && labelName.toLowerCase() === targetName.toLowerCase()) {
+    return targetName;
+  }
+  if (
+    hasLocation &&
+    text.length <= 240 &&
+    !/\s/.test(text) &&
+    !text.includes("://")
+  ) {
+    return targetName;
+  }
+  return undefined;
 }
 
 function inlineFileName(value: string): string | undefined {
   const text = value.trim();
   if (!text || text.length > 240 || /\s/.test(text)) return undefined;
 
-  const withoutLocation = text.replace(
-    /(?::\d+(?:(?::|-)\d+)?|#L\d+(?:-L\d+)?)$/,
-    "",
-  );
+  const withoutLocation = text.replace(FILE_LOCATION_SUFFIX, "");
   const fileName = withoutLocation.split(/[/\\]/).filter(Boolean).pop();
   if (!fileName || !/^[\w%@+().-]+$/.test(fileName)) return undefined;
 

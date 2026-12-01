@@ -122,36 +122,113 @@ pub(crate) fn glyph(name: &'static str, side: f32) -> gpui::Div {
         .flex_shrink_0()
         .child(crate::theme::icon(name, side))
 }
-/// Strip a trailing `:line`, `:line:col`, `:line-line`, or `#...` location
-/// suffix so `file_icon_name` sees the real filename and extension.
-pub(crate) fn strip_file_location(path: &str) -> &str {
-    let path = path.strip_prefix("file://").unwrap_or(path);
-    let path = match path.rfind('#') {
-        Some(hash) if !path[..hash].is_empty() && !path[..hash].ends_with(['/', '\\']) => {
-            &path[..hash]
+fn parse_ascii_digits(value: &str) -> Option<usize> {
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| value.parse::<usize>().ok())
+        .flatten()
+}
+
+fn parse_hash_line_location(fragment: &str) -> Option<(usize, usize)> {
+    let rest = fragment.strip_prefix('L')?;
+    if let Some((start, end)) = rest.split_once('-') {
+        let line = parse_ascii_digits(start)?;
+        let end = end.strip_prefix('L').unwrap_or(end);
+        parse_ascii_digits(end)?;
+        return Some((line.max(1), 1));
+    }
+    if let Some((line, col)) = rest.split_once('C').or_else(|| rest.split_once(':')) {
+        let line = parse_ascii_digits(line)?;
+        let col = parse_ascii_digits(col.strip_prefix('C').unwrap_or(col))?;
+        return Some((line.max(1), col.max(1)));
+    }
+    let line = parse_ascii_digits(rest)?;
+    Some((line.max(1), 1))
+}
+
+fn parse_colon_range_or_line(part: &str) -> Option<usize> {
+    if let Some(rest) = part.strip_prefix('L') {
+        if let Some((start, end)) = rest.split_once('-') {
+            let line = parse_ascii_digits(start)?;
+            let end = end.strip_prefix('L').unwrap_or(end);
+            parse_ascii_digits(end)?;
+            return Some(line.max(1));
         }
-        _ => path,
-    };
-    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let is_line_range = |s: &str| {
-        s.split_once('-')
-            .map_or_else(|| is_digits(s), |(a, b)| is_digits(a) && is_digits(b))
-    };
-    if let Some((prefix, last)) = path.rsplit_once(':')
-        && is_line_range(last)
+        return parse_ascii_digits(rest).map(|line| line.max(1));
+    }
+    if let Some((start, end)) = part.split_once('-') {
+        let line = parse_ascii_digits(start)?;
+        parse_ascii_digits(end)?;
+        return Some(line.max(1));
+    }
+    parse_ascii_digits(part).map(|line| line.max(1))
+}
+
+fn parse_colon_line(part: &str) -> Option<usize> {
+    parse_ascii_digits(part.strip_prefix('L').unwrap_or(part)).map(|line| line.max(1))
+}
+
+/// True when the portion after `:` is a line/range/column location suffix such as
+/// `42`, `42:1`, `10-20`, `L42`, `L10-L20`, `L10-20`, `L42:5`, or `L42:C5`.
+pub(crate) fn is_colon_location_suffix(rest: &str) -> bool {
+    if parse_colon_range_or_line(rest).is_some() {
+        return true;
+    }
+    if let Some((line, col)) = rest.split_once(':') {
+        let col = if line.starts_with('L') {
+            col.strip_prefix('C').unwrap_or(col)
+        } else {
+            col
+        };
+        return parse_colon_line(line).is_some() && parse_ascii_digits(col).is_some();
+    }
+    false
+}
+
+/// Split a file path/URL into its path without trailing location suffixes and
+/// an optional one-based `(line, column)` location.
+/// Recognizes `#L10`, `#L10-L20`, `#L10-20`, `#L10C4`, `#section`, `:10`,
+/// `:10:4`, `:10-20`, `:L10`, `:L10-L20`, `:L10-20`, `:L10:4`, and `:L10:C4`.
+pub(crate) fn split_file_location(path: &str) -> (&str, Option<(usize, usize)>) {
+    let mut path = path.strip_prefix("file://").unwrap_or(path);
+    let mut location = None;
+    if let Some(hash) = path.rfind('#')
+        && !path[..hash].is_empty()
+        && !path[..hash].ends_with(['/', '\\'])
     {
-        if is_digits(last)
-            && let Some((file, line)) = prefix.rsplit_once(':')
-            && is_digits(line)
-            && !file.is_empty()
-        {
-            return file;
-        }
-        if !prefix.is_empty() {
-            return prefix;
+        location = parse_hash_line_location(&path[hash + 1..]);
+        path = &path[..hash];
+    }
+    if let Some((prefix, last)) = path.rsplit_once(':')
+        && !prefix.is_empty()
+    {
+        if let Some(col_digits) = last.strip_prefix('C').and_then(parse_ascii_digits) {
+            if let Some((file, line)) = prefix.rsplit_once(':')
+                && !file.is_empty()
+                && line.starts_with('L')
+                && let Some(line) = parse_colon_line(line)
+            {
+                return (file, location.or(Some((line, col_digits.max(1)))));
+            }
+        } else if let Some(last_digits) = parse_ascii_digits(last) {
+            if let Some((file, line)) = prefix.rsplit_once(':')
+                && !file.is_empty()
+                && let Some(line) = parse_colon_line(line)
+            {
+                return (file, location.or(Some((line, last_digits.max(1)))));
+            }
+            return (prefix, location.or(Some((last_digits.max(1), 1))));
+        } else if let Some(line) = parse_colon_range_or_line(last) {
+            return (prefix, location.or(Some((line, 1))));
         }
     }
-    path
+    (path, location)
+}
+
+/// Strip a trailing `:line`, `:line:col`, `:line-line`, `:Lline`,
+/// `:Lline-Lline`, `:Lline:Ccol`, or `#...` location suffix so
+/// `file_icon_name` sees the real filename and extension.
+pub(crate) fn strip_file_location(path: &str) -> &str {
+    split_file_location(path).0
 }
 
 pub(crate) fn file_icon_filename(path: &str) -> std::borrow::Cow<'_, str> {
@@ -516,5 +593,50 @@ mod shimmer_tests {
         );
         assert_eq!(file_icon_filename("/tmp/#autosave.rs"), "#autosave.rs");
         assert_eq!(file_icon_filename("C:\\repo\\main.rs:12:4"), "main.rs");
+        assert_eq!(
+            file_icon_filename("outcomes.py:L1337-L1372"),
+            "outcomes.py"
+        );
+        assert_eq!(
+            crate::file_icons::file_icon_name(&file_icon_filename(
+                "shared/database.py:L7376-L7436"
+            )),
+            "python"
+        );
+        assert_eq!(
+            file_icon_filename("docs/research/trade-failure-2026-10/README.md:L36"),
+            "README.md"
+        );
+        assert_eq!(file_icon_filename("main.rs:L42:C5"), "main.rs");
+        assert_eq!(file_icon_filename("main.rs:L42:5"), "main.rs");
+        assert_eq!(
+            split_file_location("outcomes.py:L1337-L1372"),
+            ("outcomes.py", Some((1337, 1)))
+        );
+        assert_eq!(
+            split_file_location("docs/README.md:L36"),
+            ("docs/README.md", Some((36, 1)))
+        );
+        assert_eq!(
+            split_file_location("main.rs:L42:C5"),
+            ("main.rs", Some((42, 5)))
+        );
+        assert_eq!(
+            split_file_location("main.rs:10-20"),
+            ("main.rs", Some((10, 1)))
+        );
+        assert_eq!(
+            split_file_location("roadmap:L415"),
+            ("roadmap", Some((415, 1)))
+        );
+        assert_eq!(
+            split_file_location("v2.1:L42"),
+            ("v2.1", Some((42, 1)))
+        );
+        assert!(is_colon_location_suffix("L1337-L1372"));
+        assert!(is_colon_location_suffix("L36"));
+        assert!(is_colon_location_suffix("L42:C5"));
+        assert!(is_colon_location_suffix("10-20"));
+        assert!(!is_colon_location_suffix("C5"));
     }
 }

@@ -116,12 +116,17 @@ impl Conversation {
                 ))
             })
             .collect();
+        let cwd = self.execution_cwd().to_owned();
         if let Some(reader) = self.remote_plans.reader.as_mut()
             && let Some(plan) = self.remote_plans.plans.get(&reader.id)
             && reader.text != plan.text
         {
             reader.text = plan.text.clone();
-            reader.view = cx.new(|cx| TranscriptView::document(plan.text.clone(), cx));
+            reader.view = cx.new(|cx| {
+                let mut view = TranscriptView::document(plan.text.clone(), cx);
+                view.file_link_base = Some(cwd);
+                view
+            });
         }
     }
     pub(super) fn remote_plan_request(
@@ -135,10 +140,15 @@ impl Conversation {
             return;
         }
         if !build {
+            let cwd = self.execution_cwd().to_owned();
             self.remote_plans.reader = Some(Reader {
                 id: id.into(),
                 text: text.into(),
-                view: cx.new(|cx| TranscriptView::document(text.into(), cx)),
+                view: cx.new(|cx| {
+                    let mut view = TranscriptView::document(text.into(), cx);
+                    view.file_link_base = Some(cwd);
+                    view
+                }),
             });
             cx.notify();
             return;

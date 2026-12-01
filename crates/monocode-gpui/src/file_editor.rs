@@ -73,28 +73,11 @@ pub(crate) fn bind(cx: &mut App) {
 #[action(namespace = file_editor, no_json)]
 pub(crate) struct OpenPath(pub String);
 
-/// File links may include a one-based line and column (`:12:4` or `#L12`).
+/// File links may include a one-based line and column (`:12:4`, `:10-20`,
+/// `:L12`, `:L10-L20`, or `#L12`).
 pub(crate) fn file_location(raw: &str, cwd: &str) -> (String, Option<(usize, usize)>) {
-    let mut path = raw.strip_prefix("file://").unwrap_or(raw).to_owned();
-    let mut location = None;
-    if let Some((file, line)) = path.rsplit_once("#L")
-        && let Ok(line) = line.split('-').next().unwrap_or("").parse::<usize>()
-    {
-        location = Some((line.max(1), 1));
-        path = file.into();
-    } else if let Some((prefix, number)) = path.rsplit_once(':')
-        && let Ok(last) = number.parse::<usize>()
-    {
-        if let Some((file, line)) = prefix.rsplit_once(':')
-            && let Ok(line) = line.parse::<usize>()
-        {
-            location = Some((line.max(1), last.max(1)));
-            path = file.into();
-        } else {
-            location = Some((last.max(1), 1));
-            path = prefix.into();
-        }
-    }
+    let (clean, location) = crate::activity::split_file_location(raw);
+    let mut path = clean.to_owned();
     if raw.starts_with("file://") || raw.contains('%') {
         let bytes = path.as_bytes();
         let mut decoded = Vec::new();
@@ -1426,6 +1409,26 @@ mod tests {
         assert_eq!(
             file_location("/tmp/a.rs:0", "/project"),
             ("/tmp/a.rs".into(), Some((1, 1)))
+        );
+        assert_eq!(
+            file_location("outcomes.py:L1337-L1372", "/project"),
+            ("/project/outcomes.py".into(), Some((1337, 1)))
+        );
+        assert_eq!(
+            file_location("docs/README.md:L36", "/project"),
+            ("/project/docs/README.md".into(), Some((36, 1)))
+        );
+        assert_eq!(
+            file_location("src/main.rs:L12:C4", "/project"),
+            ("/project/src/main.rs".into(), Some((12, 4)))
+        );
+        assert_eq!(
+            file_location("src/main.rs:10-20", "/project"),
+            ("/project/src/main.rs".into(), Some((10, 1)))
+        );
+        assert_eq!(
+            file_location("README.md#installation", "/project"),
+            ("/project/README.md".into(), None)
         );
     }
 

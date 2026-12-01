@@ -816,17 +816,7 @@ fn is_file_name(name: &str) -> bool {
 }
 
 fn is_line_location_suffix(rest: &str) -> bool {
-    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if is_digits(rest) {
-        return true;
-    }
-    if let Some((a, b)) = rest.split_once(':') {
-        return is_digits(a) && is_digits(b);
-    }
-    if let Some((a, b)) = rest.split_once('-') {
-        return is_digits(a) && is_digits(b);
-    }
-    false
+    crate::activity::is_colon_location_suffix(rest)
 }
 
 fn is_file_link(url: &str) -> bool {
@@ -883,15 +873,25 @@ fn is_file_link_chip_text(text: &str, url: &str) -> bool {
     if is_file_chip(text) {
         return true;
     }
-    let label = crate::activity::strip_file_location(text.trim());
+    let trimmed = text.trim();
+    let (label, location) = crate::activity::split_file_location(trimmed);
     if label.is_empty() || label.ends_with(['/', '\\']) {
         return false;
     }
-    let label_name = label.rsplit(['/', '\\']).next().unwrap_or(label);
     let target_name = crate::activity::file_icon_filename(url);
-    label_name == target_name.as_ref()
-        && (is_file_name(target_name.as_ref())
-            || crate::file_icons::file_icon_name(target_name.as_ref()) != "file")
+    let target_is_file = is_file_name(target_name.as_ref())
+        || crate::file_icons::file_icon_name(target_name.as_ref()) != "file";
+    if !target_is_file {
+        return false;
+    }
+    let label_name = label.rsplit(['/', '\\']).next().unwrap_or(label);
+    if label_name.eq_ignore_ascii_case(target_name.as_ref()) {
+        return true;
+    }
+    location.is_some()
+        && trimmed.len() <= 240
+        && !trimmed.chars().any(char::is_whitespace)
+        && !trimmed.contains("://")
 }
 
 fn is_file_link_chip_runs(runs: &[InlineRun], url: &str) -> bool {
@@ -1497,11 +1497,57 @@ mod file_link_tests {
         };
         assert!(is_file_link_chip(&remote_file));
 
+        // `:L...` line ranges and shortened file-line citations (as emitted by orchestrator agents).
+        for (text, url, expected_icon) in [
+            (
+                "outcomes.py:L1337-L1372",
+                "file:///repo/outcomes.py#L1337-L1372",
+                "python",
+            ),
+            (
+                "shared/database.py:L7376-L7436",
+                "shared/database.py:L7376-L7436",
+                "python",
+            ),
+            (
+                "docs/research/trade-failure-2026-10/README.md:L36",
+                "file:///repo/docs/research/trade-failure-2026-10/README.md#L36",
+                "readme",
+            ),
+            (
+                "roadmap:L415",
+                "file:///repo/docs/ROADMAP.md#L415",
+                "roadmap",
+            ),
+            ("v2.1:L42", "file:///repo/prompts/v2.1.md#L42", "markdown"),
+        ] {
+            let run = InlineRun {
+                text: text.into(),
+                style: InlineStyle {
+                    link: Some(url.into()),
+                    ..Default::default()
+                },
+            };
+            assert!(
+                is_file_link_chip(&run),
+                "expected file link chip for [{text}]({url})"
+            );
+            assert_eq!(
+                crate::file_icons::file_icon_name(&crate::activity::file_icon_filename(
+                    file_chip_icon_source(&run.text, run.style.link.as_deref())
+                )),
+                expected_icon,
+                "unexpected icon for [{text}]({url})"
+            );
+        }
+
         // Prose links, web links, anchors, and non-file schemes must stay plain links.
         for (text, url) in [
             ("source", "../main.rs:5"),
             ("the contributing guide", "CONTRIBUTING.md"),
             ("follow_up.rs", "https://github.com/org/repo/blob/main/follow_up.rs"),
+            ("outcomes.py:L1337-L1372", "https://github.com/org/repo/blob/main/outcomes.py#L1337-L1372"),
+            ("roadmap:L415", "https://example.com/roadmap#L415"),
             ("follow_up.rs", "#follow-up"),
             ("follow_up.rs", "mailto:dev@example.com"),
             ("follow_up.rs", "conversation://abc-123"),
@@ -1523,6 +1569,8 @@ mod file_link_tests {
         // Inline code detection accepts real file references and rejects method calls / versions.
         assert!(is_file_chip("follow_up.rs"));
         assert!(is_file_chip("src/main.rs:12:3"));
+        assert!(is_file_chip("outcomes.py:L1337-L1372"));
+        assert!(is_file_chip("docs/README.md:L36"));
         assert!(is_file_chip("Dockerfile"));
         assert!(is_file_chip(".gitignore"));
         assert!(!is_file_chip("cx.notify()"));
@@ -1710,6 +1758,43 @@ mod rich_wrap_tests {
         assert_eq!(
             opened,
             vec!["/repo/crates/monocode-gpui/src/conversation/follow_up.rs:10:1"]
+        );
+    }
+
+    #[gpui::test]
+    fn colon_l_range_and_alias_file_links_render_with_icons_in_tables_and_lists(
+        cx: &mut TestAppContext,
+    ) {
+        let md = "| Risk | Evidence |\n| --- | --- |\n| Gate | See [outcomes.py:L1337-L1372](file:///repo/outcomes.py#L1337-L1372) and [roadmap:L415](file:///repo/docs/ROADMAP.md#L415) and [v2.1:L42](file:///repo/prompts/v2.1.md#L42) |";
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| FileLinkFixture::new(md, window, cx))
+            })
+            .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let py_chip = visual
+            .debug_bounds("agy-1-1-chip-1")
+            .expect("outcomes.py:L1337-L1372 in table cell should render as a file chip");
+        assert!(visual.debug_bounds("agy-1-1-file-icon-1").is_some());
+        let roadmap_chip = visual
+            .debug_bounds("agy-1-1-chip-3")
+            .expect("roadmap:L415 in table cell should render as a file chip");
+        assert!(visual.debug_bounds("agy-1-1-file-icon-3").is_some());
+        assert!(visual.debug_bounds("agy-1-1-file-icon-5").is_some());
+
+        visual.simulate_click(py_chip.center(), gpui::Modifiers::none());
+        visual.simulate_click(roadmap_chip.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        let opened = window
+            .update(visual, |view, _, _| view.opened.borrow().clone())
+            .unwrap();
+        assert_eq!(
+            opened,
+            vec!["/repo/outcomes.py:1337:1", "/repo/docs/ROADMAP.md:415:1"]
         );
     }
 

@@ -68,22 +68,111 @@ final class TranscriptArtwork {
     ]
     return "code." + (aliases[key] ?? key)
   }
+  private static let fileLocationPattern =
+    #"(?::(?:\d+(?:(?::|-)\d+)?|L\d+(?::C?\d+|-L?\d+)?)|#L\d+(?:-L?\d+|(?:C|:C?)\d+)?)$"#
+  private static let colonLocationPattern =
+    #"^(?:\d+(?:(?::|-)\d+)?|L\d+(?::C?\d+|-L?\d+)?)$"#
+
+  private static func isExtensionlessFileName(_ name: String) -> Bool {
+    ["dockerfile", "makefile", "gemfile", "license"].contains(name.lowercased())
+  }
+
+  private static func isFileName(_ name: String) -> Bool {
+    guard !name.isEmpty, name != ".", name != ".." else { return false }
+    if isExtensionlessFileName(name) { return true }
+    guard name.contains("."), let ext = name.split(separator: ".").last else { return false }
+    return String(ext).range(
+      of: #"^[a-z][a-z0-9+-]{0,11}$"#, options: [.regularExpression, .caseInsensitive]) != nil
+  }
+
+  static func isFileLink(_ raw: String) -> Bool {
+    let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !url.isEmpty, !url.hasPrefix("#"), !url.hasPrefix("?") else { return false }
+    let lower = url.lowercased()
+    if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:") {
+      return false
+    }
+    if url.contains("://") {
+      return lower.hasPrefix("file://") || lower.hasPrefix("remote://")
+    }
+    if let colon = url.firstIndex(of: ":") {
+      let scheme = String(url[..<colon])
+      let rest = String(url[url.index(after: colon)...])
+      if scheme.count > 1,
+        scheme.range(of: #"^[a-z][a-z0-9+.-]*$"#, options: [.regularExpression, .caseInsensitive])
+          != nil
+      {
+        let looksLikeFile = scheme.contains(".") || isExtensionlessFileName(scheme)
+        let hasLocation =
+          rest.range(of: colonLocationPattern, options: .regularExpression) != nil
+        if !(looksLikeFile && hasLocation) { return false }
+      }
+    }
+    return true
+  }
+
+  static func fileTargetName(_ raw: String) -> String? {
+    var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if value.lowercased().hasPrefix("file://") {
+      value = String(value.dropFirst("file://".count))
+      if value.hasPrefix("localhost/") {
+        value = String(value.dropFirst("localhost".count))
+      }
+    }
+    if let hash = value.lastIndex(of: "#") {
+      let prefix = value[..<hash]
+      if !prefix.isEmpty, prefix.last != "/", prefix.last != "\\" {
+        value = String(prefix)
+      }
+    }
+    value = value.replacingOccurrences(
+      of: fileLocationPattern, with: "", options: .regularExpression)
+    guard let name = value.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init),
+      !name.isEmpty
+    else { return nil }
+    return name.removingPercentEncoding ?? name
+  }
+
+  static func fileLinkChipName(label: String, url: String) -> String? {
+    guard isFileLink(url) else { return nil }
+    let targetName = fileTargetName(url)
+    let targetIsFile = targetName.map { isFileName($0) || shared.file($0) != "file:file" } ?? false
+    if let inline = inlineFileName(label) {
+      if let targetName, targetIsFile, shared.file(targetName) != "file:file" {
+        return targetName
+      }
+      return inline
+    }
+    guard let targetName, targetIsFile else { return nil }
+    let text = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasLocation = text.range(of: fileLocationPattern, options: .regularExpression) != nil
+    let stripped = text.replacingOccurrences(
+      of: fileLocationPattern, with: "", options: .regularExpression)
+    guard !stripped.isEmpty, stripped.last != "/", stripped.last != "\\" else { return nil }
+    if let labelName = stripped.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(
+      String.init), labelName.lowercased() == targetName.lowercased()
+    {
+      return targetName
+    }
+    if hasLocation, text.count <= 240,
+      text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil, !text.contains("://")
+    {
+      return targetName
+    }
+    return nil
+  }
+
   static func inlineFileName(_ value: String) -> String? {
     let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, text.count <= 240,
+    guard !text.isEmpty, text.count <= 240, !text.contains("://"),
       text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
     else { return nil }
     let path = text.replacingOccurrences(
-      of: #"(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)$"#, with: "", options: .regularExpression)
+      of: fileLocationPattern, with: "", options: .regularExpression)
     guard let name = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init),
       name.range(of: #"^[\w%@+().-]+$"#, options: .regularExpression) != nil
     else { return nil }
-    if ["dockerfile", "makefile", "gemfile", "license"].contains(name.lowercased()) { return name }
-    guard name.contains("."), let ext = name.split(separator: ".").last,
-      String(ext).range(
-        of: #"^[a-z][a-z0-9+-]{0,11}$"#, options: [.regularExpression, .caseInsensitive]) != nil
-    else { return nil }
-    return name
+    return isFileName(name) ? name : nil
   }
 }
 

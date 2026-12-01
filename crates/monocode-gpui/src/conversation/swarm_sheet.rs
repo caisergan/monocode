@@ -69,7 +69,7 @@ pub(super) struct SwarmSheet {
     fold: Option<Tween>,
     overlay: AnchorSlot,
     header_stop_anchor: AnchorSlot,
-    markdown_cache: std::cell::RefCell<Option<(String, Rc<Vec<MarkdownRow>>)>>,
+    markdown_cache: std::cell::RefCell<Option<(String, String, Rc<Vec<MarkdownRow>>)>>,
 }
 
 impl Default for SwarmSheet {
@@ -2116,19 +2116,26 @@ impl Conversation {
     }
 
     fn swarm_markdown(&self, text: &str) -> AnyElement {
+        let cwd = self.execution_cwd();
         let rows = {
             let mut cache = self.swarm_sheet.markdown_cache.borrow_mut();
             match cache.as_ref() {
-                Some((cached, rows)) if cached == text => rows.clone(),
+                Some((cached_cwd, cached, rows)) if cached_cwd == cwd && cached == text => {
+                    rows.clone()
+                }
                 _ => {
                     let parsed: Rc<Vec<MarkdownRow>> = Rc::new(
                         markdown_model::parse_full(text)
                             .blocks
                             .iter()
                             .flat_map(|block| markdown::rows_unsplit(&block.block))
+                            .map(|mut row| {
+                                markdown::resolve_file_links(&mut row, cwd);
+                                row
+                            })
                             .collect(),
                     );
-                    *cache = Some((text.to_owned(), parsed.clone()));
+                    *cache = Some((cwd.to_owned(), text.to_owned(), parsed.clone()));
                     parsed
                 }
             }

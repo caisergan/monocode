@@ -345,7 +345,51 @@ function inline(
           <Inlines nodes={node.children} fade={fade} />
         </Text>
       );
-    case "link":
+    case "link": {
+      const fileHref = isFileLink(node.href) ? node.href : undefined;
+      if (fileHref) {
+        const hasCode = hasCodeInline(node.children);
+        const label = inlinePlainText(node.children);
+        const chipFileName = !hasCode ? fileLinkChipName(label, fileHref) : undefined;
+        if (chipFileName) {
+          return (
+            <Text onPress={openFile ? () => openFile(fileHref) : undefined}>
+              {"\u200B"}
+              <View style={styles.inlineIcon}>
+                <FileTypeIcon name={chipFileName} isDir={false} size={14} />
+              </View>
+              {"\u2060"}
+              <Text style={[styles.inlineCode, openFile && styles.fileRef]}>
+                <Inlines nodes={node.children} fade={fade} />
+              </Text>
+            </Text>
+          );
+        }
+        if (hasCode && node.children.length === 1 && node.children[0].type === "code") {
+          const codeNode = node.children[0];
+          const codeFileName = inlineFileName(codeNode.text);
+          if (codeFileName) {
+            return (
+              <Text onPress={openFile ? () => openFile(fileHref) : undefined}>
+                {"\u200B"}
+                <View style={styles.inlineIcon}>
+                  <FileTypeIcon name={codeFileName} isDir={false} size={14} />
+                </View>
+                {"\u2060"}
+                <Text style={[styles.inlineCode, openFile && styles.fileRef]}>{codeNode.text}</Text>
+              </Text>
+            );
+          }
+        }
+        return (
+          <Text
+            style={styles.link}
+            onPress={openFile ? () => openFile(fileHref) : undefined}
+          >
+            <Inlines nodes={node.children} fade={fade} />
+          </Text>
+        );
+      }
       return (
         <Text
           style={styles.link}
@@ -356,26 +400,126 @@ function inline(
           <Inlines nodes={node.children} fade={fade} />
         </Text>
       );
+    }
   }
+}
+
+const FILE_LOCATION_SUFFIX =
+  /(?::(?:\d+(?:(?::|-)\d+)?|L\d+(?::C?\d+|-L?\d+)?)|#L\d+(?:-L?\d+|(?:C|:C?)\d+)?)$/;
+
+const COLON_LOCATION_SUFFIX = /^(?:\d+(?:(?::|-)\d+)?|L\d+(?::C?\d+|-L?\d+)?)$/;
+
+function isExtensionlessFileName(name: string): boolean {
+  return /^(dockerfile|makefile|gemfile|license)$/i.test(name);
+}
+
+function isFileName(name: string): boolean {
+  if (!name || name === "." || name === "..") return false;
+  if (isExtensionlessFileName(name)) return true;
+  const extension = name.includes(".") ? name.split(".").pop() : undefined;
+  return !!extension && /^[a-z][a-z0-9+-]{0,11}$/i.test(extension);
+}
+
+function inlinePlainText(nodes: Inline[]): string {
+  return nodes
+    .map((node) => ("children" in node ? inlinePlainText(node.children) : node.text))
+    .join("");
+}
+
+function hasCodeInline(nodes: Inline[]): boolean {
+  return nodes.some((node) =>
+    node.type === "code" ? true : "children" in node ? hasCodeInline(node.children) : false,
+  );
+}
+
+export function isFileLink(href: string): boolean {
+  const url = href.trim();
+  if (!url || url.startsWith("#") || url.startsWith("?")) return false;
+  const lower = url.toLowerCase();
+  if (
+    lower.startsWith("http://") ||
+    lower.startsWith("https://") ||
+    lower.startsWith("mailto:")
+  ) {
+    return false;
+  }
+  if (url.includes("://")) {
+    return lower.startsWith("file://") || lower.startsWith("remote://");
+  }
+  const colon = url.indexOf(":");
+  if (colon > 1) {
+    const scheme = url.slice(0, colon);
+    const rest = url.slice(colon + 1);
+    if (
+      /^[a-z][a-z0-9+.-]*$/i.test(scheme) &&
+      !((scheme.includes(".") || isExtensionlessFileName(scheme)) && COLON_LOCATION_SUFFIX.test(rest))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function fileTargetName(href: string): string | undefined {
+  let value = href.trim();
+  if (value.toLowerCase().startsWith("file://")) {
+    value = value.slice("file://".length);
+    if (value.startsWith("localhost/")) value = value.slice("localhost".length);
+  }
+  const hash = value.lastIndexOf("#");
+  if (hash > 0 && !/[/\\]$/.test(value.slice(0, hash))) {
+    value = value.slice(0, hash);
+  }
+  value = value.replace(FILE_LOCATION_SUFFIX, "").replace(/[/\\]+$/, "");
+  const name = value.split(/[/\\]/).filter(Boolean).pop();
+  if (!name) return undefined;
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
+export function fileLinkChipName(label: string, href: string): string | undefined {
+  if (!isFileLink(href)) return undefined;
+  const targetName = fileTargetName(href);
+  const targetIsFile = !!targetName && isFileName(targetName);
+  const inline = inlineFileName(label);
+  if (inline) return targetIsFile ? targetName : inline;
+  const text = label.trim();
+  const hasLocation = FILE_LOCATION_SUFFIX.test(text);
+  const trimmed = text.replace(FILE_LOCATION_SUFFIX, "");
+  if (!trimmed || /[/\\]$/.test(trimmed) || !targetIsFile) return undefined;
+  const labelName = trimmed.split(/[/\\]/).filter(Boolean).pop();
+  if (labelName && labelName.toLowerCase() === targetName.toLowerCase()) {
+    return targetName;
+  }
+  if (
+    hasLocation &&
+    text.length <= 240 &&
+    !/\s/.test(text) &&
+    !text.includes("://")
+  ) {
+    return targetName;
+  }
+  return undefined;
 }
 
 /**
  * The file a code span names, for its icon: the desktop's inlineFileName
- * (src/features/sessions/ui/AgentMarkdown.tsx). One token, a `:line` or
- * `#L` suffix dropped, ending in a name with a plausible extension.
+ * (src/features/sessions/ui/AgentMarkdown.tsx). One token, a `:line`, `:Lline`,
+ * or `#L` suffix dropped, ending in a name with a plausible extension.
  */
-function inlineFileName(value: string): string | undefined {
+export function inlineFileName(value: string): string | undefined {
   const text = value.trim();
-  if (!text || text.length > 240 || /\s/.test(text)) return undefined;
+  if (!text || text.length > 240 || /\s/.test(text) || text.includes("://")) return undefined;
   const fileName = text
-    .replace(/(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)$/, "")
+    .replace(FILE_LOCATION_SUFFIX, "")
     .split(/[/\\]/)
     .filter(Boolean)
     .pop();
   if (!fileName || !/^[\w%@+().-]+$/.test(fileName)) return undefined;
-  if (/^(dockerfile|makefile|gemfile|license)$/i.test(fileName)) return fileName;
-  const extension = fileName.includes(".") ? fileName.split(".").pop() : undefined;
-  return extension && /^[a-z][a-z0-9+-]{0,11}$/i.test(extension) ? fileName : undefined;
+  return isFileName(fileName) ? fileName : undefined;
 }
 
 const useStyles = themedStyles((colors) => ({
