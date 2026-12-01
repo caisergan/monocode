@@ -62,6 +62,13 @@ type TrailingSteer = {
   reject: (error: Error) => void;
 };
 
+type PendingQuestion = {
+  event: Extract<HarnessEvent, { type: "question.asked" }>;
+  shown: boolean;
+  suppressWire: boolean;
+  resolve: (reply: UserQuestionReply, suppressWire?: boolean) => void;
+};
+
 type Live = {
   threadId: string;
   /** Generation-scoped child id (`thread#n`): a recycled process can never
@@ -81,7 +88,9 @@ type Live = {
   planning: boolean;
   onEvent: (event: HarnessEvent) => void;
   approvals: Map<number, (decision: ApprovalDecision) => void>;
-  questions: Map<number, (reply: UserQuestionReply) => void>;
+  questions: Map<number, PendingQuestion>;
+  visibleQuestionId: number | null;
+  usedRequestIds: Set<number>;
   nextRequestId: number;
   /** Steered follow-up prompts waiting for the prior prompt's early `end_turn`. */
   trailingPrompts: TrailingSteer[];
@@ -324,7 +333,7 @@ export function respondAntigravityQuestion(
   requestId: number,
   reply: UserQuestionReply,
 ) {
-  liveByThread.get(sessionId)?.questions.get(requestId)?.(reply);
+  liveByThread.get(sessionId)?.questions.get(requestId)?.resolve(reply);
 }
 
 export async function cancelAntigravityTurn(sessionId: string): Promise<void> {
@@ -343,8 +352,7 @@ export async function cancelAntigravityTurn(sessionId: string): Promise<void> {
   if (live.turnActive) live.stale = true;
   for (const resolve of live.approvals.values()) resolve("deny");
   live.approvals.clear();
-  for (const resolve of live.questions.values()) resolve({ kind: "skipped" });
-  live.questions.clear();
+  settlePendingQuestions(live, { sendWireCancel: true });
   rejectTrailingPrompts(live, new Error("Antigravity turn cancelled"));
   // Unwind the local turn first: a blocked stdin must not keep the UI's send
   // promise (or this cancel) wedged. The wire notify is best-effort.
@@ -421,6 +429,38 @@ function removeTrailingPrompt(live: Live, entry: TrailingSteer): void {
   if (index >= 0) live.trailingPrompts.splice(index, 1);
 }
 
+function showNextQuestion(live: Live): void {
+  if (live.cancelled || live.muteUpdates || !live.promptInFlight) return;
+  if (
+    live.visibleQuestionId !== null &&
+    live.questions.has(live.visibleQuestionId)
+  ) {
+    return;
+  }
+  const next = live.questions.entries().next().value;
+  if (!next) {
+    live.visibleQuestionId = null;
+    return;
+  }
+  const [requestId, entry] = next;
+  live.visibleQuestionId = requestId;
+  entry.shown = true;
+  live.onEvent(entry.event);
+}
+
+function settlePendingQuestions(
+  live: Live,
+  options: { sendWireCancel: boolean },
+): void {
+  if (live.questions.size === 0 && live.visibleQuestionId === null) return;
+  const pending = [...live.questions.values()];
+  live.questions.clear();
+  live.visibleQuestionId = null;
+  for (const entry of pending) {
+    entry.resolve({ kind: "skipped" }, !options.sendWireCancel);
+  }
+}
+
 /** Terminal settle for a retired transport: stop the clock and release waits. */
 function settleLive(live: Live, reason = "Antigravity session stopped"): void {
   live.cancelled = true;
@@ -432,8 +472,7 @@ function settleLive(live: Live, reason = "Antigravity session stopped"): void {
   }
   for (const resolve of live.approvals.values()) resolve("deny");
   live.approvals.clear();
-  for (const resolve of live.questions.values()) resolve({ kind: "skipped" });
-  live.questions.clear();
+  settlePendingQuestions(live, { sendWireCancel: true });
   rejectTrailingPrompts(live, new Error(reason));
 }
 
@@ -697,6 +736,8 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       onEvent: input.onEvent,
       approvals: new Map(),
       questions: new Map(),
+      visibleQuestionId: null,
+      usedRequestIds: new Set(),
       nextRequestId: 1,
       trailingPrompts: [],
       promptInFlight: false,
@@ -931,6 +972,7 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
       // the new request id. Promote the queued steer to keep this turn open.
       const next = live.trailingPrompts.shift();
       if (!next) break;
+      settlePendingQuestions(live, { sendWireCancel: false });
       next.promoted = true;
       next.accept();
       live.promptInFlight = true;
@@ -962,6 +1004,7 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
       });
     }
     live.promptInFlight = false;
+    settlePendingQuestions(live, { sendWireCancel: false });
     rejectTrailingPrompts(
       live,
       new TurnNotReadyError("No active Antigravity turn to steer"),
@@ -997,19 +1040,17 @@ function allocateRequestId(live: Live, wireId: JsonRpcId): number {
     typeof wireId === "number" &&
     Number.isSafeInteger(wireId) &&
     wireId >= 0 &&
-    !live.approvals.has(wireId) &&
-    !live.questions.has(wireId)
+    !live.usedRequestIds.has(wireId)
   ) {
+    live.usedRequestIds.add(wireId);
     return wireId;
   }
-  while (
-    live.approvals.has(live.nextRequestId) ||
-    live.questions.has(live.nextRequestId)
-  ) {
+  while (live.usedRequestIds.has(live.nextRequestId)) {
     live.nextRequestId += 1;
   }
   const requestId = live.nextRequestId;
   live.nextRequestId += 1;
+  live.usedRequestIds.add(requestId);
   return requestId;
 }
 
@@ -1042,11 +1083,14 @@ async function handleElicitation(
   params: unknown,
 ) {
   if (!live.promptInFlight || live.cancelled || live.muteUpdates) {
-    const send = live.acp.respond(wireId, { action: "cancel" });
     if (live.cancelled) {
-      await send.catch(() => undefined);
+      if (!live.acp.isClosed) {
+        await live.acp
+          .respond(wireId, { action: "cancel" })
+          .catch(() => undefined);
+      }
     } else {
-      await send;
+      await live.acp.respond(wireId, { action: "cancel" });
     }
     return;
   }
@@ -1056,36 +1100,61 @@ async function handleElicitation(
     return;
   }
   const requestId = allocateRequestId(live, wireId);
-  let reply: UserQuestionReply;
-  try {
-    const pending = new Promise<UserQuestionReply>((resolve) => {
-      live.questions.set(requestId, resolve);
-    });
-    live.onEvent({
+  let resolved = false;
+  let resolvePending!: (reply: UserQuestionReply) => void;
+  const pending = new Promise<UserQuestionReply>((resolve) => {
+    resolvePending = resolve;
+  });
+  const entry: PendingQuestion = {
+    event: {
       type: "question.asked",
       requestId,
       title: request.title,
       questions: request.questions,
       ...(request.callId ? { callId: request.callId } : {}),
-    });
+    },
+    shown: false,
+    suppressWire: false,
+    resolve: (value, suppressWire = false) => {
+      if (resolved) return;
+      resolved = true;
+      entry.suppressWire = suppressWire;
+      resolvePending(value);
+    },
+  };
+  let reply: UserQuestionReply;
+  try {
+    live.questions.set(requestId, entry);
+    showNextQuestion(live);
     reply = await pending;
   } finally {
     live.questions.delete(requestId);
+    if (live.visibleQuestionId === requestId) {
+      live.visibleQuestionId = null;
+    }
   }
   // The question wait itself was user time; restart the stall clock.
   noteActivity(live);
-  // Always close the prompt — even a cancelled/exited turn must not leave a
-  // pending question rendered as actionable.
-  live.onEvent({
-    type: "question.resolved",
-    requestId,
-    decision: reply.kind,
-  });
+  // Close the prompt if it was shown — even a cancelled/exited turn must not
+  // leave a pending question rendered as actionable.
+  if (entry.shown) {
+    live.onEvent({
+      type: "question.resolved",
+      requestId,
+      decision: reply.kind,
+    });
+  }
+  if (!live.cancelled && live.promptInFlight) {
+    showNextQuestion(live);
+  }
+  if (entry.suppressWire) return;
   const response = live.cancelled
     ? { action: "cancel" as const }
     : elicitationResponseFromReply(reply, request.questions, request.otherKeys);
   if (live.cancelled) {
-    await live.acp.respond(wireId, response).catch(() => undefined);
+    if (!live.acp.isClosed) {
+      await live.acp.respond(wireId, response).catch(() => undefined);
+    }
   } else {
     await live.acp.respond(wireId, response);
   }

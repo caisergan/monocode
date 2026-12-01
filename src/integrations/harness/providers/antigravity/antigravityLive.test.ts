@@ -1609,6 +1609,7 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
       requestId: asked2.requestId,
       decision: "skipped",
     });
+    expect(responseMessage("s-1")).toBeUndefined();
 
     // Process exit mid-question resolves pending question cleanly.
     events.length = 0;
@@ -1630,6 +1631,7 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
       requestId: asked3.requestId,
       decision: "skipped",
     });
+    expect(responseMessage("e-1")).toBeUndefined();
     expect(events).toContainEqual({ type: "session.ended", code: 1 });
   });
 
@@ -1723,5 +1725,200 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
       vi.useRealTimers();
       mock.blockWrites = false;
     }
+  });
+
+  it("queues concurrent elicitation/create requests and reveals the second only after the first resolves", async () => {
+    const turn = provider.send(input);
+    await waitPrompt();
+
+    elicitation("1", {
+      sessionId: "provider-session",
+      mode: "form",
+      message: "First question",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "First?",
+            oneOf: [{ const: "1", title: "Yes" }],
+          },
+        },
+      },
+    });
+    elicitation("2", {
+      sessionId: "provider-session",
+      mode: "form",
+      message: "Second question",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "Second?",
+            oneOf: [{ const: "1", title: "Sure" }],
+          },
+        },
+      },
+    });
+    await flush();
+
+    // Only the first question should be surfaced while it awaits an answer.
+    const askedEvents = () =>
+      events.filter(
+        (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+          e.type === "question.asked",
+      );
+    expect(askedEvents()).toHaveLength(1);
+    const asked1 = askedEvents()[0];
+    expect(asked1.title).toBe("First question");
+
+    // Answering #1 resolves #1 and immediately surfaces #2.
+    antigravityAdapter.respondQuestion!("thread", asked1.requestId, {
+      kind: "answered",
+      answers: { q1: ["1"] },
+    });
+    await vi.waitFor(() => expect(responseMessage("1")).toBeDefined());
+    await vi.waitFor(() => expect(askedEvents()).toHaveLength(2));
+
+    expect(response("1")).toEqual({ action: "accept", content: { q1: "1" } });
+    expect(events).toContainEqual({
+      type: "question.resolved",
+      requestId: asked1.requestId,
+      decision: "answered",
+    });
+
+    const asked2 = askedEvents()[1];
+    expect(asked2.title).toBe("Second question");
+    expect(asked2.requestId).not.toBe(asked1.requestId);
+    expect(responseMessage("2")).toBeUndefined();
+
+    // Answering #2 resolves #2 cleanly.
+    antigravityAdapter.respondQuestion!("thread", asked2.requestId, {
+      kind: "answered",
+      answers: { q1: ["1"] },
+    });
+    await vi.waitFor(() => expect(responseMessage("2")).toBeDefined());
+    expect(response("2")).toEqual({ action: "accept", content: { q1: "1" } });
+    expect(events).toContainEqual({
+      type: "question.resolved",
+      requestId: asked2.requestId,
+      decision: "answered",
+    });
+
+    finishPrompt();
+    await turn;
+    expect(events).toContainEqual({ type: "message.completed" });
+  });
+
+  it("cleans up orphaned pending questions on normal end_turn and mid-turn steer without stale wire replies", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Prompt ends with end_turn while a question is pending.
+      const turn1 = provider.send(input);
+      await flush();
+      elicitation("orphan-1");
+      await flush();
+      const asked1 = events.find(
+        (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+          e.type === "question.asked",
+      )!;
+      expect(asked1).toBeDefined();
+
+      finishPrompt();
+      await flush();
+      await turn1;
+
+      expect(events).toContainEqual({
+        type: "question.resolved",
+        requestId: asked1.requestId,
+        decision: "skipped",
+      });
+      expect(responseMessage("orphan-1")).toBeUndefined();
+
+      // 2. Next turn's stall watchdog still fires normally (live.questions was cleared).
+      events.length = 0;
+      const turn2 = provider.send(input);
+      await flush();
+      await vi.advanceTimersByTimeAsync(121_000);
+      expect(events.some((e) => e.type === "status" && /quiet/i.test(e.text))).toBe(true);
+
+      // 3. Mid-turn steer promotion also settles an orphaned pending question without writing on the wire.
+      elicitation("steer-orphan");
+      await flush();
+      const asked2 = events.find(
+        (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+          e.type === "question.asked",
+      )!;
+      expect(asked2).toBeDefined();
+      const firstId = promptCalls().at(-1)!.id!;
+      const steer = provider.steer({
+        sessionId: "thread",
+        cwd: "/repo",
+        model: `${provider.id}:gemini-m1`,
+        text: "continue",
+      });
+      await flush();
+      const secondId = promptCalls().at(-1)!.id!;
+      respondPrompt(firstId, { stopReason: "end_turn" });
+      await steer;
+      await flush();
+
+      expect(events).toContainEqual({
+        type: "question.resolved",
+        requestId: asked2.requestId,
+        decision: "skipped",
+      });
+      expect(responseMessage("steer-orphan")).toBeUndefined();
+
+      respondPrompt(secondId, { stopReason: "end_turn" });
+      await vi.runAllTimersAsync();
+      await turn2;
+      expect(events).toContainEqual({ type: "message.completed" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("allocates session-lifetime unique requestIds across numeric and string wire IDs", async () => {
+    const turn = provider.send(input);
+    await waitPrompt();
+
+    // Numeric wire id 1 takes requestId 1.
+    elicitation(1);
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.type === "question.asked")).toHaveLength(1),
+    );
+    const asked1 = events.find(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )!;
+    expect(asked1.requestId).toBe(1);
+    antigravityAdapter.respondQuestion!("thread", asked1.requestId, {
+      kind: "answered",
+      answers: { q1: ["1"] },
+    });
+    await vi.waitFor(() => expect(responseMessage(1)).toBeDefined());
+    expect(typeof responseMessage(1)!.id).toBe("number");
+
+    // Following string wire id "2" must not reuse 1 — allocates 2 instead.
+    elicitation("2");
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.type === "question.asked")).toHaveLength(2),
+    );
+    const asked2 = events.filter(
+      (e): e is Extract<HarnessEvent, { type: "question.asked" }> =>
+        e.type === "question.asked",
+    )[1];
+    expect(asked2.requestId).toBe(2);
+    antigravityAdapter.respondQuestion!("thread", asked2.requestId, {
+      kind: "answered",
+      answers: { q1: ["2"] },
+    });
+    await vi.waitFor(() => expect(responseMessage("2")).toBeDefined());
+    expect(typeof responseMessage("2")!.id).toBe("string");
+
+    finishPrompt();
+    await turn;
   });
 });

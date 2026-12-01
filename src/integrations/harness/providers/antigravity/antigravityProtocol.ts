@@ -3,7 +3,8 @@ import type { AgentModel, ModelSetting, ModelSettingChoice } from "../../../../f
 import type { Attachment, RuntimeMode, ToolPreview, TurnMetrics } from "../../../../features/sessions/model/session";
 import { normalizeTaskListStatus } from "../../../../features/sessions/model/taskList";
 import {
-  isCustomSelection,
+  CUSTOM_OPTION_ID,
+  isOtherOption,
   questionPromptTitle,
   type UserQuestion,
   type UserQuestionOption,
@@ -159,6 +160,18 @@ export function permissionRequestFromAcp(
 
 const QUESTION_KEY_RE = /^q([1-9]\d*)$/;
 
+function isQuestionProperty(
+  prop: Record<string, unknown> | null,
+): prop is Record<string, unknown> {
+  return prop !== null && (prop.type === "string" || prop.type === "array");
+}
+
+function isOtherProperty(
+  prop: Record<string, unknown> | null,
+): prop is Record<string, unknown> {
+  return prop !== null && (prop.type === undefined || prop.type === "string");
+}
+
 export function elicitationRequestFromAcp(
   params: unknown,
 ): AntigravityElicitationRequest | null {
@@ -173,13 +186,22 @@ export function elicitationRequestFromAcp(
 
   for (const key of Object.keys(properties)) {
     const prop = asRecord(properties[key]);
-    if (!prop || (prop.type !== "string" && prop.type !== "array")) continue;
+    if (!isQuestionProperty(prop)) continue;
     const match = QUESTION_KEY_RE.exec(key);
     if (match) {
       numbered.push({ key, index: Number(match[1]) });
       continue;
     }
-    if (key.endsWith("_other")) continue;
+    if (key.endsWith("_other")) {
+      const base = key.slice(0, -"_other".length);
+      if (
+        base.length > 0 &&
+        isQuestionProperty(asRecord(properties[base])) &&
+        isOtherProperty(prop)
+      ) {
+        continue;
+      }
+    }
     otherProps.push(key);
   }
 
@@ -195,18 +217,14 @@ export function elicitationRequestFromAcp(
 
   for (const key of orderedKeys) {
     const prop = asRecord(properties[key]);
-    if (!prop || (prop.type !== "string" && prop.type !== "array")) continue;
+    if (!isQuestionProperty(prop)) continue;
     const multiSelect = prop.type === "array";
     const options = multiSelect
       ? elicitationOptionsFromArray(prop)
       : elicitationOptionsFromString(prop);
     const candidateOther = `${key}_other`;
     const otherSchema = asRecord(properties[candidateOther]);
-    const otherKey =
-      otherSchema &&
-      (otherSchema.type === undefined || otherSchema.type === "string")
-        ? candidateOther
-        : undefined;
+    const otherKey = isOtherProperty(otherSchema) ? candidateOther : undefined;
     if (otherKey) otherKeys[key] = otherKey;
     const prompt =
       trimmedString(prop.title) ??
@@ -246,20 +264,21 @@ export function elicitationResponseFromReply(
   }
   const content: Record<string, string | string[]> = {};
   for (const question of questions) {
+    const custom = reply.custom?.[question.id]?.trim() ?? "";
     const seen = new Set<string>();
     const selected: string[] = [];
     for (const id of reply.answers[question.id] ?? []) {
-      if (
-        seen.has(id) ||
-        isCustomSelection(question, id) ||
-        !question.options.some((option) => option.id === id)
-      ) {
+      if (seen.has(id) || id === CUSTOM_OPTION_ID) {
+        continue;
+      }
+      const option = question.options.find((item) => item.id === id);
+      if (!option) continue;
+      if (isOtherOption(option) && question.allowCustom && Boolean(custom)) {
         continue;
       }
       seen.add(id);
       selected.push(id);
     }
-    const custom = reply.custom?.[question.id]?.trim() ?? "";
     if (question.options.length === 0) {
       if (custom) {
         content[question.id] = question.multiSelect ? [custom] : custom;
@@ -311,7 +330,7 @@ function optionsFromConstSchema(raw: unknown): UserQuestionOption[] {
     const id = rec.const;
     if (seen.has(id)) continue;
     seen.add(id);
-    const label = trimmedString(rec.title) ?? id;
+    const label = trimmedString(rec.title) ?? id.trim();
     const description = trimmedString(rec.description);
     options.push({
       id,

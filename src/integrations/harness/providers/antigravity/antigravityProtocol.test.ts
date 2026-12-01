@@ -592,6 +592,7 @@ describe("antigravity elicitation (ask_question)", () => {
       "q2",
       "q10",
       "alpha",
+      "orphan_other",
       "zebra",
     ]);
     expect(parsed!.questions[0]).toEqual({
@@ -611,6 +612,13 @@ describe("antigravity elicitation (ask_question)", () => {
       options: [{ id: "x", label: "X" }],
     });
     expect(parsed!.questions[4]).toEqual({
+      id: "orphan_other",
+      prompt: "Orphan Other",
+      multiSelect: false,
+      allowCustom: true,
+      options: [],
+    });
+    expect(parsed!.questions[5]).toEqual({
       id: "zebra",
       prompt: "Zebra",
       multiSelect: false,
@@ -701,12 +709,158 @@ describe("antigravity elicitation (ask_question)", () => {
         requestedSchema: {
           type: "object",
           properties: {
-            q1_other: { type: "string", title: "Other" },
             enabled: { type: "boolean" },
+            count: { type: "number" },
           },
         },
       }),
     ).toBeNull();
+  });
+
+  it("treats orphan *_other properties as standalone questions and trims whitespace const fallback labels", () => {
+    const parsed = antigravity.elicitationRequestFromAcp({
+      mode: "form",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "Pick one",
+            oneOf: [
+              { const: "  spaced  " },
+              { const: "  blank-title  ", title: "   " },
+            ],
+          },
+          foo_other: { type: "string", title: "Standalone Foo Other" },
+          flag: { type: "boolean", title: "Flag" },
+          flag_other: { type: "string", title: "Non-question Base Other" },
+          _other: { type: "string", title: "Empty Base Other" },
+          q1_other: {
+            type: "array",
+            title: "Array Other",
+            items: { enum: ["A"] },
+          },
+        },
+      },
+    });
+    expect(parsed).toEqual({
+      title: "Pick one",
+      otherKeys: {},
+      questions: [
+        {
+          id: "q1",
+          prompt: "Pick one",
+          multiSelect: false,
+          allowCustom: false,
+          options: [
+            { id: "  spaced  ", label: "spaced" },
+            { id: "  blank-title  ", label: "blank-title" },
+          ],
+        },
+        {
+          id: "_other",
+          prompt: "Empty Base Other",
+          multiSelect: false,
+          allowCustom: true,
+          options: [],
+        },
+        {
+          id: "flag_other",
+          prompt: "Non-question Base Other",
+          multiSelect: false,
+          allowCustom: true,
+          options: [],
+        },
+        {
+          id: "foo_other",
+          prompt: "Standalone Foo Other",
+          multiSelect: false,
+          allowCustom: true,
+          options: [],
+        },
+        {
+          id: "q1_other",
+          prompt: "Array Other",
+          multiSelect: true,
+          allowCustom: false,
+          options: [{ id: "A", label: "A" }],
+        },
+      ],
+    });
+  });
+
+  it("preserves a real schema option titled Other unless custom text is submitted when allowCustom is enabled", () => {
+    const withoutOtherKey = antigravity.elicitationRequestFromAcp({
+      mode: "form",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "Category?",
+            oneOf: [
+              { const: "1", title: "Bug" },
+              { const: "2", title: "Feature" },
+              { const: "3", title: "Other" },
+            ],
+          },
+        },
+      },
+    })!;
+    expect(withoutOtherKey.questions[0].allowCustom).toBe(false);
+    expect(
+      antigravity.elicitationResponseFromReply(
+        { kind: "answered", answers: { q1: ["3"] } },
+        withoutOtherKey.questions,
+        withoutOtherKey.otherKeys,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: { q1: "3" },
+    });
+
+    const withOtherKey = antigravity.elicitationRequestFromAcp({
+      mode: "form",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "Category?",
+            oneOf: [
+              { const: "1", title: "Bug" },
+              { const: "3", title: "Other" },
+            ],
+          },
+          q1_other: { type: "string", title: "Other" },
+        },
+      },
+    })!;
+    expect(withOtherKey.questions[0].allowCustom).toBe(true);
+
+    // Real "Other" option without custom text sends "3".
+    expect(
+      antigravity.elicitationResponseFromReply(
+        { kind: "answered", answers: { q1: ["3"] } },
+        withOtherKey.questions,
+        withOtherKey.otherKeys,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: { q1: "3" },
+    });
+
+    // Real "Other" option with custom text sends q1_other instead of "3".
+    expect(
+      antigravity.elicitationResponseFromReply(
+        { kind: "answered", answers: { q1: ["3"] }, custom: { q1: "Custom" } },
+        withOtherKey.questions,
+        withOtherKey.otherKeys,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: { q1_other: "Custom" },
+    });
   });
 
   it("encodes option-only, write-in-only, combined, multi-select, partial skip, free-form, and skipped replies", () => {
