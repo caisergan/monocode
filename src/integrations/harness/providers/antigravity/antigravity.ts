@@ -1011,9 +1011,11 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
       // When a mid-turn steer arrives, agy resolves the prior session/prompt
       // immediately with `end_turn` and streams the steered continuation under
       // the new request id. Promote the queued steer to keep this turn open.
+      // An open `ask_question` stays open: the continuation is the same agent
+      // run, still waiting on that elicitation, and closing the card without a
+      // reply would leave agy blocked with nothing for the user to answer.
       const next = live.trailingPrompts.shift();
       if (!next) break;
-      settlePendingQuestions(live, { sendWireCancel: false });
       next.promoted = true;
       next.accept();
       live.promptInFlight = true;
