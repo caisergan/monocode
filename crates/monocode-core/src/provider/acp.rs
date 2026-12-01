@@ -5,6 +5,7 @@
 use super::*;
 use std::collections::VecDeque;
 
+mod antigravity;
 mod dsh;
 mod hermes;
 pub(super) use hermes::steer as hermes_steer;
@@ -411,10 +412,10 @@ impl Protocol {
     }
     pub(super) fn acp_start(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         let mut params = json!({"protocolVersion":1,"clientInfo":{"name":"monocode","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"configOptions":{"boolean":{}}}}});
-        if self.request.kind == Kind::Hermes {
-            // Hermes sends a `clarify` question as a form to a client that
-            // takes forms. To one that does not it sends a permission card
-            // of the choices, with no room for an answer in the user's words.
+        if matches!(self.request.kind, Kind::Hermes | Kind::Antigravity) {
+            // Hermes sends `clarify` questions as forms (rather than permission
+            // cards with no free-text room), and Antigravity sends `ask_question`
+            // as ACP form elicitation when `elicitation.form` is advertised.
             params["clientCapabilities"]["elicitation"] = json!({"form":{}});
         }
         if self.request.kind == Kind::Cursor {
@@ -1071,6 +1072,21 @@ impl Protocol {
                         v["id"].clone(),
                         "elicitation",
                         hermes::clarify_question(&v["params"]),
+                        &mut events,
+                        stdin,
+                    )?;
+                } else if method == "elicitation/create" && self.request.kind == Kind::Antigravity {
+                    if self.probe || self.acp.cancelling || self.acp.stage != Stage::Prompt {
+                        write_json(
+                            stdin,
+                            json!({"jsonrpc":"2.0","id":v["id"],"result":{"action":"cancel"}}),
+                        )?;
+                        return Ok(events);
+                    }
+                    self.question(
+                        v["id"].clone(),
+                        "antigravity-elicitation",
+                        antigravity::elicitation_question(&v["params"]),
                         &mut events,
                         stdin,
                     )?;
@@ -5615,5 +5631,261 @@ mod tests {
             (metrics_of(&g2).input_tokens, metrics_of(&g2).output_tokens),
             (1200, 180)
         );
+    }
+
+    #[test]
+    fn acp_initialize_advertises_form_elicitation_only_for_antigravity_and_hermes() {
+        for kind in [
+            Kind::Antigravity,
+            Kind::Hermes,
+            Kind::Cursor,
+            Kind::Grok,
+            Kind::Fx,
+            Kind::Devin,
+            Kind::Dsh,
+            Kind::OpenCode,
+        ] {
+            assert!(kind.is_acp(), "{kind:?} should be ACP");
+            let mut p = protocol(kind);
+            let mut out = Vec::new();
+            p.acp_start(&mut out).unwrap();
+            let init = last(&mut out);
+            assert_eq!(init["method"], "initialize");
+            let elicitation = init["params"]["clientCapabilities"].get("elicitation");
+            if matches!(kind, Kind::Antigravity | Kind::Hermes) {
+                assert_eq!(
+                    elicitation,
+                    Some(&json!({"form": {}})),
+                    "{kind:?} should advertise elicitation.form"
+                );
+            } else {
+                assert_eq!(elicitation, None, "{kind:?} must not advertise elicitation");
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_elicitation_handles_numeric_order_string_ids_and_replies() {
+        let (mut p, mut out, _prompt) = antigravity_prompting();
+        // FullAccess must never auto-answer interactive questions.
+        assert_eq!(p.request.settings.access, AccessMode::FullAccess);
+
+        let mut props = serde_json::Map::new();
+        for n in 1..=10 {
+            props.insert(
+                format!("q{n}"),
+                json!({
+                    "type": "string",
+                    "title": format!("Question {n}?"),
+                    "oneOf": [
+                        {"const": "1", "title": format!("Choice {n}.1")},
+                        {"const": "2", "title": format!("Choice {n}.2")}
+                    ]
+                }),
+            );
+            props.insert(
+                format!("q{n}_other"),
+                json!({
+                    "type": "string",
+                    "title": "Other",
+                    "description": format!("Optional free-form answer to: Question {n}?")
+                }),
+            );
+        }
+        props.insert(
+            "q2".into(),
+            json!({
+                "type": "array",
+                "title": "Pick fruits",
+                "items": {
+                    "anyOf": [
+                        {"const": "1", "title": "Apple"},
+                        {"const": "2", "title": "Banana"},
+                        {"const": "3", "title": "Cherry"}
+                    ]
+                }
+            }),
+        );
+
+        let events = p
+            .frame(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "method": "elicitation/create",
+                    "params": {
+                        "sessionId": "agy-s",
+                        "toolCallId": "call_multi",
+                        "mode": "form",
+                        "message": "The agent has 10 questions.",
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": props
+                        }
+                    }
+                }),
+                &mut out,
+            )
+            .unwrap();
+        assert!(out.is_empty(), "elicitation must wait for user input");
+        let Some(Event::Question(question)) = events.last() else {
+            panic!("expected Event::Question, got {events:?}");
+        };
+        assert_eq!(question.title, "The agent has 10 questions.");
+        let item_ids: Vec<&str> = question.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            item_ids,
+            vec!["q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10"]
+        );
+        assert!(!question.items[0].multiple && question.items[0].allow_custom);
+        assert!(question.items[1].multiple && question.items[1].allow_custom);
+
+        let mut answers = vec![Vec::new(); 10];
+        answers[0] = vec!["Choice 1.1".into()];
+        answers[1] = vec!["Apple".into(), "Cherry".into(), "Mango".into()];
+        answers[9] = vec!["Custom tenth".into()];
+        p.respond(
+            Control {
+                id: question.id.clone(),
+                decision: Decision::Answer(answers),
+            },
+            &mut out,
+        )
+        .unwrap();
+        let sent = last(&mut out);
+        assert_eq!(sent["id"], json!("1"));
+        assert!(sent["id"].is_string());
+        assert_eq!(
+            sent["result"],
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1": "1",
+                    "q2": ["1", "3"],
+                    "q2_other": "Mango",
+                    "q10_other": "Custom tenth"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn antigravity_elicitation_cancel_guards_and_declines_without_affecting_other_providers() {
+        let sample_form = |id: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "agy-s",
+                    "toolCallId": "call_q",
+                    "mode": "form",
+                    "message": "The agent has a question.",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "q1": {
+                                "type": "string",
+                                "title": "Favorite color?",
+                                "oneOf": [{"const": "1", "title": "Blue"}]
+                            },
+                            "q1_other": {
+                                "type": "string",
+                                "title": "Other"
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        // 1. Turn cancel (`acp_cancel`) declines pending Antigravity question with exact
+        //    string wire id BEFORE sending `session/cancel`.
+        let (mut p, mut out, _prompt) = antigravity_prompting();
+        let events = p.frame(sample_form("42"), &mut out).unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::Question(_))));
+        assert!(out.is_empty());
+        p.acp_cancel(&mut out).unwrap();
+        let lines: Vec<Value> = String::from_utf8(std::mem::take(&mut out))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected decline then session/cancel: {lines:?}"
+        );
+        assert_eq!(
+            lines[0],
+            json!({"jsonrpc": "2.0", "id": "42", "result": {"action": "decline"}})
+        );
+        assert!(lines[0]["id"].is_string());
+        assert_eq!(lines[1]["method"], "session/cancel");
+        assert_eq!(lines[1]["params"]["sessionId"], "agy-s");
+        assert!(p.questions.is_empty());
+
+        // 2. After `cancelling` is set, incoming `elicitation/create` replies `cancel`
+        //    without emitting `Event::Question`.
+        let events = p.frame(sample_form("43"), &mut out).unwrap();
+        assert!(!events.iter().any(|e| matches!(e, Event::Question(_))));
+        assert_eq!(
+            last(&mut out),
+            json!({"jsonrpc": "2.0", "id": "43", "result": {"action": "cancel"}})
+        );
+
+        // 3. Out-of-prompt stages and `probe` mode immediately reply `cancel`.
+        for (stage, probe) in [
+            (Stage::Initialize, false),
+            (Stage::Load, false),
+            (Stage::Configure, false),
+            (Stage::Background, false),
+            (Stage::Prompt, true),
+        ] {
+            let mut guarded = protocol(Kind::Antigravity);
+            guarded.acp.stage = stage;
+            guarded.probe = probe;
+            let mut out = Vec::new();
+            let events = guarded.frame(sample_form("9"), &mut out).unwrap();
+            assert!(!events.iter().any(|e| matches!(e, Event::Question(_))));
+            assert_eq!(
+                last(&mut out),
+                json!({"jsonrpc": "2.0", "id": "9", "result": {"action": "cancel"}})
+            );
+        }
+
+        // 4. Non-form mode and empty schema decline immediately without emitting Event::Question.
+        let (mut p, mut out, _prompt) = antigravity_prompting();
+        for (id, params) in [
+            ("10", json!({"mode": "url", "url": "https://example.com"})),
+            (
+                "11",
+                json!({"mode": "form", "message": "Empty", "requestedSchema": {"type": "object", "properties": {}}}),
+            ),
+        ] {
+            let events = p
+                .frame(
+                    json!({"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": params}),
+                    &mut out,
+                )
+                .unwrap();
+            assert!(!events.iter().any(|e| matches!(e, Event::Question(_))));
+            assert_eq!(
+                last(&mut out),
+                json!({"jsonrpc": "2.0", "id": id, "result": {"action": "decline"}})
+            );
+        }
+
+        // 5. Other ACP providers (not Hermes/Antigravity) still return -32601 for elicitation/create.
+        for kind in [Kind::Cursor, Kind::Grok, Kind::Fx, Kind::Devin, Kind::Dsh] {
+            let mut other = protocol(kind);
+            other.acp.stage = Stage::Prompt;
+            let mut out = Vec::new();
+            let events = other.frame(sample_form("12"), &mut out).unwrap();
+            assert!(!events.iter().any(|e| matches!(e, Event::Question(_))));
+            let reply = last(&mut out);
+            assert_eq!(reply["id"], json!("12"));
+            assert_eq!(reply["error"]["code"], -32601);
+        }
     }
 }
