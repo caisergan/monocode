@@ -205,6 +205,16 @@ impl Protocol {
                 )?;
             }
         }
+        if self.request.kind == Kind::Antigravity {
+            self.visible_question = None;
+            self.question_order.clear();
+            for (_, (wire, _, _, _)) in self.questions.drain() {
+                write_json(
+                    stdin,
+                    json!({"jsonrpc":"2.0","id":wire,"result":{"action":"cancel"}}),
+                )?;
+            }
+        }
         for id in self
             .approvals
             .keys()
@@ -5799,7 +5809,7 @@ mod tests {
             })
         };
 
-        // 1. Turn cancel (`acp_cancel`) declines pending Antigravity question with exact
+        // 1. Turn cancel (`acp_cancel`) cancels pending Antigravity question with exact
         //    string wire id BEFORE sending `session/cancel`.
         let (mut p, mut out, _prompt) = antigravity_prompting();
         let events = p.frame(sample_form("42"), &mut out).unwrap();
@@ -5814,16 +5824,18 @@ mod tests {
         assert_eq!(
             lines.len(),
             2,
-            "expected decline then session/cancel: {lines:?}"
+            "expected cancel then session/cancel: {lines:?}"
         );
         assert_eq!(
             lines[0],
-            json!({"jsonrpc": "2.0", "id": "42", "result": {"action": "decline"}})
+            json!({"jsonrpc": "2.0", "id": "42", "result": {"action": "cancel"}})
         );
         assert!(lines[0]["id"].is_string());
         assert_eq!(lines[1]["method"], "session/cancel");
         assert_eq!(lines[1]["params"]["sessionId"], "agy-s");
         assert!(p.questions.is_empty());
+        assert!(p.visible_question.is_none());
+        assert!(p.question_order.is_empty());
 
         // 2. After `cancelling` is set, incoming `elicitation/create` replies `cancel`
         //    without emitting `Event::Question`.

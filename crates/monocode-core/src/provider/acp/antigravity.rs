@@ -4,6 +4,7 @@
 //! choices use JSON Schema `oneOf` (single-select) or `items.anyOf`
 //! (multi-select) with `const` option IDs and `title` labels.
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 /// Parses an Antigravity `elicitation/create` params payload into the shared
 /// question contract expected by `provider::questions`. Non-form requests or
@@ -20,11 +21,13 @@ pub(super) fn elicitation_question(params: &Value) -> Value {
     let mut numbered: Vec<(u64, &str)> = Vec::new();
     let mut extras: Vec<&str> = Vec::new();
     for (key, value) in properties {
-        if !value.is_object() {
+        if !is_question_prop(value) {
             continue;
         }
         if key.strip_suffix("_other").is_some_and(|base| {
-            !base.is_empty() && properties.get(base).is_some_and(Value::is_object)
+            !base.is_empty()
+                && properties.get(base).is_some_and(is_question_prop)
+                && is_other_prop(value)
         }) {
             continue;
         }
@@ -63,7 +66,7 @@ pub(super) fn elicitation_question(params: &Value) -> Value {
             extract_options(prop, "oneOf", "anyOf")
         };
         let other_key = format!("{key}_other");
-        let has_other = properties.get(&other_key).is_some_and(Value::is_object);
+        let has_other = properties.get(&other_key).is_some_and(is_other_prop);
         let allow_custom = has_other || options.is_empty();
         if has_other {
             other_keys.insert(key.to_owned(), Value::String(other_key));
@@ -99,6 +102,22 @@ pub(super) fn elicitation_question(params: &Value) -> Value {
     parsed
 }
 
+fn is_question_prop(value: &Value) -> bool {
+    value.is_object()
+        && matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("string" | "array")
+        )
+}
+
+fn is_other_prop(value: &Value) -> bool {
+    value.is_object()
+        && matches!(
+            value.get("type").and_then(Value::as_str),
+            None | Some("string")
+        )
+}
+
 fn question_index(key: &str) -> Option<u64> {
     let digits = key.strip_prefix('q')?;
     if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -117,10 +136,12 @@ fn extract_options(container: &Value, primary: &str, secondary: &str) -> Vec<Val
         }
     }
     if let Some(entries) = container.get("enum").and_then(Value::as_array) {
+        let mut seen = HashSet::new();
         return entries
             .iter()
             .filter_map(Value::as_str)
             .filter(|value| !value.trim().is_empty())
+            .filter(|value| seen.insert(*value))
             .map(|value| json!({"id": value, "label": value.trim()}))
             .collect();
     }
@@ -128,14 +149,18 @@ fn extract_options(container: &Value, primary: &str, secondary: &str) -> Vec<Val
 }
 
 fn parse_choice_entries(entries: &[Value]) -> Vec<Value> {
+    let mut seen = HashSet::new();
     entries
         .iter()
         .filter_map(|entry| {
             if let Some(value) = entry.as_str().filter(|s| !s.trim().is_empty()) {
+                if !seen.insert(value) {
+                    return None;
+                }
                 return Some(json!({"id": value, "label": value.trim()}));
             }
             let const_val = entry.get("const").and_then(Value::as_str)?;
-            if const_val.trim().is_empty() {
+            if const_val.trim().is_empty() || !seen.insert(const_val) {
                 return None;
             }
             let label = entry
@@ -342,5 +367,152 @@ mod tests {
         ] {
             assert_eq!(elicitation_question(&params), json!({"questions": []}));
         }
+    }
+
+    #[test]
+    fn ignores_unsupported_types_and_validates_other_pairing() {
+        // Form containing only unsupported property types declines (`{"questions": []}`).
+        let unsupported_only = elicitation_question(&json!({
+            "mode": "form",
+            "message": "Unsupported fields",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {"type": "boolean", "title": "Confirm?"},
+                    "q2": {"type": "integer", "title": "Count?"},
+                    "q3": {"type": "number", "title": "Ratio?"},
+                    "q4": {"type": "object", "title": "Nested?"}
+                }
+            }
+        }));
+        assert_eq!(unsupported_only, json!({"questions": []}));
+
+        // Mixed valid + unsupported types, non-string `_other`, untyped `_other`, and orphan `_other`.
+        let parsed = elicitation_question(&json!({
+            "mode": "form",
+            "message": "Mixed schema",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Pick one",
+                        "oneOf": [{"const": "1", "title": "Yes"}]
+                    },
+                    "q1_other": {
+                        "type": "boolean",
+                        "title": "Not a string sibling"
+                    },
+                    "q2": {
+                        "type": "string",
+                        "title": "Pick with untyped other",
+                        "oneOf": [{"const": "1", "title": "A"}]
+                    },
+                    "q2_other": {
+                        "title": "Untyped write-in"
+                    },
+                    "flag": {"type": "boolean", "title": "Ignored bool"},
+                    "count": {"type": "integer", "title": "Ignored int"},
+                    "ratio": {"type": "number", "title": "Ignored num"},
+                    "meta": {"type": "object", "title": "Ignored obj"},
+                    "foo_other": {
+                        "type": "string",
+                        "title": "Orphan write-in"
+                    },
+                    "flag_other": {
+                        "type": "string",
+                        "title": "Orphan because base is boolean"
+                    }
+                }
+            }
+        }));
+
+        let questions = parsed["questions"].as_array().unwrap();
+        let ids: Vec<&str> = questions
+            .iter()
+            .map(|q| q["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["q1", "q2", "flag_other", "foo_other"]);
+
+        // Non-string `q1_other` is NOT paired as a write-in sibling.
+        assert_eq!(questions[0]["id"], "q1");
+        assert_eq!(questions[0]["allowCustom"], false);
+        assert!(parsed["otherKeys"].get("q1").is_none());
+
+        // Untyped `q2_other` IS paired as a write-in sibling.
+        assert_eq!(questions[1]["id"], "q2");
+        assert_eq!(questions[1]["allowCustom"], true);
+        assert_eq!(parsed["otherKeys"]["q2"], "q2_other");
+
+        // Orphan `_other` string properties remain standalone free-form questions.
+        assert_eq!(questions[2]["id"], "flag_other");
+        assert_eq!(questions[2]["question"], "Orphan because base is boolean");
+        assert_eq!(questions[2]["allowCustom"], true);
+        assert_eq!(questions[3]["id"], "foo_other");
+        assert_eq!(questions[3]["question"], "Orphan write-in");
+        assert_eq!(questions[3]["allowCustom"], true);
+    }
+
+    #[test]
+    fn deduplicates_option_ids_keeping_first_entry() {
+        let parsed = elicitation_question(&json!({
+            "mode": "form",
+            "message": "Duplicate choices",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "OneOf duplicates",
+                        "oneOf": [
+                            {"const": "1", "title": "First"},
+                            {"const": "1", "title": "Duplicate First"},
+                            {"const": "2", "title": "Second"},
+                            "2"
+                        ]
+                    },
+                    "q2": {
+                        "type": "string",
+                        "title": "Enum duplicates",
+                        "enum": ["Red", "Green", "Red", "Blue", "Green"]
+                    },
+                    "q3": {
+                        "type": "array",
+                        "title": "Items anyOf duplicates",
+                        "items": {
+                            "anyOf": [
+                                {"const": "a", "title": "Alpha"},
+                                {"const": "b", "title": "Beta"},
+                                {"const": "a", "title": "Alpha Again"}
+                            ]
+                        }
+                    }
+                }
+            }
+        }));
+
+        let questions = parsed["questions"].as_array().unwrap();
+        assert_eq!(
+            questions[0]["options"],
+            json!([
+                {"id": "1", "label": "First"},
+                {"id": "2", "label": "Second"}
+            ])
+        );
+        assert_eq!(
+            questions[1]["options"],
+            json!([
+                {"id": "Red", "label": "Red"},
+                {"id": "Green", "label": "Green"},
+                {"id": "Blue", "label": "Blue"}
+            ])
+        );
+        assert_eq!(
+            questions[2]["options"],
+            json!([
+                {"id": "a", "label": "Alpha"},
+                {"id": "b", "label": "Beta"}
+            ])
+        );
     }
 }

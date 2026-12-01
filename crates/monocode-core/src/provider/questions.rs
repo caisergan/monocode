@@ -337,12 +337,7 @@ pub(super) fn respond(
                         if val.is_empty() {
                             continue;
                         }
-                        if let Some(option) = q
-                            .options
-                            .iter()
-                            .find(|o| o.label == val)
-                            .or_else(|| q.options.iter().find(|o| o.id == val))
-                        {
+                        if let Some(option) = q.options.iter().find(|o| o.label == val) {
                             if !matched_ids.contains(&option.id) {
                                 matched_ids.push(option.id.clone());
                             }
@@ -588,7 +583,7 @@ mod tests {
                 vec!["(Recommended) Blue".into()],
                 vec![
                     "Apple".into(),
-                    "2".into(),
+                    "Banana".into(),
                     "Apple".into(),
                     "  Mango  ".into(),
                 ],
@@ -604,6 +599,67 @@ mod tests {
                     "q1": "1",
                     "q2": ["1", "2"],
                     "q2_other": "Mango"
+                }
+            })
+        );
+
+        // Numeric write-in matching an option's `const` ID ("2") must route to `q2_other`,
+        // not hijack option 2 ("Banana").
+        let (mut p, events) = ask(two_questions("1b"));
+        let response = answer(
+            &mut p,
+            &events[0],
+            vec![vec!["(Recommended) Blue".into()], vec!["2".into()]],
+        );
+        assert_eq!(response["id"], json!("1b"));
+        assert_eq!(
+            response["result"],
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1": "1",
+                    "q2_other": "2"
+                }
+            })
+        );
+
+        // Single-select numeric write-in ("1") when options are "3 retries" / "5 retries"
+        // must route to `q1_other` with no `q1`.
+        let (mut p, events) = ask(json!({
+            "jsonrpc": "2.0",
+            "id": "1c",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "agy-s",
+                "mode": "form",
+                "message": "How many retries?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "Retry count?",
+                            "oneOf": [
+                                {"const": "1", "title": "3 retries"},
+                                {"const": "2", "title": "5 retries"}
+                            ]
+                        },
+                        "q1_other": {
+                            "type": "string",
+                            "title": "Other"
+                        }
+                    }
+                }
+            }
+        }));
+        let response = answer(&mut p, &events[0], vec![vec!["1".into()]]);
+        assert_eq!(response["id"], json!("1c"));
+        assert_eq!(
+            response["result"],
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1_other": "1"
                 }
             })
         );
