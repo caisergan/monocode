@@ -1105,6 +1105,8 @@ impl Shell {
                 .hover(|s| s.bg(content(0.25)).text_color(content(1.)))
                 .child(label)
         };
+        let can_close =
+            !past && (worker.is_some() || (host_orchestrated && !close_name.is_empty()));
         let details = div()
             .pl(px(if classic { 26. } else { 6. }))
             .pt(px(if classic { 0. } else { 6. }))
@@ -1124,7 +1126,7 @@ impl Shell {
                     .child(provider_icon(&task.provider, 14.))
                     .child(div().min_w_0().truncate().child(model)),
             )
-            .when(worker.is_some() || running || (!past && host_orchestrated), |d| {
+            .when(worker.is_some() || running || can_close, |d| {
                 d.child(
                     div()
                         .flex()
@@ -1150,7 +1152,7 @@ impl Shell {
                                 },
                             )))
                         })
-                        .when(!past && host_orchestrated && !close_name.is_empty(), |d| {
+                        .when(can_close, |d| {
                             d.child(solid("rail-agent-close", "Close").on_click(cx.listener(
                                 move |this, _, window, cx| {
                                     this.close_orchestration_agent(
@@ -1298,6 +1300,10 @@ mod tests {
             })
             .unwrap();
         settle(window, cx);
+        assert!(
+            bounds(cx, format!("rail-agent-close-{other}-0")).is_some(),
+            "open local agents expose the same rail Close affordance as remote leads"
+        );
         let agent = bounds(cx, format!("rail-agent-{other}-0")).unwrap();
         cx.simulate_click(agent.center(), Default::default());
         cx.run_until_parked();

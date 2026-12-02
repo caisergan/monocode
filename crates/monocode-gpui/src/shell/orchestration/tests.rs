@@ -1559,6 +1559,7 @@ fn host_agents_get_chats_for_requests_and_reveals(cx: &mut TestAppContext) {
                 shell.sessions[&id].update(cx, |v, _| v.summary.cwd = project.into());
                 shell.session_summaries.get_mut(&id).unwrap().cwd = project.into();
             }
+            shell.workspace.project = project.into();
             shell.remote_host_orchestration_envs.insert("env-1".into());
             shell
                 .remote_host_ids
@@ -1604,7 +1605,7 @@ fn host_agents_get_chats_for_requests_and_reveals(cx: &mut TestAppContext) {
             assert!(
                 shell
                     .pending_agent_reveals
-                    .contains(&("env-1".to_owned(), "host-new".to_owned()))
+                    .contains_key(&("env-1".to_owned(), "host-new".to_owned()))
             );
             // Once its project's index names it, the reveal is ready.
             shell
@@ -1875,4 +1876,425 @@ fn saved_unlinked_orchestrator_lead_backfills_pr_from_past_agent_on_load(cx: &mu
         .unwrap();
     assert_eq!(lead_pr, Some(("acme/app".into(), 62)));
     assert_eq!(stored_pr, Some(("acme/app".into(), 62)));
+}
+
+#[gpui::test]
+fn waiting_string_and_history_unloaded_blocked_remote_agents_reload(cx: &mut TestAppContext) {
+    let (window, worker, lead) = lead(cx);
+    let project = "remote://env-wait/work/repo";
+    window
+        .update(cx, |shell, _, cx| {
+            for id in [lead, worker] {
+                shell.sessions[&id].update(cx, |v, _| v.summary.cwd = project.into());
+                shell.session_summaries.get_mut(&id).unwrap().cwd = project.into();
+            }
+            shell.workspace.project = project.into();
+            shell.remote_host_orchestration_envs.insert("env-wait".into());
+            shell
+                .remote_host_ids
+                .insert(("env-wait".into(), "host-worker-evicted".into()), worker);
+            // Simulate an already-created view whose history was evicted.
+            shell.sessions[&worker].update(cx, |v, _| {
+                v.loaded = true;
+                v.test_set_history_unloaded(true);
+                v.loading = false;
+            });
+            // Host reports `waiting: "approval"` string even when status is "running".
+            shell.mirror_host_orchestration(
+                lead,
+                &json!({
+                    "enabled": true,
+                    "live": true,
+                    "driver": "host",
+                    "agents": [{
+                        "sessionId": "host-worker-evicted",
+                        "name": "api",
+                        "harness": "codex",
+                        "status": "running",
+                        "waiting": "approval"
+                    }]
+                }),
+                cx,
+            );
+            assert_eq!(
+                shell.remote_marks.get(&worker),
+                Some(&(true, true)),
+                "string waiting=\"approval\" must mark the agent as waiting"
+            );
+            assert!(
+                shell.sessions[&worker].read(cx).loading,
+                "evicted history_unloaded remote agent must reload when blocked"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn pending_agent_reveals_enforce_ttl_project_guard_and_mid_flight_rerun(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    let (window, worker, lead) = lead(cx);
+    let project = "remote://env-rev/work/repo";
+    window
+        .update(cx, |shell, _, cx| {
+            for id in [lead, worker] {
+                shell.sessions[&id].update(cx, |v, _| v.summary.cwd = project.into());
+                shell.session_summaries.get_mut(&id).unwrap().cwd = project.into();
+            }
+            shell.workspace.project = project.into();
+            shell
+                .remote_host_ids
+                .insert(("env-rev".into(), "host-expired".into()), worker);
+            shell
+                .remote_host_ids
+                .insert(("env-rev".into(), "host-other-project".into()), worker);
+            shell
+                .remote_host_ids
+                .insert(("env-rev".into(), "host-fresh".into()), worker);
+
+            let base = Instant::now();
+            // 1. Expired reveal (> 20 s) is pruned and never returned.
+            shell.pending_agent_reveals.insert(
+                ("env-rev".into(), "host-expired".into()),
+                crate::shell::remote_sessions::PendingAgentReveal {
+                    project: project.into(),
+                    requested_at: base,
+                },
+            );
+            assert!(
+                shell
+                    .take_ready_agent_reveals_at("env-rev", base + Duration::from_secs(21))
+                    .is_empty()
+            );
+            assert!(shell.pending_agent_reveals.is_empty());
+
+            // 2. Reveal whose project the user left is consumed without hijacking focus.
+            shell.pending_agent_reveals.insert(
+                ("env-rev".into(), "host-other-project".into()),
+                crate::shell::remote_sessions::PendingAgentReveal {
+                    project: "remote://env-rev/work/other".into(),
+                    requested_at: base,
+                },
+            );
+            assert!(
+                shell
+                    .take_ready_agent_reveals_at("env-rev", base + Duration::from_secs(2))
+                    .is_empty()
+            );
+            assert!(shell.pending_agent_reveals.is_empty());
+
+            // 3. Fresh reveal matching the active project opens cleanly.
+            shell.pending_agent_reveals.insert(
+                ("env-rev".into(), "host-fresh".into()),
+                crate::shell::remote_sessions::PendingAgentReveal {
+                    project: project.into(),
+                    requested_at: base,
+                },
+            );
+            assert_eq!(
+                shell.take_ready_agent_reveals_at("env-rev", base + Duration::from_secs(5)),
+                vec![worker]
+            );
+            assert!(shell.pending_agent_reveals.is_empty());
+
+            // 4. Mid-flight refresh dedupe queues one follow-up refresh instead of dropping or overlapping.
+            shell.remote_refreshes_in_flight.insert(project.into());
+            shell.refresh_remote_project(project.into(), cx);
+            assert!(shell.remote_refreshes_in_flight.contains(project));
+            assert!(shell.remote_refresh_queued.contains(project));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn remote_agent_lookup_uses_exponential_backoff_and_resets_on_id_change_or_sse(
+    cx: &mut TestAppContext,
+) {
+    use std::collections::BTreeSet;
+    use std::time::{Duration, Instant};
+    let (window, _, _) = lead(cx);
+    let project = "remote://env-backoff/work/repo";
+    window
+        .update(cx, |shell, _, _| {
+            let t0 = Instant::now();
+            let set_a: BTreeSet<String> = ["host-a".to_owned()].into_iter().collect();
+
+            // Attempt 1 fires immediately -> next backoff is 3 s.
+            assert!(shell.should_lookup_remote_agents_at(project, set_a.clone(), t0));
+            assert!(!shell.should_lookup_remote_agents_at(
+                project,
+                set_a.clone(),
+                t0 + Duration::from_secs(2)
+            ));
+            // Attempt 2 at +3 s -> next backoff is 6 s.
+            let t1 = t0 + Duration::from_secs(3);
+            assert!(shell.should_lookup_remote_agents_at(project, set_a.clone(), t1));
+            assert!(!shell.should_lookup_remote_agents_at(
+                project,
+                set_a.clone(),
+                t1 + Duration::from_secs(5)
+            ));
+            // Attempt 3 at +6 s -> next backoff is 12 s.
+            let t2 = t1 + Duration::from_secs(6);
+            assert!(shell.should_lookup_remote_agents_at(project, set_a.clone(), t2));
+            assert!(!shell.should_lookup_remote_agents_at(
+                project,
+                set_a.clone(),
+                t2 + Duration::from_secs(11)
+            ));
+            // Attempt 4 at +12 s -> next backoff is 30 s.
+            let t3 = t2 + Duration::from_secs(12);
+            assert!(shell.should_lookup_remote_agents_at(project, set_a.clone(), t3));
+            assert!(!shell.should_lookup_remote_agents_at(
+                project,
+                set_a.clone(),
+                t3 + Duration::from_secs(29)
+            ));
+            // Attempt 5 at +30 s -> next backoff caps at 60 s.
+            let t4 = t3 + Duration::from_secs(30);
+            assert!(shell.should_lookup_remote_agents_at(project, set_a.clone(), t4));
+            assert!(!shell.should_lookup_remote_agents_at(
+                project,
+                set_a.clone(),
+                t4 + Duration::from_secs(59)
+            ));
+            let t5 = t4 + Duration::from_secs(60);
+            assert!(shell.should_lookup_remote_agents_at(project, set_a.clone(), t5));
+
+            // Changing the unknown host ID set resets backoff immediately.
+            let set_ab: BTreeSet<String> =
+                ["host-a".to_owned(), "host-b".to_owned()].into_iter().collect();
+            assert!(shell.should_lookup_remote_agents_at(
+                project,
+                set_ab.clone(),
+                t5 + Duration::from_millis(10)
+            ));
+
+            // SSE event for the environment resets backoff immediately as well.
+            assert!(!shell.should_lookup_remote_agents_at(
+                project,
+                set_ab.clone(),
+                t5 + Duration::from_millis(20)
+            ));
+            shell.reset_remote_agent_lookup_backoff_for_env("env-backoff");
+            assert!(shell.should_lookup_remote_agents_at(
+                project,
+                set_ab,
+                t5 + Duration::from_millis(20)
+            ));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn orchestrator_composer_toggle_defers_enable_and_mirrors_enabled_bidirectionally(
+    cx: &mut TestAppContext,
+) {
+    let (window, _, lead) = lead(cx);
+    let project = "remote://env-h5/work/repo";
+    window
+        .update(cx, |shell, _, cx| {
+            shell.sessions[&lead].update(cx, |v, cx| {
+                v.summary.cwd = project.into();
+                v.settings.orchestrator = false;
+                v.settings.orchestrator_enabled = false;
+                v.seed_remote_capabilities(
+                    [monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY.to_owned()]
+                        .into_iter()
+                        .collect(),
+                    Default::default(),
+                    true,
+                );
+                // Toggling /orchestrator on then off before sending must NOT set orchestrator_enabled.
+                v.toggle_mode("orchestrator", cx);
+                assert!(v.settings.orchestrator);
+                assert!(!v.settings.orchestrator_enabled);
+                v.toggle_mode("orchestrator", cx);
+                assert!(!v.settings.orchestrator);
+                assert!(!v.settings.orchestrator_enabled);
+            });
+            shell.session_summaries.get_mut(&lead).unwrap().cwd = project.into();
+
+            // Enabling on the host mirrors true; disabling on the host (even with empty agents)
+            // mirrors false back onto the Desktop view.
+            shell.mirror_host_orchestration(
+                lead,
+                &json!({"enabled": true, "live": false, "driver": "host", "agents": []}),
+                cx,
+            );
+            assert!(shell.sessions[&lead].read(cx).settings.orchestrator_enabled);
+
+            shell.mirror_host_orchestration(
+                lead,
+                &json!({"enabled": false, "live": false, "driver": "host", "agents": []}),
+                cx,
+            );
+            assert!(
+                !shell.sessions[&lead].read(cx).settings.orchestrator_enabled,
+                "disabling orchestration remotely must reset Desktop orchestrator_enabled"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn unloaded_remote_working_agent_appears_in_live_agents_and_transitions_to_done(
+    cx: &mut TestAppContext,
+) {
+    let (window, worker, lead) = lead(cx);
+    let remote_project = "remote://env-h6/work/repo";
+    window
+        .update(cx, |shell, _, cx| {
+            for id in [lead, worker] {
+                shell.sessions[&id].update(cx, |v, _| v.summary.cwd = remote_project.into());
+                shell.session_summaries.get_mut(&id).unwrap().cwd = remote_project.into();
+            }
+            // User is viewing a completely different local project.
+            shell.workspace.project = "/work/other-local".into();
+            shell.remote_host_orchestration_envs.insert("env-h6".into());
+            shell
+                .remote_host_ids
+                .insert(("env-h6".into(), "host-worker-bg".into()), worker);
+            // Worker tab was never opened (unloaded).
+            shell.sessions.remove(&worker);
+
+            shell.mirror_host_orchestration(
+                lead,
+                &json!({
+                    "enabled": true,
+                    "live": true,
+                    "driver": "host",
+                    "agents": [{
+                        "sessionId": "host-worker-bg",
+                        "name": "worker",
+                        "title": "worker: Ship feature",
+                        "harness": "codex",
+                        "status": "running"
+                    }]
+                }),
+                cx,
+            );
+
+            // Cross-project background list includes the remote project with active orchestration.
+            assert_eq!(
+                shell.active_remote_background_projects(),
+                vec![remote_project.to_owned()]
+            );
+
+            // Unloaded working remote agent appears in the sidebar Working rollup.
+            let working = shell.live_agents(cx);
+            assert!(
+                working
+                    .iter()
+                    .any(|a| a.id == worker && a.activity == "Working"),
+                "unloaded working remote agent must appear in live_agents"
+            );
+
+            // When it completes on the host, it leaves Working and lands in Done + unseen_finished.
+            shell.mirror_host_orchestration(
+                lead,
+                &json!({
+                    "enabled": true,
+                    "live": false,
+                    "driver": "host",
+                    "agents": [{
+                        "sessionId": "host-worker-bg",
+                        "name": "worker",
+                        "title": "worker: Ship feature",
+                        "harness": "codex",
+                        "status": "completed"
+                    }]
+                }),
+                cx,
+            );
+            assert!(
+                shell.live_agents(cx).iter().all(|a| a.id != worker),
+                "completed remote agent must leave live_agents"
+            );
+            let done = shell.done_agents(cx);
+            assert!(
+                done.iter().any(|a| a.id == worker && a.unseen),
+                "completed unloaded remote agent must appear in done_agents as unseen"
+            );
+            assert!(shell.unseen_finished.contains(&worker));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn sse_host_events_load_blocked_unloaded_agent_and_trigger_background_project_sync(
+    cx: &mut TestAppContext,
+) {
+    use monocode_core::remote::{HostEvent, HostSessionEvent};
+    let (window, worker, lead) = lead(cx);
+    let remote_project = "remote://env-sse/work/repo";
+    window
+        .update(cx, |shell, _, cx| {
+            for id in [lead, worker] {
+                shell.sessions[&id].update(cx, |v, _| v.summary.cwd = remote_project.into());
+                shell.session_summaries.get_mut(&id).unwrap().cwd = remote_project.into();
+            }
+            // User is viewing a different local project.
+            shell.workspace.project = "/work/local-other".into();
+            shell
+                .remote_project_keys
+                .insert(("env-sse".into(), "proj-sse".into()), remote_project.into());
+            shell
+                .remote_host_ids
+                .insert(("env-sse".into(), "host-worker-sse".into()), worker);
+            shell.sessions.remove(&worker);
+
+            // Pre-mark the background project as in-flight so handle_host_event queues
+            // an immediate follow-up refresh without needing a real TCP host.
+            shell
+                .remote_refreshes_in_flight
+                .insert(remote_project.into());
+
+            // Session event reporting pending approval loads the unloaded worker immediately
+            // and queues a refresh for its background remote project.
+            shell.handle_host_event(
+                "env-sse",
+                HostEvent::Session(HostSessionEvent {
+                    session_id: "host-worker-sse".into(),
+                    project_id: "proj-sse".into(),
+                    status: "running".into(),
+                    version: 4,
+                    has_pending_approval: true,
+                    has_pending_question: false,
+                }),
+                cx,
+            );
+            assert!(
+                shell.sessions.contains_key(&worker),
+                "SSE pending approval event must materialize unloaded remote agent"
+            );
+            assert!(
+                shell.remote_refresh_queued.contains(remote_project),
+                "SSE event must schedule background remote project sync even when inactive"
+            );
+
+            // Orchestration event also schedules background project sync and clears lookup backoff.
+            shell.remote_refresh_queued.clear();
+            shell.remote_agent_lookups.insert(
+                remote_project.into(),
+                crate::shell::remote_sessions::RemoteAgentLookupState {
+                    unknown_ids: ["host-unknown".to_owned()].into_iter().collect(),
+                    attempts: 3,
+                    last_attempt: std::time::Instant::now(),
+                },
+            );
+            shell.handle_host_event(
+                "env-sse",
+                HostEvent::Orchestration {
+                    lead_session_id: "host-lead-sse".into(),
+                    project_id: "proj-sse".into(),
+                },
+                cx,
+            );
+            assert!(shell.remote_refresh_queued.contains(remote_project));
+            assert!(
+                !shell.remote_agent_lookups.contains_key(remote_project),
+                "SSE event must reset unknown-agent lookup backoff"
+            );
+        })
+        .unwrap();
 }

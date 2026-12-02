@@ -706,16 +706,27 @@ pub(crate) struct Shell {
     store: Database,
     remote: Arc<monocode_core::remote::Connections>,
     remote_project_picker: Option<remote_projects::Open>,
-    remote_refreshing: bool,
-    /// Remote projects other than the active one whose session index is being
-    /// fetched, as when a host lead started agents this desktop has not seen.
-    remote_background_refreshes: HashSet<String>,
-    /// When each remote project was last fetched for agents it did not know.
-    remote_agent_lookups: HashMap<String, std::time::Instant>,
+    /// Remote projects whose `sessions.list` refresh is currently in flight.
+    remote_refreshes_in_flight: HashSet<String>,
+    /// Remote projects that should run one immediate follow-up refresh once
+    /// their current in-flight refresh finishes.
+    remote_refresh_queued: HashSet<String>,
+    /// Per-project exponential backoff state for unknown host agent lookups.
+    remote_agent_lookups: HashMap<String, remote_sessions::RemoteAgentLookupState>,
     /// Host agents (`(environment_id, host_session_id)`) to open once this
     /// desktop has their chat, as `agents.open` or `reveal` asked.
-    pending_agent_reveals: HashSet<(String, String)>,
+    pending_agent_reveals: HashMap<(String, String), remote_sessions::PendingAgentReveal>,
     remote_marks: HashMap<i64, (bool, bool)>,
+    /// When an unloaded remote session was first seen working/waiting (ms).
+    remote_working_since: HashMap<i64, u64>,
+    /// Mapping from `(environment_id, project_id)` to desktop `remote://` key.
+    remote_project_keys: HashMap<(String, String), String>,
+    /// Active `GET /events` SSE subscriptions, keyed by `environment_id`.
+    remote_sse_streams: HashMap<String, remote_sessions::RemoteEventStream>,
+    /// Environments whose host does not support `GET /events` (older hosts).
+    remote_sse_unsupported_envs: HashSet<String>,
+    /// Tick counter for the 3 s remote poll timer (fallback polling cadence).
+    remote_clock_tick: u64,
     /// Remote environment IDs whose host advertises `sessions.orchestration`.
     remote_host_orchestration_envs: HashSet<String>,
     /// Remote environment IDs whose capabilities have been probed once.
@@ -962,7 +973,7 @@ impl Shell {
                     .timer(std::time::Duration::from_secs(3))
                     .await;
                 if this
-                    .update(cx, |this, cx| this.refresh_remote_projects(cx))
+                    .update(cx, |this, cx| this.tick_remote_projects(cx))
                     .is_err()
                 {
                     break;
@@ -1083,6 +1094,16 @@ impl Shell {
             .filter(|s| s.cwd.starts_with("remote://"))
             .map(|s| s.id)
             .collect();
+        let remote_project_keys: HashMap<(String, String), String> = locked(&store)
+            .ok()
+            .and_then(|db| db.remote_projects().ok())
+            .map(|projects| {
+                projects
+                    .into_values()
+                    .map(|p| ((p.environment_id, p.project_id), p.key))
+                    .collect()
+            })
+            .unwrap_or_default();
         let master = master::Master::load(&store);
         let mut this = Self {
             master,
@@ -1146,11 +1167,16 @@ impl Shell {
             store,
             remote,
             remote_project_picker: None,
-            remote_refreshing: false,
-            remote_background_refreshes: HashSet::new(),
+            remote_refreshes_in_flight: HashSet::new(),
+            remote_refresh_queued: HashSet::new(),
             remote_agent_lookups: HashMap::new(),
-            pending_agent_reveals: HashSet::new(),
+            pending_agent_reveals: HashMap::new(),
             remote_marks: HashMap::new(),
+            remote_working_since: HashMap::new(),
+            remote_project_keys,
+            remote_sse_streams: HashMap::new(),
+            remote_sse_unsupported_envs: HashSet::new(),
+            remote_clock_tick: 0,
             remote_host_orchestration_envs: HashSet::new(),
             remote_checked_envs: HashSet::new(),
             remote_host_ids: HashMap::new(),
@@ -1666,8 +1692,10 @@ impl Shell {
             // Explicit cancellation is already idle in the UI. The worker is
             // only finishing its save, so it must not announce a completed turn.
             self.busy_sessions.remove(&id);
+            self.remote_working_since.remove(&id);
             self.unseen_finished.remove(&id);
         } else if self.busy_sessions.remove(&id) && !session.summary.archived {
+            self.remote_working_since.remove(&id);
             let (_, _, duration_ms) = session.transcript.read(cx).live_turn(&session.summary.cwd);
             self.workspace.record_done(crate::workspace::DoneTurn {
                 id,
@@ -4691,6 +4719,9 @@ impl Shell {
         }
         self.workspace.project = path.clone();
         self.workspace.active = None;
+        if path.starts_with("remote://") && !cfg!(test) {
+            self.refresh_remote_project(path.clone(), cx);
+        }
         if let Some(ix) = self.workspace.projects.iter().position(|p| p == &path) {
             self.reveal_space(ix, cx);
         }

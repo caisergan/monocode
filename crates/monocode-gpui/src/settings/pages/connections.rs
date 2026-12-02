@@ -153,6 +153,9 @@ fn describe_health(environment: &str, host: &Value, head: Option<&str>) -> Resul
             .is_some_and(|values| values.iter().any(|v| v.as_str() == Some(capability)))
     };
     let missing = !supports("workspace.run") || !supports("git.worktreeCreate");
+    let outdated_orchestration =
+        supports(monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY)
+            && monocode_core::remote::needs_orchestration_upgrade(host);
     // The host reports the commit it was built from (host/build.mjs).
     let built = host["build"]["commit"].as_str();
     let branch = monocode_core::remote::host_source::BRANCH;
@@ -166,6 +169,8 @@ fn describe_health(environment: &str, host: &Value, head: Option<&str>) -> Resul
                 "Connected · host update available ({branch} {})",
                 short(head.unwrap_or_default())
             )
+        } else if outdated_orchestration {
+            "Connected · host update recommended for Orchestration".into()
         } else if providers.is_empty() {
             "Connected · install a supported provider on the host".into()
         } else if let Some(built) = built.filter(|built| head == Some(*built)) {
@@ -173,7 +178,7 @@ fn describe_health(environment: &str, host: &Value, head: Option<&str>) -> Resul
         } else {
             "Connected".into()
         },
-        needs_update: missing || behind,
+        needs_update: missing || behind || outdated_orchestration,
     })
 }
 
@@ -1348,6 +1353,42 @@ mod tests {
         assert_eq!(
             describe_health("host", &upstream, None).unwrap().label,
             "Connected"
+        );
+    }
+
+    #[test]
+    fn health_recommends_update_for_v1_orchestration_hosts_without_v2_capability() {
+        let v1_orch = json!({
+            "environmentId": "host",
+            "providers": ["codex"],
+            "capabilities": ["workspace.run", "git.worktreeCreate", "sessions.orchestration"]
+        });
+        assert_eq!(
+            describe_health("host", &v1_orch, None).unwrap(),
+            Health {
+                label: "Connected · host update recommended for Orchestration".into(),
+                needs_update: true
+            }
+        );
+        let v2_orch = json!({
+            "environmentId": "host",
+            "providers": ["codex"],
+            "capabilities": [
+                "workspace.run",
+                "git.worktreeCreate",
+                "sessions.orchestration",
+                "sessions.orchestration.v2",
+                "sessions.events",
+                "sessions.readOnly",
+                "sessions.mcp"
+            ]
+        });
+        assert_eq!(
+            describe_health("host", &v2_orch, None).unwrap(),
+            Health {
+                label: "Connected".into(),
+                needs_update: false
+            }
         );
     }
 

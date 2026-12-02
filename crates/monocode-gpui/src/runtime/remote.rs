@@ -263,6 +263,19 @@ fn journal_observed(store: &Database, binding: &RemoteSession) -> Result<(), Str
     stored.summary.provider_id = binding.summary.provider_id.clone();
     stored.summary.updated_at = binding.summary.updated_at;
     stored.summary.has_messages |= binding.summary.has_messages;
+    if let Some(enabled) = binding
+        .orchestration
+        .as_ref()
+        .and_then(|o| o["enabled"].as_bool())
+    {
+        let mut settings = store
+            .agent_settings(binding.summary.id)?
+            .unwrap_or_default();
+        if settings.orchestrator_enabled != enabled {
+            settings.orchestrator_enabled = enabled;
+            store.save_agent_settings(binding.summary.id, &settings)?;
+        }
+    }
     store.save_remote_session(&stored)
 }
 fn take_pending(pending: &mut Vec<PendingSteer>, command_id: &str) -> Option<String> {
@@ -968,10 +981,10 @@ pub(crate) fn run_with_client(
                     send["intent"] = json!("plan");
                 }
                 if host_orchestration && operation == "send" {
-                    if settings.orchestrator || settings.orchestrator_enabled {
-                        send["mode"] = json!("orchestrator");
-                    } else if settings.plan {
+                    if settings.plan {
                         send["mode"] = json!("plan");
+                    } else if settings.orchestrator || settings.orchestrator_enabled {
+                        send["mode"] = json!("orchestrator");
                     }
                 }
                 // The agent reads the app instructions; the transcript keeps
@@ -1124,6 +1137,9 @@ pub(crate) fn run_with_client(
             .session_id
             .clone()
             .ok_or("No remote session has been started")?;
+        let session_wake = client.session_wake(&machine.id, &id);
+        let mut buffered_controls = std::collections::VecDeque::<Control>::new();
+        let mut controls_disconnected = false;
         let mut known: Option<Value> = None;
         let mut seen_approvals = HashSet::new();
         let mut seen_questions = HashSet::new();
@@ -1152,6 +1168,7 @@ pub(crate) fn run_with_client(
                 keep(known);
                 return Ok(());
             }
+            let wake_gen = session_wake.generation();
             let snapshot = {
                 let mut attempt = 0;
                 loop {
@@ -1258,7 +1275,10 @@ pub(crate) fn run_with_client(
                 .unwrap_or(binding.summary.updated_at);
             // Take what the composer handed over since the last sync, even
             // when the turn just ended, so no message is dropped here.
-            while let Ok(control) = controls.try_recv() {
+            while let Some(control) = buffered_controls
+                .pop_front()
+                .or_else(|| controls.try_recv().ok())
+            {
                 if let Decision::Steer(message) = &control.decision {
                     // sessions.steer: the host records the message in the
                     // transcript and the agent reads it now.
@@ -1400,10 +1420,9 @@ pub(crate) fn run_with_client(
             }
             tx.send_blocking(next).map_err(|_| "Window closed")?;
             last_revision = revision;
-            if !running {
-                keep(Some(snapshot));
-                break;
-            }
+            // Drain pending relayed app calls (such as `agents.open` or
+            // `agents.start { reveal: true }` queued right before turn end)
+            // BEFORE exiting on `!running`.
             if relay && should_poll_app_pending(&snapshot) {
                 match client.request(&machine.id, "app.pending", json!({"sessionId": id})) {
                     Ok(pending) => {
@@ -1427,8 +1446,14 @@ pub(crate) fn run_with_client(
                     }
                 }
             }
+            if !running {
+                keep(Some(snapshot));
+                break;
+            }
             known = Some(snapshot);
-            for _ in 0..15 {
+            let wait_deadline = std::time::Instant::now() + Duration::from_millis(750);
+            let step = Duration::from_millis(8);
+            while std::time::Instant::now() < wait_deadline {
                 if tx.is_closed() {
                     keep(known);
                     return Ok(());
@@ -1436,7 +1461,30 @@ pub(crate) fn run_with_client(
                 if cancel.load(Ordering::Relaxed) && stopping_run.is_none() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                if session_wake.generation() != wake_gen {
+                    break;
+                }
+                let remaining = wait_deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let slice = remaining.min(step);
+                if controls_disconnected {
+                    if session_wake.wait_timeout(wake_gen, slice) {
+                        break;
+                    }
+                } else {
+                    match controls.recv_timeout(slice) {
+                        Ok(control) => {
+                            buffered_controls.push_back(control);
+                            break;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            controls_disconnected = true;
+                        }
+                    }
+                }
             }
         }
         Ok(())

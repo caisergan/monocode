@@ -12,6 +12,16 @@ pub const HOST_APP_ACCESS_CAPABILITY: &str = "sessions.appAccess";
 /// host.db) and exposes `orchestration.*` RPCs so desktop mirrors and controls
 /// it without running duplicate wake-ups.
 pub const HOST_ORCHESTRATION_CAPABILITY: &str = "sessions.orchestration";
+/// The host serves the authenticated `GET /events` SSE stream for live
+/// session, `app_pending`, and orchestration notifications.
+pub const HOST_EVENTS_CAPABILITY: &str = "sessions.events";
+/// The host natively enforces `"read-only"` `runtimeMode` for sessions and
+/// child agents.
+pub const HOST_READ_ONLY_CAPABILITY: &str = "sessions.readOnly";
+/// The host exposes the `monocode_app` MCP bridge for orchestrated threads.
+pub const HOST_MCP_CAPABILITY: &str = "sessions.mcp";
+/// The host supports full Wave 3 remote orchestration parity.
+pub const HOST_ORCHESTRATION_V2_CAPABILITY: &str = "sessions.orchestration.v2";
 
 pub fn supported_providers() -> &'static [&'static str] {
     &[

@@ -204,10 +204,16 @@ fn wait(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bo
 }
 
 fn refresh(ui: &Ui, cx: &mut TestAppContext) {
-    let requests = read(ui, cx, |shell, _| shell.remote_refreshing);
+    let requests = read(ui, cx, |shell, _| {
+        !shell.remote_refreshes_in_flight.is_empty()
+    });
     assert!(!requests, "a refresh is already in flight");
     read(ui, cx, |shell, cx| shell.refresh_remote_projects(cx));
-    wait(cx, |cx| !read(ui, cx, |shell, _| shell.remote_refreshing));
+    wait(cx, |cx| {
+        read(ui, cx, |shell, _| {
+            shell.remote_refreshes_in_flight.is_empty()
+        })
+    });
 }
 
 /// Every title surface the shell derives from the live view.
