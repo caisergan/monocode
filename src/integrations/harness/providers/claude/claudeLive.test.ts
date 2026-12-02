@@ -3824,4 +3824,58 @@ describe("claude read-only mode, appMcp, steer safety, assistant error limits, a
       vi.unstubAllGlobals();
     }
   });
+
+  it("auto-allows read-only monocode_app calls in supervised and auto-accept-edits while still prompting on mutating actions", async () => {
+    for (const runtimeMode of ["supervised", "auto-accept-edits"] as const) {
+      sent.length = 0;
+      const { events, turn } = await startTurn("s1", {
+        runtimeMode,
+        appMcp: { ...appMcp, autoApprove: false },
+      });
+
+      emit({
+        type: "control_request",
+        request_id: `ro_${runtimeMode}`,
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "mcp__monocode_app__app",
+          input: { action: "folders.list", input: {} },
+        },
+      });
+      await waitFor(
+        () => controlBehavior(`ro_${runtimeMode}`) === "allow",
+        `auto-allow read-only appMcp in ${runtimeMode}`,
+      );
+      expect(events.some((event) => event.type === "approval.requested")).toBe(
+        false,
+      );
+
+      emit({
+        type: "control_request",
+        request_id: `mut_${runtimeMode}`,
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "mcp__monocode_app__app",
+          input: { action: "agents.start", input: { name: "w1" } },
+        },
+      });
+      await waitFor(
+        () => events.some((event) => event.type === "approval.requested"),
+        `prompt mutating appMcp in ${runtimeMode}`,
+      );
+      const req = events.find(
+        (event): event is Extract<HarnessEvent, { type: "approval.requested" }> =>
+          event.type === "approval.requested",
+      )!;
+      respondClaudeApproval("s1", req.requestId, "deny");
+      await waitFor(
+        () => controlBehavior(`mut_${runtimeMode}`) === "deny",
+        `deny mutating appMcp in ${runtimeMode}`,
+      );
+
+      emit({ type: "result", subtype: "success", session_id: "sess_1" });
+      await turn;
+      await stopClaudeSession("s1");
+    }
+  });
 });

@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   AgentEntry,
@@ -37,6 +38,7 @@ import {
   type AgentModel,
 } from "../src/features/sessions/model/models";
 import {
+  CUSTOM_OPTION_ID,
   buildQuestionReply,
   type UserQuestionPrompt,
   type UserQuestionReply,
@@ -50,6 +52,7 @@ import {
   isEditTool,
   isExecuteTool,
 } from "../src/integrations/harness/core/preview";
+import { READ_ONLY_APP_ACTIONS } from "../src/integrations/harness/core/appMcpPolicy";
 import type { AppMcpServerSpec } from "../src/integrations/harness/core/types";
 import type { AppRelay, AppResponse } from "./app-relay";
 import type { HostEngine, PrepareSendResult, SteerOutcome } from "./engine";
@@ -107,22 +110,6 @@ const APP_MCP_PROVIDERS = new Set<string>([
   "hermes",
   "antigravity",
   "devin",
-]);
-
-/** App actions allowed during `/plan` or `read-only` turns. */
-const READ_ONLY_APP_ACTIONS = new Set<string>([
-  "help",
-  "help agents",
-  "agents.help",
-  "models.list",
-  "projects.list",
-  "sessions.list",
-  "sessions.search",
-  "sessions.read",
-  "worktrees.list",
-  "agents.list",
-  "agents.read",
-  "agents.wait",
 ]);
 
 /** Mutating host app actions guarded by canonical durable `--request-id` receipts. */
@@ -1220,20 +1207,28 @@ function mapQuestionAnswers(
       throw new Error(`"${question.prompt}" takes one answer`);
     }
     const selected: string[] = [];
+    const customValues: string[] = [];
     for (const value of chosen) {
       const option =
         question.options.find((opt) => opt.id === value) ??
         question.options.find((opt) => opt.label === value);
       if (option) {
-        selected.push(option.id);
+        if (!selected.includes(option.id)) selected.push(option.id);
       } else if (!question.allowCustom) {
         throw new Error(
           `"${question.prompt}" takes one of its option labels`,
         );
-      } else if (value.trim()) {
-        custom[question.id] = value.trim();
+      } else {
+        const trimmed = value.trim();
+        if (trimmed) {
+          if (!selected.includes(CUSTOM_OPTION_ID)) {
+            selected.push(CUSTOM_OPTION_ID);
+          }
+          customValues.push(trimmed);
+        }
       }
     }
+    if (customValues.length) custom[question.id] = customValues.join(", ");
     if (selected.length) answers[question.id] = selected;
   });
   const reply = buildQuestionReply(prompt.questions, answers, custom);
@@ -1680,12 +1675,14 @@ export class HostOrchestration {
     if (Object.keys(env).length === 0) return undefined;
     const resolved = this.options.appMcpCommand
       ? this.options.appMcpCommand()
-      : this.options.appCli().trim() === "monocode-host"
-        ? { command: "monocode-host", args: ["app-mcp", "thread"] }
-        : {
-            command: process.execPath,
-            args: [fileURLToPath(import.meta.url), "app-mcp", "thread"],
-          };
+      : {
+          command: process.execPath,
+          args: [
+            resolve(dirname(fileURLToPath(import.meta.url)), "cli.ts"),
+            "app-mcp",
+            "thread",
+          ],
+        };
     const autoApprove =
       intent === "plan" ||
       runtimeMode === "read-only" ||

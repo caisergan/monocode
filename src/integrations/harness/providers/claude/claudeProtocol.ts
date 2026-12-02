@@ -31,6 +31,10 @@ import {
   nativeCommandInvocation,
   type NativeCommand,
 } from "../../core/nativeCommands";
+import {
+  isReadOnlyAppAction,
+  READ_ONLY_APP_ACTIONS,
+} from "../../core/appMcpPolicy";
 import { streamTextDelta } from "../../core/streamText";
 import type {
   AppMcpServerSpec,
@@ -70,34 +74,7 @@ const CLAUDE_READ_ONLY_TOOL_NAMES = new Set([
   "websearch",
 ]);
 
-const READ_ONLY_APP_ACTIONS = new Set([
-  "help",
-  "help agents",
-  "agents.help",
-  "projects.list",
-  "models.list",
-  "sessions.list",
-  "sessions.search",
-  "sessions.read",
-  "folders.list",
-  "notes.list",
-  "notes.read",
-  "worktrees.list",
-  "agents.list",
-  "agents.read",
-  "agents.wait",
-  "artifacts.list",
-  "artifacts.read",
-  "memory.read",
-  "memory.search",
-  "soul.read",
-  "habits.list",
-]);
-
-/** App actions that only inspect state (matches Rust `mono::bridge::is_read_only_app_action`). */
-export function isReadOnlyAppAction(action: string): boolean {
-  return READ_ONLY_APP_ACTIONS.has(action.trim());
-}
+export { isReadOnlyAppAction, READ_ONLY_APP_ACTIONS };
 
 /**
  * Whether a `can_use_tool` request is safe to allow synchronously in `read-only` mode.

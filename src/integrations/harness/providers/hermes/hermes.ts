@@ -6,6 +6,10 @@ import type { UserQuestionReply } from "../../../../features/sessions/model/user
 import { AcpClient, type AcpHandlers } from "../../core/acp";
 import { AcpSubagents } from "../../core/acpSubagents";
 import {
+  isReadOnlyAcpAppPermission,
+  oneTimeAcpAllowOptionId,
+} from "../../core/appMcpPolicy";
+import {
   killChild,
   resolveHermesBinary,
   spawnChild,
@@ -67,6 +71,7 @@ type Live = {
   acpSessionId: string;
   cwd: string;
   appMcpKey: string;
+  appMcpName?: string;
   modelId: string;
   modeId: string;
   configOptions: HermesConfigOption[];
@@ -333,7 +338,15 @@ export function bindHermesSession(
 
 async function ensureLive(input: HarnessSessionInput): Promise<Live> {
   const mcpServers = hermesMcpServers(input.appMcp);
-  const appMcpKey = JSON.stringify(mcpServers);
+  const appMcpKey = JSON.stringify(
+    mcpServers.map((server) => ({
+      ...server,
+      env: [...server.env].sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+      ),
+    })),
+  );
+  const appMcpName = input.appMcp?.name.trim() || undefined;
   const existing = liveByThread.get(input.sessionId);
   if (
     existing &&
@@ -486,6 +499,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       acpSessionId,
       cwd: input.cwd,
       appMcpKey,
+      appMcpName,
       modelId: hermesCurrentModelId(setup) ?? "",
       modeId: "",
       configOptions,
@@ -985,18 +999,37 @@ async function handlePermission(
     return;
   }
 
+  const readOnlyApp = isReadOnlyAcpAppPermission(params, live.appMcpName);
+
   if (live.planning || live.runtimeMode === "read-only") {
-    const readOnly = request.kind === "read" || request.kind === "search";
-    await respondPermission(
-      live,
-      id,
-      hermesPermissionOptionId(
-        readOnly ? "allow" : "deny",
-        request.optionIds,
-        request.optionKinds,
-      ),
-    );
+    const normalizedKind = (request.kind ?? "").toLowerCase();
+    const optionId = readOnlyApp
+      ? (oneTimeAcpAllowOptionId(request.optionIds, request.optionKinds) ??
+          hermesPermissionOptionId(
+            "deny",
+            request.optionIds,
+            request.optionKinds,
+          ))
+      : hermesPermissionOptionId(
+          normalizedKind === "read" || normalizedKind === "search"
+            ? "allow"
+            : "deny",
+          request.optionIds,
+          request.optionKinds,
+        );
+    await respondPermission(live, id, optionId);
     return;
+  }
+
+  if (readOnlyApp) {
+    const oneTime = oneTimeAcpAllowOptionId(
+      request.optionIds,
+      request.optionKinds,
+    );
+    if (oneTime) {
+      await respondPermission(live, id, oneTime);
+      return;
+    }
   }
 
   const automatic = hermesAutoPermissionOption(

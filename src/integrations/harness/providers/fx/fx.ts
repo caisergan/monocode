@@ -1,5 +1,9 @@
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import { AcpSubagents } from "../../core/acpSubagents";
+import {
+  isReadOnlyAcpAppPermission,
+  oneTimeAcpAllowOptionId,
+} from "../../core/appMcpPolicy";
 import type { RuntimeMode } from "../../../../features/sessions/model/session";
 import { AcpClient, type AcpHandlers } from "../../core/acp";
 import {
@@ -43,6 +47,7 @@ type Live = {
   acpSessionId: string;
   cwd: string;
   appMcpKey: string;
+  appMcpName?: string;
   modelConfigId: string;
   configOptions: SessionConfigOption[];
   muteUpdates: boolean;
@@ -348,6 +353,7 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
       acpSessionId,
       cwd: input.cwd,
       appMcpKey: mcpKey,
+      appMcpName: input.appMcp?.name.trim() || undefined,
       modelConfigId: extractModelConfigId(configOptions),
       configOptions,
       muteUpdates: didLoad,
@@ -525,19 +531,26 @@ async function handlePermission(live: Live, id: number, params: unknown) {
       preview: request.preview,
     });
   }
+  const readOnlyApp = isReadOnlyAcpAppPermission(params, live.appMcpName);
+  const oneTimeAppAllow = readOnlyApp
+    ? oneTimeAcpAllowOptionId(request.optionIds, request.optionKinds)
+    : null;
   const readOnly = live.planning || live.runtimeMode === "read-only";
   const kind = (request.kind ?? "").toLowerCase();
   const optionId = readOnly
-    ? permissionOptionId(
-        kind === "read" || kind === "search" ? "allow" : "deny",
-        request.optionIds,
-        request.optionKinds,
-      )
-    : (autoPermissionOption(
-        live.runtimeMode,
-        request.optionIds,
-        request.optionKinds,
-      ) ?? permissionOptionId("allow", request.optionIds, request.optionKinds));
+    ? (oneTimeAppAllow ??
+        permissionOptionId(
+          kind === "read" || kind === "search" ? "allow" : "deny",
+          request.optionIds,
+          request.optionKinds,
+        ))
+    : (oneTimeAppAllow ??
+        autoPermissionOption(
+          live.runtimeMode,
+          request.optionIds,
+          request.optionKinds,
+        ) ??
+        permissionOptionId("allow", request.optionIds, request.optionKinds));
   await live.acp.respond(id, {
     outcome: { outcome: "selected", optionId },
   });

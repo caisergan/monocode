@@ -862,4 +862,110 @@ describe("cursor read-only, session approvals, and appMcp", () => {
     await turn2;
     await stopCursorSession("cursor-mcp");
   });
+
+  it("auto-allows read-only monocode_app calls with allow_once in read-only and supervised while denying mutating calls in read-only", async () => {
+    const appMcp = {
+      name: "monocode_app",
+      command: process.execPath,
+      args: ["cli.js", "app-mcp", "thread"],
+      env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:6100", MONOCODE_APP_TOKEN: "t" },
+    };
+    const roEvents: HarnessEvent[] = [];
+    const roTurn = sendCursorTurn({
+      sessionId: "cursor-app-policy",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      runtimeMode: "read-only",
+      appMcp,
+      text: "inspect",
+      onEvent: (event) => roEvents.push(event),
+    });
+    await waitFor(() => !!outboundRequest("initialize"), "init ro");
+    reply(outboundRequest("initialize")!.id as number, {});
+    await waitFor(() => !!outboundRequest("authenticate"), "auth ro");
+    reply(outboundRequest("authenticate")!.id as number, {});
+    await waitFor(() => !!outboundRequest("session/new"), "new ro");
+    reply(outboundRequest("session/new")!.id as number, {
+      sessionId: "cursor_app_1",
+      configOptions: [{ id: "model", category: "model", currentValue: "composer-2.5" }],
+    });
+    await waitFor(() => !!outboundRequest("session/prompt"), "prompt ro");
+
+    request(601, "session/request_permission", {
+      toolCall: {
+        toolCallId: "app-ro",
+        kind: "other",
+        title: "monocode_app:app",
+        rawInput: { action: "notes.read", input: { id: "n1" } },
+      },
+      options: [
+        { optionId: "allow_always", kind: "allow_always" },
+        { optionId: "allow_once", kind: "allow_once" },
+        { optionId: "reject_once", kind: "reject_once" },
+      ],
+    });
+    request(602, "session/request_permission", {
+      toolCall: {
+        toolCallId: "app-mut",
+        kind: "other",
+        title: "monocode_app:app",
+        rawInput: { action: "agents.start", input: { name: "w1" } },
+      },
+      options: [
+        { optionId: "allow_always", kind: "allow_always" },
+        { optionId: "allow_once", kind: "allow_once" },
+        { optionId: "reject_once", kind: "reject_once" },
+      ],
+    });
+    await waitFor(
+      () =>
+        parse().some((m) => m.id === 601 && m.result) &&
+        parse().some((m) => m.id === 602 && m.result),
+      "ro app policy replies",
+    );
+    expect(parse().find((m) => m.id === 601)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(parse().find((m) => m.id === 602)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    expect(roEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    reply(outboundRequest("session/prompt")!.id as number, { stopReason: "end_turn" });
+    await roTurn;
+
+    // Supervised turn reuses live process and auto-allows read-only app call with allow_once.
+    sent.length = 0;
+    const supEvents: HarnessEvent[] = [];
+    const supTurn = sendCursorTurn({
+      sessionId: "cursor-app-policy",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      runtimeMode: "supervised",
+      appMcp,
+      text: "check",
+      onEvent: (event) => supEvents.push(event),
+    });
+    await waitFor(() => !!outboundRequest("session/prompt"), "prompt sup");
+    request(603, "session/request_permission", {
+      toolCall: {
+        toolCallId: "app-sup-ro",
+        kind: "other",
+        name: "mcp__monocode_app__app",
+        rawInput: { action: "projects.list", input: {} },
+      },
+      options: [
+        { optionId: "allow_always", kind: "allow_always" },
+        { optionId: "allow_once", kind: "allow_once" },
+        { optionId: "reject_once", kind: "reject_once" },
+      ],
+    });
+    await waitFor(() => parse().some((m) => m.id === 603 && m.result), "sup ro reply");
+    expect(parse().find((m) => m.id === 603)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(supEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    reply(outboundRequest("session/prompt")!.id as number, { stopReason: "end_turn" });
+    await supTurn;
+    await stopCursorSession("cursor-app-policy");
+  });
 });

@@ -746,16 +746,31 @@ export type DevinToolInfo = {
   title?: string;
   kind?: string;
   preview?: ToolPreview;
+  rawName?: string;
+  rawInput?: unknown;
 };
 
 export function devinToolInfo(
   params: unknown,
 ): { callId: string; info: DevinToolInfo } | null {
+  const update = updateOf(params);
+  const rawName =
+    (typeof update?.name === "string" && update.name) ||
+    (typeof update?.title === "string" && update.title) ||
+    undefined;
+  const rawInput =
+    update?.rawInput ?? update?.raw_input ?? update?.input ?? update?.args;
   for (const event of devinEventsFromUpdate(params)) {
     if (event.type !== "tool.updated" || !event.callId) continue;
     return {
       callId: event.callId,
-      info: { title: event.title, kind: event.kind, preview: event.preview },
+      info: {
+        title: event.title,
+        kind: event.kind,
+        preview: event.preview,
+        rawName,
+        rawInput,
+      },
     };
   }
   return null;

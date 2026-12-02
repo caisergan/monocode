@@ -1623,7 +1623,14 @@ async function handleControlRequest(
     return;
   }
 
-  if (live.runtimeMode === "full-access") {
+  const appMcpPrefix = live.appMcpName
+    ? `mcp__${live.appMcpName.trim().toLowerCase()}__`
+    : "";
+  const isReadOnlyAppMcp =
+    Boolean(appMcpPrefix) &&
+    toolName.trim().toLowerCase().startsWith(appMcpPrefix) &&
+    isClaudeReadOnlyTool(toolName, input, live.appMcpName);
+  if (live.runtimeMode === "full-access" || isReadOnlyAppMcp) {
     await writeJson(
       sessionId,
       buildControlResponse(

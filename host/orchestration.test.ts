@@ -15,6 +15,12 @@ import {
   type SendTurnInput,
   type SteerTurnInput,
 } from "../src/integrations/harness/core/types";
+import {
+  CUSTOM_OPTION_ID,
+  selectedAnswerLabels,
+  type UserQuestion,
+  type UserQuestionReply,
+} from "../src/features/sessions/model/userQuestion";
 import type {
   HostBlock,
   HostModelCatalog,
@@ -1999,8 +2005,8 @@ describe("Wave 3B orchestration parity & reliability fixes", () => {
     await vi.waitFor(() => expect(s.turns).toHaveLength(1));
     expect(s.turns[0].input.appMcp).toMatchObject({
       name: "monocode_app",
-      command: "monocode-host",
-      args: ["app-mcp", "thread"],
+      command: process.execPath,
+      args: [expect.stringMatching(/cli\.ts$/), "app-mcp", "thread"],
       autoApprove: false,
       env: expect.objectContaining({ MONOCODE_APP_SESSION: leadId }),
     });
@@ -2064,7 +2070,15 @@ describe("Wave 3B orchestration parity & reliability fixes", () => {
     await expect(
       s.callApp(roId, "worktrees.create", { branch: "nope" }),
     ).resolves.toMatchObject({ ok: false, error: expect.stringContaining("read-only") });
+    await expect(
+      s.callApp(roId, "notes.write", { title: "nope" }),
+    ).resolves.toMatchObject({ ok: false, error: expect.stringContaining("read-only") });
     await expect(s.callApp(roId, "projects.list", {})).resolves.toMatchObject({ ok: true });
+    // Desktop-relayed read-only actions (`folders.list`, `notes.list`, `notes.read`)
+    // pass the read-only guard (returning null to fall through to desktop relay).
+    await expect(s.callApp(roId, "folders.list", {})).resolves.toBeNull();
+    await expect(s.callApp(roId, "notes.list", {})).resolves.toBeNull();
+    await expect(s.callApp(roId, "notes.read", { id: "n1" })).resolves.toBeNull();
     s.turns[4].finish();
   });
 
@@ -2333,6 +2347,45 @@ describe("Wave 3B orchestration parity & reliability fixes", () => {
       s.callApp(ordinaryId, "agents.answer", { name: "same", answers: [["CustomNope"]] }),
     ).rejects.toThrow(/option labels/);
     await s.callApp(ordinaryId, "agents.answer", { name: "same", skip: true });
+
+    // Multi-select + allowCustom preserves BOTH preset options AND custom free-text.
+    const multiQuestion: UserQuestion = {
+      id: "q_multi",
+      prompt: "Which checks?",
+      multiSelect: true,
+      allowCustom: true,
+      options: [
+        { id: "lint", label: "Lint" },
+        { id: "unit", label: "Unit" },
+      ],
+    };
+    sameTurn.input.onEvent({
+      type: "question.asked",
+      requestId: 78,
+      questions: [multiQuestion],
+    });
+    await vi.waitFor(() =>
+      expect(s.store.session(inherited.result.sessionId).session.pendingQuestion?.requestId).toBe(78),
+    );
+    s.claudeProvider.answer.mockClear();
+    await s.callApp(ordinaryId, "agents.answer", {
+      name: "same",
+      answers: [["Lint", "Custom smoke", "Extra check"]],
+    });
+    expect(s.claudeProvider.answer).toHaveBeenCalledTimes(1);
+    const multiReply = s.claudeProvider.answer.mock.calls[0][2] as Extract<
+      UserQuestionReply,
+      { kind: "answered" }
+    >;
+    expect(multiReply).toEqual({
+      kind: "answered",
+      answers: { q_multi: ["lint", CUSTOM_OPTION_ID] },
+      custom: { q_multi: "Custom smoke, Extra check" },
+    });
+    expect(selectedAnswerLabels(multiQuestion, multiReply)).toEqual([
+      "Lint",
+      "Custom smoke, Extra check",
+    ]);
 
     // Queue follow-up on running agent, then stop directly via cancel -> observeAgent holds queue!
     await s.callApp(ordinaryId, "agents.prompt", { name: "same", prompt: "Later", mode: "queue" });

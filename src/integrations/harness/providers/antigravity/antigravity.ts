@@ -1,6 +1,10 @@
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import { fetchAntigravitySwarm } from "../../../../features/sessions/model/antigravitySwarm";
 import { AcpSubagents } from "../../core/acpSubagents";
+import {
+  isReadOnlyAcpAppPermission,
+  oneTimeAcpAllowOptionId,
+} from "../../core/appMcpPolicy";
 import type {
   RuntimeMode,
   TurnMetrics,
@@ -85,6 +89,7 @@ type Live = {
   acpSessionId: string;
   cwd: string;
   appMcpKey: string;
+  appMcpName?: string;
   modelConfigId: string;
   configOptions: SessionConfigOption[];
   availableModes?: string[];
@@ -759,6 +764,7 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       acpSessionId,
       cwd: input.cwd,
       appMcpKey: appMcpKey(input.appMcp),
+      appMcpName: input.appMcp?.name.trim() || undefined,
       modelConfigId: extractModelConfigId(configOptions),
       configOptions,
       availableModes,
@@ -1254,6 +1260,7 @@ async function handlePermission(
       preview: request.preview,
     });
   }
+  const readOnlyApp = isReadOnlyAcpAppPermission(params, live.appMcpName);
   let optionId: string | null;
   if (
     !live.promptInFlight ||
@@ -1264,19 +1271,32 @@ async function handlePermission(
     optionId = null;
   } else if (live.planning || live.runtimeMode === "read-only") {
     const kind = (request.kind ?? "").toLowerCase();
-    const allow =
-      kind === "read" ||
-      kind === "search" ||
-      (live.runtimeMode === "read-only" && kind === "fetch");
-    optionId = permissionOptionId(
-      allow ? "allow" : "deny",
-      request.optionIds,
-      request.optionKinds,
-    );
+    if (readOnlyApp) {
+      optionId =
+        oneTimeAcpAllowOptionId(request.optionIds, request.optionKinds) ??
+        permissionOptionId("deny", request.optionIds, request.optionKinds);
+    } else {
+      const allow =
+        kind === "read" ||
+        kind === "search" ||
+        (live.runtimeMode === "read-only" && kind === "fetch");
+      optionId = permissionOptionId(
+        allow ? "allow" : "deny",
+        request.optionIds,
+        request.optionKinds,
+      );
+    }
   } else {
-    optionId = autoPermissionOption(
-      live.runtimeMode, request.kind, request.optionIds, request.optionKinds,
-    );
+    optionId =
+      (readOnlyApp
+        ? oneTimeAcpAllowOptionId(request.optionIds, request.optionKinds)
+        : null) ??
+      autoPermissionOption(
+        live.runtimeMode,
+        request.kind,
+        request.optionIds,
+        request.optionKinds,
+      );
     if (!optionId) {
       const requestId = allocateRequestId(live, wireId);
       const pending = new Promise<ApprovalReply>((resolve) => {

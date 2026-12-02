@@ -1,5 +1,9 @@
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import { AcpSubagents } from "../../core/acpSubagents";
+import {
+  isReadOnlyAcpAppPermission,
+  oneTimeAcpAllowOptionId,
+} from "../../core/appMcpPolicy";
 import type { RuntimeMode } from "../../../../features/sessions/model/session";
 import { AcpClient, type AcpHandlers } from "../../core/acp";
 import {
@@ -47,6 +51,7 @@ type Live = {
   acpSessionId: string;
   cwd: string;
   appMcpKey: string;
+  appMcpName?: string;
   modelId: string;
   contextWindow?: number;
   muteUpdates: boolean;
@@ -397,6 +402,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       acpSessionId,
       cwd: input.cwd,
       appMcpKey: mcpKey,
+      appMcpName: input.appMcp?.name.trim() || undefined,
       modelId: currentModelId(setup) ?? nativeModelId(input.model),
       contextWindow:
         contextWindowFromSetup(setup) ?? contextWindowFromSetup(init),
@@ -569,18 +575,35 @@ async function handlePermission(live: Live, id: number, params: unknown) {
     });
   }
 
+  const readOnlyApp = isReadOnlyAcpAppPermission(params, live.appMcpName);
+
   if (live.planning || live.runtimeMode === "read-only") {
     const normalized = (request.kind ?? "").toLowerCase();
-    const readOnly = normalized === "read" || normalized === "search";
-    const optionId = permissionOptionId(
-      readOnly ? "allow" : "deny",
-      request.optionIds,
-      request.optionKinds,
-    );
+    const optionId = readOnlyApp
+      ? (oneTimeAcpAllowOptionId(request.optionIds, request.optionKinds) ??
+          permissionOptionId("deny", request.optionIds, request.optionKinds))
+      : permissionOptionId(
+          normalized === "read" || normalized === "search" ? "allow" : "deny",
+          request.optionIds,
+          request.optionKinds,
+        );
     await live.acp.respond(id, {
       outcome: { outcome: "selected", optionId },
     });
     return;
+  }
+
+  if (readOnlyApp) {
+    const oneTime = oneTimeAcpAllowOptionId(
+      request.optionIds,
+      request.optionKinds,
+    );
+    if (oneTime) {
+      await live.acp.respond(id, {
+        outcome: { outcome: "selected", optionId: oneTime },
+      });
+      return;
+    }
   }
 
   const auto = pickAutoOption(

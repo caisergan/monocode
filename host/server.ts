@@ -344,13 +344,10 @@ export function createHostServer(
     options.hostScriptPath ?? fileURLToPath(import.meta.url);
   const resolvedAppCli = () =>
     options.appCli ?? hostAppCli(process.execPath, hostScriptPath);
-  const resolvedAppMcpCommand = () =>
-    resolvedAppCli() === "monocode-host"
-      ? { command: "monocode-host", args: ["app-mcp", "thread"] }
-      : {
-          command: process.execPath,
-          args: [hostScriptPath, "app-mcp", "thread"],
-        };
+  const resolvedAppMcpCommand = () => ({
+    command: process.execPath,
+    args: [hostScriptPath, "app-mcp", "thread"],
+  });
   const ownsOrchestration = !options.orchestration;
   const orchestration =
     options.orchestration ??

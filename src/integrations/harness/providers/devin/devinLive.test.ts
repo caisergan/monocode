@@ -943,4 +943,144 @@ describe("Devin live ACP sequence", () => {
     await answer("session/prompt", { stopReason: "end_turn" });
     await turn2;
   });
+
+  it("auto-allows read-only monocode_app calls with allow_once in read-only and supervised while denying mutating calls in read-only", async () => {
+    const appMcp = {
+      name: "monocode_app",
+      command: process.execPath,
+      args: ["cli.js", "app-mcp", "thread"],
+      env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:8080" },
+    };
+    const roEvents: HarnessEvent[] = [];
+    const roTurn = sendDevinTurn({
+      sessionId: "devin-thread",
+      cwd: "/repo",
+      model: "devin:glm-5-2",
+      runtimeMode: "read-only",
+      appMcp,
+      text: "inspect",
+      onEvent: (event) => roEvents.push(event),
+    });
+    await startSession();
+    await answer("session/set_mode", {});
+    await waitFor(() => !!request("session/prompt"), "prompt ro");
+
+    // Simulate Devin's split tool_call + minimal permission request as well as inline rawInput.
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "devin-1",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-app-ro",
+            kind: "other",
+            title: "monocode_app/app",
+            rawInput: { action: "notes.list", input: {} },
+          },
+        },
+      }),
+    );
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-app-ro",
+        method: "session/request_permission",
+        params: {
+          sessionId: "devin-1",
+          toolCall: { toolCallId: "call-app-ro" },
+          options: [
+            { optionId: "switch_bypass", name: "Bypass", kind: "allow_always" },
+            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-app-mut",
+        method: "session/request_permission",
+        params: {
+          sessionId: "devin-1",
+          toolCall: {
+            toolCallId: "call-app-mut",
+            kind: "other",
+            title: "monocode_app/app",
+            rawInput: { action: "agents.start", input: { name: "w1" } },
+          },
+          options: [
+            { optionId: "switch_bypass", name: "Bypass", kind: "allow_always" },
+            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () =>
+        parse().some((m) => m.id === "perm-app-ro" && m.result) &&
+        parse().some((m) => m.id === "perm-app-mut" && m.result),
+      "devin app policy replies",
+    );
+    expect(parse().find((m) => m.id === "perm-app-ro")!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(parse().find((m) => m.id === "perm-app-mut")!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    expect(roEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    reply(request("session/prompt")!.id, { stopReason: "end_turn" });
+    await roTurn;
+
+    // Supervised mode: read-only app call is auto-allowed with allow_once (never switch_bypass) without prompting.
+    await stopDevinSession("devin-thread");
+    sent.length = 0;
+    const supEvents: HarnessEvent[] = [];
+    const supTurn = sendDevinTurn({
+      sessionId: "devin-thread",
+      cwd: "/repo",
+      model: "devin:glm-5-2",
+      runtimeMode: "supervised",
+      appMcp,
+      text: "check",
+      onEvent: (event) => supEvents.push(event),
+    });
+    await startSession(true);
+    await answer("session/set_mode", {});
+    await waitFor(() => !!request("session/prompt"), "prompt sup");
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-sup-ro",
+        method: "session/request_permission",
+        params: {
+          sessionId: "devin-1",
+          toolCall: {
+            toolCallId: "call-sup-ro",
+            kind: "other",
+            name: "mcp__monocode_app__app",
+            rawInput: { action: "projects.list", input: {} },
+          },
+          options: [
+            { optionId: "switch_bypass", name: "Bypass", kind: "allow_always" },
+            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () => parse().some((m) => m.id === "perm-sup-ro" && m.result),
+      "devin sup app reply",
+    );
+    expect(parse().find((m) => m.id === "perm-sup-ro")!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(supEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    reply(request("session/prompt")!.id, { stopReason: "end_turn" });
+    await supTurn;
+  });
 });

@@ -1,6 +1,10 @@
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import type { RuntimeMode } from "../../../../features/sessions/model/session";
 import { AcpSubagents } from "../../core/acpSubagents";
+import {
+  isReadOnlyAcpAppPermission,
+  oneTimeAcpAllowOptionId,
+} from "../../core/appMcpPolicy";
 import { DevinSubagents } from "./devinSubagents";
 import {
   killChild,
@@ -64,6 +68,7 @@ type Live = {
   acpSessionId: string;
   cwd: string;
   appMcpKey: string;
+  appMcpName?: string;
   /** Spawned with the Supervised edit-approval rule. */
   asksBeforeEdits: boolean;
   /** A saved model Devin no longer lists, reported once. */
@@ -477,6 +482,7 @@ async function startLive(input: HarnessSessionInput, startup: Startup): Promise<
       acpSessionId,
       cwd: input.cwd,
       appMcpKey: appMcpKey(input.appMcp),
+      appMcpName: input.appMcp?.name.trim() || undefined,
       asksBeforeEdits,
       configOptions: readConfigOptions(asRecord(setup)?.configOptions),
       modelFamilies: devinModelFamilies(devinModelChoices(setup)),
@@ -678,6 +684,8 @@ function handleUpdate(
       title: tool.info.title ?? previous.title,
       kind: tool.info.kind ?? previous.kind,
       preview: tool.info.preview ?? previous.preview,
+      rawName: tool.info.rawName ?? previous.rawName,
+      rawInput: tool.info.rawInput ?? previous.rawInput,
     });
   }
   if (muted || live.muteUpdates) return;
@@ -703,6 +711,15 @@ async function handlePermission(
       : known?.title ?? (command ? `Run ${command}` : "Permission");
   const preview = request.preview ?? known?.preview;
 
+  const readOnlyApp = isReadOnlyAcpAppPermission(params, live.appMcpName, {
+    toolName: known?.rawName,
+    title: known?.title,
+    rawInput: known?.rawInput,
+  });
+  const oneTimeAppAllow = readOnlyApp
+    ? oneTimeAcpAllowOptionId(request.optionIds, request.optionKinds)
+    : null;
+
   let optionId: string | null;
   if (
     !live.promptInFlight ||
@@ -713,11 +730,16 @@ async function handlePermission(
     optionId = null;
   } else if (live.planning || live.runtimeMode === "read-only") {
     const normalized = (kind ?? "").toLowerCase();
-    optionId = oneTimeOptionId(
-      normalized === "read" || normalized === "search" ? "allow" : "deny",
-      request.optionIds,
-      request.optionKinds,
-    );
+    optionId = readOnlyApp
+      ? (oneTimeAppAllow ??
+          oneTimeOptionId("deny", request.optionIds, request.optionKinds))
+      : oneTimeOptionId(
+          normalized === "read" || normalized === "search" ? "allow" : "deny",
+          request.optionIds,
+          request.optionKinds,
+        );
+  } else if (oneTimeAppAllow) {
+    optionId = oneTimeAppAllow;
   } else if (live.runtimeMode === "full-access") {
     optionId = permissionOptionId("allow", request.optionIds, request.optionKinds);
   } else {

@@ -1553,4 +1553,170 @@ describe("Hermes live ACP sequence", () => {
     await turn;
     await stopHermesSession("hermes-load-mcp");
   });
+
+  it("auto-allows read-only monocode_app calls and case-insensitive read kinds, denies mutating app calls in read-only, and ignores env key order in appMcpKey", async () => {
+    const appMcpA = {
+      name: "monocode_app",
+      command: process.execPath,
+      args: ["cli.js", "app-mcp", "thread"],
+      env: { B_KEY: "2", A_KEY: "1" },
+    };
+    const appMcpB = {
+      name: "monocode_app",
+      command: process.execPath,
+      args: ["cli.js", "app-mcp", "thread"],
+      env: { A_KEY: "1", B_KEY: "2" },
+    };
+    const roEvents: HarnessEvent[] = [];
+    const roTurn = sendHermesTurn({
+      sessionId: "hermes-app-policy",
+      cwd: "/repo",
+      model: "hermes:nous:hermes-4",
+      runtimeMode: "read-only",
+      appMcp: appMcpA,
+      text: "inspect",
+      attachments: [],
+      onEvent: (event) => roEvents.push(event),
+    });
+    await initialize();
+    await waitFor(() => parse().some((m) => m.method === "session/new"), "session/new");
+    reply(parse().find((m) => m.method === "session/new")!.id, {
+      sessionId: "hermes-app-1",
+      models: { currentModelId: "nous:hermes-4" },
+    });
+    await waitFor(() => parse().some((m) => m.method === "session/set_mode"), "set_mode");
+    reply(parse().find((m) => m.method === "session/set_mode")!.id, {});
+    await waitFor(() => parse().some((m) => m.method === "session/prompt"), "prompt ro");
+
+    // 1) Read-only monocode_app call -> allow_once (never allow_always)
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 501,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "hermes-app-ro",
+            kind: "other",
+            title: "monocode_app:app",
+            rawInput: { action: "folders.list", input: {} },
+          },
+          options: [
+            { optionId: "allow_always", kind: "allow_always" },
+            { optionId: "allow_once", kind: "allow_once" },
+            { optionId: "reject_once", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    // 2) Mutating monocode_app call -> reject_once
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 502,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "hermes-app-mut",
+            kind: "other",
+            title: "monocode_app:app",
+            rawInput: { action: "agents.start", input: { name: "w1" } },
+          },
+          options: [
+            { optionId: "allow_always", kind: "allow_always" },
+            { optionId: "allow_once", kind: "allow_once" },
+            { optionId: "reject_once", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    // 3) Uppercase READ kind -> allow_once (case-insensitive check)
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 503,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "hermes-upper-read",
+            kind: "READ",
+            title: "Read file",
+          },
+          options: [
+            { optionId: "allow_once", kind: "allow_once" },
+            { optionId: "reject_once", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () =>
+        parse().some((m) => m.id === 501 && m.result) &&
+        parse().some((m) => m.id === 502 && m.result) &&
+        parse().some((m) => m.id === 503 && m.result),
+      "hermes ro replies",
+    );
+    expect(parse().find((m) => m.id === 501)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(parse().find((m) => m.id === 502)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    expect(parse().find((m) => m.id === 503)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(roEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    reply(parse().find((m) => m.method === "session/prompt")!.id, {
+      stopReason: "end_turn",
+    });
+    await roTurn;
+
+    // 4) Next turn in supervised with reordered appMcp.env keys must reuse live session
+    // (no second initialize) and auto-allow read-only monocode_app calls with allow_once.
+    sent.length = 0;
+    const supEvents: HarnessEvent[] = [];
+    const supTurn = sendHermesTurn({
+      sessionId: "hermes-app-policy",
+      cwd: "/repo",
+      model: "hermes:nous:hermes-4",
+      runtimeMode: "supervised",
+      appMcp: appMcpB,
+      text: "check",
+      attachments: [],
+      onEvent: (event) => supEvents.push(event),
+    });
+    await waitFor(() => parse().some((m) => m.method === "session/prompt"), "sup prompt");
+    expect(parse().some((m) => m.method === "initialize")).toBe(false);
+    expect(parse().some((m) => m.method === "session/new")).toBe(false);
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 504,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "hermes-sup-ro",
+            kind: "other",
+            name: "mcp__monocode_app__app",
+            rawInput: { action: "projects.list", input: {} },
+          },
+          options: [
+            { optionId: "allow_always", kind: "allow_always" },
+            { optionId: "allow_once", kind: "allow_once" },
+            { optionId: "reject_once", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(() => parse().some((m) => m.id === 504 && m.result), "hermes sup ro");
+    expect(parse().find((m) => m.id === 504)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(supEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    reply(parse().find((m) => m.method === "session/prompt")!.id, {
+      stopReason: "end_turn",
+    });
+    await supTurn;
+    await stopHermesSession("hermes-app-policy");
+  });
 });

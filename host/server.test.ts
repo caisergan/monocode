@@ -1697,4 +1697,69 @@ describe("Wave 3B server SSE, graceful shutdown, follower isolation, and cleanup
       expect(pingChunks).toContain(": ping\n\n");
     });
   });
+
+  it("wires appMcp with process.execPath and hostScriptPath even when appCli is monocode-host", async () => {
+    const relay = new AppRelay();
+    cleanups.push(async () => relay.close());
+    await relay.start();
+
+    const directory = mkdtempSync(join(tmpdir(), "monocode-host-mcp-"));
+    const cwd = join(directory, "repo");
+    mkdirSync(cwd, { recursive: true });
+    const store = new HostStore(join(directory, "host.db"));
+    const project = store.addProject(cwd, "repo");
+    const turns: SendTurnInput[] = [];
+    const engine = new HostEngine(store, {
+      claude: {
+        send: vi.fn(async (input: SendTurnInput) => {
+          turns.push(input);
+        }),
+        stop: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+        bind: () => {},
+        approve: () => {},
+        answer: () => {},
+      },
+    });
+    const hostScriptPath = join(directory, "monocode-host.mjs");
+    const server = createHostServer(engine, ["claude"], undefined, {
+      appCli: "monocode-host",
+      hostScriptPath,
+      relay,
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    cleanups.push(async () => {
+      closeHostServerResources(server);
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await engine.close();
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+
+    const sessionId = engine.command({
+      type: "create",
+      commandId: "mcp-create",
+      projectId: project.id,
+      harness: "claude",
+      model: "claude:sonnet-5",
+      runtimeMode: "supervised",
+    }).sessionId;
+    engine.command({
+      type: "send",
+      commandId: "mcp-send",
+      sessionId,
+      text: "Inspect",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    expect(turns[0].appMcp).toMatchObject({
+      name: "monocode_app",
+      command: process.execPath,
+      args: [hostScriptPath, "app-mcp", "thread"],
+      env: expect.objectContaining({ MONOCODE_APP_SESSION: sessionId }),
+    });
+  });
 });

@@ -573,4 +573,129 @@ describe("grok live turn sequence", () => {
     await turn2;
     await stopGrokSession("t-mcp");
   });
+
+  it("auto-allows read-only monocode_app calls with allow_once in read-only and supervised while denying mutating calls in read-only", async () => {
+    const appMcp = {
+      name: "monocode_app",
+      command: process.execPath,
+      args: ["cli.js", "app-mcp", "thread"],
+      env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:7000" },
+    };
+    const roEvents: HarnessEvent[] = [];
+    const roTurn = sendGrokTurn({
+      sessionId: "t-app-policy",
+      cwd: "/repo",
+      model: "grok:grok-4.6",
+      runtimeMode: "read-only",
+      appMcp,
+      text: "inspect",
+      onEvent: (event) => roEvents.push(event),
+    });
+    await handshake();
+    await waitFor(() => parse().some((m) => m.method === "session/prompt"), "ro prompt");
+
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 901,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "grok-app-ro",
+            kind: "other",
+            title: "monocode_app/app",
+            rawInput: { action: "notes.list", input: {} },
+          },
+          options: [
+            { optionId: "allow_always", kind: "allow_always" },
+            { optionId: "allow_once", kind: "allow_once" },
+            { optionId: "reject_once", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 902,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "grok-app-mut",
+            kind: "other",
+            title: "monocode_app/app",
+            rawInput: { action: "agents.start", input: { name: "w1" } },
+          },
+          options: [
+            { optionId: "allow_always", kind: "allow_always" },
+            { optionId: "allow_once", kind: "allow_once" },
+            { optionId: "reject_once", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () =>
+        parse().some((m) => m.id === 901 && m.result) &&
+        parse().some((m) => m.id === 902 && m.result),
+      "grok app policy replies",
+    );
+    expect(parse().find((m) => m.id === 901)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(parse().find((m) => m.id === 902)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    expect(roEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    reply(parse().find((m) => m.method === "session/prompt")!.id, {
+      stopReason: "end_turn",
+    });
+    await roTurn;
+
+    // Supervised mode: read-only app call is auto-allowed with allow_once without prompting.
+    sent.length = 0;
+    const supEvents: HarnessEvent[] = [];
+    const supTurn = sendGrokTurn({
+      sessionId: "t-app-policy-sup",
+      cwd: "/repo",
+      model: "grok:grok-4.6",
+      runtimeMode: "supervised",
+      appMcp,
+      text: "check",
+      onEvent: (event) => supEvents.push(event),
+    });
+    await handshake();
+    await waitFor(() => parse().some((m) => m.method === "session/prompt"), "sup prompt");
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 903,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "grok-sup-ro",
+            kind: "other",
+            name: "mcp__monocode_app__app",
+            rawInput: { action: "projects.list", input: {} },
+          },
+          options: [
+            { optionId: "allow_always", kind: "allow_always" },
+            { optionId: "allow_once", kind: "allow_once" },
+            { optionId: "reject_once", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(() => parse().some((m) => m.id === 903 && m.result), "grok sup ro");
+    expect(parse().find((m) => m.id === 903)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(supEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    reply(parse().find((m) => m.method === "session/prompt")!.id, {
+      stopReason: "end_turn",
+    });
+    await supTurn;
+    await stopGrokSession("t-app-policy");
+    await stopGrokSession("t-app-policy-sup");
+  });
 });

@@ -2165,4 +2165,116 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
       vi.useRealTimers();
     }
   });
+
+  it("auto-allows read-only monocode_app calls with allow_once in read-only and supervised while denying/prompting mutating calls", async () => {
+    const appMcp = {
+      name: "monocode_app",
+      command: process.execPath,
+      args: ["cli.js", "app-mcp", "thread"],
+      env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:4321", MONOCODE_APP_TOKEN: "tok" },
+    };
+
+    // 1) read-only mode: read-only app action -> allow_once (never allow_always); mutating -> reject_once
+    const roEvents: HarnessEvent[] = [];
+    const roTurn = provider.send({
+      ...input,
+      runtimeMode: "read-only",
+      appMcp,
+      onEvent: (event) => roEvents.push(event),
+    });
+    await waitPrompt();
+    childListener()(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 701,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "app-ro",
+            kind: "other",
+            title: "monocode_app/app",
+            rawInput: { action: "folders.list", input: {} },
+          },
+          options: [
+            { optionId: "always", kind: "allow_always" },
+            { optionId: "once", kind: "allow_once" },
+            { optionId: "deny", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    childListener()(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 702,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "app-mut",
+            kind: "other",
+            title: "monocode_app/app",
+            rawInput: { action: "agents.start", input: { name: "w1" } },
+          },
+          options: [
+            { optionId: "always", kind: "allow_always" },
+            { optionId: "once", kind: "allow_once" },
+            { optionId: "deny", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(mock.sent.some((m) => m.id === 701 && m.result)).toBe(true);
+      expect(mock.sent.some((m) => m.id === 702 && m.result)).toBe(true);
+    });
+    expect(mock.sent.find((m) => m.id === 701)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "once" },
+    });
+    expect(mock.sent.find((m) => m.id === 702)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "deny" },
+    });
+    expect(roEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    finishPrompt();
+    await roTurn;
+
+    // 2) supervised mode: read-only app action -> auto-allowed with allow_once without prompting
+    const supEvents: HarnessEvent[] = [];
+    mock.sent.length = 0;
+    const supTurn = provider.send({
+      ...input,
+      runtimeMode: "supervised",
+      appMcp,
+      onEvent: (event) => supEvents.push(event),
+    });
+    await waitPrompt();
+    childListener()(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 703,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "app-sup-ro",
+            kind: "other",
+            name: "mcp__monocode_app__app",
+            rawInput: { action: "projects.list", input: {} },
+          },
+          options: [
+            { optionId: "always", kind: "allow_always" },
+            { optionId: "once", kind: "allow_once" },
+            { optionId: "deny", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(mock.sent.some((m) => m.id === 703 && m.result)).toBe(true);
+    });
+    expect(mock.sent.find((m) => m.id === 703)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "once" },
+    });
+    expect(supEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    finishPrompt();
+    await supTurn;
+  });
 });

@@ -1,6 +1,11 @@
 import { TurnNotReadyError } from "../../core/types";
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import { AcpSubagents } from "../../core/acpSubagents";
+import {
+  isAcpAppPermission,
+  isReadOnlyAcpAppPermission,
+  oneTimeAcpAllowOptionId,
+} from "../../core/appMcpPolicy";
 import type { RuntimeMode } from "../../../../features/sessions/model/session";
 import { promptBlocks } from "../../../../features/sessions/model/attachments";
 import {
@@ -81,6 +86,7 @@ type Live = {
   acpSessionId: string;
   cwd: string;
   appMcpKey: string;
+  appMcpName?: string;
   modelConfigId: string;
   configOptions: SessionConfigOption[];
   muteUpdates: boolean;
@@ -373,6 +379,7 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
       acpSessionId,
       cwd: input.cwd,
       appMcpKey: mcpKey,
+      appMcpName: input.appMcp?.name.trim() || undefined,
       modelConfigId: extractModelConfigId(setup),
       configOptions: readConfigOptions(setup?.configOptions),
       muteUpdates: didLoad,
@@ -741,14 +748,21 @@ async function handlePermission(live: Live, id: number, params: unknown) {
     }
   }
 
+  const isAppTool = isAcpAppPermission(params, live.appMcpName);
+  const readOnlyApp = isReadOnlyAcpAppPermission(params, live.appMcpName);
+
   if (live.planning || live.runtimeMode === "read-only") {
-    const normalized = (preview?.kind ?? kind ?? "").toLowerCase();
-    const readOnly = normalized === "read" || normalized === "search";
-    const optionId = permissionOptionId(
-      readOnly ? "allow" : "deny",
-      optionIds,
-      optionKinds,
-    );
+    const normalized = (kind ?? preview?.kind ?? "").toLowerCase();
+    const optionId = isAppTool
+      ? readOnlyApp
+        ? (oneTimeAcpAllowOptionId(optionIds, optionKinds) ??
+            permissionOptionId("deny", optionIds, optionKinds))
+        : permissionOptionId("deny", optionIds, optionKinds)
+      : permissionOptionId(
+          normalized === "read" || normalized === "search" ? "allow" : "deny",
+          optionIds,
+          optionKinds,
+        );
     await live.acp.respond(id, {
       outcome: {
         outcome: "selected",
@@ -756,6 +770,16 @@ async function handlePermission(live: Live, id: number, params: unknown) {
       },
     });
     return;
+  }
+
+  if (readOnlyApp) {
+    const oneTime = oneTimeAcpAllowOptionId(optionIds, optionKinds);
+    if (oneTime) {
+      await live.acp.respond(id, {
+        outcome: { outcome: "selected", optionId: oneTime },
+      });
+      return;
+    }
   }
 
   const auto = pickAutoOption(live.runtimeMode, kind, optionIds, optionKinds);
