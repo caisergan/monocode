@@ -92,12 +92,34 @@ When a remote host advertises capability `sessions.orchestration` in
   `approval.canRemember` (and Claude's `remembers`), so `agents.list`
   offers `session` with `sessionAllows`, and the desktop and phone cards offer
   it too; elsewhere `session` is a plain allow.
-- A `read-only` agent runs Supervised (hosts have no read-only mode), and the
-  host denies every approval it asks for without waking the lead, as a local
-  read-only agent's are; `agents.list` shows its `runtimeMode` as `read-only`.
-  Pi and OMP ask for no approvals, so their read-only agents also run every
-  turn with plan intent, which starts them with read-only tools
-  (`read,grep,find,ls`; OMP `read,grep,glob,lsp`), as on the desktop.
+- A `read-only` agent runs with first-class `runtimeMode: "read-only"` natively
+  across all 11 providers (capability `sessions.readOnly`), with `read_only`
+  persisted on `orchestration_agents` so `HostEngine` locks it against
+  permission-mode upgrades, `PhoneLink` suppresses approval pushes, and
+  `HostOrchestration` denies any unexpected approval as defense-in-depth without
+  waking the lead.
+- Eligible lead and ordinary turns with app access receive the `monocode_app`
+  stdio MCP server (`monocode-host app-mcp thread`, capability `sessions.mcp`)
+  with `autoApprove` enabled for `/plan`, `read-only`, `auto`, and `full-access`
+  turns (matching local policy), while harnesses without MCP (`pi`, `omp`,
+  `opencode`) continue using the `monocode-host app` CLI fallback.
+- `/plan` and `read-only` turns retain read-only `appAccess` (allowing `help`,
+  `models.list`, `projects.list`, `sessions.list`, `sessions.search`,
+  `sessions.read`, `worktrees.list`, `agents.list`, `agents.read`, and
+  `agents.wait`, rejecting mutating actions) and defer automatic wake-up steers
+  until the turn settles.
+- Hosts advertising `sessions.orchestration.v2` serve `projects.list`,
+  `sessions.list`, `sessions.search`, and `sessions.read` natively from
+  `HostStore`, propagate worker PR links onto the lead's `linkedWorkItems`,
+  enforce canonical sorted-key `--request-id` idempotency across all mutating
+  actions (`agents.start`, `agents.prompt`, `agents.approve`, `agents.answer`,
+  `agents.stop`, `agents.close`, `worktrees.create`), clean up `agents.wait`
+  waiters on `AbortSignal`, preserve user drafts during wake-ups, and keep warm
+  idle provider processes pooled in `HostEngine` (evicting on `closeAgent`,
+  `sessions.delete`, or config/launch changes).
+- An authenticated `GET /events` SSE stream (capability `sessions.events`)
+  pushes microtask-coalesced `session`, `app_pending`, and `orchestration`
+  events to desktop clients alongside the existing RPC polling path.
 - A steered update counts as delivered only once the agent has it: Pi
   reports its steering queue (`queue_update`), and a steer still queued when
   Pi's turn ends runs as the next turn; Hermes's turn stays open until Hermes
@@ -106,12 +128,10 @@ When a remote host advertises capability `sessions.orchestration` in
 - A lead's turns run with `controlsAgents`, so a Codex lead's sandbox allows
   the loopback connection `monocode-host app` makes to the host's relay, as a
   local lead's does. Ordinary threads and agents keep the default sandbox.
-- A desktop that synced the lead in the last 10 s counts as following it.
-  `agents.open`, and `agents.start` with `reveal: true`, are queued for that
-  desktop with the agent's host session ID; the next `sessions.sync` reports
-  `pendingAppRequests`, the desktop collects them from `app.pending` and
-  selects the tab, first listing the project if it has not seen the agent
-  yet. Without a following desktop `agents.open` answers `opened: false`.
+- Only the desktop owning a running turn (tracked per device on `sessions.sync`
+  while `status === "running"`, never on idle polls or non-owning desktops)
+  counts as following it for `agents.open` and `agents.start { reveal: true }`.
+  Without an active owning desktop follower `agents.open` answers `opened: false`.
 - The desktop lists a remote project as soon as its host roster names an
   agent it has no chat for, even when another project is in view, and loads
   a waiting agent's chat so its request raises the approval toast and Dock
@@ -246,11 +266,15 @@ and later updates wait until the user writes to it.
   closed still emit `Finished` on legacy hosts. On `sessions.orchestration`
   hosts, the host drives wake-ups autonomously while the desktop is offline and
   re-syncs the roster on reconnect. The host keeps each lead's undelivered
-  updates, its wake-up hold and each agent's queued follow-ups in `host.db`,
-  so a host restart (Update Host) loses none of them. Agents whose turn the
-  restart stopped are reported to their lead as `stopped (MonoCode Host
-  restarted)` shortly after start-up, with their queued follow-ups held, so
-  the lead can resume them. Transient `load_session` failures retry with
+  updates, wake-up hold, persisted `seen_turns` wake-up budget, and each
+  agent's queued follow-ups in `host.db`, so a host restart (Update Host) loses
+  none of them. During graceful shutdown, `closeHostServerResources()` closes
+  orchestration, phone-link, and SSE resources synchronously before
+  `engine.close()` interrupts running turns so persisted active status is
+  preserved; on startup, `reconcileAfterRestart()` persists reconciled
+  mailboxes immediately (closing crash windows before the wake-up timer fires)
+  and reports interrupted agents to their lead as `stopped (MonoCode Host
+  restarted)` with their queued follow-ups held, so the lead can resume them. Transient `load_session` failures retry with
   backoff and mark the session detached rather than dropping straight to `Idle`
   and emitting false `Finished` wake-ups. If the remote host itself restarts,
   interrupted notice blocks project as error rows so they classify as

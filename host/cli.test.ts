@@ -59,10 +59,37 @@ it(
         });
       const response = await describe();
       expect(response.status).toBe(200);
-      expect(
-        ((await response.json()) as { result: { environmentId: string } })
-          .result.environmentId,
-      ).toBe(device.environmentId);
+      const described = (
+        (await response.json()) as {
+          result: { environmentId: string; capabilities: string[] };
+        }
+      ).result;
+      expect(described.environmentId).toBe(device.environmentId);
+      expect(described.capabilities).toEqual(
+        expect.arrayContaining([
+          "sessions.events",
+          "sessions.readOnly",
+          "sessions.mcp",
+          "sessions.orchestration.v2",
+        ]),
+      );
+      // Verify live authenticated GET /events SSE handshake on the running host.
+      const sseController = new AbortController();
+      const sseRes = await fetch(`http://127.0.0.1:${port}/events`, {
+        headers: { Authorization: `Bearer ${device.token}` },
+        signal: sseController.signal,
+      });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toBe(
+        "text/event-stream; charset=utf-8",
+      );
+      const reader = sseRes.body!.getReader();
+      const firstChunk = await reader.read();
+      expect(Buffer.from(firstChunk.value ?? []).toString("utf8")).toContain(
+        ": connected\n\n",
+      );
+      sseController.abort();
+      await reader.cancel().catch(() => undefined);
       if (process.platform !== "win32") {
         expect(statSync(directory).mode & 0o777).toBe(0o700);
         expect(statSync(join(directory, "running.json")).mode & 0o777).toBe(

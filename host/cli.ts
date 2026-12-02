@@ -25,7 +25,7 @@ import { HostStore } from "./store";
 import { acquireHostOwner } from "./owner";
 import { HostEngine } from "./engine";
 import { hostProviders } from "./providers";
-import { createHostServer } from "./server";
+import { closeHostServerResources, createHostServer } from "./server";
 import { createPhoneInvite, phoneUrl } from "./mobile";
 import { phoneReach } from "./tailscale";
 import {
@@ -342,6 +342,7 @@ Connect another computer using an SSH forward to the loopback port.`);
     }, {
       port,
       relay,
+      hostScriptPath: fileURLToPath(import.meta.url),
       ...(appLauncherDir ? { appCli: "monocode-host" } : {}),
     });
     stop = async () => {
@@ -349,8 +350,11 @@ Connect another computer using an SSH forward to the loopback port.`);
       stopping = true;
       server.close();
       server.closeAllConnections();
-      // Close relay before engine so in-flight CLI calls unblock immediately.
+      // Close relay and orchestration/phone resources synchronously before
+      // engine.close() interrupts running turns, so persisted agent status
+      // stays "running" for restart recovery (`MonoCode Host restarted`).
       relay.close();
+      closeHostServerResources(server);
       await engine.close();
       await backend.close();
       release();

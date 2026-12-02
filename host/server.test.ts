@@ -14,7 +14,12 @@ import { request } from "node:http";
 import { HostEngine } from "./engine";
 import { HostStore } from "./store";
 import { hostProviders } from "./providers";
-import { createHostServer } from "./server";
+import {
+  closeHostServerResources,
+  createHostServer,
+  hostAppCli,
+} from "./server";
+import { HostOrchestration } from "./orchestration";
 import { HostChildBackend } from "./child-backend";
 import { AppRelay } from "./app-relay";
 import { appClient } from "./app-client";
@@ -57,11 +62,13 @@ async function setup(providers: RemoteProvider[] = ["codex"], relay?: AppRelay) 
       finishes.set(input.sessionId, resolve);
     });
   });
+  const stop = vi.fn(async (sessionId: string) => finishOne(sessionId));
+  const cancel = vi.fn(async (sessionId: string) => finishOne(sessionId));
   const engine = new HostEngine(store, {
     codex: {
       send,
-      stop: async (sessionId) => finishOne(sessionId),
-      cancel: async (sessionId) => finishOne(sessionId),
+      stop,
+      cancel,
       bind: () => {},
       approve: () => {},
       answer: () => {},
@@ -81,7 +88,9 @@ async function setup(providers: RemoteProvider[] = ["codex"], relay?: AppRelay) 
     rmSync(directory, { recursive: true, force: true });
     throw error;
   }
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/rpc`;
+  const port = (server.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const url = `${baseUrl}/rpc`;
   const first = store.issueDevice("Laptop");
   const second = store.issueDevice("Other computer");
   const call = async (
@@ -116,6 +125,8 @@ async function setup(providers: RemoteProvider[] = ["codex"], relay?: AppRelay) 
   });
   return {
     url,
+    baseUrl,
+    server,
     directory,
     engine,
     store,
@@ -124,8 +135,11 @@ async function setup(providers: RemoteProvider[] = ["codex"], relay?: AppRelay) 
     first,
     second,
     send,
+    stop,
+    cancel,
     turn: () => turn!,
     finish: () => finishAll(),
+    finishOne,
   };
 }
 
@@ -445,7 +459,9 @@ describe("remote host API", () => {
       store.close();
       rmSync(directory, { recursive: true, force: true });
     });
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/rpc`;
+    const port = (server.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const url = `${baseUrl}/rpc`;
     const device = store.issueDevice("Laptop");
     const response = await fetch(url, {
       method: "POST",
@@ -1153,5 +1169,532 @@ describe("app access relay over RPC", () => {
     expect(created.value.result.branch).toBe("mc/agent-a-1");
     expect(git("-C", created.value.result.path, "rev-parse", "HEAD")).toBe(commit);
     s.finish();
+  });
+});
+
+describe("Wave 3B server SSE, graceful shutdown, follower isolation, and cleanup", () => {
+  it("quotes Windows hostAppCli with portable double-quoted forward-slash paths", () => {
+    expect(
+      hostAppCli("C:\\Tools\\node.exe", "C:\\Host\\monocode-host.mjs", "win32"),
+    ).toBe('"C:/Tools/node.exe" "C:/Host/monocode-host.mjs"');
+    expect(
+      hostAppCli("/opt/node", "/home/a'b/monocode-host.mjs", "linux"),
+    ).toBe("'/opt/node' '/home/a'\\''b/monocode-host.mjs'");
+  });
+
+  it("advertises granular Wave 3B capabilities alongside all existing capabilities", async () => {
+    const relay = new AppRelay();
+    cleanups.push(async () => relay.close());
+    await relay.start();
+    const s = await setup(["codex"], relay);
+    const described = (await s.call("environment.describe")).value.result;
+    for (const cap of [
+      "sessions",
+      "sessions.orchestration",
+      "sessions.appAccess",
+      "sessions.events",
+      "sessions.readOnly",
+      "sessions.mcp",
+      "sessions.orchestration.v2",
+    ]) {
+      expect(described.capabilities).toContain(cap);
+    }
+  });
+
+  it("preserves (MonoCode Host restarted) across real server + closeHostServerResources + engine.close shutdown order", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "monocode-shutdown-order-"));
+    const dbPath = join(directory, "host.db");
+    const store1 = new HostStore(dbPath);
+    const finishes1 = new Map<string, () => void>();
+    const engine1 = new HostEngine(store1, {
+      codex: {
+        send: vi.fn(
+          (input: SendTurnInput) =>
+            new Promise<void>((resolve) => {
+              finishes1.set(input.sessionId, resolve);
+            }),
+        ),
+        stop: vi.fn(async (id: string) => {
+          finishes1.get(id)?.();
+          finishes1.delete(id);
+        }),
+        cancel: vi.fn(async (id: string) => {
+          finishes1.get(id)?.();
+          finishes1.delete(id);
+        }),
+        bind: () => {},
+        approve: () => {},
+        answer: () => {},
+      },
+    });
+    const project = await engine1.openProject(directory);
+    const relay1 = new AppRelay((id) => engine1.appAccess(id));
+    await relay1.start();
+    const server1 = createHostServer(engine1, ["codex"], undefined, {
+      relay: relay1,
+    });
+    await new Promise<void>((resolve, reject) => {
+      server1.once("error", reject);
+      server1.listen(0, "127.0.0.1", resolve);
+    });
+    const device = store1.issueDevice("Desktop");
+    const rpc = async (method: string, params: Record<string, unknown>) =>
+      (
+        await fetch(
+          `http://127.0.0.1:${(server1.address() as AddressInfo).port}/rpc`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${device.token}` },
+            body: JSON.stringify({
+              version: 1,
+              environmentId: store1.environmentId,
+              method,
+              params,
+            }),
+          },
+        )
+      ).json() as Promise<{ result?: any; error?: string }>;
+
+    const leadId = (
+      await rpc("commands.dispatch", {
+        type: "create",
+        commandId: "shut-lead",
+        projectId: project.id,
+        harness: "codex",
+        model: "codex:test",
+        runtimeMode: "supervised",
+        orchestrator: true,
+      })
+    ).result.sessionId;
+    await rpc("commands.dispatch", {
+      type: "send",
+      commandId: "shut-lead-go",
+      sessionId: leadId,
+      text: "Start worker",
+    });
+    await vi.waitFor(() => expect(finishes1.has(leadId)).toBe(true));
+
+    const started = (await appClient(
+      [
+        "agents.start",
+        "--json",
+        JSON.stringify({ name: "worker", prompt: "Long task", workspace: "shared" }),
+      ],
+      relay1.environment(leadId),
+    )) as { ok: true; result: { sessionId: string } };
+    expect(started.ok).toBe(true);
+    const childId = started.result.sessionId;
+    await vi.waitFor(() => expect(finishes1.has(childId)).toBe(true));
+    // Finish the lead's turn so only the child is actively running when host stops.
+    finishes1.get(leadId)?.();
+    finishes1.delete(leadId);
+    await vi.waitFor(() => expect(store1.session(leadId).status).toBe("idle"));
+
+    // Exact host/cli.ts graceful shutdown order!
+    server1.close();
+    server1.closeAllConnections();
+    relay1.close();
+    closeHostServerResources(server1);
+    await engine1.close();
+    store1.close();
+
+    // Restart on same SQLite database and verify lead gets `(MonoCode Host restarted)`.
+    const store2 = new HostStore(dbPath);
+    const turns2: SendTurnInput[] = [];
+    const engine2 = new HostEngine(store2, {
+      codex: {
+        send: vi.fn(async (input: SendTurnInput) => {
+          turns2.push(input);
+        }),
+        stop: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+        bind: () => {},
+        approve: () => {},
+        answer: () => {},
+      },
+    });
+    const orch2 = new HostOrchestration({
+      engine: engine2,
+      providers: ["codex"],
+      catalogs: async () => ({ models: {}, errors: {} }),
+      appCli: () => "monocode-host",
+      restartWakeDelayMs: 10,
+    });
+    cleanups.push(async () => {
+      orch2.close();
+      await engine2.close();
+      store2.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+
+    await vi.waitFor(() =>
+      expect(turns2.some((t) => t.sessionId === leadId)).toBe(true),
+    );
+    const wake = turns2.find((t) => t.sessionId === leadId)!;
+    expect(wake.text).toContain("worker was stopped (MonoCode Host restarted).");
+  });
+
+  it("stops child agents and evicts warm providers on sessions.delete and orchestration.closeAgent", async () => {
+    const relay = new AppRelay();
+    cleanups.push(async () => relay.close());
+    await relay.start();
+    const s = await setup(["codex"], relay);
+    relay.authorize((id) => s.engine.appAccess(id));
+
+    const leadId = (
+      await s.call("commands.dispatch", {
+        type: "create",
+        commandId: "del-lead",
+        projectId: s.project.id,
+        harness: "codex",
+        model: "codex:test",
+        runtimeMode: "supervised",
+        orchestrator: true,
+      })
+    ).value.result.sessionId;
+    await s.call("commands.dispatch", {
+      type: "send",
+      commandId: "del-lead-send",
+      sessionId: leadId,
+      text: "Spawn two workers",
+    });
+    await vi.waitFor(() => expect(s.send).toHaveBeenCalledTimes(1));
+
+    const w1 = (await appClient(
+      [
+        "agents.start",
+        "--json",
+        JSON.stringify({ name: "idlew", prompt: "Quick", workspace: "shared" }),
+      ],
+      relay.environment(leadId),
+    )) as { ok: true; result: { sessionId: string } };
+    const w2 = (await appClient(
+      [
+        "agents.start",
+        "--json",
+        JSON.stringify({ name: "runw", prompt: "Long", workspace: "shared" }),
+      ],
+      relay.environment(leadId),
+    )) as { ok: true; result: { sessionId: string } };
+    await vi.waitFor(() => expect(s.send).toHaveBeenCalledTimes(3));
+
+    // Finish w1 cleanly so it parks in HostEngine's warm idle provider pool.
+    s.finishOne(w1.result.sessionId);
+    await vi.waitFor(() =>
+      expect(s.store.session(w1.result.sessionId).status).toBe("idle"),
+    );
+    // Closing idlew evicts its warm idle provider via stop(w1)!
+    s.stop.mockClear();
+    const closeRes = await s.call("orchestration.closeAgent", {
+      sessionId: leadId,
+      name: "idlew",
+    });
+    expect(closeRes.status).toBe(200);
+    expect(s.stop).toHaveBeenCalledWith(w1.result.sessionId);
+
+    // Finish lead's turn (keeping runw actively running), then delete the lead!
+    s.finishOne(leadId);
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+    s.cancel.mockClear();
+    const delRes = await s.call("sessions.delete", {
+      projectId: s.project.id,
+      sessionId: leadId,
+    });
+    expect(delRes.status).toBe(200);
+    expect(s.cancel).toHaveBeenCalledWith(w2.result.sessionId);
+    s.finish();
+  });
+
+  it("tracks noteFollower per owning desktop device on running sessions.sync only", async () => {
+    const relay = new AppRelay();
+    cleanups.push(async () => relay.close());
+    await relay.start();
+    const s = await setup(["codex"], relay);
+    relay.authorize((id) => s.engine.appAccess(id));
+
+    const leadId = (
+      await s.call("commands.dispatch", {
+        type: "create",
+        commandId: "nf-lead",
+        projectId: s.project.id,
+        harness: "codex",
+        model: "codex:test",
+        runtimeMode: "supervised",
+        orchestrator: true,
+      })
+    ).value.result.sessionId;
+
+    // Idle sync from device 1 must NOT record a follower.
+    await s.call("sessions.sync", { sessionId: leadId }, s.first.token);
+    expect(relay.hasActivePoller(leadId, s.first.id)).toBe(false);
+
+    // Device 1 starts a running turn on the lead.
+    await s.call(
+      "commands.dispatch",
+      {
+        type: "send",
+        commandId: "nf-send",
+        sessionId: leadId,
+        text: "Start and open",
+      },
+      s.first.token,
+    );
+    await vi.waitFor(() => expect(s.send).toHaveBeenCalledTimes(1));
+    await appClient(
+      [
+        "agents.start",
+        "--json",
+        JSON.stringify({ name: "worker", prompt: "Go", workspace: "shared" }),
+      ],
+      relay.environment(leadId),
+    );
+
+    // Non-owning device 2 syncing while running must NOT register as owning follower.
+    await s.call("sessions.sync", { sessionId: leadId }, s.second.token);
+    expect(relay.hasActivePoller(leadId, s.first.id)).toBe(false);
+    const notOpened = await appClient(
+      ["agents.open", "--json", JSON.stringify({ name: "worker" })],
+      relay.environment(leadId),
+    );
+    expect(notOpened).toMatchObject({
+      ok: true,
+      result: { name: "worker", opened: false },
+    });
+
+    // Owning device 1 syncing while running registers follower -> agents.open forwards!
+    await s.call("sessions.sync", { sessionId: leadId }, s.first.token);
+    expect(relay.hasActivePoller(leadId, s.first.id)).toBe(true);
+    const opening = appClient(
+      ["agents.open", "--json", JSON.stringify({ name: "worker" })],
+      relay.environment(leadId),
+    );
+    let pendingReqs: any[] = [];
+    await vi.waitFor(async () => {
+      pendingReqs = (await s.call("app.pending", { sessionId: leadId }, s.first.token))
+        .value.result.requests;
+      expect(pendingReqs).toHaveLength(1);
+    });
+    expect(pendingReqs[0].action).toBe("agents.open");
+    await s.call(
+      "app.reply",
+      {
+        sessionId: leadId,
+        id: pendingReqs[0].id,
+        ok: true,
+        result: { name: "worker", opened: true },
+      },
+      s.first.token,
+    );
+    await expect(opening).resolves.toMatchObject({
+      ok: true,
+      result: { name: "worker", opened: true },
+    });
+    s.finish();
+  });
+
+  it("streams authenticated GET /events SSE frames for session, app_pending, orchestration, and ping", async () => {
+    const relay = new AppRelay();
+    cleanups.push(async () => relay.close());
+    await relay.start();
+    const s = await setup(["codex"], relay);
+    relay.authorize((id) => s.engine.appAccess(id));
+
+    // Auth & route checks on /events.
+    expect((await fetch(`${s.baseUrl}/events`)).status).toBe(401);
+    expect(
+      (
+        await fetch(`${s.baseUrl}/events`, {
+          headers: { Authorization: "Bearer invalid" },
+        })
+      ).status,
+    ).toBe(401);
+    const mobile = s.store.issueDevice("Phone", "mobile");
+    expect(
+      (
+        await fetch(`${s.baseUrl}/events`, {
+          headers: { Authorization: `Bearer ${mobile.token}` },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(`${s.baseUrl}/events`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${s.first.token}` },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(`${s.baseUrl}/events`, {
+          headers: {
+            Authorization: `Bearer ${s.first.token}`,
+            Origin: "https://untrusted.example",
+          },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Open live SSE stream as authenticated desktop device 1.
+    const received: Array<{ event: string; data: any }> = [];
+    let rawBuffer = "";
+    let sseHeaders: Record<string, string | string[] | undefined> = {};
+    const sseReq = request(
+      `${s.baseUrl}/events`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${s.first.token}` },
+      },
+      (res) => {
+        sseHeaders = res.headers;
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          rawBuffer += chunk;
+          let idx: number;
+          while ((idx = rawBuffer.indexOf("\n\n")) !== -1) {
+            const frame = rawBuffer.slice(0, idx);
+            rawBuffer = rawBuffer.slice(idx + 2);
+            if (!frame || frame.startsWith(":")) continue;
+            let event = "message";
+            let data = "";
+            for (const line of frame.split("\n")) {
+              if (line.startsWith("event:")) event = line.slice(6).trim();
+              else if (line.startsWith("data:")) data += line.slice(5).trim();
+            }
+            if (data) received.push({ event, data: JSON.parse(data) });
+          }
+        });
+      },
+    );
+    sseReq.end();
+    cleanups.push(async () => {
+      sseReq.destroy();
+    });
+
+    await vi.waitFor(() =>
+      expect(sseHeaders["content-type"]).toBe("text/event-stream; charset=utf-8"),
+    );
+    expect(sseHeaders["cache-control"]).toBe("no-cache");
+    expect(sseHeaders["x-accel-buffering"]).toBe("no");
+
+    // 1. Session creation + running + approval -> `event: session`.
+    const sessionId = (
+      await s.call("commands.dispatch", {
+        type: "create",
+        commandId: "sse-lead",
+        projectId: s.project.id,
+        harness: "codex",
+        model: "codex:test",
+        runtimeMode: "supervised",
+      })
+    ).value.result.sessionId;
+    await vi.waitFor(() =>
+      expect(
+        received.some(
+          (e) =>
+            e.event === "session" &&
+            e.data.sessionId === sessionId &&
+            e.data.projectId === s.project.id &&
+            e.data.status === "idle" &&
+            e.data.hasPendingApproval === false &&
+            e.data.hasPendingQuestion === false &&
+            typeof e.data.version === "number",
+        ),
+      ).toBe(true),
+    );
+
+    // 2. Orchestration change -> `event: orchestration`.
+    await s.call("orchestration.enable", { sessionId, enabled: true });
+    await vi.waitFor(() =>
+      expect(
+        received.some(
+          (e) =>
+            e.event === "orchestration" &&
+            e.data.leadSessionId === sessionId &&
+            e.data.projectId === s.project.id,
+        ),
+      ).toBe(true),
+    );
+
+    // 3. Running turn + pending approval + pending question + `event: app_pending`.
+    await s.call("commands.dispatch", {
+      type: "send",
+      commandId: "sse-send",
+      sessionId,
+      text: "Check",
+    });
+    await vi.waitFor(() => expect(s.send).toHaveBeenCalledTimes(1));
+    s.turn().onEvent({
+      type: "approval.requested",
+      requestId: 3,
+      title: "Run cmd",
+      callId: "c-sse",
+    });
+    await vi.waitFor(() =>
+      expect(
+        received.some(
+          (e) =>
+            e.event === "session" &&
+            e.data.sessionId === sessionId &&
+            e.data.status === "running" &&
+            e.data.hasPendingApproval === true,
+        ),
+      ).toBe(true),
+    );
+
+    const pendingCall = appClient(
+      ["desktop.ping", "--request-id", "sse-ping-1"],
+      relay.environment(sessionId),
+    );
+    await vi.waitFor(() =>
+      expect(
+        received.some(
+          (e) => e.event === "app_pending" && e.data.sessionId === sessionId,
+        ),
+      ).toBe(true),
+    );
+    const reqs = (await s.call("app.pending", { sessionId })).value.result.requests;
+    await s.call("app.reply", {
+      sessionId,
+      id: reqs[0].id,
+      ok: true,
+      result: { ok: true },
+    });
+    await pendingCall;
+    s.finish();
+
+    // 4. Keepalive `: ping\n\n` verified on a short-ping server instance.
+    const pingServer = createHostServer(s.engine, ["codex"], undefined, {
+      ssePingMs: 30,
+    });
+    await new Promise<void>((resolve, reject) => {
+      pingServer.once("error", reject);
+      pingServer.listen(0, "127.0.0.1", resolve);
+    });
+    let pingChunks = "";
+    const pingReq = request(
+      `http://127.0.0.1:${(pingServer.address() as AddressInfo).port}/events`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${s.first.token}` },
+      },
+      (res) => {
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          pingChunks += chunk;
+        });
+      },
+    );
+    pingReq.end();
+    cleanups.push(async () => {
+      pingReq.destroy();
+      closeHostServerResources(pingServer);
+      pingServer.closeAllConnections();
+      await new Promise<void>((resolve) => pingServer.close(() => resolve()));
+    });
+    await vi.waitFor(() => {
+      expect(pingChunks).toContain(": connected\n\n");
+      expect(pingChunks).toContain(": ping\n\n");
+    });
   });
 });

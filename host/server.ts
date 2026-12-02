@@ -1,6 +1,7 @@
 import {
   createServer,
   type IncomingMessage,
+  type Server,
   type ServerResponse,
 } from "node:http";
 import { hostname, homedir } from "node:os";
@@ -22,7 +23,10 @@ import { HostEngine } from "./engine";
 import type { AppRelay, AppResponse } from "./app-relay";
 import { HostOrchestration } from "./orchestration";
 import { writeAttachmentChunk, readAttachmentChunk } from "./attachments";
-import type { LinkedWorkItem } from "../src/features/sessions/model/session";
+import {
+  hasPendingApproval,
+  type LinkedWorkItem,
+} from "../src/features/sessions/model/session";
 import { parseGithubWorkItemUrl } from "../src/features/sessions/model/sessionWorkItem";
 import { SyncTransfers } from "./sync-transfer";
 import { browseHostDirectories } from "./browse";
@@ -87,8 +91,9 @@ import {
 const exec = promisify(execFile);
 
 /** How an agent on this host runs `monocode-host app`: this runtime's Node and
- * bundle, safely quoted for the platform's shell without `$` variable expansion
- * (PowerShell `& '...' '...'` on Windows; POSIX single quotes on Unix). */
+ * bundle, safely quoted for the platform's shell (portable double-quoted
+ * forward-slash paths on Windows for Git Bash, cmd.exe, and PowerShell; POSIX
+ * single quotes on Unix). */
 export function hostAppCli(
   node = process.execPath,
   script = fileURLToPath(import.meta.url),
@@ -96,11 +101,24 @@ export function hostAppCli(
 ): string {
   if (platform === "win32") {
     const quote = (path: string) =>
-      `'${path.replaceAll("\\", "/").replaceAll("'", "''")}'`;
-    return `& ${quote(node)} ${quote(script)}`;
+      `"${path.replaceAll("\\", "/").replaceAll('"', '\\"')}"`;
+    return `${quote(node)} ${quote(script)}`;
   }
   const quote = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
   return `${quote(node)} ${quote(script)}`;
+}
+
+const MAX_SSE_SUBSCRIBERS = 64;
+const SSE_PING_MS = 25_000;
+
+const serverClosers = new WeakMap<Server, () => void>();
+
+/** Synchronously closes orchestration, phone-link, and SSE resources attached
+ * to a host HTTP server (idempotent with the server's own `"close"` event).
+ * Invoke this BEFORE `engine.close()` during graceful shutdown so interrupted
+ * turns are never downgraded to plain `"stopped"` before restart recovery. */
+export function closeHostServerResources(server: Server): void {
+  serverClosers.get(server)?.();
 }
 
 function appResponse(params: Record<string, unknown>): AppResponse {
@@ -229,8 +247,10 @@ export function createHostServer(
     pushEndpoint?: string;
     relay?: AppRelay;
     appCli?: string;
+    hostScriptPath?: string;
     orchestration?: HostOrchestration;
     usageFetcher?: UsageFetcher;
+    ssePingMs?: number;
   } = {},
 ) {
   const catalogs = new Map<
@@ -320,7 +340,17 @@ export function createHostServer(
     return catalog;
   };
   const port = options.port ?? 3774;
-  const resolvedAppCli = () => options.appCli ?? hostAppCli();
+  const hostScriptPath =
+    options.hostScriptPath ?? fileURLToPath(import.meta.url);
+  const resolvedAppCli = () =>
+    options.appCli ?? hostAppCli(process.execPath, hostScriptPath);
+  const resolvedAppMcpCommand = () =>
+    resolvedAppCli() === "monocode-host"
+      ? { command: "monocode-host", args: ["app-mcp", "thread"] }
+      : {
+          command: process.execPath,
+          args: [hostScriptPath, "app-mcp", "thread"],
+        };
   const ownsOrchestration = !options.orchestration;
   const orchestration =
     options.orchestration ??
@@ -329,6 +359,7 @@ export function createHostServer(
       providers,
       catalogs: models,
       appCli: resolvedAppCli,
+      appMcpCommand: resolvedAppMcpCommand,
       relay: options.relay,
       onWorktreeChanged: () => workspace.invalidateRoots(),
     });
@@ -340,7 +371,191 @@ export function createHostServer(
     options.pushEndpoint,
     orchestration,
     options.usageFetcher,
+    (sessionId) => orchestration.isReadOnlySession(sessionId),
   );
+
+  // Authenticated desktop SSE stream (`GET /events`), microtask-coalesced per
+  // session / lead so rapid token deltas never flood subscribers.
+  type SseClient = {
+    response: ServerResponse;
+    token: string;
+    deviceId: string;
+  };
+  const ssePingMs = options.ssePingMs ?? SSE_PING_MS;
+  const sseClients = new Set<SseClient>();
+  let ssePingTimer: ReturnType<typeof setInterval> | undefined;
+  let sseFlushScheduled = false;
+  let resourcesClosed = false;
+  const pendingSessionEvents = new Set<string>();
+  const pendingAppEvents = new Set<string>();
+  const pendingOrchEvents = new Set<string>();
+  const sessionProjects = new Map<string, string>();
+  for (const existing of engine.store.sessions()) {
+    sessionProjects.set(existing.session.id, existing.projectId);
+  }
+
+  const dropSseClient = (client: SseClient) => {
+    if (!sseClients.delete(client)) return;
+    if (!client.response.destroyed && !client.response.writableEnded) {
+      client.response.end();
+    }
+    if (sseClients.size === 0 && ssePingTimer) {
+      clearInterval(ssePingTimer);
+      ssePingTimer = undefined;
+    }
+  };
+
+  const broadcastSse = (
+    event: string,
+    payload: Record<string, unknown>,
+    onlyDeviceId?: string,
+  ) => {
+    if (sseClients.size === 0 || resourcesClosed) return;
+    const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of [...sseClients]) {
+      if (onlyDeviceId && client.deviceId !== onlyDeviceId) continue;
+      if (client.response.destroyed || client.response.writableEnded) {
+        dropSseClient(client);
+        continue;
+      }
+      try {
+        client.response.write(frame);
+      } catch {
+        dropSseClient(client);
+      }
+    }
+  };
+
+  const scheduleSseFlush = () => {
+    if (sseFlushScheduled || sseClients.size === 0 || resourcesClosed) return;
+    sseFlushScheduled = true;
+    queueMicrotask(() => {
+      sseFlushScheduled = false;
+      if (sseClients.size === 0 || resourcesClosed) {
+        pendingSessionEvents.clear();
+        pendingAppEvents.clear();
+        pendingOrchEvents.clear();
+        return;
+      }
+      const sessionIds = [...pendingSessionEvents];
+      const appIds = [...pendingAppEvents];
+      const orchIds = [...pendingOrchEvents];
+      pendingSessionEvents.clear();
+      pendingAppEvents.clear();
+      pendingOrchEvents.clear();
+
+      for (const sessionId of sessionIds) {
+        let payload: Record<string, unknown>;
+        try {
+          const value = engine.store.session(sessionId);
+          sessionProjects.set(sessionId, value.projectId);
+          payload = {
+            sessionId,
+            projectId: value.projectId,
+            status: value.status,
+            version: value.revision,
+            hasPendingApproval: hasPendingApproval(value.session.blocks),
+            hasPendingQuestion: value.session.pendingQuestion != null,
+          };
+        } catch {
+          const projectId = sessionProjects.get(sessionId) ?? "";
+          sessionProjects.delete(sessionId);
+          payload = {
+            sessionId,
+            projectId,
+            status: "deleted",
+            version: 0,
+            hasPendingApproval: false,
+            hasPendingQuestion: false,
+          };
+        }
+        broadcastSse("session", payload);
+      }
+      for (const sessionId of appIds) {
+        const ownerDeviceId = engine.appAccessDeviceId(sessionId);
+        broadcastSse("app_pending", { sessionId }, ownerDeviceId);
+      }
+      for (const leadSessionId of orchIds) {
+        let projectId = sessionProjects.get(leadSessionId) ?? "";
+        try {
+          projectId = engine.store.session(leadSessionId).projectId;
+          sessionProjects.set(leadSessionId, projectId);
+        } catch {
+          /* deleted */
+        }
+        broadcastSse("orchestration", { leadSessionId, projectId });
+      }
+    });
+  };
+
+  const ensureSsePing = () => {
+    if (ssePingTimer || resourcesClosed) return;
+    ssePingTimer = setInterval(() => {
+      for (const client of [...sseClients]) {
+        if (
+          client.response.destroyed ||
+          client.response.writableEnded ||
+          !engine.store.authenticated(client.token)
+        ) {
+          dropSseClient(client);
+          continue;
+        }
+        try {
+          client.response.write(": ping\n\n");
+        } catch {
+          dropSseClient(client);
+        }
+      }
+    }, ssePingMs);
+    ssePingTimer.unref?.();
+  };
+
+  const stopSseSession = engine.store.onSessionChange((sessionId) => {
+    if (resourcesClosed) return;
+    try {
+      const value = engine.store.session(sessionId);
+      sessionProjects.set(sessionId, value.projectId);
+    } catch {
+      /* deleted — keep last known projectId until flush */
+    }
+    if (sseClients.size === 0) return;
+    pendingSessionEvents.add(sessionId);
+    scheduleSseFlush();
+  });
+  const stopSsePending = options.relay?.onPending((sessionId) => {
+    if (resourcesClosed || sseClients.size === 0) return;
+    pendingAppEvents.add(sessionId);
+    scheduleSseFlush();
+  });
+  const stopSseOrch = orchestration.onChange((leadSessionId) => {
+    if (resourcesClosed || sseClients.size === 0) return;
+    pendingOrchEvents.add(leadSessionId);
+    scheduleSseFlush();
+  });
+
+  const closeSse = () => {
+    stopSseSession();
+    stopSsePending?.();
+    stopSseOrch();
+    if (ssePingTimer) {
+      clearInterval(ssePingTimer);
+      ssePingTimer = undefined;
+    }
+    pendingSessionEvents.clear();
+    pendingAppEvents.clear();
+    pendingOrchEvents.clear();
+    for (const client of [...sseClients]) {
+      dropSseClient(client);
+    }
+  };
+
+  const closeResources = () => {
+    if (resourcesClosed) return;
+    resourcesClosed = true;
+    closeSse();
+    phones.close();
+    if (ownsOrchestration) orchestration.close();
+  };
   const server = createServer(
     // A phone's message can carry megabytes of attachments over a slow network.
     { requestTimeout: 120_000, headersTimeout: 10_000, maxHeaderSize: 8192 },
@@ -355,6 +570,78 @@ export function createHostServer(
       // Paired phones, through Tailscale Serve to this loopback port.
       if (request.url === "/mobile") {
         await phones.handle(request, response);
+        return;
+      }
+      // Authenticated desktop SSE stream for live session/app/orchestration updates.
+      if (request.url === "/events") {
+        if (request.headers.origin || request.method !== "GET") {
+          response
+            .writeHead(403)
+            .end(
+              JSON.stringify({ error: "Unsupported request origin or route" }),
+            );
+          return;
+        }
+        const token = request.headers.authorization?.match(
+          /^Bearer ([A-Za-z0-9_-]{43})$/,
+        )?.[1];
+        if (!token || !engine.store.authenticated(token)) {
+          response.writeHead(401).end(
+            JSON.stringify({
+              error: "Device credential is invalid or revoked",
+            }),
+          );
+          return;
+        }
+        const device = engine.store.device(token);
+        if (!device) {
+          response.writeHead(401).end(
+            JSON.stringify({
+              error: "Device credential is invalid or revoked",
+            }),
+          );
+          return;
+        }
+        if (device.kind === "mobile") {
+          response.writeHead(403).end(
+            JSON.stringify({
+              error: "Mobile device credentials cannot access desktop events",
+            }),
+          );
+          return;
+        }
+        if (resourcesClosed || sseClients.size >= MAX_SSE_SUBSCRIBERS) {
+          response.writeHead(503).end(
+            JSON.stringify({
+              error: "Event stream unavailable",
+            }),
+          );
+          return;
+        }
+        request.setTimeout(0);
+        response.setTimeout(0);
+        request.socket?.setTimeout(0);
+        request.socket?.setNoDelay(true);
+        response.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+          "X-Content-Type-Options": "nosniff",
+        });
+        response.flushHeaders?.();
+        response.write(": connected\n\n");
+        const client: SseClient = {
+          response,
+          token,
+          deviceId: device.id,
+        };
+        sseClients.add(client);
+        ensureSsePing();
+        const cleanup = () => dropSseClient(client);
+        request.on("close", cleanup);
+        response.on("close", cleanup);
+        response.on("error", cleanup);
         return;
       }
       try {
@@ -484,6 +771,10 @@ export function createHostServer(
                 "sessions.steer",
                 "agentSessions.import",
                 PHONE_CAPABILITY,
+                "sessions.events",
+                "sessions.readOnly",
+                "sessions.mcp",
+                "sessions.orchestration.v2",
               ],
               steerProviders: providers.filter((provider) =>
                 engine.canSteer(provider),
@@ -569,6 +860,21 @@ export function createHostServer(
             const current = engine.store.session(sessionId);
             if (current.projectId !== params.projectId)
               throw new Error("Session does not belong to this project");
+            if (current.status === "running")
+              throw new Error("Stop this session before deleting it");
+            const childAgentIds = engine.store
+              .orchestrationAgents(sessionId)
+              .filter((agent) => agent.status !== "closed")
+              .map((agent) => agent.agentSessionId);
+            if (orchestration.info(sessionId)) {
+              orchestration.stopAll(sessionId);
+            }
+            await Promise.all([
+              engine.evictProvider(sessionId, { forget: true }),
+              ...childAgentIds.map((childId) =>
+                engine.evictProvider(childId, { forget: true }),
+              ),
+            ]);
             engine.store.deleteSession(sessionId);
             orchestration.onSessionDeleted(sessionId);
             result = { deleted: true };
@@ -576,15 +882,22 @@ export function createHostServer(
           }
           case "sessions.sync": {
             const sessionId = String(params.sessionId ?? "");
+            const sessionState = engine.store.session(sessionId);
             const baseSync = engine.store.sync(
               sessionId,
               Number.isSafeInteger(params.revision)
                 ? Number(params.revision)
                 : undefined,
             );
-            // The desktop that reads this session follows it, so calls meant
-            // for it (agents.open) are queued; this sync reports them waiting.
-            options.relay?.noteFollower(sessionId);
+            // Only the owning desktop syncing a running turn counts as
+            // following it for desktop-relayed calls (`agents.open`, `reveal`).
+            const ownerDeviceId = engine.appAccessDeviceId(sessionId);
+            if (
+              sessionState.status === "running" &&
+              (!ownerDeviceId || ownerDeviceId === device.id)
+            ) {
+              options.relay?.noteFollower(sessionId, device.id);
+            }
             const pendingAppRequests = options.relay
               ? options.relay.pendingCount(sessionId)
               : undefined;
@@ -679,12 +992,15 @@ export function createHostServer(
               String(params.name ?? ""),
             );
             break;
-          case "orchestration.closeAgent":
-            result = orchestration.closeAgent(
+          case "orchestration.closeAgent": {
+            const closed = orchestration.closeAgent(
               String(params.sessionId ?? ""),
               String(params.name ?? ""),
-            ).info;
+            );
+            await engine.evictProvider(closed.sessionId, { forget: true });
+            result = closed.info;
             break;
+          }
           case "orchestration.stopAll":
             result = orchestration.stopAll(String(params.sessionId ?? ""));
             break;
@@ -1004,10 +1320,8 @@ export function createHostServer(
     },
   );
   server.keepAliveTimeout = KEEP_ALIVE_MS;
-  // Long polls and orchestration waiters end with the server, rather than holding its close open.
-  server.once("close", () => {
-    phones.close();
-    if (ownsOrchestration) orchestration.close();
-  });
+  serverClosers.set(server, closeResources);
+  // Long polls, SSE streams, and orchestration waiters end with the server, rather than holding its close open.
+  server.once("close", closeResources);
   return server;
 }

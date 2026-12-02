@@ -1,7 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type {
   AgentEntry,
   AgentParentRef,
@@ -21,6 +22,8 @@ import {
 import {
   HARNESS_TITLE,
   RUNTIME_MODES,
+  linkedWorkItemsOf,
+  sameLinkedWorkItem,
   sessionDisplayTitle,
   type Block,
   type RuntimeMode,
@@ -45,11 +48,18 @@ import {
 } from "../src/features/sessions/model/transcriptActivity";
 import {
   isEditTool,
+  isExecuteTool,
 } from "../src/integrations/harness/core/preview";
+import type { AppMcpServerSpec } from "../src/integrations/harness/core/types";
 import type { AppRelay, AppResponse } from "./app-relay";
-import type { HostEngine, SteerOutcome } from "./engine";
-import { isChatsProjectId, type OrchestrationAgentRecord } from "./store";
+import type { HostEngine, PrepareSendResult, SteerOutcome } from "./engine";
+import {
+  isChatsProjectId,
+  type OrchestrationAgentRecord,
+  type OrchestrationLeadRecord,
+} from "./store";
 import { createHostWorktree, hostWorktrees } from "./git-worktrees";
+import { hostBranches } from "./git-branches";
 
 const exec = promisify(execFile);
 
@@ -86,6 +96,47 @@ const SETTLED_STATES = new Set<AgentState>([
   "failed",
   "usageLimited",
 ]);
+
+/** Providers that consume `appMcp` natively to expose the `monocode_app` `app` tool. */
+const APP_MCP_PROVIDERS = new Set<string>([
+  "claude",
+  "codex",
+  "cursor",
+  "grok",
+  "fx",
+  "hermes",
+  "antigravity",
+  "devin",
+]);
+
+/** App actions allowed during `/plan` or `read-only` turns. */
+const READ_ONLY_APP_ACTIONS = new Set<string>([
+  "help",
+  "help agents",
+  "agents.help",
+  "models.list",
+  "projects.list",
+  "sessions.list",
+  "sessions.search",
+  "sessions.read",
+  "worktrees.list",
+  "agents.list",
+  "agents.read",
+  "agents.wait",
+]);
+
+/** Mutating host app actions guarded by canonical durable `--request-id` receipts. */
+const MUTATING_APP_ACTIONS = new Set<string>([
+  "agents.start",
+  "agents.prompt",
+  "agents.approve",
+  "agents.answer",
+  "agents.stop",
+  "agents.close",
+  "worktrees.create",
+]);
+
+const HOST_STOPPED_NOTICE = "Host stopped. This turn was interrupted.";
 
 const CLAUDE_EFFORTS = [
   "low",
@@ -140,12 +191,13 @@ export function validAgentName(name: string): boolean {
 
 export function remoteAppHelp(cli: string): string {
   return `MonoCode app access on this machine
-Usage: ${cli} app ACTION --json '{...}' [--request-id ID]
+Usage: ${cli} app ACTION --json '{...}' [--request-id ID] (or call the \`app\` tool on MCP server \`monocode_app\` when available)
 Pass --input FILE or --input - to read a JSON object instead (easier from PowerShell than --json).
 Actions:
 agents.* — run, brief and supervise agents (run ${cli} app help agents)
 models.list {} — the harnesses on this machine, each with its models
-worktrees.list {}; worktrees.create {branch,base?,existing?}
+projects.list {}; sessions.list {project?,allProjects?,query?,limit?,offset?}; sessions.search {query,project?,limit?}; sessions.read {sessionId,project?,view?,before?,limit?,maxChars?,charOffset?}
+worktrees.list {project?}; worktrees.create {branch,base?,existing?,project?}
 Paths are this machine's paths. Agents run directly on this host and continue even if the desktop app is closed.
 The CLI returns {ok,result,requestId}. Retry uncertain mutations with the same request ID and identical input.`;
 }
@@ -186,22 +238,35 @@ Also available: models.list, worktrees.list, worktrees.create.
 The CLI returns {ok,result,requestId}. Retry an uncertain mutation with the same --request-id and identical input.`;
 }
 
-export function delegationHint(cli: string): string {
+export function delegationHint(cli: string, mcp = false): string {
+  if (mcp) {
+    return `<monocode_agents>
+MonoCode adds this, not the user. When the user asks you to delegate or hand work to other MonoCode sessions or agents, start each one as a MonoCode chat session using your \`app\` tool (MCP server \`monocode_app\`) with action \`agents.start\` (read action \`help\` with input \`{"topic":"agents"}\` first). Prefer the \`app\` tool over shell commands; if it is unavailable, use \`${cli} app agents.start --json JSON\` (\`${cli} app help agents\`). They appear under this thread in the sidebar, where the user can open them. Your first agents.start makes this thread their lead: MonoCode sends you an [Orchestration update] turn when one finishes or needs input, so never poll.
+</monocode_agents>`;
+  }
   return `<monocode_agents>
 MonoCode adds this, not the user. When the user asks you to delegate or hand work to other MonoCode sessions or agents, start each one as a MonoCode chat session with \`${cli} app agents.start --json JSON\` (read \`${cli} app help agents\` first). They appear under this thread in the sidebar, where the user can open them. Your first agents.start makes this thread their lead: MonoCode sends you an [Orchestration update] turn when one finishes or needs input, so never poll.
 </monocode_agents>`;
 }
 
-export function leadContext(cli: string, full: boolean): string {
+export function leadContext(cli: string, full: boolean, mcp = false): string {
   if (!full) {
+    if (mcp) {
+      return `<monocode_orchestration>
+You are this thread's orchestrator. Drive your agents with your \`app\` tool (MCP server \`monocode_app\`, passing \`action\` and \`input\`; reference: action \`help\` with \`{"topic":"agents"}\`). Prefer the \`app\` tool over shell commands; if it is unavailable, use \`${cli} app ACTION --json JSON\` (\`${cli} app help agents\`). MonoCode sends [Orchestration update] turns when they finish, stop, fail or need input; never poll. Never push, open PRs or deploy without the user's explicit OK.
+</monocode_orchestration>`;
+    }
     return `<monocode_orchestration>
 You are this thread's orchestrator. Drive your agents with \`${cli} app ACTION --json JSON\` (reference: \`${cli} app help agents\`). MonoCode sends [Orchestration update] turns when they finish, stop, fail or need input; never poll. Never push, open PRs or deploy without the user's explicit OK.
 </monocode_orchestration>`;
   }
+  const drive = mcp
+    ? `Drive them with your \`app\` tool (MCP server \`monocode_app\`, passing \`action\` and \`input\`; full reference: action \`help\` with \`{"topic":"agents"}\`). Prefer the \`app\` tool over shell commands; if it is unavailable, use \`${cli} app ACTION --json JSON\` (\`${cli} app help agents\`).`
+    : `Drive them with \`${cli} app ACTION --json JSON\` (full reference: \`${cli} app help agents\`).`;
   return `<monocode_orchestration>
 MonoCode adds this context, not the user. You are this thread's orchestrator. You plan the work, start agents, brief them, watch them, review and integrate what they produce, run the tests, and keep the user informed. You do not write feature code yourself, except small integration fixes or when the user asks. The user can talk to you at any time, also while agents work.
 
-Each agent is a separate MonoCode chat session. Drive them with \`${cli} app ACTION --json JSON\` (full reference: \`${cli} app help agents\`). App credentials are in your environment; never print them.
+Each agent is a separate MonoCode chat session. ${drive} App credentials are in your environment; never print them.
 - agents.start {name, prompt, title?, harness?, model?, effort?, runtimeMode?, workspace?, base?}: own git worktree and branch from your HEAD by default (base names another branch or commit), so commit what it needs first; inherits your model and access policy unless you set them. model and effort go to the agent's CLI as given: an alias from models.list or a full model ID such as claude-haiku-4-5, and a level such as high.
 - agents.list {} and agents.read {name, view?}: states, and what an agent is doing right now (view activity) or its final report (view last).
 - agents.prompt {name, prompt, mode?}: next task for an idle agent; steer or queue a note to a working one.
@@ -280,6 +345,7 @@ const SAVED_REPORT_CHARS = 8_000;
 export const HOST_RESTARTED = "MonoCode Host restarted";
 
 type Watch = {
+  leadSessionId: string;
   state: AgentState;
   announced: string[];
   since: number;
@@ -291,6 +357,7 @@ type Waiter = {
   names: string[];
   until: AgentState[];
   timer?: ReturnType<typeof setTimeout>;
+  cleanup?: () => void;
   resolve: (value: AppResponse) => void;
 };
 
@@ -646,20 +713,21 @@ function observeHostSession(
   };
 }
 
-/** Turns the agent answered with text. Steered messages join their turn. */
+/** Turns the agent answered with text or tool calls (including steered turns). */
 export function answeredTurns(session: Session): number {
   let answered = 0;
   let open = false;
   let counted = false;
   for (const block of session.blocks) {
-    if (block.role === "user" && !block.draft && block.sentAt == null) {
+    if (block.role === "user" && !block.draft) {
       open = true;
       counted = false;
     } else if (
       open &&
       !counted &&
-      block.role === "assistant" &&
-      block.text.trim()
+      ((block.role === "assistant" && !!block.text.trim()) ||
+        block.role === "tool" ||
+        !!block.tool)
     ) {
       answered += 1;
       counted = true;
@@ -668,16 +736,56 @@ export function answeredTurns(session: Session): number {
   return answered;
 }
 
-/** Harnesses whose read-only agent runs with read-only tools (plan intent),
- *  as it does on the desktop: Pi and OMP ask for no approvals that MonoCode
- *  could deny, so only their tool list keeps them from changing files. */
-const PLAN_READ_ONLY = new Set<string>(["pi", "omp"]);
+function isRunningPlanTurn(session: Session): boolean {
+  const start = latestTurnStartIndex(session.blocks);
+  return session.blocks[start]?.intent === "plan";
+}
 
-function agentIntent(
-  readOnly: boolean | undefined,
-  harness: string,
-): { intent?: "plan" } {
-  return readOnly && PLAN_READ_ONLY.has(harness) ? { intent: "plan" } : {};
+function hasHostStopNotice(session: Session): boolean {
+  const start = latestTurnStartIndex(session.blocks);
+  return session.blocks
+    .slice(start)
+    .some(
+      (block) =>
+        block.role === "system" && block.text === HOST_STOPPED_NOTICE,
+    );
+}
+
+const VALID_EVENT_TYPES = new Set<string>([
+  "finished",
+  "stopped",
+  "failed",
+  "usageLimited",
+  "blocked",
+]);
+
+function isValidAgentEvent(value: unknown): value is AgentEvent {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  if (typeof v.sessionId !== "string" || !v.sessionId) return false;
+  if (typeof v.name !== "string") return false;
+  if (typeof v.at !== "number" || !Number.isFinite(v.at)) return false;
+  if (typeof v.report !== "string") return false;
+  if (!v.kind || typeof v.kind !== "object" || Array.isArray(v.kind))
+    return false;
+  const kind = v.kind as Record<string, unknown>;
+  if (typeof kind.type !== "string" || !VALID_EVENT_TYPES.has(kind.type))
+    return false;
+  if (kind.type === "failed" && typeof kind.error !== "string") return false;
+  if (kind.type === "blocked") {
+    const req = kind.request as Record<string, unknown> | undefined;
+    if (
+      !req ||
+      typeof req !== "object" ||
+      Array.isArray(req) ||
+      typeof req.id !== "string" ||
+      (req.kind !== "approval" && req.kind !== "question") ||
+      typeof req.title !== "string"
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function finalMessageOf(session: Session): string {
@@ -746,20 +854,46 @@ function activityOf(session: Session, maxChars: number) {
             ? "done"
             : "running";
     const isEdit = isEditTool(kind, block.text || block.tool?.title, preview);
-    const editPath = preview?.path ?? preview?.fileName;
-    if (isEdit && editPath && !editedFiles.includes(editPath)) {
-      editedFiles.push(editPath);
-    }
-    if (block.tool?.paths) {
-      for (const path of block.tool.paths) {
-        if (path && !editedFiles.includes(path)) editedFiles.push(path);
+    if (isEdit) {
+      const editPath = preview?.path ?? preview?.fileName;
+      if (editPath && !editedFiles.includes(editPath)) {
+        editedFiles.push(editPath);
+      }
+      if (block.tool?.paths) {
+        for (const path of block.tool.paths) {
+          if (path && !editedFiles.includes(path)) editedFiles.push(path);
+        }
       }
     }
     const output = (block.tool?.preview?.output ?? block.tool?.detail ?? "").trim();
     if (output) lastToolOutput = tailText(output, 600);
     const space = label.indexOf(" ");
-    const action = space > 0 ? label.slice(0, space) : kind || "Tool";
-    const target = space > 0 ? label.slice(space + 1) : label;
+    let action = space > 0 ? label.slice(0, space) : kind || "Tool";
+    let target = space > 0 ? label.slice(space + 1) : label;
+    const shellCandidates = [preview?.title, block.tool?.title, block.text]
+      .map((s) => s?.trim() ?? "")
+      .filter(Boolean);
+    const multilineCmd = shellCandidates.find((s) => /\r?\n/.test(s));
+    const rawShell = multilineCmd ?? shellCandidates[0] ?? "";
+    const isShell = preview?.kind === "shell" || isExecuteTool(kind, rawShell);
+    if (isShell) {
+      const fullCommand = rawShell
+        .replace(/^(?:bash|shell|execute)\s*[:\-]\s+/i, "")
+        .replace(/^run\s+/i, "")
+        .trim();
+      if (multilineCmd && fullCommand) {
+        action = "Run";
+        target = fullCommand;
+      } else if (
+        fullCommand &&
+        !/^(Run|Read|Find|List|Edit|Write|Skill|Delete|Move|Create)$/.test(
+          action,
+        )
+      ) {
+        action = "Run";
+        target = fullCommand;
+      }
+    }
     steps.push({
       action,
       target: limitText(target, 400),
@@ -827,11 +961,18 @@ function historyOf(
   }
   const start = Math.max(0, end - limit);
   const selected = turns.slice(start, end);
+  const charOffset =
+    typeof input.charOffset === "number" &&
+    Number.isInteger(input.charOffset) &&
+    input.charOffset > 0
+      ? input.charOffset
+      : 0;
   const cap = (value: string) => {
     const chars = [...value];
+    const sliced = chars.slice(charOffset, charOffset + maxChars).join("");
     return {
-      text: chars.slice(0, maxChars).join(""),
-      truncated: chars.length > maxChars,
+      text: sliced,
+      truncated: charOffset + maxChars < chars.length,
     };
   };
   return {
@@ -864,9 +1005,27 @@ function samePath(a: string, b: string): boolean {
     : left === right;
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value
+      .map((item) => (item === undefined ? "null" : canonicalJson(item)))
+      .join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+  return `{${keys
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+    .join(",")}}`;
+}
+
 function fingerprint(action: string, input: Record<string, unknown>): string {
   return createHash("sha256")
-    .update(`${action}:${JSON.stringify(input)}`)
+    .update(`${action}:${canonicalJson(input)}`)
     .digest("hex");
 }
 
@@ -1048,17 +1207,30 @@ function mapQuestionAnswers(
   prompt: UserQuestionPrompt,
   rawAnswers: string[][],
 ): UserQuestionReply {
+  if (rawAnswers.length !== prompt.questions.length) {
+    throw new Error(
+      `Provide one answer list per question item (${prompt.questions.length} items)`,
+    );
+  }
   const answers: Record<string, string[]> = {};
   const custom: Record<string, string> = {};
   prompt.questions.forEach((question, index) => {
     const chosen = rawAnswers[index] ?? [];
+    if (!question.multiSelect && chosen.length > 1) {
+      throw new Error(`"${question.prompt}" takes one answer`);
+    }
     const selected: string[] = [];
     for (const value of chosen) {
       const option =
         question.options.find((opt) => opt.id === value) ??
         question.options.find((opt) => opt.label === value);
-      if (option) selected.push(option.id);
-      else if (question.allowCustom && value.trim()) {
+      if (option) {
+        selected.push(option.id);
+      } else if (!question.allowCustom) {
+        throw new Error(
+          `"${question.prompt}" takes one of its option labels`,
+        );
+      } else if (value.trim()) {
         custom[question.id] = value.trim();
       }
     }
@@ -1070,11 +1242,102 @@ function mapQuestionAnswers(
   return reply;
 }
 
+function validateHostAppInput(
+  action: string,
+  input: Record<string, unknown>,
+): void {
+  const allowedByAction: Record<string, readonly string[]> = {
+    "projects.list": [],
+    "sessions.list": ["project", "allProjects", "query", "limit", "offset"],
+    "sessions.search": ["query", "project", "limit"],
+    "sessions.read": [
+      "sessionId",
+      "project",
+      "view",
+      "before",
+      "limit",
+      "maxChars",
+      "charOffset",
+    ],
+    "worktrees.list": ["project"],
+    "worktrees.create": ["branch", "base", "existing", "project"],
+  };
+  const fields = allowedByAction[action];
+  if (!fields) return;
+  for (const [key, value] of Object.entries(input)) {
+    if (!fields.includes(key)) {
+      throw new Error(`${action} does not take ${key}`);
+    }
+    if (key === "allProjects" || key === "existing") {
+      if (typeof value !== "boolean")
+        throw new Error(`${key} must be true or false`);
+    } else if (
+      key === "limit" ||
+      key === "offset" ||
+      key === "maxChars" ||
+      key === "charOffset"
+    ) {
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0)
+        throw new Error(`${key} must be a non-negative integer`);
+    } else if (key === "before") {
+      if (
+        typeof value !== "string" &&
+        !(typeof value === "number" && Number.isInteger(value) && value >= 0)
+      )
+        throw new Error("before must be a turn ID");
+    } else if (typeof value !== "string") {
+      throw new Error(`${key} must be text`);
+    }
+  }
+  if (action === "sessions.search") {
+    const query = input.query;
+    if (
+      typeof query !== "string" ||
+      !query.trim() ||
+      Buffer.byteLength(query, "utf8") > 400
+    ) {
+      throw new Error("Provide query (up to 400 bytes).");
+    }
+  }
+  if (action === "sessions.read") {
+    if (typeof input.sessionId !== "string" || !input.sessionId.trim()) {
+      throw new Error("Provide sessionId");
+    }
+    if (
+      input.view !== undefined &&
+      !["auto", "activity", "last", "history"].includes(String(input.view))
+    ) {
+      throw new Error("view must be auto, activity, last or history");
+    }
+    if (
+      typeof input.maxChars === "number" &&
+      (input.maxChars < 200 || input.maxChars > 20_000)
+    ) {
+      throw new Error("maxChars must be 200 to 20,000");
+    }
+  }
+  if (action === "worktrees.create") {
+    const branch = input.branch;
+    if (
+      typeof branch !== "string" ||
+      !branch.trim() ||
+      Buffer.byteLength(branch, "utf8") > 400
+    ) {
+      throw new Error("Provide branch (up to 400 bytes).");
+    }
+    if (input.existing === true && input.base !== undefined) {
+      throw new Error("base cannot be set for an existing branch");
+    }
+  }
+}
+
 export type HostOrchestrationOptions = {
   engine: HostEngine;
   providers: RemoteProvider[];
   catalogs: (projectId?: unknown) => Promise<HostModelCatalog>;
   appCli: () => string;
+  /** Optional command + args for launching `monocode-host app-mcp thread`. */
+  appMcpCommand?: () => { command: string; args: string[] };
   relay?: AppRelay;
   onWorktreeChanged?: () => void;
   /** How long after start-up a lead hears about agents the restart stopped. */
@@ -1095,6 +1358,10 @@ export class HostOrchestration {
     string,
     { leadId: string; name: string; checkout?: string }
   >();
+  /** Sessions whose currently running turn is `/plan` or `read-only` (read-only app allowlist). */
+  private readonly readOnlyAppAccess = new Set<string>();
+  /** In-flight mutating app calls keyed by `${sessionId}:${requestId}` to reject concurrent duplicates. */
+  private readonly pendingReceipts = new Set<string>();
   private readonly listeners = new Set<(leadSessionId: string) => void>();
   private readonly stopListening: () => void;
   private nextWaitId = 1;
@@ -1108,7 +1375,11 @@ export class HostOrchestration {
     this.reconcileAfterRestart();
     this.options.engine.setHooks({
       onCreate: (saved, command) => {
-        if (command.orchestrator && !command.agentOf) {
+        if (
+          command.orchestrator &&
+          !command.agentOf &&
+          saved.session.runtimeMode !== "read-only"
+        ) {
           this.options.engine.store.upsertOrchestrationLead(saved.session.id, {
             enabled: true,
             wakeups: 0,
@@ -1133,11 +1404,25 @@ export class HostOrchestration {
       // thread's first agents.start may still need the user's approval.
       controlsAgents: (sessionId) =>
         !!this.options.engine.store.orchestrationLead(sessionId)?.enabled,
+      isReadOnlySession: (sessionId) => this.isReadOnlySession(sessionId),
     });
     this.options.relay?.setHandler((call) => this.handleAppCall(call));
     this.stopListening = this.options.engine.store.onSessionChange((id) =>
       this.onSessionChange(id),
     );
+  }
+
+  /** Whether `sessionId` is a child agent locked to read-only mode. */
+  isReadOnlySession(sessionId: string): boolean {
+    const agent =
+      this.options.engine.store.orchestrationAgentBySession(sessionId);
+    if (agent?.readOnly) return true;
+    try {
+      const value = this.options.engine.store.session(sessionId);
+      return Boolean(value.agentOf) && value.session.runtimeMode === "read-only";
+    } catch {
+      return false;
+    }
   }
 
   close(): void {
@@ -1147,10 +1432,13 @@ export class HostOrchestration {
     this.stopListening();
     this.options.relay?.setHandler(undefined);
     this.options.engine.setHooks(undefined);
+    this.readOnlyAppAccess.clear();
+    this.pendingReceipts.clear();
     for (const rt of this.leads.values()) {
       clearTimeout(rt.retryTimer);
       for (const wait of rt.waits.splice(0)) {
         clearTimeout(wait.timer);
+        wait.cleanup?.();
         wait.resolve({ ok: false, error: "MonoCode Host is stopping" });
       }
     }
@@ -1176,17 +1464,40 @@ export class HostOrchestration {
   private leadRuntime(leadId: string): LeadRuntime {
     let rt = this.leads.get(leadId);
     if (!rt) {
+      const store = this.options.engine.store;
+      const leadRecord = store.orchestrationLead(leadId);
+      let sessionAnswered = 0;
+      try {
+        sessionAnswered = answeredTurns(store.session(leadId).session);
+      } catch {
+        /* session deleted */
+      }
       rt = {
         mailbox: [],
         waits: [],
         heldWakeups: false,
         delivering: false,
         inFlight: new Map(),
-        seenTurns: 0,
+        seenTurns: Math.max(leadRecord?.seenTurns ?? 0, sessionAnswered),
       };
       this.leads.set(leadId, rt);
     }
     return rt;
+  }
+
+  /** Filter both queued mailbox events and steered in-flight events so read,
+   *  closed, deleted, or answered events can never resurrect on steer rollback. */
+  private pruneLeadEvents(
+    rt: LeadRuntime,
+    keep: (event: AgentEvent) => boolean,
+  ): void {
+    rt.mailbox = rt.mailbox.filter(keep);
+    for (const [commandId, events] of rt.inFlight) {
+      const remaining = events.filter(keep);
+      if (remaining.length !== events.length) {
+        rt.inFlight.set(commandId, remaining);
+      }
+    }
   }
 
   /** Reconcile persisted open agents after a host restart. Undelivered
@@ -1196,18 +1507,37 @@ export class HostOrchestration {
     const store = this.options.engine.store;
     const now = Date.now();
     for (const lead of store.orchestrationLeads()) {
+      let sessionAnswered = 0;
+      try {
+        sessionAnswered = answeredTurns(store.session(lead.sessionId).session);
+      } catch {
+        /* session deleted */
+      }
+      const seededSeenTurns = Math.max(lead.seenTurns ?? 0, sessionAnswered);
+      if (seededSeenTurns > (lead.seenTurns ?? 0)) {
+        store.upsertOrchestrationLead(lead.sessionId, {
+          seenTurns: seededSeenTurns,
+        });
+      }
       const saved = store.orchestrationRuntime(lead.sessionId);
       if (!saved) continue;
-      let mailbox: unknown = [];
+      let rawMailbox: unknown = [];
       try {
-        mailbox = saved.mailbox ? JSON.parse(saved.mailbox) : [];
+        rawMailbox = saved.mailbox ? JSON.parse(saved.mailbox) : [];
       } catch {
-        mailbox = [];
+        rawMailbox = [];
       }
-      if ((Array.isArray(mailbox) && mailbox.length) || saved.heldWakeups) {
+      const validMailbox = Array.isArray(rawMailbox)
+        ? rawMailbox.filter(isValidAgentEvent)
+        : [];
+      const hadCorrupt =
+        saved.mailbox != null &&
+        (!Array.isArray(rawMailbox) || validMailbox.length !== rawMailbox.length);
+      if (validMailbox.length || saved.heldWakeups || hadCorrupt) {
         const rt = this.leadRuntime(lead.sessionId);
-        rt.mailbox = Array.isArray(mailbox) ? (mailbox as AgentEvent[]) : [];
+        rt.mailbox = validMailbox;
         rt.heldWakeups = saved.heldWakeups;
+        rt.seenTurns = Math.max(rt.seenTurns, seededSeenTurns);
       }
     }
     for (const record of store.orchestrationAgents()) {
@@ -1266,7 +1596,7 @@ export class HostOrchestration {
                 : { type: "stopped" },
           at: now,
           report: tailText(finalMessageOf(session.session), SAVED_REPORT_CHARS),
-          note: HOST_RESTARTED,
+          ...(state === "stopped" ? { note: HOST_RESTARTED } : {}),
         });
       }
       const status = toAgentStatus(state);
@@ -1278,12 +1608,16 @@ export class HostOrchestration {
         });
       }
       this.watches.set(record.agentSessionId, {
+        leadSessionId: record.leadSessionId,
         state,
         announced: obs.requests.map((r) => r.id),
         since: record.updatedAt || now,
         quietStop: false,
       });
     }
+    // Persist reconciled mailboxes and held queues immediately so a second
+    // restart before restartTimer fires cannot lose restart notifications.
+    this.persist();
     // Leads hear what they missed once the host is serving again.
     if ([...this.leads.values()].some((rt) => rt.mailbox.length)) {
       this.restartTimer = setTimeout(() => {
@@ -1303,13 +1637,9 @@ export class HostOrchestration {
       // An update in flight may not have reached the agent; a duplicate
       // after a restart is better than a lost one.
       const events = [...[...rt.inFlight.values()].flat(), ...rt.mailbox];
-      // Events do not change once made, so their identities tell whether the
-      // mailbox did; this runs on every session change.
-      const key = `${rt.heldWakeups}:${events
-        .map((event) => `${event.sessionId}/${event.kind.type}/${event.at}`)
-        .join(",")}`;
-      if (this.savedMailboxes.get(leadId) === key) continue;
       const mailbox = events.length ? JSON.stringify(events) : null;
+      const key = `${rt.heldWakeups}:${mailbox ?? ""}`;
+      if (this.savedMailboxes.get(leadId) === key) continue;
       try {
         store.saveOrchestrationRuntime(leadId, mailbox, rt.heldWakeups);
         this.savedMailboxes.set(leadId, key);
@@ -1318,16 +1648,13 @@ export class HostOrchestration {
       }
     }
     for (const [agentId, queue] of this.queues) {
-      const key = queue.messages.length
-        ? `${queue.held}:${queue.messages.length}:${queue.messages[0].length}:${queue.messages.at(-1)!.length}`
-        : null;
-      if (this.savedQueues.get(agentId) === key) continue;
       const saved = queue.messages.length
         ? JSON.stringify({ messages: queue.messages, held: queue.held })
         : null;
+      if (this.savedQueues.get(agentId) === saved) continue;
       try {
         store.saveOrchestrationQueue(agentId, saved);
-        this.savedQueues.set(agentId, key);
+        this.savedQueues.set(agentId, saved);
       } catch {
         /* agent deleted */
       }
@@ -1343,6 +1670,36 @@ export class HostOrchestration {
     }
   }
 
+  private buildAppMcp(
+    sessionId: string,
+    intent: "default" | "plan" | "build" | undefined,
+    runtimeMode: RuntimeMode,
+  ): AppMcpServerSpec | undefined {
+    if (!this.options.relay?.available) return undefined;
+    const env = this.options.relay.environment(sessionId);
+    if (Object.keys(env).length === 0) return undefined;
+    const resolved = this.options.appMcpCommand
+      ? this.options.appMcpCommand()
+      : this.options.appCli().trim() === "monocode-host"
+        ? { command: "monocode-host", args: ["app-mcp", "thread"] }
+        : {
+            command: process.execPath,
+            args: [fileURLToPath(import.meta.url), "app-mcp", "thread"],
+          };
+    const autoApprove =
+      intent === "plan" ||
+      runtimeMode === "read-only" ||
+      runtimeMode === "auto" ||
+      runtimeMode === "full-access";
+    return {
+      name: "monocode_app",
+      command: resolved.command,
+      args: [...resolved.args],
+      env,
+      autoApprove,
+    };
+  }
+
   /** Hook executed inside `HostEngine.command` for every `send` command. */
   private prepareSend(
     value: HostSession,
@@ -1355,21 +1712,17 @@ export class HostOrchestration {
       internal?: boolean;
       origin?: "orchestration";
     },
-  ): {
-    context?: string;
-    appAccess?: boolean;
-    intent?: "default" | "plan" | "build";
-  } {
-    // Child agents NEVER get app access or orchestration context.
+  ): PrepareSendResult {
+    // Child agents NEVER get app access, appMcp, or orchestration context.
     if (value.agentOf) {
       return { appAccess: false };
     }
     const store = this.options.engine.store;
     const isPlan = command.intent === "plan" || command.mode === "plan";
-    const isReadOnly = (value.session.runtimeMode as string) === "read-only";
+    const isReadOnly = value.session.runtimeMode === "read-only";
     const isSlash = command.text.trimStart().startsWith("/");
 
-    if (command.mode === "orchestrator" && !isPlan) {
+    if (command.mode === "orchestrator" && !isPlan && !isReadOnly) {
       const existing = store.orchestrationLead(value.session.id);
       if (!existing || !existing.enabled) {
         store.upsertOrchestrationLead(value.session.id, {
@@ -1379,7 +1732,8 @@ export class HostOrchestration {
       }
     }
 
-    if (isPlan || isReadOnly || isSlash) {
+    if (isSlash) {
+      this.readOnlyAppAccess.delete(value.session.id);
       return {
         appAccess: false,
         ...(isPlan ? { intent: "plan" as const } : {}),
@@ -1387,7 +1741,36 @@ export class HostOrchestration {
     }
 
     const lead = store.orchestrationLead(value.session.id);
-    const isLead = !!lead?.enabled || command.mode === "orchestrator";
+    const isLead =
+      !!lead?.enabled ||
+      (command.mode === "orchestrator" && !isPlan && !isReadOnly);
+
+    if (isPlan || isReadOnly) {
+      if (command.appAccess === false) {
+        this.readOnlyAppAccess.delete(value.session.id);
+        return {
+          appAccess: false,
+          ...(isPlan ? { intent: "plan" as const } : {}),
+        };
+      }
+      this.readOnlyAppAccess.add(value.session.id);
+      const effectiveIntent = isPlan ? ("plan" as const) : command.intent;
+      const grantAppAccess = isLead || Boolean(this.options.relay?.available);
+      const appMcp = grantAppAccess
+        ? this.buildAppMcp(
+            value.session.id,
+            effectiveIntent,
+            value.session.runtimeMode,
+          )
+        : undefined;
+      return {
+        ...(grantAppAccess ? { appAccess: true } : {}),
+        ...(isPlan ? { intent: "plan" as const } : {}),
+        ...(appMcp ? { appMcp } : {}),
+      };
+    }
+
+    this.readOnlyAppAccess.delete(value.session.id);
     const cli = this.options.appCli();
 
     if (isLead) {
@@ -1400,16 +1783,35 @@ export class HostOrchestration {
           fullContextSent: true,
         });
       }
+      const grantAppAccess = command.appAccess !== false;
+      const appMcp = grantAppAccess
+        ? this.buildAppMcp(
+            value.session.id,
+            command.intent,
+            value.session.runtimeMode,
+          )
+        : undefined;
+      const hasMcp =
+        Boolean(appMcp) && APP_MCP_PROVIDERS.has(value.session.harness);
       return {
-        appAccess: true,
-        ...(command.context ? {} : { context: leadContext(cli, full) }),
+        appAccess: grantAppAccess,
+        ...(appMcp ? { appMcp } : {}),
+        ...(command.context ? {} : { context: leadContext(cli, full, hasMcp) }),
       };
     }
 
     if (this.options.relay?.available && command.appAccess !== false) {
+      const appMcp = this.buildAppMcp(
+        value.session.id,
+        command.intent,
+        value.session.runtimeMode,
+      );
+      const hasMcp =
+        Boolean(appMcp) && APP_MCP_PROVIDERS.has(value.session.harness);
       return {
         appAccess: true,
-        ...(command.context ? {} : { context: delegationHint(cli) }),
+        ...(appMcp ? { appMcp } : {}),
+        ...(command.context ? {} : { context: delegationHint(cli, hasMcp) }),
       };
     }
 
@@ -1533,7 +1935,11 @@ export class HostOrchestration {
       else if (status === "failed") failedCount += 1;
 
       const modelId = session?.session.model ?? row.model;
-      openEntries.push({
+      const queuedCount = queue?.messages.length ?? 0;
+      const entry: AgentEntry & {
+        queuedMessages?: number;
+        heldMessages?: number;
+      } = {
         sessionId: row.agentSessionId,
         name: row.name,
         title: session
@@ -1549,8 +1955,14 @@ export class HostOrchestration {
           : {}),
         status,
         ...(waiting ? { waiting } : {}),
+        ...(queuedCount > 0
+          ? queue?.held
+            ? { heldMessages: queuedCount }
+            : { queuedMessages: queuedCount }
+          : {}),
         updatedAt: session?.updatedAt ?? row.updatedAt,
-      });
+      };
+      openEntries.push(entry);
     }
 
     const closedEntries: AgentEntry[] = [];
@@ -1723,10 +2135,14 @@ export class HostOrchestration {
     this.watches.delete(agent.agentSessionId);
     const rt = this.leads.get(leadSessionId);
     if (rt) {
-      rt.mailbox = rt.mailbox.filter(
+      this.pruneLeadEvents(
+        rt,
         (event) => event.sessionId !== agent.agentSessionId,
       );
     }
+    void this.options.engine.evictProvider(agent.agentSessionId, {
+      forget: true,
+    });
     if (session) {
       try {
         this.options.engine.updateSession(agent.agentSessionId, {
@@ -1796,6 +2212,7 @@ export class HostOrchestration {
 
   onSessionDeleted(sessionId: string): void {
     const store = this.options.engine.store;
+    this.readOnlyAppAccess.delete(sessionId);
     // If a child agent was deleted, close it on its lead's roster.
     const record = store.orchestrationAgentBySession(sessionId);
     if (record && record.status !== "closed") {
@@ -1811,16 +2228,30 @@ export class HostOrchestration {
       this.queues.delete(sessionId);
       const rt = this.leads.get(record.leadSessionId);
       if (rt) {
-        rt.mailbox = rt.mailbox.filter((e) => e.sessionId !== sessionId);
+        this.pruneLeadEvents(rt, (e) => e.sessionId !== sessionId);
       }
       this.notifyChange(record.leadSessionId);
+    } else {
+      this.watches.delete(sessionId);
+      this.queues.delete(sessionId);
     }
-    // If a lead was deleted, clean up in-memory waiters and timers.
+    // If a lead was deleted, clean up its child watches/queues and in-memory waiters/timers.
+    for (const [agentSessionId, watch] of [...this.watches.entries()]) {
+      if (watch.leadSessionId === sessionId) {
+        this.watches.delete(agentSessionId);
+        this.queues.delete(agentSessionId);
+      }
+    }
+    for (const child of store.orchestrationAgents(sessionId)) {
+      this.watches.delete(child.agentSessionId);
+      this.queues.delete(child.agentSessionId);
+    }
     const rt = this.leads.get(sessionId);
     if (rt) {
       clearTimeout(rt.retryTimer);
       for (const wait of rt.waits.splice(0)) {
         clearTimeout(wait.timer);
+        wait.cleanup?.();
         wait.resolve({ ok: false, error: "Lead session was deleted" });
       }
       this.leads.delete(sessionId);
@@ -1834,6 +2265,7 @@ export class HostOrchestration {
     requestId: string;
     action: string;
     input: Record<string, unknown>;
+    signal?: AbortSignal;
   }): Promise<AppResponse | null | { forward: Record<string, unknown> }> {
     try {
       return await this.dispatchAppCall(call);
@@ -1842,13 +2274,308 @@ export class HostOrchestration {
     }
   }
 
+  private isCallerReadOnlyTurn(caller: HostSession): boolean {
+    return (
+      this.readOnlyAppAccess.has(caller.session.id) ||
+      caller.session.runtimeMode === "read-only" ||
+      (caller.status === "running" && isRunningPlanTurn(caller.session))
+    );
+  }
+
+  private resolveHostProject(
+    given: string | undefined,
+    callerProjectId: string,
+  ) {
+    const store = this.options.engine.store;
+    if (given === undefined) return store.project(callerProjectId);
+    const trimmed = given.trim();
+    if (!trimmed) throw new Error("project cannot be empty");
+    const projects = store.projects();
+    const byIdOrPath = projects.find(
+      (p) => p.id === trimmed || samePath(p.cwd, trimmed),
+    );
+    if (byIdOrPath) return byIdOrPath;
+    if (!isChatsProjectId(callerProjectId)) {
+      const current = store.project(callerProjectId);
+      if (current.id === trimmed || samePath(current.cwd, trimmed))
+        return current;
+    }
+    const named = projects.filter((p) => p.name === trimmed);
+    if (named.length === 1) return named[0];
+    if (named.length > 1)
+      throw new Error(`Several projects are named ${trimmed}; pass its path`);
+    throw new Error(
+      `${trimmed} is not a project on this machine; run projects.list`,
+    );
+  }
+
+  private handleProjectsList(caller: HostSession) {
+    const store = this.options.engine.store;
+    const callerProject = store.project(caller.projectId);
+    const projects = store.projects();
+    return {
+      cwd: callerProject.cwd,
+      projects: projects.map((project) => ({
+        id: project.id,
+        project: project.cwd,
+        name: project.name,
+        current: project.id === caller.projectId,
+        sessions: store
+          .summaries(project.id)
+          .filter((summary) => !summary.agentOf).length,
+      })),
+    };
+  }
+
+  private handleSessionsList(
+    caller: HostSession,
+    input: Record<string, unknown>,
+  ) {
+    const store = this.options.engine.store;
+    const callerProject = store.project(caller.projectId);
+    const allProjects = input.allProjects === true;
+    const targetProject =
+      typeof input.project === "string"
+        ? this.resolveHostProject(input.project, caller.projectId)
+        : allProjects
+          ? undefined
+          : callerProject;
+    const projects = targetProject ? [targetProject] : store.projects();
+    const query =
+      typeof input.query === "string" && input.query.trim()
+        ? input.query.trim().toLowerCase()
+        : undefined;
+    const rows: Array<{ updatedAt: number; item: Record<string, unknown> }> =
+      [];
+    for (const project of projects) {
+      for (const s of store.summaries(project.id)) {
+        if (s.agentOf) continue;
+        if (query) {
+          const matched =
+            s.title.toLowerCase().includes(query) ||
+            project.cwd.toLowerCase().includes(query) ||
+            s.id.toLowerCase().includes(query) ||
+            (s.providerSessionId?.toLowerCase().includes(query) ?? false);
+          if (!matched) continue;
+        }
+        const item: Record<string, unknown> = {
+          id: s.id,
+          sessionId: s.id,
+          project: project.cwd,
+          title: s.title,
+          harness: s.harness,
+          ...(s.model ? { model: s.model } : {}),
+          busy: s.status === "running",
+          hasDraft: Boolean(s.draft),
+          archived: Boolean(s.archived),
+          updatedAt: s.updatedAt,
+          ...(s.providerSessionId
+            ? { providerSessionId: s.providerSessionId }
+            : {}),
+          ...(s.cwd && !samePath(s.cwd, project.cwd)
+            ? { worktree: s.cwd }
+            : {}),
+        };
+        rows.push({ updatedAt: s.updatedAt, item });
+      }
+    }
+    rows.sort((a, b) => b.updatedAt - a.updatedAt);
+    const total = rows.length;
+    const offset =
+      typeof input.offset === "number" ? Math.max(0, input.offset) : 0;
+    const limit =
+      typeof input.limit === "number"
+        ? Math.min(200, Math.max(1, input.limit))
+        : targetProject
+          ? undefined
+          : 50;
+    const sliced =
+      limit !== undefined
+        ? rows.slice(offset, offset + limit)
+        : rows.slice(offset);
+    return {
+      cwd: targetProject?.cwd ?? callerProject.cwd,
+      allProjects: !targetProject,
+      total,
+      sessions: sliced.map((row) => row.item),
+    };
+  }
+
+  private handleSessionsSearch(
+    caller: HostSession,
+    input: Record<string, unknown>,
+  ) {
+    const store = this.options.engine.store;
+    const rawQuery = String(input.query).trim();
+    const needle = rawQuery.toLowerCase();
+    const filterProject =
+      typeof input.project === "string"
+        ? this.resolveHostProject(input.project, caller.projectId)
+        : undefined;
+    const limit =
+      typeof input.limit === "number"
+        ? Math.min(100, Math.max(1, input.limit))
+        : 20;
+    const projects = filterProject ? [filterProject] : store.projects();
+    const projectMap = new Map(projects.map((p) => [p.id, p]));
+    if (!filterProject && isChatsProjectId(caller.projectId)) {
+      const chats = store.project(caller.projectId);
+      projectMap.set(chats.id, chats);
+    }
+    const candidates = filterProject
+      ? store.sessions(filterProject.id)
+      : store.sessions().filter((s) => projectMap.has(s.projectId));
+
+    const results: Array<Record<string, unknown>> = [];
+    let truncated = false;
+    for (const value of candidates) {
+      if (value.agentOf) continue;
+      const project = projectMap.get(value.projectId);
+      if (!project) continue;
+      let matchText: string | undefined;
+      if (value.session.title.toLowerCase().includes(needle)) {
+        matchText = limitText(value.session.title, 300);
+      } else {
+        for (const block of value.session.blocks) {
+          if (block.internal || block.draft || !block.text) continue;
+          const idx = block.text.toLowerCase().indexOf(needle);
+          if (idx >= 0) {
+            const start = Math.max(0, idx - 60);
+            const snippet = block.text.slice(start, start + 300).trim();
+            matchText = limitText(start > 0 ? `…${snippet}` : snippet, 300);
+            break;
+          }
+        }
+      }
+      if (!matchText) continue;
+      if (results.length >= limit) {
+        truncated = true;
+        break;
+      }
+      results.push({
+        sessionId: value.session.id,
+        project: project.cwd,
+        title: value.session.title,
+        match: matchText,
+        updatedAt: value.updatedAt,
+        ...(value.session.providerSessionId
+          ? { providerSessionId: value.session.providerSessionId }
+          : {}),
+      });
+    }
+    return { results, truncated };
+  }
+
+  private handleSessionsRead(
+    caller: HostSession,
+    input: Record<string, unknown>,
+  ) {
+    const store = this.options.engine.store;
+    const explicitProject =
+      typeof input.project === "string"
+        ? this.resolveHostProject(input.project, caller.projectId)
+        : undefined;
+    const rawId = String(input.sessionId).trim();
+    let target: HostSession | undefined;
+    try {
+      target = store.session(rawId);
+    } catch {
+      const preferredProjectId = explicitProject?.id ?? caller.projectId;
+      const matches = store
+        .sessions()
+        .filter(
+          (s) => !s.agentOf && s.session.providerSessionId === rawId,
+        )
+        .sort((a, b) => {
+          const aPref = a.projectId === preferredProjectId ? 1 : 0;
+          const bPref = b.projectId === preferredProjectId ? 1 : 0;
+          return bPref - aPref || b.updatedAt - a.updatedAt;
+        });
+      target = matches[0];
+    }
+    if (!target || target.agentOf) {
+      throw new Error("Session was not found");
+    }
+    if (explicitProject && target.projectId !== explicitProject.id) {
+      throw new Error("Session is outside the requested project.");
+    }
+    const targetProject = store.project(target.projectId);
+    const providerMeta = target.session.providerSessionId
+      ? { providerSessionId: target.session.providerSessionId }
+      : {};
+
+    if (typeof input.view === "string") {
+      const obs = observeHostSession(target, 0, false);
+      const state = classify(obs);
+      const view =
+        input.view === "auto"
+          ? state === "working" || state === "blocked" || state === "starting"
+            ? "activity"
+            : "last"
+          : input.view;
+      const head: Record<string, unknown> = {
+        sessionId: target.session.id,
+        project: targetProject.cwd,
+        title: target.session.title,
+        state,
+        view,
+        ...providerMeta,
+        ...(obs.requests.length > 0
+          ? { needsInput: obs.requests.map(formatRequestJson) }
+          : {}),
+        ...(obs.error ? { error: limitText(obs.error, 2_000) } : {}),
+      };
+      const maxChars =
+        typeof input.maxChars === "number" ? input.maxChars : undefined;
+      if (view === "history") {
+        return {
+          ...historyOf(target.session, input, obs.busy),
+          ...head,
+        };
+      }
+      if (view === "activity") {
+        return {
+          ...head,
+          activity: activityOf(target.session, maxChars ?? 4_000),
+        };
+      }
+      const report = finalMessageOf(target.session);
+      const limit = maxChars ?? 12_000;
+      const act = activityOf(target.session, 0);
+      const startedAt = turnStartedAtOf(target.session);
+      return {
+        ...head,
+        finalMessage: tailText(report, limit),
+        finalMessageTruncated: [...report].length > limit,
+        editedFiles: act.editedFiles,
+        ...(startedAt !== undefined ? { turnStartedAt: startedAt } : {}),
+      };
+    }
+
+    return {
+      ...historyOf(target.session, input, target.status === "running"),
+      sessionId: target.session.id,
+      project: targetProject.cwd,
+      ...providerMeta,
+    };
+  }
+
   private async dispatchAppCall(call: {
     sessionId: string;
     requestId: string;
     action: string;
     input: Record<string, unknown>;
+    signal?: AbortSignal;
   }): Promise<AppResponse | null | { forward: Record<string, unknown> }> {
-    const { sessionId, requestId, action, input } = call;
+    const { sessionId, requestId, input, signal } = call;
+    const action =
+      call.action === "help agents" || call.action === "agents.help"
+        ? "help"
+        : call.action;
+    const effectiveInput =
+      call.action === "help agents" || call.action === "agents.help"
+        ? { topic: "agents" }
+        : input;
     const store = this.options.engine.store;
     let caller: HostSession;
     try {
@@ -1863,9 +2590,21 @@ export class HostOrchestration {
       };
     }
 
+    if (
+      this.isCallerReadOnlyTurn(caller) &&
+      !READ_ONLY_APP_ACTIONS.has(action)
+    ) {
+      return {
+        ok: false,
+        error:
+          "This thread's access policy allows read-only app actions only.",
+      };
+    }
+
     if (action === "help") {
       const cli = this.options.appCli();
-      const topic = typeof input.topic === "string" ? input.topic : "";
+      const topic =
+        typeof effectiveInput.topic === "string" ? effectiveInput.topic : "";
       return {
         ok: true,
         result: {
@@ -1891,114 +2630,260 @@ export class HostOrchestration {
       };
     }
 
+    if (action === "projects.list") {
+      validateHostAppInput(action, effectiveInput);
+      return { ok: true, result: this.handleProjectsList(caller) };
+    }
+
+    if (action === "sessions.list") {
+      validateHostAppInput(action, effectiveInput);
+      return {
+        ok: true,
+        result: this.handleSessionsList(caller, effectiveInput),
+      };
+    }
+
+    if (action === "sessions.search") {
+      validateHostAppInput(action, effectiveInput);
+      return {
+        ok: true,
+        result: this.handleSessionsSearch(caller, effectiveInput),
+      };
+    }
+
+    if (action === "sessions.read") {
+      validateHostAppInput(action, effectiveInput);
+      return {
+        ok: true,
+        result: this.handleSessionsRead(caller, effectiveInput),
+      };
+    }
+
     if (action === "worktrees.list") {
-      const project = store.project(caller.projectId);
+      validateHostAppInput(action, effectiveInput);
+      const project = this.resolveHostProject(
+        typeof effectiveInput.project === "string"
+          ? effectiveInput.project
+          : undefined,
+        caller.projectId,
+      );
       if (isChatsProjectId(project.id)) {
         return { ok: true, result: { worktrees: [] } };
       }
-      const listed = await hostWorktrees(project.cwd);
-      return { ok: true, result: listed };
+      const [listed, branchState] = await Promise.all([
+        hostWorktrees(project.cwd),
+        hostBranches(project.cwd).catch(() => ({
+          current: null,
+          branches: [] as string[],
+          remotes: [] as { remote: string; name: string }[],
+        })),
+      ]);
+      const branches = [
+        ...branchState.branches.map((name) => ({ name, remote: false })),
+        ...branchState.remotes.map((r) => ({
+          name: `${r.remote}/${r.name}`,
+          remote: true,
+        })),
+      ];
+      return {
+        ok: true,
+        result: {
+          project: project.cwd,
+          defaultRoot: listed.defaultRoot,
+          worktrees: listed.worktrees.map((w) => ({
+            ...w,
+            main: w.isMain,
+          })),
+          branches,
+        },
+      };
     }
 
     if (action === "worktrees.create") {
-      const project = store.project(caller.projectId);
-      if (isChatsProjectId(project.id)) {
-        throw new Error("Chats do not support git worktrees");
-      }
-      const branch = input.branch;
-      const base = input.base ?? "HEAD";
-      const existing = input.existing ?? false;
-      const created = await this.options.engine.withUnswitchedProject(
-        project.id,
-        () =>
-          createHostWorktree(
-            project.cwd,
-            branch,
-            base,
-            existing,
-            caller.session.cwd,
-          ),
-      );
-      this.options.onWorktreeChanged?.();
-      return { ok: true, result: created };
-    }
-
-    if (!action.startsWith("agents.")) {
+      validateHostAppInput(action, effectiveInput);
+    } else if (action.startsWith("agents.")) {
+      validateAgentsInput(action, effectiveInput);
+    } else {
       // Fall through to desktop relay (`app.pending`/`app.reply`) if attached.
       return null;
     }
 
-    validateAgentsInput(action, input);
+    const isMutating = MUTATING_APP_ACTIONS.has(action);
+    const fp = isMutating ? fingerprint(action, effectiveInput) : "";
+    const pendingKey = `${caller.session.id}:${requestId}`;
+    if (isMutating) {
+      const existingReceipt = store.orchestrationReceipt(
+        caller.session.id,
+        requestId,
+        fp,
+      );
+      if (existingReceipt !== undefined) {
+        return { ok: true, result: existingReceipt };
+      }
+      if (this.pendingReceipts.has(pendingKey)) {
+        throw new Error(
+          "Request is still running; retry with the same request ID.",
+        );
+      }
+      this.pendingReceipts.add(pendingKey);
+    }
 
-    switch (action) {
-      case "agents.start":
-        return this.handleStart(caller, requestId, input);
-      case "agents.list":
-        return { ok: true, result: this.handleList(caller.session.id) };
-      case "agents.read":
-        return { ok: true, result: this.handleRead(caller.session.id, input) };
-      case "agents.prompt":
-        return {
-          ok: true,
-          result: this.handlePrompt(caller.session.id, requestId, input),
-        };
-      case "agents.wait":
-        return this.handleWait(caller.session.id, input);
-      case "agents.approve":
-        return {
-          ok: true,
-          result: this.handleApprove(caller.session.id, requestId, input),
-        };
-      case "agents.answer":
-        return {
-          ok: true,
-          result: this.handleAnswer(caller.session.id, requestId, input),
-        };
-      case "agents.stop": {
-        const name = String(input.name);
-        const agent = this.openAgentNamed(caller.session.id, name);
-        this.stopAgent(caller.session.id, name, true);
-        return {
-          ok: true,
-          result: { name, sessionId: agent.agentSessionId, stopped: true },
-        };
-      }
-      case "agents.close": {
-        const name = String(input.name);
-        const closed = this.closeAgent(caller.session.id, name);
-        return {
-          ok: true,
-          result: {
-            name,
-            sessionId: closed.sessionId,
-            closed: true,
-            outcome: closed.outcome,
-          },
-        };
-      }
-      case "agents.open": {
-        const name = String(input.name);
-        const agent = this.openAgentNamed(caller.session.id, name);
-        if (this.options.relay?.hasActivePoller(caller.session.id)) {
-          // The following desktop reveals the tab; the host session ID finds
-          // the agent there before its roster has caught up.
-          return { forward: { name, sessionId: agent.agentSessionId } };
+    try {
+      let response: AppResponse | { forward: Record<string, unknown> };
+      switch (action) {
+        case "worktrees.create": {
+          const project = this.resolveHostProject(
+            typeof effectiveInput.project === "string"
+              ? effectiveInput.project
+              : undefined,
+            caller.projectId,
+          );
+          if (isChatsProjectId(project.id)) {
+            throw new Error("Chats do not support git worktrees");
+          }
+          const branch = effectiveInput.branch;
+          const base = effectiveInput.base ?? "HEAD";
+          const existing = effectiveInput.existing ?? false;
+          const sourceCwd =
+            project.id === caller.projectId ? caller.session.cwd : project.cwd;
+          const created = await this.options.engine.withUnswitchedProject(
+            project.id,
+            () =>
+              createHostWorktree(
+                project.cwd,
+                branch,
+                base,
+                existing,
+                sourceCwd,
+              ),
+          );
+          this.options.onWorktreeChanged?.();
+          response = {
+            ok: true,
+            result: { ...created, main: created.isMain },
+          };
+          break;
         }
-        return {
-          ok: true,
-          result: {
-            name,
-            sessionId: agent.agentSessionId,
-            opened: false,
-            note: "No desktop attached",
-          },
-        };
+        case "agents.start":
+          response = await this.handleStart(caller, requestId, effectiveInput);
+          break;
+        case "agents.list":
+          response = { ok: true, result: this.handleList(caller.session.id) };
+          break;
+        case "agents.read":
+          response = {
+            ok: true,
+            result: this.handleRead(caller.session.id, effectiveInput),
+          };
+          break;
+        case "agents.prompt":
+          response = {
+            ok: true,
+            result: this.handlePrompt(
+              caller.session.id,
+              requestId,
+              effectiveInput,
+            ),
+          };
+          break;
+        case "agents.wait":
+          response = await this.handleWait(
+            caller.session.id,
+            effectiveInput,
+            signal,
+          );
+          break;
+        case "agents.approve":
+          response = {
+            ok: true,
+            result: this.handleApprove(
+              caller.session.id,
+              requestId,
+              effectiveInput,
+            ),
+          };
+          break;
+        case "agents.answer":
+          response = {
+            ok: true,
+            result: this.handleAnswer(
+              caller.session.id,
+              requestId,
+              effectiveInput,
+            ),
+          };
+          break;
+        case "agents.stop": {
+          const name = String(effectiveInput.name);
+          const agent = this.openAgentNamed(caller.session.id, name);
+          this.stopAgent(caller.session.id, name, true);
+          response = {
+            ok: true,
+            result: { name, sessionId: agent.agentSessionId, stopped: true },
+          };
+          break;
+        }
+        case "agents.close": {
+          const name = String(effectiveInput.name);
+          const closed = this.closeAgent(caller.session.id, name);
+          await this.options.engine.evictProvider(closed.sessionId, {
+            forget: true,
+          });
+          response = {
+            ok: true,
+            result: {
+              name,
+              sessionId: closed.sessionId,
+              closed: true,
+              outcome: closed.outcome,
+            },
+          };
+          break;
+        }
+        case "agents.open": {
+          const name = String(effectiveInput.name);
+          const agent = this.openAgentNamed(caller.session.id, name);
+          const ownerDeviceId = this.options.engine.appAccessDeviceId(
+            caller.session.id,
+          );
+          if (
+            this.options.relay?.hasActivePoller(
+              caller.session.id,
+              ownerDeviceId,
+            )
+          ) {
+            // The following desktop reveals the tab; the host session ID finds
+            // the agent there before its roster has caught up.
+            return { forward: { name, sessionId: agent.agentSessionId } };
+          }
+          response = {
+            ok: true,
+            result: {
+              name,
+              sessionId: agent.agentSessionId,
+              opened: false,
+              note: "No desktop attached",
+            },
+          };
+          break;
+        }
+        default:
+          return {
+            ok: false,
+            error: "Unknown agents action. Run app help agents",
+          };
       }
-      default:
-        return {
-          ok: false,
-          error: "Unknown agents action. Run app help agents",
-        };
+      if (isMutating && "ok" in response && response.ok) {
+        store.recordOrchestrationReceipt(
+          caller.session.id,
+          requestId,
+          fp,
+          response.result,
+        );
+      }
+      return response;
+    } finally {
+      if (isMutating) this.pendingReceipts.delete(pendingKey);
     }
   }
 
@@ -2011,12 +2896,6 @@ export class HostOrchestration {
     const leadId = lead.session.id;
     const name = String(input.name);
     const prompt = String(input.prompt);
-    const fp = fingerprint("agents.start", input);
-
-    const existingReceipt = store.orchestrationReceipt(leadId, requestId, fp);
-    if (existingReceipt !== undefined) {
-      return { ok: true, result: existingReceipt };
-    }
 
     const openAgents = store
       .orchestrationAgents(leadId)
@@ -2082,6 +2961,8 @@ export class HostOrchestration {
     let createdWorktreePath: string | undefined;
     let createdBranch: string | undefined;
     let createdSessionId: string | undefined;
+    let becameLead = false;
+    let previousLead: OrchestrationLeadRecord | undefined;
 
     try {
       // Resolve harness
@@ -2114,15 +2995,15 @@ export class HostOrchestration {
         input,
       );
 
-      // Resolve runtimeMode
+      // Resolve runtimeMode (first-class "read-only" across all 11 providers)
       const requestedRuntimeMode =
         typeof input.runtimeMode === "string" ? input.runtimeMode : undefined;
-      const readOnly = requestedRuntimeMode === "read-only";
-      const effectiveRuntimeMode: RuntimeMode = readOnly
-        ? "supervised"
-        : RUNTIME_MODES.includes(requestedRuntimeMode as RuntimeMode)
-          ? (requestedRuntimeMode as RuntimeMode)
-          : lead.session.runtimeMode;
+      const effectiveRuntimeMode: RuntimeMode = RUNTIME_MODES.includes(
+        requestedRuntimeMode as RuntimeMode,
+      )
+        ? (requestedRuntimeMode as RuntimeMode)
+        : lead.session.runtimeMode;
+      const readOnly = effectiveRuntimeMode === "read-only";
 
       // Resolve checkout / worktree
       let checkout = lead.session.cwd;
@@ -2212,7 +3093,8 @@ export class HostOrchestration {
 
       // Mark lead enabled on first delegation (gets reminder only on later turns)
       const existingLead = store.orchestrationLead(leadId);
-      const becameLead = !existingLead?.enabled;
+      previousLead = existingLead;
+      becameLead = !existingLead?.enabled;
       if (becameLead) {
         store.upsertOrchestrationLead(leadId, {
           enabled: true,
@@ -2236,6 +3118,7 @@ export class HostOrchestration {
         updatedAt: now,
       });
       this.watches.set(createdSessionId, {
+        leadSessionId: leadId,
         state: "starting",
         announced: [],
         since: now,
@@ -2250,7 +3133,6 @@ export class HostOrchestration {
         text: prompt,
         context: workerContext(name, checkout, branch, readOnly),
         appAccess: false,
-        ...agentIntent(readOnly, harness),
       });
 
       const result: Record<string, unknown> = {
@@ -2261,13 +3143,16 @@ export class HostOrchestration {
         harness,
         model: modelId,
         ...(effort ? { effort } : {}),
-        runtimeMode: requestedRuntimeMode ?? effectiveRuntimeMode,
+        runtimeMode: effectiveRuntimeMode,
         state: "starting",
         ...(becameLead ? { lead: BECAME_LEAD } : {}),
       };
-      store.recordOrchestrationReceipt(leadId, requestId, fp, result);
       this.notifyChange(leadId);
-      if (input.reveal === true && this.options.relay?.hasActivePoller(leadId))
+      const ownerDeviceId = this.options.engine.appAccessDeviceId(leadId);
+      if (
+        input.reveal === true &&
+        this.options.relay?.hasActivePoller(leadId, ownerDeviceId)
+      )
         this.options.relay.forward(
           leadId,
           `${requestId.slice(0, 100)}-reveal`,
@@ -2276,7 +3161,7 @@ export class HostOrchestration {
         );
       return { ok: true, result };
     } catch (error) {
-      // Rollback any newly created child session or worktree on failure.
+      // Rollback any newly created child session, lead promotion, or worktree on failure.
       if (createdSessionId) {
         this.watches.delete(createdSessionId);
         try {
@@ -2289,6 +3174,24 @@ export class HostOrchestration {
             "DELETE FROM orchestration_agents WHERE lead_session_id=? AND name=? AND agent_session_id=?",
           )
           .run(leadId, name, createdSessionId);
+      }
+      if (becameLead) {
+        try {
+          if (previousLead) {
+            store.upsertOrchestrationLead(leadId, {
+              enabled: previousLead.enabled,
+              wakeups: previousLead.wakeups,
+              fullContextSent: previousLead.fullContextSent,
+              seenTurns: previousLead.seenTurns,
+            });
+          } else {
+            store.db
+              .prepare("DELETE FROM orchestration_leads WHERE session_id=?")
+              .run(leadId);
+          }
+        } catch {
+          /* ignore */
+        }
       }
       if (createdWorktreePath) {
         await rollbackWorktree(project.cwd, createdWorktreePath, createdBranch);
@@ -2311,19 +3214,28 @@ export class HostOrchestration {
     effort?: string;
   } {
     const direct = harness === "claude" || harness === "codex";
+    const strip1m = direct && harness === "claude";
+    const stripWide = (value: string) =>
+      strip1m ? value.replace(/\[1m\]$/i, "") : value;
+    const prefix = `${harness}:`;
     const rawModel =
       typeof input.model === "string" && input.model.trim()
         ? input.model.trim()
         : undefined;
     const sameHarness = harness === leadSession.harness;
 
+    const sameModelId = (a: string, b: string) =>
+      a === b ||
+      (a.startsWith(prefix) ? a.slice(prefix.length) : a) ===
+        (b.startsWith(prefix) ? b.slice(prefix.length) : b);
+
     // Match model against catalog (bare, qualified, nativeId, or alias target)
     const findInCatalog = (candidate: string): AgentModel | undefined => {
-      const stripped = candidate.replace(/\[1m\]$/i, "");
-      const bare = stripped.startsWith(`${harness}:`)
-        ? stripped.slice(harness.length + 1)
+      const stripped = stripWide(candidate);
+      const bare = stripped.startsWith(prefix)
+        ? stripped.slice(prefix.length)
         : stripped;
-      const qualified = `${harness}:${bare}`;
+      const qualified = `${prefix}${bare}`;
       return catalogModels.find(
         (m) =>
           m.id === stripped ||
@@ -2335,34 +3247,42 @@ export class HostOrchestration {
     };
 
     const wide =
-      direct &&
-      harness === "claude" &&
+      strip1m && rawModel !== undefined && /\[1m\]$/i.test(rawModel);
+
+    const isExplicitDefault =
       rawModel !== undefined &&
-      /\[1m\]$/i.test(rawModel);
+      (() => {
+        const stripped = stripWide(rawModel);
+        const bare = stripped.startsWith(prefix)
+          ? stripped.slice(prefix.length)
+          : stripped;
+        return bare === "" || bare.toLowerCase() === "default";
+      })();
 
     let modelId: string;
     let listed: AgentModel | undefined;
     let settings: Record<string, string>;
 
-    if (rawModel) {
+    if (rawModel && !isExplicitDefault) {
       listed = findInCatalog(rawModel);
       if (listed) {
         // Keep pinned concrete ID when the caller named an alias's concrete target
-        const bare = rawModel
-          .replace(/\[1m\]$/i, "")
-          .replace(new RegExp(`^${harness}:`), "");
+        const cleaned = stripWide(rawModel);
+        const bare = cleaned.startsWith(prefix)
+          ? cleaned.slice(prefix.length)
+          : cleaned;
         const pinnedAliasTarget =
           direct &&
           (listed.aliasTarget === bare || listed.resolvedId === bare) &&
-          listed.id !== `${harness}:${bare}` &&
+          listed.id !== `${prefix}${bare}` &&
           listed.id !== rawModel;
-        modelId = pinnedAliasTarget ? `${harness}:${bare}` : listed.id;
+        modelId = pinnedAliasTarget ? `${prefix}${bare}` : listed.id;
       } else if (
         direct &&
-        /^[A-Za-z0-9._:/@-]{1,200}(\[1m\])?$/i.test(rawModel)
+        /^[A-Za-z0-9._:/@-]{1,200}$/i.test(stripWide(rawModel))
       ) {
-        const bare = rawModel.replace(/\[1m\]$/i, "");
-        modelId = bare.includes(":") ? bare : `${harness}:${bare}`;
+        const clean = stripWide(rawModel);
+        modelId = clean.startsWith(prefix) ? clean : `${prefix}${clean}`;
       } else {
         throw new Error(
           direct
@@ -2370,11 +3290,22 @@ export class HostOrchestration {
             : "Unknown model; run models.list for exact model IDs",
         );
       }
-      settings = {};
-      if (listed) {
-        for (const setting of listed.settings ?? []) {
-          settings[setting.id] = setting.value;
+      if (sameHarness && sameModelId(leadSession.model, modelId)) {
+        settings = { ...leadSession.modelSettings };
+      } else {
+        settings = {};
+        if (listed) {
+          for (const setting of listed.settings ?? []) {
+            settings[setting.id] = setting.value;
+          }
         }
+      }
+    } else if (isExplicitDefault) {
+      listed = catalogModels[0] ?? resolveModel(harness);
+      modelId = listed.id;
+      settings = {};
+      for (const setting of listed.settings ?? []) {
+        settings[setting.id] = setting.value;
       }
     } else if (sameHarness) {
       modelId = leadSession.model;
@@ -2405,7 +3336,7 @@ export class HostOrchestration {
       }
     }
 
-    if (wide) incomingSettings.context = "1m";
+    if (wide) settings.context = "1m";
 
     const unlisted = direct && !listed;
     if (requestedEffort) {
@@ -2440,21 +3371,31 @@ export class HostOrchestration {
 
     if (Object.keys(incomingSettings).length > 0) {
       if (unlisted) {
-        for (const key of Object.keys(incomingSettings)) {
+        for (const [key, value] of Object.entries(incomingSettings)) {
           if (key !== "context") {
             throw new Error(
               "modelSettings needs a model listed in models.list; pass effort on its own",
             );
           }
+          if (
+            harness !== "claude" ||
+            (value !== "200k" && value !== "1m")
+          ) {
+            throw new Error(
+              "Invalid model setting context; run models.list for allowed values",
+            );
+          }
+          settings[key] = value;
         }
-        Object.assign(settings, incomingSettings);
       } else {
         for (const [key, value] of Object.entries(incomingSettings)) {
           const def = listed?.settings?.find((s) => s.id === key);
-          if (
-            key !== "context" &&
-            (!def || !def.options.some((opt) => opt.value === value))
-          ) {
+          const valid = def
+            ? def.options.some((opt) => opt.value === value)
+            : key === "context" &&
+              harness === "claude" &&
+              (value === "200k" || value === "1m");
+          if (!valid) {
             throw new Error(
               `Invalid model setting ${key}; run models.list for allowed values`,
             );
@@ -2501,11 +3442,22 @@ export class HostOrchestration {
           )
         : undefined;
       const { state, since } = this.agentState(row.agentSessionId, obs);
-      const modelId = value?.session.model ?? row.model;
+      const liveResolved = this.options.engine.resolvedModel(
+        row.agentSessionId,
+      );
+      const modelId = liveResolved
+        ? (row.model ?? value?.session.model)
+        : (value?.session.model ?? row.model);
       const resolved = modelId
         ? resolveModel(row.harness, modelId)
         : undefined;
-      const resolvedModel = resolved?.aliasTarget ?? resolved?.resolvedId;
+      const bareModelId = modelId?.replace(/^[^:]+:/, "");
+      const resolvedModel =
+        liveResolved ?? resolved?.aliasTarget ?? resolved?.resolvedId;
+      const showResolvedModel =
+        !!resolvedModel &&
+        resolvedModel !== modelId &&
+        resolvedModel !== bareModelId;
       const effort = effortFromSettings(value?.session.modelSettings);
       const entry: Record<string, unknown> = {
         name: row.name,
@@ -2513,9 +3465,7 @@ export class HostOrchestration {
         title: value?.session.title ?? row.title,
         harness: value?.session.harness ?? row.harness,
         ...(modelId ? { model: modelId } : {}),
-        ...(resolvedModel && resolvedModel !== modelId
-          ? { resolvedModel }
-          : {}),
+        ...(showResolvedModel ? { resolvedModel } : {}),
         ...(effort ? { effort } : {}),
         ...(row.readOnly
           ? { runtimeMode: "read-only" }
@@ -2610,7 +3560,8 @@ export class HostOrchestration {
     if (!isClosed && view === "last" && SETTLED_STATES.has(state)) {
       const rt = this.leads.get(leadId);
       if (rt) {
-        rt.mailbox = rt.mailbox.filter(
+        this.pruneLeadEvents(
+          rt,
           (event) =>
             event.sessionId !== record.agentSessionId ||
             event.kind.type === "blocked",
@@ -2684,18 +3635,27 @@ export class HostOrchestration {
         `Agent ${name} is blocked waiting on input; decide its approval or question first`,
       );
     }
+    if (obs.usageLimited) {
+      throw new Error(
+        "The agent stopped at a provider usage limit; wait for the reset or start another agent.",
+      );
+    }
+    const checkoutPath = value.session.cwd || agent.checkout;
+    if (checkoutPath && !existsSync(checkoutPath)) {
+      throw new Error(
+        "The agent's checkout was removed; close it and start a new agent.",
+      );
+    }
 
     if (value.status !== "running") {
       const watch = this.watches.get(agent.agentSessionId);
       if (watch) watch.quietStop = false;
-      if (queue) queue.held = false;
       this.options.engine.command({
         type: "send",
         commandId: `orch:prompt:${leadId}:${requestId}`,
         sessionId: agent.agentSessionId,
         text: prompt,
         appAccess: false,
-        ...agentIntent(agent.readOnly, value.session.harness),
       });
       return { name, sessionId: agent.agentSessionId, delivered: "turn" };
     }
@@ -2734,6 +3694,7 @@ export class HostOrchestration {
   private handleWait(
     leadId: string,
     input: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<AppResponse> {
     const names = Array.isArray(input.names)
       ? (input.names as string[])
@@ -2747,10 +3708,34 @@ export class HostOrchestration {
     const timeoutSeconds =
       typeof input.timeoutSeconds === "number" ? input.timeoutSeconds : 30;
 
+    if (signal?.aborted) {
+      this.deliverAgentEvents(leadId);
+      return Promise.resolve({
+        ok: false,
+        error: "The agent closed the request",
+      });
+    }
+
     return new Promise<AppResponse>((resolve) => {
       const rt = this.leadRuntime(leadId);
       const id = this.nextWaitId++;
       const waiter: Waiter = { id, names, until, resolve };
+      if (signal) {
+        const onAbort = () => {
+          const idx = rt.waits.findIndex((w) => w.id === id);
+          if (idx < 0) return;
+          const [removed] = rt.waits.splice(idx, 1);
+          clearTimeout(removed.timer);
+          removed.cleanup?.();
+          removed.resolve({
+            ok: false,
+            error: "The agent closed the request",
+          });
+          this.deliverAgentEvents(leadId);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        waiter.cleanup = () => signal.removeEventListener("abort", onAbort);
+      }
       rt.waits.push(waiter);
       this.answerWaits(leadId);
       if (!rt.waits.includes(waiter)) return;
@@ -2859,6 +3844,16 @@ export class HostOrchestration {
     if (this.closed) return;
     const store = this.options.engine.store;
 
+    if (this.readOnlyAppAccess.has(sessionId)) {
+      try {
+        if (store.session(sessionId).status !== "running") {
+          this.readOnlyAppAccess.delete(sessionId);
+        }
+      } catch {
+        this.readOnlyAppAccess.delete(sessionId);
+      }
+    }
+
     // 1. If this session is an open child agent, observe transitions.
     const record = store.orchestrationAgentBySession(sessionId);
     if (record && record.status !== "closed") {
@@ -2874,6 +3869,7 @@ export class HostOrchestration {
   }
 
   private observeAgent(record: OrchestrationAgentRecord): void {
+    if (this.closed) return;
     const store = this.options.engine.store;
     let value: HostSession;
     try {
@@ -2883,16 +3879,66 @@ export class HostOrchestration {
       return;
     }
 
-    // A read-only agent changes nothing: as on the desktop, each approval it
-    // asks for is denied at once, without waking its lead.
-    if (record.readOnly && this.denyApprovals(value)) return;
+    // Defense-in-depth against shutdown races: never overwrite persisted active
+    // status when HostEngine.close() interrupts a turn during host shutdown.
+    if (
+      value.status === "interrupted" &&
+      hasHostStopNotice(value.session) &&
+      (record.status === "running" ||
+        record.status === "queued" ||
+        record.status === "blocked")
+    ) {
+      return;
+    }
+
+    // Propagate any newly linked PRs from the worker onto its lead session.
+    const childPrs = linkedWorkItemsOf(value.session).filter(
+      (item) => item.kind === "pr",
+    );
+    if (childPrs.length > 0) {
+      try {
+        const leadSession = store.session(record.leadSessionId);
+        const existing = linkedWorkItemsOf(leadSession.session);
+        const missing = childPrs.filter(
+          (pr) => !existing.some((item) => sameLinkedWorkItem(item, pr)),
+        );
+        if (missing.length > 0) {
+          this.options.engine.updateSession(record.leadSessionId, {
+            linkedWorkItems: [...missing, ...existing].slice(0, 50),
+          });
+        }
+      } catch {
+        /* lead session deleted */
+      }
+    }
+
+    // A read-only agent changes nothing: defense-in-depth denies any unexpected
+    // approval at once, without waking its lead.
+    if (
+      (record.readOnly || value.session.runtimeMode === "read-only") &&
+      this.denyApprovals(value)
+    ) {
+      return;
+    }
 
     const queue = this.queues.get(record.agentSessionId);
-    const obs = observeHostSession(
+    let obs = observeHostSession(
       value,
       queue?.messages.length ?? 0,
       queue?.held ?? false,
     );
+    // If the turn was stopped (e.g. by the user directly) while follow-ups were
+    // queued, hold the queue so queued messages do not auto-run after a stop.
+    if (
+      obs.stopped &&
+      value.status !== "running" &&
+      queue &&
+      queue.messages.length > 0 &&
+      !queue.held
+    ) {
+      queue.held = true;
+      obs = observeHostSession(value, queue.messages.length, true);
+    }
 
     // If a running turn just settled cleanly and unpaused follow-ups wait,
     // immediately drain the next queued prompt before reporting completion.
@@ -2915,7 +3961,6 @@ export class HostOrchestration {
           sessionId: record.agentSessionId,
           text: nextPrompt,
           appAccess: false,
-          ...agentIntent(record.readOnly, value.session.harness),
         });
         return;
       } catch {
@@ -2929,6 +3974,7 @@ export class HostOrchestration {
     let watch = this.watches.get(record.agentSessionId);
     if (!watch) {
       watch = {
+        leadSessionId: record.leadSessionId,
         state: classify(obs),
         announced: obs.requests.map((r) => r.id),
         since: now,
@@ -3016,9 +4062,9 @@ export class HostOrchestration {
 
   private dropAnswered(leadId: string): void {
     const rt = this.leads.get(leadId);
-    if (!rt || rt.mailbox.length === 0) return;
+    if (!rt || (rt.mailbox.length === 0 && rt.inFlight.size === 0)) return;
     const store = this.options.engine.store;
-    rt.mailbox = rt.mailbox.filter((event) => {
+    this.pruneLeadEvents(rt, (event) => {
       if (event.kind.type !== "blocked") return true;
       const reqId = event.kind.request.id;
       try {
@@ -3057,6 +4103,7 @@ export class HostOrchestration {
     rt.waits = kept;
     for (const { waiter, events } of done) {
       clearTimeout(waiter.timer);
+      waiter.cleanup?.();
       waiter.resolve({
         ok: true,
         result: {
@@ -3075,6 +4122,7 @@ export class HostOrchestration {
     if (idx < 0) return;
     const [waiter] = rt.waits.splice(idx, 1);
     clearTimeout(waiter.timer);
+    waiter.cleanup?.();
     waiter.resolve({
       ok: true,
       result: {
@@ -3110,20 +4158,35 @@ export class HostOrchestration {
       return;
     }
     if (lead.archived || lead.session.usageLimit) return;
+    // Never overwrite or disturb a user's saved draft with an automatic wake-up;
+    // onSessionChange retries once the draft is cleared or sent.
+    if (lead.session.blocks.some((block) => block.draft)) return;
     // As on the desktop, the budget caps a lead that is woken but never
     // answers; one that keeps answering its updates is not cut off mid-run.
     const answered = answeredTurns(lead.session);
-    if (answered > rt.seenTurns && leadRecord.wakeups > 0) {
-      store.upsertOrchestrationLead(leadId, { wakeups: 0 });
-      leadRecord.wakeups = 0;
+    if (answered > rt.seenTurns) {
+      if (leadRecord.wakeups > 0) {
+        store.upsertOrchestrationLead(leadId, {
+          wakeups: 0,
+          seenTurns: answered,
+        });
+        leadRecord.wakeups = 0;
+      } else {
+        store.upsertOrchestrationLead(leadId, { seenTurns: answered });
+      }
+      rt.seenTurns = answered;
+    } else if (answered < rt.seenTurns) {
+      rt.seenTurns = answered;
     }
-    rt.seenTurns = answered;
     if (leadRecord.wakeups >= MAX_WAKEUPS) return;
 
     const harness = lead.session.harness as RemoteProvider;
     const running = lead.status === "running";
+    const runningReadOnlyOrPlan =
+      running && this.isCallerReadOnlyTurn(lead);
     const canSteerRunning =
       running &&
+      !runningReadOnlyOrPlan &&
       !!lead.runId &&
       lead.runId !== rt.noSteerRunId &&
       this.options.engine.canSteer(harness);
@@ -3138,10 +4201,15 @@ export class HostOrchestration {
     const isLast = nextWakeups >= MAX_WAKEUPS;
     const text = wakeMessage(events, this.rosterStates(leadId), isLast);
     const cli = this.options.appCli();
+    const hasMcp =
+      Boolean(this.options.relay?.available) && APP_MCP_PROVIDERS.has(harness);
 
     rt.delivering = true;
     try {
-      store.upsertOrchestrationLead(leadId, { wakeups: nextWakeups });
+      store.upsertOrchestrationLead(leadId, {
+        wakeups: nextWakeups,
+        seenTurns: rt.seenTurns,
+      });
       if (canSteerRunning && lead.runId) {
         const commandId = `orch:wake:${leadId}:${randomUUID()}`;
         rt.inFlight.set(commandId, events);
@@ -3165,7 +4233,7 @@ export class HostOrchestration {
           commandId: `orch:wake:${leadId}:${randomUUID()}`,
           sessionId: leadId,
           text,
-          context: leadContext(cli, false),
+          context: leadContext(cli, false, hasMcp),
           appAccess: true,
           internal: true,
           origin: "orchestration",
@@ -3174,6 +4242,7 @@ export class HostOrchestration {
     } catch {
       // Restore mailbox & wakeup count if delivery raced with turn/branch state.
       rt.mailbox.unshift(...events);
+      rt.mailbox.sort((a, b) => a.at - b.at);
       store.upsertOrchestrationLead(leadId, { wakeups: leadRecord.wakeups });
       if (!rt.retryTimer && !this.closed) {
         rt.retryTimer = setTimeout(() => {
@@ -3199,19 +4268,39 @@ export class HostOrchestration {
     const events = rt?.inFlight.get(commandId);
     if (!rt || !events) return;
     rt.inFlight.delete(commandId);
-    if (outcome === "delivered" || this.closed) return;
-    const settled = new Set(
-      events.map((event) => `${event.sessionId}:${event.kind.type}:${event.at}`),
-    );
-    rt.mailbox = [
-      ...events,
-      ...rt.mailbox.filter(
-        (event) =>
-          !settled.has(`${event.sessionId}:${event.kind.type}:${event.at}`),
-      ),
-    ];
+    if (outcome === "delivered") {
+      if (!this.closed) this.persist();
+      return;
+    }
+    if (this.closed) return;
+    // Roll back the wake-up charge for the failed/stopped steer so retry send
+    // does not double-count against MAX_WAKEUPS.
+    try {
+      const leadRecord = this.options.engine.store.orchestrationLead(leadId);
+      if (leadRecord && leadRecord.wakeups > 0) {
+        this.options.engine.store.upsertOrchestrationLead(leadId, {
+          wakeups: Math.max(0, leadRecord.wakeups - 1),
+        });
+      }
+    } catch {
+      /* lead deleted */
+    }
+    if (events.length > 0) {
+      const settled = new Set(
+        events.map((event) => `${event.sessionId}:${event.kind.type}:${event.at}`),
+      );
+      rt.mailbox = [
+        ...events,
+        ...rt.mailbox.filter(
+          (event) =>
+            !settled.has(`${event.sessionId}:${event.kind.type}:${event.at}`),
+        ),
+      ].sort((a, b) => a.at - b.at);
+    }
     if (outcome === "stopped") {
-      rt.heldWakeups = true;
+      if (events.length > 0 || rt.mailbox.length > 0) {
+        rt.heldWakeups = true;
+      }
       this.persist();
       return;
     }
@@ -3221,7 +4310,10 @@ export class HostOrchestration {
     } catch {
       return;
     }
-    queueMicrotask(() => this.deliverAgentEvents(leadId));
+    this.persist();
+    if (rt.mailbox.length > 0) {
+      queueMicrotask(() => this.deliverAgentEvents(leadId));
+    }
   }
 
   private openAgentNamed(
