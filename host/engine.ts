@@ -12,6 +12,7 @@ import { resolveModel } from "../src/features/sessions/model/models";
 import { isVisionImage } from "../src/features/sessions/model/attachments";
 import {
   TurnNotReadyError,
+  type AppMcpServerSpec,
   type HarnessEvent,
   type HarnessSessionInput,
   type SteerTurnInput,
@@ -424,6 +425,20 @@ function providerAttachments(
   );
 }
 
+export type PrepareSendResult = {
+  context?: string;
+  appAccess?: boolean;
+  intent?: "default" | "plan" | "build";
+  appMcp?: AppMcpServerSpec;
+};
+
+export type HostEngineOptions = {
+  /** How long a clean idle provider stays warm before stopping (ms). 0 disables pooling. */
+  idleProviderTtlMs?: number;
+  /** Maximum number of warm idle provider sessions kept alive concurrently. */
+  maxIdleProviders?: number;
+};
+
 export type HostEngineHooks = {
   onCreate?: (
     saved: HostSession,
@@ -432,15 +447,13 @@ export type HostEngineHooks = {
   prepareSend?: (
     session: HostSession,
     command: Extract<HostCommand, { type: "send" }>,
-  ) => {
-    context?: string;
-    appAccess?: boolean;
-    intent?: "default" | "plan" | "build";
-  };
+  ) => PrepareSendResult;
   onUserMessage?: (sessionId: string) => void;
   /** Whether this session drives agents through the app CLI, which reaches
    *  the host over loopback; sandboxes that deny network need to allow it. */
   controlsAgents?: (sessionId: string) => boolean;
+  /** Whether this session is locked to read-only mode (e.g. a read-only agent). */
+  isReadOnlySession?: (sessionId: string) => boolean;
   /** What became of a mid-turn message: the agent took it (or it ran as the
    *  next turn), or it never reached the agent because the turn was stopped
    *  or ended badly. */
@@ -468,6 +481,9 @@ type ActiveRun = {
   done: Promise<void>;
   cancelled: boolean;
   persistenceFailed: boolean;
+  evictAfterRun: boolean;
+  /** First non-empty `session.error` emitted by the provider during this run. */
+  providerError?: string;
   provider: HostProvider;
   /** The agent finished its turn; the run is only stopping its process. */
   ended: boolean;
@@ -475,10 +491,62 @@ type ActiveRun = {
   held: HeldSteer[];
   delivering: boolean;
   retry?: ReturnType<typeof setTimeout>;
-  /** The turn's app grant, which a continuation of held messages keeps. */
+  /** The turn's app grant and launch options, which a continuation of held messages keeps. */
   appAccess: boolean;
   appAccessDeviceId?: string;
+  intent?: "default" | "plan" | "build";
+  controlsAgents: boolean;
+  appMcp?: AppMcpServerSpec;
 };
+
+type IdleProviderEntry = {
+  harness: RemoteProvider;
+  key: string;
+  timer: ReturnType<typeof setTimeout>;
+  lastUsedAt: number;
+};
+
+const DEFAULT_IDLE_PROVIDER_TTL_MS = 5 * 60_000;
+const DEFAULT_MAX_IDLE_PROVIDERS = 16;
+
+function canonicalRecord(
+  record: Record<string, string> | undefined,
+): Array<[string, string]> {
+  return Object.entries(record ?? {}).sort(([a], [b]) => a.localeCompare(b));
+}
+
+function appMcpFingerprint(appMcp?: AppMcpServerSpec): unknown {
+  if (!appMcp) return null;
+  return {
+    name: appMcp.name,
+    command: appMcp.command,
+    args: appMcp.args,
+    env: canonicalRecord(appMcp.env),
+    autoApprove: appMcp.autoApprove === true,
+  };
+}
+
+function launchFingerprint(input: {
+  harness: string;
+  cwd: string;
+  runtimeMode: string;
+  model: string;
+  modelSettings?: Record<string, string>;
+  intent?: "default" | "plan" | "build";
+  controlsAgents: boolean;
+  appMcp?: AppMcpServerSpec;
+}): string {
+  return JSON.stringify({
+    harness: input.harness,
+    cwd: input.cwd,
+    runtimeMode: input.runtimeMode,
+    model: input.model,
+    modelSettings: canonicalRecord(input.modelSettings),
+    intent: input.intent ?? "default",
+    controlsAgents: input.controlsAgents,
+    appMcp: appMcpFingerprint(input.appMcp),
+  });
+}
 
 /** A steer for a turn whose agent has finished. Clients send it as the next
  *  turn instead; the agent would never read it. */
@@ -498,6 +566,12 @@ export class HostEngine {
   private projectQueues = new Map<string, Promise<unknown>>();
   private hooks?: HostEngineHooks;
   private running = new Map<string, ActiveRun>();
+  private readonly idleProviderTtlMs: number;
+  private readonly maxIdleProviders: number;
+  private idleProviders = new Map<string, IdleProviderEntry>();
+  private evictingProviders = new Map<string, Promise<void>>();
+  private resolvedModels = new Map<string, string>();
+  private stopSessionListener?: () => void;
   /** Running sessions, including streamed events not yet written to disk. */
   private live = new Map<
     string,
@@ -514,7 +588,16 @@ export class HostEngine {
   constructor(
     readonly store: HostStore,
     private readonly providers: Partial<Record<RemoteProvider, HostProvider>>,
+    options?: HostEngineOptions,
   ) {
+    this.idleProviderTtlMs = Math.max(
+      0,
+      options?.idleProviderTtlMs ?? DEFAULT_IDLE_PROVIDER_TTL_MS,
+    );
+    this.maxIdleProviders = Math.max(
+      0,
+      options?.maxIdleProviders ?? DEFAULT_MAX_IDLE_PROVIDERS,
+    );
     // Provider dispatch is not transactional with SQLite. Never replay a send
     // automatically after a crash; its external effects may already exist.
     for (const value of store.sessions()) {
@@ -536,6 +619,126 @@ export class HostEngine {
           value.session.providerSessionId,
           value.session.cwd,
         );
+    }
+    this.stopSessionListener = store.onSessionChange((id) => {
+      if (!this.idleProviders.has(id) && !this.resolvedModels.has(id)) return;
+      try {
+        this.store.session(id);
+      } catch {
+        this.resolvedModels.delete(id);
+        if (this.idleProviders.has(id)) {
+          void this.evictProvider(id, { forget: true });
+        }
+      }
+    });
+  }
+
+  /** Stops and evicts a session's warm idle provider process, if any. */
+  async evictProvider(
+    sessionId: string,
+    options?: { forget?: boolean },
+  ): Promise<void> {
+    const active = this.running.get(sessionId);
+    if (active) active.evictAfterRun = true;
+    const entry = this.takeIdleProvider(sessionId);
+    if (entry) {
+      await this.evictIdleEntry(sessionId, entry, options?.forget === true);
+      return;
+    }
+    await this.waitForEviction(sessionId);
+  }
+
+  /** Latest resolved model reported by the provider via `session.configChanged`, if any. */
+  resolvedModel(sessionId: string): string | undefined {
+    return this.resolvedModels.get(sessionId);
+  }
+
+  private takeIdleProvider(sessionId: string): IdleProviderEntry | undefined {
+    const entry = this.idleProviders.get(sessionId);
+    if (!entry) return undefined;
+    this.idleProviders.delete(sessionId);
+    clearTimeout(entry.timer);
+    return entry;
+  }
+
+  private async stopProviderAndRebind(
+    sessionId: string,
+    harness: RemoteProvider,
+    forget = false,
+  ): Promise<void> {
+    const provider = this.providers[harness];
+    if (!provider) return;
+    await provider.stop(sessionId).catch(() => undefined);
+    if (forget || this.closing) return;
+    try {
+      const persisted = this.store.session(sessionId).session;
+      if (persisted.providerSessionId) {
+        provider.bind(sessionId, persisted.providerSessionId, persisted.cwd);
+      }
+    } catch {
+      // Session was deleted; skip re-binding.
+    }
+  }
+
+  private evictIdleEntry(
+    sessionId: string,
+    entry: IdleProviderEntry,
+    forget = false,
+  ): Promise<void> {
+    clearTimeout(entry.timer);
+    const previous = this.evictingProviders.get(sessionId);
+    const eviction = (previous ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => this.stopProviderAndRebind(sessionId, entry.harness, forget))
+      .finally(() => {
+        if (this.evictingProviders.get(sessionId) === eviction) {
+          this.evictingProviders.delete(sessionId);
+        }
+      });
+    this.evictingProviders.set(sessionId, eviction);
+    return eviction;
+  }
+
+  private async waitForEviction(sessionId: string): Promise<void> {
+    while (this.evictingProviders.has(sessionId)) {
+      await this.evictingProviders.get(sessionId);
+    }
+  }
+
+  private parkIdleProvider(
+    sessionId: string,
+    harness: RemoteProvider,
+    key: string,
+  ): void {
+    if (
+      this.closing ||
+      this.idleProviderTtlMs <= 0 ||
+      this.maxIdleProviders <= 0
+    ) {
+      return;
+    }
+    const existing = this.takeIdleProvider(sessionId);
+    if (existing && existing.harness !== harness) {
+      void this.evictIdleEntry(sessionId, existing);
+    }
+    const timer = setTimeout(() => {
+      void this.evictProvider(sessionId);
+    }, this.idleProviderTtlMs);
+    timer.unref?.();
+    this.idleProviders.set(sessionId, {
+      harness,
+      key,
+      timer,
+      lastUsedAt: Date.now(),
+    });
+    while (this.idleProviders.size > this.maxIdleProviders) {
+      const oldest = this.idleProviders.entries().next().value as
+        | [string, IdleProviderEntry]
+        | undefined;
+      if (!oldest) break;
+      const [oldestId, oldestEntry] = oldest;
+      this.idleProviders.delete(oldestId);
+      void this.evictIdleEntry(oldestId, oldestEntry);
     }
   }
 
@@ -890,6 +1093,21 @@ export class HostEngine {
             throw new Error(
               "Wait for the current turn before changing settings",
             );
+          const lockedReadOnly =
+            (Boolean(value.agentOf) &&
+              value.session.runtimeMode === "read-only") ||
+            this.hooks?.isReadOnlySession?.(value.session.id) === true;
+          if (lockedReadOnly && command.runtimeMode !== "read-only") {
+            throw new Error(
+              "Cannot change permission mode of a read-only agent",
+            );
+          }
+          const modelChanged = value.session.model !== command.model;
+          const configChanged =
+            modelChanged ||
+            value.session.runtimeMode !== command.runtimeMode ||
+            JSON.stringify(canonicalRecord(value.session.modelSettings)) !==
+              JSON.stringify(canonicalRecord(command.modelSettings));
           value = {
             ...value,
             session: {
@@ -899,6 +1117,14 @@ export class HostEngine {
               runtimeMode: command.runtimeMode,
             },
           };
+          const sessionId = value.session.id;
+          const shouldEvict = configChanged && this.idleProviders.has(sessionId);
+          if (modelChanged || shouldEvict) {
+            effect = () => {
+              if (modelChanged) this.resolvedModels.delete(sessionId);
+              if (shouldEvict) void this.evictProvider(sessionId);
+            };
+          }
         } else if (command.type === "draft") {
           if (
             value.status === "running" ||
@@ -1008,6 +1234,10 @@ export class HostEngine {
                 command.intent ??
                 (command.mode === "plan" ? "plan" : undefined))
               : undefined;
+          const effectiveAppMcp =
+            command.type === "send" && !value.agentOf
+              ? prepared?.appMcp
+              : undefined;
           const firstTurn =
             command.type === "send" &&
             !isInternal &&
@@ -1081,7 +1311,7 @@ export class HostEngine {
                   : value.session.title,
               blocks: [
                 ...value.session.blocks
-                  .filter((block) => !block.draft)
+                  .filter((block) => isInternal || !block.draft)
                   .map((block) =>
                     block === plan
                       ? {
@@ -1115,6 +1345,7 @@ export class HostEngine {
                   ),
               effectiveIntent,
               attachments,
+              { appMcp: effectiveAppMcp },
             );
             if (firstTurn && command.type === "send") {
               // A continued chat keeps its source's title, as it does locally.
@@ -1203,6 +1434,7 @@ export class HostEngine {
             const remembers = value.session.blocks.some(
               (block) =>
                 block.approval?.requestId === command.requestId &&
+                !block.approval.decided &&
                 block.approval.canRemember === true,
             );
             const providerDecision =
@@ -1335,20 +1567,34 @@ export class HostEngine {
     prompt: string | null,
     intent?: "default" | "plan" | "build",
     attachments: Session["blocks"][number]["attachments"] = [],
+    runOptions?: { appMcp?: AppMcpServerSpec; controlsAgents?: boolean },
   ): void {
     const { session, runId } = value;
-    const provider = this.provider(session.harness);
+    const harness = session.harness as RemoteProvider;
+    const provider = this.provider(harness);
+    const appAccess = value.appAccess === true;
+    const controlsAgents =
+      runOptions?.controlsAgents ??
+      (appAccess &&
+        !value.agentOf &&
+        this.hooks?.controlsAgents?.(session.id) === true);
+    const appMcp = !value.agentOf ? runOptions?.appMcp : undefined;
+    const warm = this.takeIdleProvider(session.id);
     const active: ActiveRun = {
       runId: runId!,
       done: Promise.resolve(),
       cancelled: false,
       persistenceFailed: false,
+      evictAfterRun: false,
       provider,
       ended: false,
       held: [],
       delivering: false,
-      appAccess: value.appAccess === true,
+      appAccess,
       appAccessDeviceId: value.appAccessDeviceId,
+      intent,
+      controlsAgents,
+      appMcp,
     };
     this.running.set(session.id, active);
     this.live.set(session.id, {
@@ -1359,7 +1605,21 @@ export class HostEngine {
     active.done = Promise.resolve()
       .then(async () => {
         let error: string | undefined;
+        const initialKey = launchFingerprint({
+          harness,
+          cwd: session.cwd,
+          runtimeMode: session.runtimeMode,
+          model: session.model,
+          modelSettings: session.modelSettings,
+          intent,
+          controlsAgents,
+          appMcp,
+        });
         try {
+          await this.waitForEviction(session.id);
+          if (warm && warm.key !== initialKey) {
+            await this.stopProviderAndRebind(session.id, warm.harness);
+          }
           if (!this.closing && !active.cancelled) {
             const input: HarnessSessionInput = {
               sessionId: session.id,
@@ -1369,11 +1629,14 @@ export class HostEngine {
               runtimeMode: session.runtimeMode,
               intent,
               // A lead's app CLI connects to the host's loopback relay.
-              controlsAgents:
-                active.appAccess &&
-                !value.agentOf &&
-                this.hooks?.controlsAgents?.(session.id) === true,
-              onEvent: (event) => this.event(session.id, runId!, event),
+              controlsAgents,
+              ...(appMcp ? { appMcp } : {}),
+              onEvent: (event) => {
+                if (event.type === "session.error" && event.message.trim()) {
+                  active.providerError = event.message.trim();
+                }
+                this.event(session.id, runId!, event);
+              },
             };
             if (prompt === null) await provider.compact!(input);
             else
@@ -1394,22 +1657,38 @@ export class HostEngine {
         // New steers are refused from here; held ones run as the next turn.
         active.ended = true;
         clearTimeout(active.retry);
-        // Keep the session running until the old process has stopped. Otherwise
-        // a follow-up can race cleanup and have its newly spawned child killed.
-        await provider.stop(session.id);
+        const liveUsageLimited = Boolean(
+          this.live.get(session.id)?.value.session.usageLimit,
+        );
+        const clean =
+          !this.closing &&
+          !active.persistenceFailed &&
+          !active.cancelled &&
+          !active.evictAfterRun &&
+          !error &&
+          !active.providerError &&
+          !liveUsageLimited;
+        const keepWarm =
+          clean && this.idleProviderTtlMs > 0 && this.maxIdleProviders > 0;
+        if (!keepWarm) {
+          // Keep the session running until the old process has stopped. Otherwise
+          // a follow-up can race cleanup and have its newly spawned child killed.
+          await provider.stop(session.id);
+        }
         this.flush(session.id);
         const outputRate = this.live.get(session.id)?.speed.finish(Date.now());
         this.live.delete(session.id);
         const latest = this.store.session(session.id);
         let continues = false;
+        let finalUsageLimited = Boolean(latest.session.usageLimit);
         if (latest.runId === runId) {
           const message = this.closing
             ? "Host stopped. This turn was interrupted."
             : active.persistenceFailed
               ? "Session storage failed during this turn. Inspect its work before continuing."
               : active.cancelled
-              ? "Stopped by you."
-              : error;
+                ? "Stopped by you."
+                : error;
           const status =
             this.closing || active.persistenceFailed ? "interrupted" : "idle";
           const noticeKind: "interrupt" | "error" | undefined =
@@ -1418,6 +1697,13 @@ export class HostEngine {
               : error
                 ? "error"
                 : undefined;
+          const skipDuplicateErrorNotice =
+            !this.closing &&
+            !active.persistenceFailed &&
+            !active.cancelled &&
+            Boolean(error) &&
+            Boolean(active.providerError);
+          const failed = Boolean(error) || Boolean(active.providerError);
           const saved = this.save(
             this.settled(
               latest,
@@ -1426,15 +1712,41 @@ export class HostEngine {
               Date.now(),
               noticeKind,
               outputRate,
+              {
+                failed,
+                skipNoticeBlock: skipDuplicateErrorNotice,
+              },
             ),
             { type: "settled", error, cancelled: active.cancelled },
           );
-          continues = !message && status === "idle" && !saved.session.usageLimit;
+          finalUsageLimited = Boolean(saved.session.usageLimit);
+          continues =
+            !message && !failed && status === "idle" && !finalUsageLimited;
         }
         this.running.delete(session.id);
+        const persisted = this.store.session(session.id).session;
+        if (
+          keepWarm &&
+          !this.closing &&
+          !active.evictAfterRun &&
+          !finalUsageLimited
+        ) {
+          const settledKey = launchFingerprint({
+            harness: persisted.harness,
+            cwd: persisted.cwd,
+            runtimeMode: persisted.runtimeMode,
+            model: persisted.model,
+            modelSettings: persisted.modelSettings,
+            intent,
+            controlsAgents,
+            appMcp,
+          });
+          this.parkIdleProvider(session.id, harness, settledKey);
+        } else if (keepWarm) {
+          await provider.stop(session.id).catch(() => undefined);
+        }
         // stop/forget releases callbacks and native resources; bind only retained
         // provider conversation identity for an explicit future follow-up.
-        const persisted = this.store.session(session.id).session;
         if (persisted.providerSessionId)
           provider.bind(session.id, persisted.providerSessionId, persisted.cwd);
         // Messages sent while the agent was starting or finishing never reached
@@ -1443,11 +1755,16 @@ export class HostEngine {
         if (undelivered.length && latest.runId === runId)
           this.continueUndelivered(session.id, undelivered, active, continues);
         else
-          for (const message of undelivered)
-            this.steerOutcome(session.id, message, "failed");
+          for (let i = undelivered.length - 1; i >= 0; i--)
+            this.steerOutcome(session.id, undelivered[i], "failed");
       })
       .catch((error) => {
+        active.ended = true;
+        clearTimeout(active.retry);
         clearTimeout(this.live.get(session.id)?.timer);
+        const undelivered = active.held.splice(0);
+        for (let i = undelivered.length - 1; i >= 0; i--)
+          this.steerOutcome(session.id, undelivered[i], "failed");
         console.error(
           "Session persistence failed; stopping its provider:",
           error instanceof Error ? error.message : "unknown error",
@@ -1501,14 +1818,16 @@ export class HostEngine {
           }
           if (active.held[0] === next) active.held.shift();
           this.steerOutcome(id, next, "failed");
-          const harness = this.live.get(id)?.value.session.harness;
-          this.event(id, runId, {
-            type: "session.error",
-            message:
-              reason instanceof Error
-                ? reason.message
-                : `${harness ? HARNESS_LABEL[harness] : "The agent"} could not take the message`,
-          });
+          if (!next.internal) {
+            const harness = this.live.get(id)?.value.session.harness;
+            this.event(id, runId, {
+              type: "session.error",
+              message:
+                reason instanceof Error
+                  ? reason.message
+                  : `${harness ? HARNESS_LABEL[harness] : "The agent"} could not take the message`,
+            });
+          }
           this.drainSteers(id, runId);
         },
       );
@@ -1580,11 +1899,20 @@ export class HostEngine {
       });
       if (saved) {
         delivered = true;
+        const nextControlsAgents =
+          grant.controlsAgents ||
+          (saved.appAccess === true &&
+            !saved.agentOf &&
+            this.hooks?.controlsAgents?.(id) === true);
         this.run(
           saved,
           held.map((message) => message.text).join("\n\n"),
-          undefined,
+          grant.intent,
           held.flatMap((message) => message.attachments ?? []),
+          {
+            appMcp: grant.appMcp,
+            controlsAgents: nextControlsAgents,
+          },
         );
       }
     } catch (error) {
@@ -1598,7 +1926,12 @@ export class HostEngine {
       : grant.cancelled
         ? "stopped"
         : "failed";
-    for (const message of held) this.steerOutcome(id, message, outcome);
+    if (outcome === "delivered") {
+      for (const message of held) this.steerOutcome(id, message, outcome);
+    } else {
+      for (let i = held.length - 1; i >= 0; i--)
+        this.steerOutcome(id, held[i], outcome);
+    }
   }
 
   private steerOutcome(
@@ -1620,6 +1953,9 @@ export class HostEngine {
     const live = this.live.get(id);
     if (!live || live.value.runId !== runId || live.value.status !== "running")
       return;
+    if (event.type === "session.configChanged" && event.model?.trim()) {
+      this.resolvedModels.set(id, event.model.trim());
+    }
     live.speed.observe(event, Date.now());
     const session = applyHarnessEvent(live.value.session, event);
     if (session === live.value.session) return;
@@ -1641,8 +1977,10 @@ export class HostEngine {
     endedAt = Date.now(),
     noticeKind?: "interrupt" | "error",
     outputRate?: number,
+    options?: { failed?: boolean; skipNoticeBlock?: boolean },
   ): HostSession {
     const stopped = stopStreaming(value.session, endedAt, outputRate);
+    const failed = Boolean(message) || options?.failed === true;
     const session = {
       ...stopped,
       blocks: stopped.blocks.map((block) =>
@@ -1652,7 +1990,7 @@ export class HostEngine {
               plan: {
                 ...block.plan,
                 status:
-                  status === "idle" && !message
+                  status === "idle" && !failed
                     ? ("built" as const)
                     : ("ready" as const),
               },
@@ -1660,7 +1998,7 @@ export class HostEngine {
           : block,
       ),
     };
-    if (message) {
+    if (message && !options?.skipNoticeBlock) {
       const noticeBlock: HostBlock = {
         id: randomUUID(),
         role: "system",
@@ -1686,13 +2024,32 @@ export class HostEngine {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.stopSessionListener?.();
+    this.stopSessionListener = undefined;
+    this.resolvedModels.clear();
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
-    await Promise.all(
-      [...this.running.keys()].map((id) =>
+    const idleToStop = [...this.idleProviders.entries()];
+    this.idleProviders.clear();
+    for (const [, entry] of idleToStop) clearTimeout(entry.timer);
+    await Promise.all([
+      ...[...this.running.keys()].map((id) =>
         this.provider(this.store.session(id).session.harness).stop(id),
       ),
-    );
+      ...idleToStop.map(([id, entry]) =>
+        this.providers[entry.harness]?.stop(id).catch(() => undefined),
+      ),
+      ...this.evictingProviders.values(),
+    ]);
     await Promise.all([...this.running.values()].map((active) => active.done));
+    const remainingIdle = [...this.idleProviders.entries()];
+    this.idleProviders.clear();
+    for (const [, entry] of remainingIdle) clearTimeout(entry.timer);
+    await Promise.all([
+      ...remainingIdle.map(([id, entry]) =>
+        this.providers[entry.harness]?.stop(id).catch(() => undefined),
+      ),
+      ...this.evictingProviders.values(),
+    ]);
   }
 }

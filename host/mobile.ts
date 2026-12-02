@@ -137,7 +137,9 @@ const PREFERRED_PROVIDERS: RemoteProvider[] = [
 const exec = promisify(execFile);
 
 type Params = Record<string, unknown>;
-type PhoneApproval = ApprovalPrompt;
+export type PhoneApproval = ApprovalPrompt & {
+  remembers?: string[];
+};
 type PhoneMode = "default" | "plan" | "orchestrator";
 type PhoneWatch = {
   id: string;
@@ -181,6 +183,7 @@ export class PhoneLink {
     private readonly pushEndpoint = PUSH_ENDPOINT,
     private readonly orchestration?: HostOrchestration,
     usageFetcher?: UsageFetcher,
+    private readonly isReadOnlySession?: (sessionId: string) => boolean,
   ) {
     this.usageCache = new HostUsageCache(usageFetcher);
     for (const value of engine.store.sessions())
@@ -378,6 +381,7 @@ export class PhoneLink {
           this.orchestration.stopAll(sessionId);
         }
         this.engine.store.deleteSession(sessionId);
+        await this.engine.evictProvider(sessionId, { forget: true });
         this.orchestration?.onSessionDeleted(sessionId);
         return { sessionId };
       }
@@ -1400,6 +1404,18 @@ export class PhoneLink {
    * in SQLite and retained while a lead still has live child agents so alerts
    * survive host restarts and wake-up turns.
    */
+  private isReadOnly(value: HostSession): boolean {
+    if (value.session.runtimeMode === "read-only") return true;
+    if (this.isReadOnlySession?.(value.session.id) === true) return true;
+    if (value.agentOf) {
+      const record = this.engine.store.orchestrationAgentBySession(
+        value.session.id,
+      );
+      if (record?.readOnly) return true;
+    }
+    return false;
+  }
+
   private notifyChange(id: string) {
     let value: HostSession;
     try {
@@ -1416,7 +1432,12 @@ export class PhoneLink {
     const directOwned = this.engine.store.isPhoneOwned(id);
     const leadOwned = !!leadId && this.engine.store.isPhoneOwned(leadId);
 
-    if (now.input && now.input !== before?.input && (directOwned || leadOwned)) {
+    if (
+      now.input &&
+      now.input !== before?.input &&
+      (directOwned || leadOwned) &&
+      !(now.input === "approval" && this.isReadOnly(value))
+    ) {
       this.push(
         "agentInput",
         value,
@@ -1636,6 +1657,9 @@ export function pendingApproval(session: Session): PhoneApproval | undefined {
     ...(detail && detail !== title ? { detail: detail.slice(0, 4_000) } : {}),
     ...(block.tool?.kind ? { kind: block.tool.kind } : {}),
     canRemember: block.approval.canRemember === true,
+    ...(block.approval.remembers?.length
+      ? { remembers: block.approval.remembers }
+      : {}),
   };
 }
 

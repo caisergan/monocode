@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   TurnNotReadyError,
+  type AppMcpServerSpec,
   type SendTurnInput,
 } from "../src/integrations/harness/core/types";
 import type { HostProvider } from "./providers";
@@ -12,6 +14,7 @@ import {
   TURN_FINISHED_ERROR,
   flushDelay,
   parseCommand,
+  type HostEngineOptions,
 } from "./engine";
 import { HostStore } from "./store";
 import { formatSessionTitle } from "../src/features/sessions/model/session";
@@ -22,29 +25,40 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-function setup(harness: "codex" | "claude" = "codex") {
+function setup(
+  harness: "codex" | "claude" = "codex",
+  engineOptions?: HostEngineOptions,
+) {
   const directory = mkdtempSync(join(tmpdir(), "monocode-engine-test-"));
   const store = new HostStore(join(directory, "host.db"));
   const project = store.addProject(directory, "Test");
-  const turns: Array<{ input: SendTurnInput; finish: () => void }> = [];
+  const turns: Array<{
+    input: SendTurnInput;
+    finish: () => void;
+    fail: (error: Error) => void;
+  }> = [];
   const provider: HostProvider = {
     send: vi.fn(
       (input) =>
-        new Promise<void>((resolve) => {
-          turns.push({ input, finish: resolve });
+        new Promise<void>((resolve, reject) => {
+          turns.push({ input, finish: resolve, fail: reject });
         }),
     ),
-    cancel: vi.fn(async () => {
-      turns.at(-1)?.finish();
+    cancel: vi.fn(async (sessionId: string) => {
+      [...turns].reverse().find((t) => t.input.sessionId === sessionId)?.finish();
     }),
-    stop: vi.fn(async () => {
-      turns.at(-1)?.finish();
+    stop: vi.fn(async (sessionId: string) => {
+      [...turns].reverse().find((t) => t.input.sessionId === sessionId)?.finish();
     }),
     bind: vi.fn(),
     approve: vi.fn(),
     answer: vi.fn(),
   };
-  const engine = new HostEngine(store, { codex: provider, claude: provider });
+  const engine = new HostEngine(
+    store,
+    { codex: provider, claude: provider },
+    engineOptions,
+  );
   const created = engine.command({
     type: "create",
     commandId: "create",
@@ -833,7 +847,9 @@ describe("headless session ownership", () => {
   });
 
   it("refuses a message once the agent has finished its turn", async () => {
-    const { engine, store, turns, provider, id } = setup("claude");
+    const { engine, store, turns, provider, id } = setup("claude", {
+      idleProviderTtlMs: 0,
+    });
     provider.steer = vi.fn(async () => {});
     let release!: () => void;
     vi.mocked(provider.stop).mockImplementationOnce(
@@ -1438,5 +1454,622 @@ describe("desktop app access", () => {
     } finally {
       dateNow.mockRestore();
     }
+  });
+});
+
+describe("warm idle provider pool (C2)", () => {
+  it("reuses a warm provider across clean turns without calling stop, then stops on evictProvider and close", async () => {
+    const { engine, store, turns, provider, id } = setup("claude");
+    engine.command({ type: "send", commandId: "t1", sessionId: id, text: "First" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    turns[0].input.onEvent({
+      type: "session.providerBound",
+      providerSessionId: "warm-session-1",
+    });
+    turns[0].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(provider.stop).not.toHaveBeenCalled();
+
+    // Turn 2 reuses the warm provider cleanly.
+    engine.command({ type: "send", commandId: "t2", sessionId: id, text: "Second" });
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    expect(provider.stop).not.toHaveBeenCalled();
+    turns[1].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(provider.stop).not.toHaveBeenCalled();
+
+    // Explicit eviction stops the provider and re-binds the providerSessionId.
+    vi.mocked(provider.bind).mockClear();
+    await engine.evictProvider(id);
+    expect(provider.stop).toHaveBeenCalledTimes(1);
+    expect(provider.stop).toHaveBeenCalledWith(id);
+    expect(provider.bind).toHaveBeenCalledWith(id, "warm-session-1", expect.any(String));
+
+    // Turn 3 warms it again; engine.close() stops it.
+    engine.command({ type: "send", commandId: "t3", sessionId: id, text: "Third" });
+    await vi.waitFor(() => expect(turns).toHaveLength(3));
+    turns[2].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(provider.stop).toHaveBeenCalledTimes(1);
+
+    await engine.close();
+    expect(provider.stop).toHaveBeenCalledTimes(2);
+  });
+
+  it("evicts warm providers on configure changes, launch fingerprint changes, failures, cancel, usageLimit, and session deletion", async () => {
+    const { engine, store, project, turns, provider, id } = setup("claude");
+    let currentAppMcp: AppMcpServerSpec | undefined;
+    let controls = false;
+    engine.setHooks({
+      prepareSend: () => ({ appAccess: true, ...(currentAppMcp ? { appMcp: currentAppMcp } : {}) }),
+      controlsAgents: () => controls,
+    });
+
+    // Warm Turn 1.
+    engine.command({ type: "send", commandId: "w1", sessionId: id, text: "One" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    turns[0].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(provider.stop).toHaveBeenCalledTimes(0);
+
+    // configure changing model evicts immediately.
+    engine.command({
+      type: "configure",
+      commandId: "cfg-1",
+      sessionId: id,
+      model: "claude:other",
+      modelSettings: {},
+      runtimeMode: "supervised",
+    });
+    await vi.waitFor(() => expect(provider.stop).toHaveBeenCalledTimes(1));
+
+    // Warm Turn 2, then launch fingerprint changes via appMcp / controlsAgents on Turn 3.
+    engine.command({ type: "send", commandId: "w2", sessionId: id, text: "Two" });
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    turns[1].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(provider.stop).toHaveBeenCalledTimes(1);
+
+    controls = true;
+    currentAppMcp = {
+      name: "monocode_app",
+      command: "monocode-host",
+      args: ["app-mcp", "thread"],
+      env: { MONOCODE_APP_SESSION: id },
+      autoApprove: true,
+    };
+    engine.command({ type: "send", commandId: "w3", sessionId: id, text: "Three" });
+    await vi.waitFor(() => expect(turns).toHaveLength(3));
+    expect(provider.stop).toHaveBeenCalledTimes(2);
+    expect(turns[2].input.appMcp).toEqual(currentAppMcp);
+    expect(turns[2].input.controlsAgents).toBe(true);
+
+    // Turn 3 fails -> immediately stopped, not kept warm.
+    turns[2].fail(new Error("crash"));
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(provider.stop).toHaveBeenCalledTimes(3);
+
+    // Turn 4 hits usage limit -> immediately stopped.
+    engine.command({ type: "send", commandId: "w4", sessionId: id, text: "Four" });
+    await vi.waitFor(() => expect(turns).toHaveLength(4));
+    turns[3].input.onEvent({ type: "usage.limited", resetsAt: Date.now() + 60_000 });
+    turns[3].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(provider.stop).toHaveBeenCalledTimes(4);
+
+    // Turn 5 is cancelled -> immediately stopped.
+    engine.command({ type: "send", commandId: "w5", sessionId: id, text: "Five" });
+    await vi.waitFor(() => expect(turns).toHaveLength(5));
+    engine.command({ type: "cancel", commandId: "c5", sessionId: id, runId: store.session(id).runId! });
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(provider.stop).toHaveBeenCalledTimes(5);
+
+    // Separate warm session deleted via store.deleteSession -> automatically evicted.
+    const extra = engine.command({
+      type: "create",
+      commandId: "del-create",
+      projectId: project.id,
+      harness: "claude",
+      model: "claude:test",
+      runtimeMode: "supervised",
+    });
+    engine.command({ type: "send", commandId: "del-send", sessionId: extra.sessionId, text: "Hi" });
+    await vi.waitFor(() => expect(turns).toHaveLength(6));
+    turns[5].finish();
+    await vi.waitFor(() => expect(store.session(extra.sessionId).status).toBe("idle"));
+    expect(provider.stop).toHaveBeenCalledTimes(5);
+
+    store.deleteSession(extra.sessionId);
+    await vi.waitFor(() => expect(provider.stop).toHaveBeenCalledWith(extra.sessionId));
+  });
+
+  it("evicts idle providers on TTL expiration and enforces LRU maxIdleProviders cap", async () => {
+    // 1. Short TTL automatic eviction.
+    const ttlSetup = setup("claude", { idleProviderTtlMs: 120, maxIdleProviders: 4 });
+    ttlSetup.engine.command({
+      type: "send",
+      commandId: "ttl-1",
+      sessionId: ttlSetup.id,
+      text: "Warm briefly",
+    });
+    await vi.waitFor(() => expect(ttlSetup.turns).toHaveLength(1));
+    ttlSetup.turns[0].finish();
+    await ttlSetup.engine.afterRun(ttlSetup.id);
+    expect(ttlSetup.store.session(ttlSetup.id).status).toBe("idle");
+    expect(ttlSetup.provider.stop).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(ttlSetup.provider.stop).toHaveBeenCalledWith(ttlSetup.id));
+
+    // 2. LRU eviction when maxIdleProviders = 2.
+    const lru = setup("claude", { idleProviderTtlMs: 60_000, maxIdleProviders: 2 });
+    const sessionA = lru.id;
+    const sessionB = lru.engine.command({
+      type: "create",
+      commandId: "lru-b",
+      projectId: lru.project.id,
+      harness: "claude",
+      model: "claude:test",
+      runtimeMode: "supervised",
+    }).sessionId;
+    const sessionC = lru.engine.command({
+      type: "create",
+      commandId: "lru-c",
+      projectId: lru.project.id,
+      harness: "claude",
+      model: "claude:test",
+      runtimeMode: "supervised",
+    }).sessionId;
+
+    const runClean = async (sid: string, cmd: string) => {
+      const before = lru.turns.length;
+      lru.engine.command({ type: "send", commandId: cmd, sessionId: sid, text: cmd });
+      await vi.waitFor(() => expect(lru.turns).toHaveLength(before + 1));
+      lru.turns.at(-1)!.finish();
+      await vi.waitFor(() => expect(lru.store.session(sid).status).toBe("idle"));
+    };
+
+    await runClean(sessionA, "a1");
+    await runClean(sessionB, "b1");
+    // Touch A again so B becomes least-recently-used.
+    await runClean(sessionA, "a2");
+    expect(lru.provider.stop).not.toHaveBeenCalled();
+
+    // Parking C exceeds cap (2) and evicts B (oldest), keeping A and C warm.
+    await runClean(sessionC, "c1");
+    await vi.waitFor(() => expect(lru.provider.stop).toHaveBeenCalledTimes(1));
+    expect(lru.provider.stop).toHaveBeenCalledWith(sessionB);
+  });
+});
+
+describe("read-only protection, appMcp, steer recovery, approval collision, and store seenTurns", () => {
+  it("accepts read-only in parseCommand and blocks configure escalation for read-only agents (C4, H5.4, CL-07b)", () => {
+    expect(
+      parseCommand({
+        type: "create",
+        commandId: "c-ro",
+        projectId: "p1",
+        harness: "claude",
+        model: "claude:test",
+        runtimeMode: "read-only",
+      }),
+    ).toMatchObject({ runtimeMode: "read-only" });
+    expect(
+      parseCommand({
+        type: "configure",
+        commandId: "cfg-ro",
+        sessionId: "s1",
+        model: "claude:test",
+        modelSettings: {},
+        runtimeMode: "read-only",
+      }),
+    ).toMatchObject({ runtimeMode: "read-only" });
+
+    const { engine, project, id: leadId } = setup("claude");
+    const hookedReadOnly = new Set<string>();
+    engine.setHooks({ isReadOnlySession: (sid) => hookedReadOnly.has(sid) });
+
+    // 1. Child agent created with runtimeMode "read-only" cannot escalate via configure.
+    const roChild = engine.command({
+      type: "create",
+      commandId: "ro-child",
+      projectId: project.id,
+      harness: "claude",
+      model: "claude:test",
+      runtimeMode: "read-only",
+      agentOf: { sessionId: leadId, name: "inspector" },
+    }).sessionId;
+    expect(() =>
+      engine.command({
+        type: "configure",
+        commandId: "ro-escalate",
+        sessionId: roChild,
+        model: "claude:test",
+        modelSettings: {},
+        runtimeMode: "full-access",
+      }),
+    ).toThrow("Cannot change permission mode of a read-only agent");
+
+    // Staying in read-only mode (changing model/settings) is allowed.
+    expect(() =>
+      engine.command({
+        type: "configure",
+        commandId: "ro-model-change",
+        sessionId: roChild,
+        model: "claude:other",
+        modelSettings: { effort: "high" },
+        runtimeMode: "read-only",
+      }),
+    ).not.toThrow();
+
+    // 2. Session flagged via hooks.isReadOnlySession is also protected.
+    const legacyChild = engine.command({
+      type: "create",
+      commandId: "legacy-ro-child",
+      projectId: project.id,
+      harness: "claude",
+      model: "claude:test",
+      runtimeMode: "supervised",
+      agentOf: { sessionId: leadId, name: "legacy" },
+    }).sessionId;
+    hookedReadOnly.add(legacyChild);
+    expect(() =>
+      engine.command({
+        type: "configure",
+        commandId: "legacy-escalate",
+        sessionId: legacyChild,
+        model: "claude:test",
+        modelSettings: {},
+        runtimeMode: "supervised",
+      }),
+    ).toThrow("Cannot change permission mode of a read-only agent");
+
+    // 3. Regular user session (not an agent) in read-only mode CAN switch modes.
+    const userRo = engine.command({
+      type: "create",
+      commandId: "user-ro",
+      projectId: project.id,
+      harness: "claude",
+      model: "claude:test",
+      runtimeMode: "read-only",
+    }).sessionId;
+    expect(() =>
+      engine.command({
+        type: "configure",
+        commandId: "user-ro-switch",
+        sessionId: userRo,
+        model: "claude:test",
+        modelSettings: {},
+        runtimeMode: "supervised",
+      }),
+    ).not.toThrow();
+  });
+
+  it("preserves intent, controlsAgents, and appMcp in continueUndelivered() and blocks appMcp on child agents", async () => {
+    const { engine, store, project, provider, turns, id: leadId } = setup("claude");
+    provider.steer = vi.fn(async () => {
+      throw new TurnNotReadyError("Still starting");
+    });
+    const mcpSpec: AppMcpServerSpec = {
+      name: "monocode_app",
+      command: "monocode-host",
+      args: ["app-mcp", "thread"],
+      env: { MONOCODE_APP_SESSION: leadId },
+      autoApprove: true,
+    };
+    engine.setHooks({
+      prepareSend: () => ({
+        appAccess: true,
+        intent: "plan",
+        appMcp: mcpSpec,
+      }),
+      controlsAgents: (sid) => sid === leadId,
+    });
+
+    engine.command({
+      type: "send",
+      commandId: "lead-plan",
+      sessionId: leadId,
+      text: "Plan work",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    expect(turns[0].input).toMatchObject({
+      intent: "plan",
+      controlsAgents: true,
+      appMcp: mcpSpec,
+    });
+
+    engine.command({
+      type: "steer",
+      commandId: "held-steer",
+      sessionId: leadId,
+      runId: store.session(leadId).runId!,
+      text: "Also verify MCP",
+    });
+    await vi.waitFor(() => expect(provider.steer).toHaveBeenCalledTimes(1));
+
+    // Finish Turn 1; held steer continues as Turn 2 keeping intent, controlsAgents, and appMcp!
+    turns[0].finish();
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    expect(turns[1].input).toMatchObject({
+      text: "Also verify MCP",
+      intent: "plan",
+      controlsAgents: true,
+      appMcp: mcpSpec,
+    });
+    expect(provider.stop).not.toHaveBeenCalled();
+    turns[1].finish();
+    await vi.waitFor(() => expect(store.session(leadId).status).toBe("idle"));
+
+    // Child agent NEVER gets appMcp even if prepareSend returned one.
+    const childId = engine.command({
+      type: "create",
+      commandId: "child-no-mcp",
+      projectId: project.id,
+      harness: "claude",
+      model: "claude:test",
+      runtimeMode: "supervised",
+      agentOf: { sessionId: leadId, name: "worker" },
+    }).sessionId;
+    engine.command({
+      type: "send",
+      commandId: "child-turn",
+      sessionId: childId,
+      text: "Work",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(3));
+    expect(turns[2].input.appMcp).toBeUndefined();
+    expect(turns[2].input.controlsAgents).toBe(false);
+    turns[2].finish();
+  });
+
+  it("prevents cross-turn requestId collision on canRemember approvals (M2.1)", async () => {
+    const { engine, store, provider, turns, id } = setup("claude");
+    // Turn 1: requestId 1 with canRemember: true, approved.
+    engine.command({ type: "send", commandId: "t1", sessionId: id, text: "Turn 1" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    turns[0].input.onEvent({
+      type: "approval.requested",
+      requestId: 1,
+      title: "Run ls",
+      canRemember: true,
+    });
+    engine.command({
+      type: "approve",
+      commandId: "a1",
+      sessionId: id,
+      runId: store.session(id).runId!,
+      requestId: 1,
+      decision: "session",
+    });
+    expect(provider.approve).toHaveBeenLastCalledWith(id, 1, "session");
+    turns[0].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+
+    // Turn 2: reuses requestId 1, this time with canRemember: false.
+    engine.command({ type: "send", commandId: "t2", sessionId: id, text: "Turn 2" });
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    turns[1].input.onEvent({
+      type: "approval.requested",
+      requestId: 1,
+      title: "Run dangerous cmd",
+      canRemember: false,
+    });
+    engine.command({
+      type: "approve",
+      commandId: "a2",
+      sessionId: id,
+      runId: store.session(id).runId!,
+      requestId: 1,
+      decision: "session",
+    });
+    // Must degrade to plain "allow" instead of matching Turn 1's decided block!
+    expect(provider.approve).toHaveBeenLastCalledWith(id, 1, "allow");
+    turns[1].finish();
+  });
+
+  it("returns held steers newest-first on stop/failure, drains on persistence error, suppresses noisy internal steer errors and duplicate session errors, preserves drafts on internal sends, and records resolvedModel (M1.1, M1.3, M1.4, C3)", async () => {
+    const { engine, store, provider, turns, id } = setup("claude");
+    const outcomes: Array<{ commandId: string; outcome: string }> = [];
+    const simulatedMailbox: string[] = [];
+    engine.setHooks({
+      onSteerOutcome: (_sid, commandId, outcome) => {
+        outcomes.push({ commandId, outcome });
+        if (outcome !== "delivered") simulatedMailbox.unshift(commandId);
+      },
+    });
+
+    // 1. Reverse order return on multiple held steers when cancelled (M1.1).
+    provider.steer = vi.fn(async () => {
+      throw new TurnNotReadyError("not ready");
+    });
+    engine.command({ type: "send", commandId: "s1", sessionId: id, text: "Work" });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    const run1 = store.session(id).runId!;
+    engine.command({
+      type: "steer",
+      commandId: "orch1",
+      sessionId: id,
+      runId: run1,
+      text: "Update 1",
+      internal: true,
+    });
+    engine.command({
+      type: "steer",
+      commandId: "orch2",
+      sessionId: id,
+      runId: run1,
+      text: "Update 2",
+      internal: true,
+    });
+    await vi.waitFor(() => expect(provider.steer).toHaveBeenCalled());
+    engine.command({ type: "cancel", commandId: "c1", sessionId: id, runId: run1 });
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    expect(outcomes).toEqual([
+      { commandId: "orch2", outcome: "stopped" },
+      { commandId: "orch1", outcome: "stopped" },
+    ]);
+    // Prepending on each callback restores chronological order [orch1, orch2].
+    expect(simulatedMailbox).toEqual(["orch1", "orch2"]);
+
+    // 2. Internal steer failure in drainSteers does NOT append a noisy session.error block (M1.4).
+    outcomes.length = 0;
+    provider.steer = vi.fn(async () => {
+      throw new Error("steer rejected");
+    });
+    engine.command({ type: "send", commandId: "s2", sessionId: id, text: "Work 2" });
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    engine.command({
+      type: "steer",
+      commandId: "orch-fail",
+      sessionId: id,
+      runId: store.session(id).runId!,
+      text: "Wakeup",
+      internal: true,
+    });
+    await vi.waitFor(() =>
+      expect(outcomes).toEqual([{ commandId: "orch-fail", outcome: "failed" }]),
+    );
+    expect(
+      store.session(id).session.blocks.some((block) => block.notice === "error"),
+    ).toBe(false);
+
+    // Also test session.configChanged -> resolvedModel without causing warm eviction on next turn.
+    turns[1].input.onEvent({
+      type: "session.configChanged",
+      model: "claude:claude-opus-4-6",
+    });
+    expect(engine.resolvedModel(id)).toBe("claude:claude-opus-4-6");
+    expect(store.session(id).session.model).toBe("claude:claude-opus-4-6");
+    turns[1].finish();
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+
+    // 3. Internal send preserves an unsent draft block (C3), and reuses warm provider after configChanged.
+    vi.mocked(provider.stop).mockClear();
+    engine.command({ type: "draft", commandId: "user-draft", sessionId: id, text: "Unsent note" });
+    engine.command({
+      type: "send",
+      commandId: "internal-wake",
+      sessionId: id,
+      text: "[Orchestration update] agent done",
+      internal: true,
+      origin: "orchestration",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(3));
+    expect(provider.stop).not.toHaveBeenCalled();
+    expect(
+      store
+        .session(id)
+        .session.blocks.some((block) => block.id === "user-draft" && block.draft === true),
+    ).toBe(true);
+
+    // 4. Duplicate session.error suppression when provider emits session.error AND throws.
+    turns[2].input.onEvent({
+      type: "session.error",
+      message: "Provider failed cleanly",
+    });
+    turns[2].fail(new Error("Provider failed cleanly"));
+    await vi.waitFor(() => expect(store.session(id).status).toBe("idle"));
+    const errorBlocks = store
+      .session(id)
+      .session.blocks.filter((block) => block.notice === "error");
+    expect(errorBlocks).toHaveLength(1);
+    expect(errorBlocks[0].text).toBe("Provider failed cleanly");
+
+    // 5. Persistence error in active.done .catch() drains active.held via onSteerOutcome("failed") (M1.3).
+    outcomes.length = 0;
+    provider.steer = vi.fn(async () => {
+      throw new TurnNotReadyError("busy");
+    });
+    engine.command({ type: "send", commandId: "s-persist", sessionId: id, text: "Work 4" });
+    await vi.waitFor(() => expect(turns).toHaveLength(4));
+    const run4 = store.session(id).runId!;
+    engine.command({
+      type: "steer",
+      commandId: "leak-1",
+      sessionId: id,
+      runId: run4,
+      text: "Held A",
+      internal: true,
+    });
+    engine.command({
+      type: "steer",
+      commandId: "leak-2",
+      sessionId: id,
+      runId: run4,
+      text: "Held B",
+      internal: true,
+    });
+    await vi.waitFor(() => expect(provider.steer).toHaveBeenCalled());
+    const originalSave = store.save.bind(store);
+    let failedOnce = false;
+    vi.spyOn(store, "save").mockImplementation((value, event) => {
+      if (!failedOnce && (event as { type?: string }).type === "settled") {
+        failedOnce = true;
+        throw new Error("disk full");
+      }
+      return originalSave(value, event);
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      turns[3].finish();
+      await vi.waitFor(() =>
+        expect(outcomes).toEqual([
+          { commandId: "leak-2", outcome: "failed" },
+          { commandId: "leak-1", outcome: "failed" },
+        ]),
+      );
+      await vi.waitFor(() => expect(store.session(id).status).toBe("interrupted"), {
+        timeout: 4_000,
+      });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("persists seenTurns on orchestration_leads and migrates legacy databases idempotently", () => {
+    const dir = mkdtempSync(join(tmpdir(), "monocode-store-seenturns-"));
+    const dbPath = join(dir, "host.db");
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    // Create a legacy DB missing `seen_turns` on `orchestration_leads`.
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE projects (id TEXT PRIMARY KEY, cwd TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), snapshot TEXT NOT NULL);
+      CREATE TABLE orchestration_leads (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 1, wakeups INTEGER NOT NULL DEFAULT 0, full_context_sent INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+    `);
+    legacyDb.prepare("INSERT INTO projects VALUES ('p1', ?, 'P1')").run(dir);
+    legacyDb
+      .prepare("INSERT INTO sessions VALUES ('s1', 'p1', '{}')")
+      .run();
+    legacyDb
+      .prepare("INSERT INTO orchestration_leads VALUES ('s1', 1, 2, 1, 1000)")
+      .run();
+    legacyDb.close();
+
+    // First open migrates `seen_turns` safely.
+    const store1 = new HostStore(dbPath);
+    expect(store1.orchestrationLead("s1")).toMatchObject({
+      sessionId: "s1",
+      enabled: true,
+      wakeups: 2,
+      fullContextSent: true,
+      seenTurns: 0,
+    });
+    expect(store1.orchestrationLeads()[0].seenTurns).toBe(0);
+
+    // Updating seenTurns persists, and subsequent upserts omitting seenTurns preserve it.
+    const updated = store1.upsertOrchestrationLead("s1", { seenTurns: 5 });
+    expect(updated.seenTurns).toBe(5);
+    const preserved = store1.upsertOrchestrationLead("s1", { wakeups: 3 });
+    expect(preserved).toMatchObject({ wakeups: 3, seenTurns: 5 });
+    store1.close();
+
+    // Reopening is idempotent and retains persisted seenTurns.
+    const store2 = new HostStore(dbPath);
+    cleanups.push(() => store2.close());
+    expect(store2.orchestrationLead("s1")).toMatchObject({
+      wakeups: 3,
+      seenTurns: 5,
+    });
   });
 });

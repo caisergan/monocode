@@ -109,12 +109,71 @@ export async function resolveHostWorktreeAsync(
   return actual;
 }
 
+const NOT_A_GIT_REPO_ERROR =
+  'Not a git repository — pass workspace: "shared" to run without a worktree';
+
+function isNotGitRepoError(error: unknown): boolean {
+  const parts = [
+    error instanceof Error ? error.message : String(error),
+    typeof (error as { stderr?: unknown } | null)?.stderr === "string"
+      ? (error as { stderr: string }).stderr
+      : "",
+  ];
+  return /not a git repository/i.test(parts.join("\n"));
+}
+
+/** Validates and resolves a worktree base ref/revspec (branch, tag, commit,
+ *  or revspec such as `HEAD~1` or `origin/main~2`) to a commit SHA. */
+export async function resolveBaseRef(
+  sourceCwd: string,
+  base: string,
+  refs: readonly string[] = [],
+): Promise<string> {
+  if (
+    typeof base !== "string" ||
+    !base.trim() ||
+    base.length > 255 ||
+    base.startsWith("-") ||
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x1f\x7f]/.test(base)
+  ) {
+    throw new Error("Invalid worktree base");
+  }
+  const source =
+    base === "HEAD"
+      ? "HEAD"
+      : (refs.find(
+          (ref) =>
+            ref === `refs/heads/${base}` || ref === `refs/remotes/${base}`,
+        ) ?? base);
+  const target = source.endsWith("^{commit}") ? source : `${source}^{commit}`;
+  try {
+    const { stdout } = await exec(
+      "git",
+      ["rev-parse", "--verify", "--end-of-options", target],
+      options(sourceCwd),
+    );
+    const commit = stdout.trim();
+    if (!commit) throw new Error("Choose an available base branch");
+    return commit;
+  } catch (error) {
+    if (isNotGitRepoError(error)) throw new Error(NOT_A_GIT_REPO_ERROR);
+    throw new Error("Choose an available base branch");
+  }
+}
+
 export async function hostWorktrees(cwd: string): Promise<HostWorktrees> {
-  const { stdout } = await exec(
-    "git",
-    ["worktree", "list", "--porcelain", "-z"],
-    options(cwd),
-  );
+  let stdout: string;
+  try {
+    ({ stdout } = await exec(
+      "git",
+      ["worktree", "list", "--porcelain", "-z"],
+      options(cwd),
+    ));
+  } catch (error) {
+    if (isNotGitRepoError(error)) throw new Error(NOT_A_GIT_REPO_ERROR);
+    throw error;
+  }
   const worktrees = parse(stdout).map((tree) => ({
     ...tree,
     path: available(tree.path) ? realpathSync.native(tree.path) : tree.path,
@@ -147,7 +206,10 @@ export async function createHostWorktree(
   if (
     typeof base !== "string" ||
     base.length > 255 ||
-    typeof existing !== "boolean"
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x1f\x7f]/.test(base) ||
+    typeof existing !== "boolean" ||
+    (!existing && (!base.trim() || base.startsWith("-")))
   )
     throw new Error("Invalid worktree base");
   const listed = await hostWorktrees(cwd);
@@ -168,25 +230,26 @@ export async function createHostWorktree(
   ).stdout
     .split("\n")
     .filter(Boolean);
-  const source = existing
-    ? `refs/heads/${branch}`
-    : base === "HEAD"
-      ? "HEAD"
-      : (refs.find(
-          (ref) =>
-            ref === `refs/heads/${base}` || ref === `refs/remotes/${base}`,
-        ) ??
-        // A commit, as an orchestrator names it for its agents' base.
-        (/^[0-9a-f]{7,64}$/i.test(base) ? base : undefined));
-  if (!source || (existing && !refs.includes(source)))
-    throw new Error("Choose an available base branch");
-  const commit = (
-    await exec(
-      "git",
-      ["rev-parse", "--verify", "--end-of-options", `${source}^{commit}`],
-      options(sourceCwd),
-    )
-  ).stdout.trim();
+  let commit: string;
+  if (existing) {
+    const source = `refs/heads/${branch}`;
+    if (!refs.includes(source))
+      throw new Error("Choose an available base branch");
+    try {
+      commit = (
+        await exec(
+          "git",
+          ["rev-parse", "--verify", "--end-of-options", `${source}^{commit}`],
+          options(sourceCwd),
+        )
+      ).stdout.trim();
+    } catch (error) {
+      if (isNotGitRepoError(error)) throw new Error(NOT_A_GIT_REPO_ERROR);
+      throw new Error("Choose an available base branch");
+    }
+  } else {
+    commit = await resolveBaseRef(sourceCwd, base, refs);
+  }
   await mkdir(listed.defaultRoot, { recursive: true });
   if (existing)
     await exec("git", ["worktree", "add", "--", path, branch], options(cwd));

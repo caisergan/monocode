@@ -184,6 +184,97 @@ describe("app relay", () => {
     const resolved = await Promise.all(pending);
     expect(resolved).toHaveLength(32);
   });
+
+  it("aborts the native handler AbortSignal when the caller socket disconnects (H3)", async () => {
+    const relay = await started();
+    let seenSignal: AbortSignal | undefined;
+    let releaseHandler!: () => void;
+    relay.setHandler(async (call) => {
+      seenSignal = call.signal;
+      await new Promise<void>((resolve) => {
+        releaseHandler = resolve;
+      });
+      return { ok: true, result: { late: true } };
+    });
+
+    const env = relay.environment("lead");
+    const [host, portText] = env.MONOCODE_APP_ENDPOINT.split(":");
+    const socket = createConnection({ host, port: Number(portText) }, () => {
+      socket.write(
+        `${JSON.stringify({
+          session: env.MONOCODE_APP_SESSION,
+          token: env.MONOCODE_APP_TOKEN,
+          requestId: "abort-1",
+          action: "agents.wait",
+          input: {},
+        })}\n`,
+      );
+    });
+    socket.on("error", () => {
+      /* expected when destroyed */
+    });
+
+    const deadline = Date.now() + 2_000;
+    while (!seenSignal && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(seenSignal).toBeDefined();
+    expect(seenSignal!.aborted).toBe(false);
+
+    socket.destroy();
+    const abortDeadline = Date.now() + 2_000;
+    while (!seenSignal!.aborted && Date.now() < abortDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(seenSignal!.aborted).toBe(true);
+    // Resolving after disconnect must not write to the destroyed socket or throw.
+    releaseHandler();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  it("scopes noteFollower, take, and hasActivePoller per device while keeping legacy callers working", async () => {
+    const relay = await started();
+    expect(relay.hasActivePoller("s1")).toBe(false);
+    expect(relay.hasActivePoller("s1", "desktop-a")).toBe(false);
+
+    // Desktop B following the session does NOT count as an active poller for Desktop A.
+    relay.noteFollower("s1", "desktop-b");
+    expect(relay.hasActivePoller("s1", "desktop-b")).toBe(true);
+    expect(relay.hasActivePoller("s1", "desktop-a")).toBe(false);
+    expect(relay.hasActivePoller("s1")).toBe(true);
+
+    // Polling app.pending via take() records the polling deviceId.
+    relay.take("s1", "desktop-a");
+    expect(relay.hasActivePoller("s1", "desktop-a")).toBe(true);
+    expect(relay.hasActivePoller("s1", "desktop-c")).toBe(false);
+
+    // Legacy unattributed noteFollower (no deviceId) matches any ownerDeviceId and window overload.
+    relay.noteFollower("s2");
+    expect(relay.hasActivePoller("s2")).toBe(true);
+    expect(relay.hasActivePoller("s2", "desktop-a")).toBe(true);
+    expect(relay.hasActivePoller("s2", 5_000)).toBe(true);
+  });
+
+  it("invokes onPending listeners when requests enqueue via serve fallback or forward", async () => {
+    const relay = await started();
+    const notified: string[] = [];
+    const unsubscribe = relay.onPending((sessionId) => notified.push(sessionId));
+
+    // Enqueued via serve fallback (no handler).
+    const call = appClient(["agents.list", "--request-id", "sse-1"], relay.environment("lead"));
+    const [request] = await collect(relay, "lead");
+    expect(notified).toEqual(["lead"]);
+    relay.reply("lead", request.id, { ok: true, result: { ok: 1 } });
+    await call;
+
+    // Enqueued via forward().
+    relay.forward("lead", "fwd-1", "agents.open", { sessionId: "child-1" });
+    expect(notified).toEqual(["lead", "lead"]);
+
+    unsubscribe();
+    relay.forward("lead", "fwd-2", "agents.open", { sessionId: "child-2" });
+    expect(notified).toEqual(["lead", "lead"]);
+  });
 });
 
 function findPowerShell(): string | null {
