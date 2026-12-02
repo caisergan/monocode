@@ -1267,3 +1267,50 @@ describe("allow for this session", () => {
     agent.finish();
   });
 });
+
+describe("read-only agents", () => {
+  it("denies every approval a read-only agent asks for without waking its lead", async () => {
+    const s = await setup({ withRelay: false });
+    const leadId = s.createLead("claude", true);
+    const started = (await s.callApp(
+      leadId,
+      "agents.start",
+      {
+        name: "scout",
+        prompt: "Look around",
+        workspace: "shared",
+        runtimeMode: "read-only",
+      },
+      "req-read-only",
+    )) as { ok: true; result: { sessionId: string; runtimeMode: string } };
+    expect(started.result.runtimeMode).toBe("read-only");
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    expect(s.turns[0].input.text).toContain("MonoCode denies every approval");
+    s.turns[0].input.onEvent({
+      type: "approval.requested",
+      requestId: 4,
+      title: "Edit README.md",
+      kind: "edit",
+      callId: "edit-1",
+    });
+    const approve = s.claudeProvider.approve as ReturnType<typeof vi.fn>;
+    await vi.waitFor(() =>
+      expect(approve).toHaveBeenCalledWith(started.result.sessionId, 4, "deny"),
+    );
+    const list = (await s.callApp(leadId, "agents.list", {})) as {
+      ok: true;
+      result: { agents: Array<Record<string, unknown>> };
+    };
+    expect(list.result.agents[0]).toMatchObject({
+      name: "scout",
+      runtimeMode: "read-only",
+      state: "working",
+    });
+    expect(list.result.agents[0].needsInput).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 60));
+    // The lead heard nothing about it.
+    expect(s.turns.filter((t) => t.sessionId === leadId)).toHaveLength(0);
+    expect(s.store.orchestrationAgentBySession(started.result.sessionId)?.readOnly).toBe(true);
+    s.turns[0].finish();
+  });
+});

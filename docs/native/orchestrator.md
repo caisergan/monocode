@@ -92,6 +92,9 @@ When a remote host advertises capability `sessions.orchestration` in
   `approval.canRemember` (and Claude's `remembers`), so `agents.list`
   offers `session` with `sessionAllows`, and the desktop and phone cards offer
   it too; elsewhere `session` is a plain allow.
+- A `read-only` agent runs Supervised (hosts have no read-only mode), and the
+  host denies every approval it asks for without waking the lead, as a local
+  read-only agent's are; `agents.list` shows its `runtimeMode` as `read-only`.
 - A lead's turns run with `controlsAgents`, so a Codex lead's sandbox allows
   the loopback connection `monocode-host app` makes to the host's relay, as a
   local lead's does. Ordinary threads and agents keep the default sandbox.

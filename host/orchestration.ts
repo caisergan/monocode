@@ -228,7 +228,7 @@ export function workerContext(
 ): string {
   const place = branch ? `${checkout} (branch ${branch})` : checkout;
   const modeNote = readOnly
-    ? " Work in read-only mode: inspect without modifying files."
+    ? " Work in read-only mode: inspect without modifying files. MonoCode denies every approval you ask for."
     : "";
   return `You are agent \`${name}\`, started by an orchestrator session in MonoCode. Your checkout is ${place}. Other agents may work in parallel in their own checkouts; touch only what your task needs.${modeNote} Do not push, open pull requests or deploy. The orchestrator reads your final message as your report.`;
 }
@@ -2082,6 +2082,7 @@ export class HostOrchestration {
         status: "queued",
         checkout,
         branch: branch ?? undefined,
+        ...(readOnly ? { readOnly: true } : {}),
         createdAt: now,
         updatedAt: now,
       });
@@ -2359,9 +2360,11 @@ export class HostOrchestration {
           ? { resolvedModel }
           : {}),
         ...(effort ? { effort } : {}),
-        ...(value?.session.runtimeMode
-          ? { runtimeMode: value.session.runtimeMode }
-          : {}),
+        ...(row.readOnly
+          ? { runtimeMode: "read-only" }
+          : value?.session.runtimeMode
+            ? { runtimeMode: value.session.runtimeMode }
+            : {}),
         state,
         ...(since > 0 ? { since } : {}),
         checkout: value?.session.cwd ?? row.checkout,
@@ -2721,6 +2724,10 @@ export class HostOrchestration {
       return;
     }
 
+    // A read-only agent changes nothing: as on the desktop, each approval it
+    // asks for is denied at once, without waking its lead.
+    if (record.readOnly && this.denyApprovals(value)) return;
+
     const queue = this.queues.get(record.agentSessionId);
     const obs = observeHostSession(
       value,
@@ -2816,6 +2823,34 @@ export class HostOrchestration {
     }
 
     this.notifyChange(record.leadSessionId);
+  }
+
+  /** Denies a read-only agent's pending approvals; true when there were any. */
+  private denyApprovals(value: HostSession): boolean {
+    const runId = value.runId;
+    if (value.status !== "running" || !runId) return false;
+    const approvals = extractPendingRequests(value.session).filter(
+      (request) => request.kind === "approval",
+    );
+    if (approvals.length === 0) return false;
+    const sessionId = value.session.id;
+    queueMicrotask(() => {
+      for (const request of approvals) {
+        try {
+          this.options.engine.command({
+            type: "approve",
+            commandId: `orch:read-only:${sessionId}:${runId}:${request.id}`,
+            sessionId,
+            runId,
+            requestId: request.requestId,
+            decision: "deny",
+          });
+        } catch {
+          /* decided or settled meanwhile */
+        }
+      }
+    });
+    return true;
   }
 
   private dropAnswered(leadId: string): void {

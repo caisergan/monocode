@@ -46,6 +46,8 @@ export type OrchestrationAgentRecord = {
   outcome?: "completed" | "failed" | "stopped";
   checkout?: string;
   branch?: string;
+  /** Started read-only: MonoCode denies every approval it asks for. */
+  readOnly?: boolean;
   createdAt: number;
   updatedAt: number;
 };
@@ -103,6 +105,13 @@ export class HostStore {
     if (!leadColumns.some((column) => column.name === "full_context_sent"))
       this.db.exec(
         "ALTER TABLE orchestration_leads ADD COLUMN full_context_sent INTEGER NOT NULL DEFAULT 0",
+      );
+    const agentColumns = this.db
+      .prepare("PRAGMA table_info(orchestration_agents)")
+      .all();
+    if (!agentColumns.some((column) => column.name === "read_only"))
+      this.db.exec(
+        "ALTER TABLE orchestration_agents ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
       );
     this.db
       .prepare("INSERT OR IGNORE INTO metadata VALUES ('environmentId', ?)")
@@ -614,7 +623,7 @@ export class HostStore {
     }
     this.db
       .prepare(
-        "INSERT INTO orchestration_agents (lead_session_id, name, agent_session_id, title, harness, model, status, outcome, checkout, branch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(lead_session_id, name) DO UPDATE SET agent_session_id=excluded.agent_session_id, title=excluded.title, harness=excluded.harness, model=excluded.model, status=excluded.status, outcome=excluded.outcome, checkout=excluded.checkout, branch=excluded.branch, created_at=excluded.created_at, updated_at=excluded.updated_at",
+        "INSERT INTO orchestration_agents (lead_session_id, name, agent_session_id, title, harness, model, status, outcome, checkout, branch, read_only, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(lead_session_id, name) DO UPDATE SET agent_session_id=excluded.agent_session_id, title=excluded.title, harness=excluded.harness, model=excluded.model, status=excluded.status, outcome=excluded.outcome, checkout=excluded.checkout, branch=excluded.branch, read_only=excluded.read_only, created_at=excluded.created_at, updated_at=excluded.updated_at",
       )
       .run(
         record.leadSessionId,
@@ -627,6 +636,7 @@ export class HostStore {
         record.outcome ?? null,
         record.checkout ?? null,
         record.branch ?? null,
+        record.readOnly ? 1 : 0,
         record.createdAt,
         record.updatedAt,
       );
@@ -800,6 +810,7 @@ function toAgentRecord(row: Record<string, unknown>): OrchestrationAgentRecord {
         : (String(row.outcome) as "completed" | "failed" | "stopped"),
     checkout: row.checkout == null ? undefined : String(row.checkout),
     branch: row.branch == null ? undefined : String(row.branch),
+    ...(Number(row.read_only) ? { readOnly: true } : {}),
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
   };
