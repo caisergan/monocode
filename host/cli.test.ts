@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer, type AddressInfo } from "node:net";
 import {
@@ -102,3 +102,59 @@ it(
   },
   process.platform === "win32" ? 60_000 : 20_000,
 );
+
+it("serves stdio MCP via `monocode-host app-mcp thread` and exits cleanly on stdin EOF", async () => {
+  const cli = resolve("build/host/monocode-host.mjs");
+  const child = spawn(process.execPath, [cli, "app-mcp", "thread"], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => (stdout += chunk));
+  child.stderr.on("data", (chunk: string) => (stderr += chunk));
+
+  child.stdin.write(
+    [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2024-11-05" },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+    ].join("\n") + "\n",
+  );
+  child.stdin.end();
+
+  const code = await new Promise<number | null>((resolveExit, rejectExit) => {
+    child.once("error", rejectExit);
+    child.once("exit", (exitCode) => resolveExit(exitCode));
+  });
+
+  expect(code).toBe(0);
+  expect(stderr).not.toMatch(/error|exception|unhandled/i);
+  const frames = stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(frames).toHaveLength(3);
+  expect(frames[0]).toEqual({
+    jsonrpc: "2.0",
+    id: 1,
+    result: {
+      protocolVersion: "2024-11-05",
+      capabilities: { tools: {} },
+      serverInfo: { name: "monocode_app", version: "1.0.0" },
+    },
+  });
+  expect(frames[1]).toMatchObject({
+    jsonrpc: "2.0",
+    id: 2,
+    result: { tools: [{ name: "app" }] },
+  });
+  expect(frames[2]).toEqual({ jsonrpc: "2.0", id: 3, result: {} });
+});

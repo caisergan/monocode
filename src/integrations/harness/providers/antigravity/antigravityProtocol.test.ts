@@ -7,7 +7,7 @@ import * as antigravity from "./antigravityProtocol";
 const providers = [
   { id: "antigravity", protocol: antigravity, mode: antigravity.antigravityModeId,
     blocks: antigravity.antigravityPromptBlocks,
-    modes: ["default", "accept-edits", "auto", "auto"], plan: "plan" },
+    modes: ["default", "default", "accept-edits", "auto", "auto"], plan: "plan" },
 ] as const;
 
 describe.each(providers)("$id ACP protocol", ({ id, protocol, mode, blocks, modes, plan }) => {

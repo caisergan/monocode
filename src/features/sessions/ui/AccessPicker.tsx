@@ -1,5 +1,6 @@
 import {
   ChevronDown,
+  Eye,
   Lock,
   Pencil,
   Shield,
@@ -31,6 +32,7 @@ type Props = {
 const MENU_WIDTH = 288;
 
 const ICONS: Record<RuntimeMode, typeof Lock> = {
+  "read-only": Eye,
   supervised: Lock,
   "auto-accept-edits": Pencil,
   auto: Sparkles,

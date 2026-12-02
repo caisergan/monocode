@@ -2,11 +2,22 @@ import { formatResetDuration } from "../../providers/model/rateLimits";
 import { loadResumeAfterUsageLimit } from "../../settings/model/settings";
 import type { Session, UsageLimit } from "./session";
 
-/** A fallback for adapters that report exhausted accounts as plain errors. */
+const USAGE_LIMIT_PATTERNS: readonly RegExp[] = [
+  // Exhausted subscription / billing quota / credit balance errors.
+  /(?:usage|spending|monthly|weekly|daily)[ _]limit[ _](?:reached|exceeded)|(?:quota|credits?)[ _](?:exceeded|exhausted|depleted)|insufficient[_ ](?:quota|credits)|hit your (?:(?:usage|session) )?limit|reached (?:its|your) usage limit|credit balance is too low/i,
+  // Structured rate-limit / resource-exhaustion error codes (Anthropic, OpenAI, Google/Antigravity, Pi, Hermes).
+  /^\s*rate_limit\s*$/i,
+  /\b(?:rate_limit_(?:error|exceeded|reached)|resource_exhausted)\b/i,
+  /"(?:type|code|error)"\s*:\s*"rate_limit"/i,
+  // Scoped HTTP 429 error formats (avoids matching line numbers, ports, or test assertions).
+  /(?:^\s*(?:\[429\]|429)(?:\s*[:\-]|$)|\bhttp(?:\/\d(?:\.\d)?)?\s+429\b|\b(?:http[\s_]?)?status(?:\s+code|_?code)?\s*[:=\s]\s*429\b|"(?:status|status_?code|http_?status|code)"\s*:\s*429\b|\b(?:api\s+|http\s+)?error(?:\s+code)?(?:\s*[:=]\s*|\s+|\s*\(\s*)429\b)/i,
+  // Scoped rate-limit & throttling error phrases (avoids ordinary prose/filenames).
+  /\btoo many requests\b|\bresource(?:s)?\s+(?:has|have)\s+been\s+exhausted\b|\brate[- ]limited\b|\brate[- ]limit\s+(?:exceeded|reached|hit|error|exhausted)\b|\b(?:exceeded|reached|hit|triggered)\s+(?:the\s+|your\s+|a\s+)?rate[- ]limit\b|(?:^|:\s*)(?:(?:api|provider|model)\s+)?rate[- ]limit(?:\s*[:!.]|\s*$)/i,
+];
+
+/** A fallback for adapters that report exhausted accounts or rate limits as plain errors. */
 export function usageLimitFromError(message: string): UsageLimit | undefined {
-  return /(?:usage|spending|monthly|weekly|daily) limit (?:reached|exceeded)|(?:quota|credits?) (?:exceeded|exhausted|depleted)|insufficient[_ ](?:quota|credits)|hit your (?:usage )?limit|credit balance is too low/i.test(
-    message,
-  )
+  return USAGE_LIMIT_PATTERNS.some((pattern) => pattern.test(message))
     ? {}
     : undefined;
 }

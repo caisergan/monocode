@@ -61,6 +61,8 @@ export function runtimeModeToCodexConfig(
 
 function baseCodexConfig(mode: RuntimeMode): CodexThreadConfig {
   switch (mode) {
+    // Temporary exhaustive fallback until Wave 2 implements native read-only per provider.
+    case "read-only":
     case "supervised":
       return {
         approvalPolicy: "untrusted",
