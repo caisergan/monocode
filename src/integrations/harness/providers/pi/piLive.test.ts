@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   resolveBinary: vi.fn(),
   spawnChild: vi.fn(),
   killChild: vi.fn(),
+  writeChild: vi.fn(),
   frames: [] as Array<(record: Record<string, unknown>) => void>,
 }));
 
@@ -16,7 +17,7 @@ vi.mock("../../core/child", () => ({
   spawnChild: mocks.spawnChild,
   unwatchChild: vi.fn(),
   watchChild: vi.fn(),
-  writeChild: vi.fn(),
+  writeChild: mocks.writeChild,
 }));
 
 vi.mock("./piClient", () => ({
@@ -35,7 +36,13 @@ vi.mock("./piClient", () => ({
   },
 }));
 
-import { compactPiContext, sendPiTurn, steerPiTurn, stopPiSession } from "./pi";
+import {
+  compactPiContext,
+  respondPiQuestion,
+  sendPiTurn,
+  steerPiTurn,
+  stopPiSession,
+} from "./pi";
 import { TurnNotReadyError, type HarnessEvent } from "../../core/types";
 
 describe("Pi live session", () => {
@@ -45,10 +52,12 @@ describe("Pi live session", () => {
     mocks.resolveBinary.mockReset();
     mocks.spawnChild.mockReset();
     mocks.killChild.mockReset();
+    mocks.writeChild.mockReset();
     mocks.frames.length = 0;
     mocks.resolveBinary.mockResolvedValue({ path: "/fake/pi" });
     mocks.spawnChild.mockResolvedValue(undefined);
     mocks.killChild.mockResolvedValue(undefined);
+    mocks.writeChild.mockResolvedValue(undefined);
     mocks.request.mockImplementation(
       async (command: Record<string, unknown>) => {
         if (command.type === "get_state") {
@@ -249,5 +258,415 @@ describe("Pi live session", () => {
     // It runs as the next turn, so Pi must not read it from its queue too.
     expect(mocks.request).toHaveBeenCalledWith({ type: "clear_queue" });
     await stopPiSession("pi-steer");
+  });
+
+  it("applies modelSettings.thinking on fresh Pi spawns instead of dropping it", async () => {
+    mocks.request.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "get_state") {
+        return {
+          data: {
+            sessionId: "pi_think",
+            model: {
+              provider: "openai-codex",
+              id: "gpt-5.4",
+              contextWindow: 200_000,
+            },
+            thinkingLevel: "medium",
+          },
+        };
+      }
+      return { data: {} };
+    });
+    const turn = sendPiTurn({
+      sessionId: "pi-thinking-fresh",
+      cwd: "/repo",
+      model: "pi:openai-codex/gpt-5.4",
+      modelSettings: { thinking: "xhigh" },
+      runtimeMode: "supervised",
+      text: "Think deeply",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "prompt" }),
+        15_000,
+      ),
+    );
+    expect(mocks.spawnChild).toHaveBeenCalledWith(
+      "pi-thinking-fresh",
+      "/fake/pi",
+      ["--mode", "rpc", "--model", "openai-codex/gpt-5.4", "--thinking", "xhigh"],
+      "/repo",
+      undefined,
+      "pi",
+    );
+    expect(mocks.request).toHaveBeenCalledWith({
+      type: "set_thinking_level",
+      level: "xhigh",
+    });
+    mocks.frames[0]!({ type: "agent_settled" });
+    await turn;
+    await stopPiSession("pi-thinking-fresh");
+  });
+
+  it("reads thinkingLevel from get_state and skips redundant set_thinking_level when already matching", async () => {
+    mocks.request.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "get_state") {
+        return {
+          data: {
+            sessionId: "pi_think_synced",
+            model: { provider: "openai-codex", id: "gpt-5.4", contextWindow: 200_000 },
+            thinkingLevel: "xhigh",
+          },
+        };
+      }
+      return { data: {} };
+    });
+    await compactPiContext({
+      sessionId: "pi-thinking-synced",
+      cwd: "/repo",
+      model: "pi:openai-codex/gpt-5.4",
+      modelSettings: { thinking: "xhigh" },
+      runtimeMode: "supervised",
+      onEvent: () => undefined,
+    });
+    expect(mocks.request).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "set_thinking_level" }),
+    );
+    await compactPiContext({
+      sessionId: "pi-thinking-synced",
+      cwd: "/repo",
+      model: "pi:openai-codex/gpt-5.4",
+      modelSettings: { thinking: "low" },
+      runtimeMode: "supervised",
+      onEvent: () => undefined,
+    });
+    expect(mocks.request).toHaveBeenCalledWith({
+      type: "set_thinking_level",
+      level: "low",
+    });
+    await stopPiSession("pi-thinking-synced");
+  });
+
+  it("rejects steer with TurnNotReadyError and clears queue when turn ends while rpc.request is in flight", async () => {
+    let resolveSteer!: (value: unknown) => void;
+    mocks.request.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "get_state") {
+        return { data: { sessionId: "pi_inflight", model: { contextWindow: 200_000 } } };
+      }
+      if (command.type === "steer") {
+        return new Promise((resolve) => {
+          resolveSteer = resolve;
+        });
+      }
+      return { data: {} };
+    });
+    const turn = sendPiTurn({
+      sessionId: "pi-steer-inflight",
+      cwd: "/repo",
+      model: "pi:default",
+      runtimeMode: "supervised",
+      text: "Work",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "prompt" }),
+        15_000,
+      ),
+    );
+
+    const steer = steerPiTurn({
+      sessionId: "pi-steer-inflight",
+      cwd: "/repo",
+      model: "pi:default",
+      text: "Just missed it",
+    });
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith({
+        type: "steer",
+        message: "Just missed it",
+      }),
+    );
+
+    // Turn finishes while the steer RPC is still in flight.
+    mocks.frames[0]!({ type: "agent_settled" });
+    await turn;
+
+    // Now the late RPC ack arrives — steer MUST reject and clear_queue.
+    resolveSteer({ data: { disposition: "queued" } });
+    await expect(steer).rejects.toBeInstanceOf(TurnNotReadyError);
+    expect(mocks.request).toHaveBeenCalledWith({ type: "clear_queue" });
+    await stopPiSession("pi-steer-inflight");
+  });
+
+  it("rejects steer upfront with TurnNotReadyError while the turn is settling", async () => {
+    let resolveStats!: (value: unknown) => void;
+    mocks.request.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "get_state") {
+        return { data: { sessionId: "pi_settling", model: { contextWindow: 200_000 } } };
+      }
+      if (command.type === "get_session_stats") {
+        return new Promise((resolve) => {
+          resolveStats = resolve;
+        });
+      }
+      return { data: {} };
+    });
+    const turn = sendPiTurn({
+      sessionId: "pi-steer-settling",
+      cwd: "/repo",
+      model: "pi:default",
+      runtimeMode: "supervised",
+      text: "Work",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "prompt" }),
+        15_000,
+      ),
+    );
+
+    // Enter live.settling (get_session_stats is pending).
+    mocks.frames[0]!({ type: "agent_settled" });
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(
+        { type: "get_session_stats" },
+        4_000,
+      ),
+    );
+
+    await expect(
+      steerPiTurn({
+        sessionId: "pi-steer-settling",
+        cwd: "/repo",
+        model: "pi:default",
+        text: "During settle",
+      }),
+    ).rejects.toBeInstanceOf(TurnNotReadyError);
+    expect(mocks.request).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "steer" }),
+    );
+
+    resolveStats({ data: {} });
+    await turn;
+    await stopPiSession("pi-steer-settling");
+  });
+
+  it("handles async queue_update arriving immediately after the steer RPC reply", async () => {
+    const queue: string[] = [];
+    mocks.request.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "get_state") {
+        return { data: { sessionId: "pi_async_q", model: { contextWindow: 200_000 } } };
+      }
+      if (command.type === "steer") {
+        // Reply FIRST, emit queue_update asynchronously on a later tick.
+        const msg = String(command.message);
+        queue.push(msg);
+        setTimeout(() => {
+          mocks.frames[0]?.({
+            type: "queue_update",
+            steering: [...queue],
+            followUp: [],
+          });
+        }, 10);
+        return { data: { disposition: "queued" } };
+      }
+      return { data: {} };
+    });
+
+    const turn = sendPiTurn({
+      sessionId: "pi-steer-async-queue",
+      cwd: "/repo",
+      model: "pi:default",
+      runtimeMode: "supervised",
+      text: "Work",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "prompt" }),
+        15_000,
+      ),
+    );
+
+    let readSettled = false;
+    const read = steerPiTurn({
+      sessionId: "pi-steer-async-queue",
+      cwd: "/repo",
+      model: "pi:default",
+      text: "Async queued",
+    }).then(() => {
+      readSettled = true;
+    });
+
+    // After queue_update arrives at 10ms, steer MUST still wait until Pi reads it.
+    await new Promise((r) => setTimeout(r, 30));
+    expect(readSettled).toBe(false);
+
+    // Pi dequeues and reads it -> resolves!
+    queue.shift();
+    mocks.frames[0]!({ type: "queue_update", steering: [...queue], followUp: [] });
+    await read;
+    expect(readSettled).toBe(true);
+
+    // Second steer with async queue_update that is never read before agent_settled.
+    const unread = steerPiTurn({
+      sessionId: "pi-steer-async-queue",
+      cwd: "/repo",
+      model: "pi:default",
+      text: "Async unread",
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    mocks.frames[0]!({ type: "agent_settled" });
+    await expect(unread).rejects.toBeInstanceOf(TurnNotReadyError);
+    await turn;
+    expect(mocks.request).toHaveBeenCalledWith({ type: "clear_queue" });
+    await stopPiSession("pi-steer-async-queue");
+  });
+
+  it("routes Pi extension select/input/editor requests to question.asked and respondPiQuestion", async () => {
+    const events: HarnessEvent[] = [];
+    const turn = sendPiTurn({
+      sessionId: "pi-questions",
+      cwd: "/repo",
+      model: "pi:default",
+      runtimeMode: "supervised",
+      text: "Ask me",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "prompt" }),
+        15_000,
+      ),
+    );
+    const frame = mocks.frames[0]!;
+
+    // 1. select question (with ANSI option text preserved on reply)
+    frame({
+      type: "extension_ui_request",
+      id: "pi-select-1",
+      method: "select",
+      title: "Pick target",
+      options: ["dev", "\u001b[32mprod\u001b[0m"],
+    });
+    const selectAsked = events.find(
+      (event): event is Extract<HarnessEvent, { type: "question.asked" }> =>
+        event.type === "question.asked",
+    );
+    expect(selectAsked).toBeDefined();
+    expect(selectAsked?.questions[0]?.options.map((o) => o.label)).toEqual([
+      "dev",
+      "prod",
+    ]);
+    respondPiQuestion("pi-questions", selectAsked!.requestId, {
+      kind: "answered",
+      answers: { "pi-select-1": ["1"] },
+    });
+    await vi.waitFor(() =>
+      expect(mocks.writeChild).toHaveBeenCalledWith(
+        "pi-questions",
+        JSON.stringify({
+          type: "extension_ui_response",
+          id: "pi-select-1",
+          value: "\u001b[32mprod\u001b[0m",
+        }),
+      ),
+    );
+
+    // 2. input question + cancel request from Pi
+    frame({
+      type: "extension_ui_request",
+      id: "pi-input-2",
+      method: "input",
+      title: "Enter note",
+    });
+    const inputAsked = events
+      .filter(
+        (event): event is Extract<HarnessEvent, { type: "question.asked" }> =>
+          event.type === "question.asked",
+      )
+      .at(-1);
+    expect(inputAsked?.title).toBe("Enter note");
+    frame({
+      type: "extension_ui_request",
+      id: "pi-input-2",
+      method: "cancel",
+    });
+    await vi.waitFor(() =>
+      expect(mocks.writeChild).toHaveBeenCalledWith(
+        "pi-questions",
+        JSON.stringify({
+          type: "extension_ui_response",
+          id: "pi-input-2",
+          cancelled: true,
+        }),
+      ),
+    );
+    expect(events).toContainEqual({
+      type: "question.resolved",
+      requestId: inputAsked!.requestId,
+      decision: "skipped",
+    });
+
+    mocks.frames[0]!({ type: "agent_settled" });
+    await turn;
+    await stopPiSession("pi-questions");
+  });
+
+  it("spawns Pi with read-only tools for runtimeMode read-only and respawns when mode changes", async () => {
+    await compactPiContext({
+      sessionId: "pi-readonly",
+      cwd: "/repo",
+      model: "pi:default",
+      runtimeMode: "read-only",
+      onEvent: () => undefined,
+    });
+    expect(mocks.spawnChild).toHaveBeenLastCalledWith(
+      "pi-readonly",
+      "/fake/pi",
+      ["--mode", "rpc", "--tools", "read,grep,find,ls"],
+      "/repo",
+      undefined,
+      "pi",
+    );
+
+    // Switching back to supervised respawns without --tools restriction (while resuming session).
+    const turn = sendPiTurn({
+      sessionId: "pi-readonly",
+      cwd: "/repo",
+      model: "pi:default",
+      runtimeMode: "supervised",
+      text: "Edit now",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await vi.waitFor(() =>
+      expect(mocks.spawnChild).toHaveBeenCalledTimes(2),
+    );
+    expect(mocks.spawnChild).toHaveBeenLastCalledWith(
+      "pi-readonly",
+      "/fake/pi",
+      ["--mode", "rpc", "--session", "pi_session"],
+      "/repo",
+      undefined,
+      "pi",
+    );
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "prompt" }),
+        15_000,
+      ),
+    );
+    mocks.frames.at(-1)!({ type: "agent_settled" });
+    await turn;
+    await stopPiSession("pi-readonly");
   });
 });

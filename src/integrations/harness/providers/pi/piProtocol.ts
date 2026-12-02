@@ -150,6 +150,8 @@ export function buildPiSpawnArgs(
     /** Titles and other one-shot prompts: no tools, skills, or project context. */
     isolated?: boolean;
     plan?: boolean;
+    readOnly?: boolean;
+    thinking?: string;
   },
 ): string[] {
   const args = ["--mode", "rpc"];
@@ -157,7 +159,7 @@ export function buildPiSpawnArgs(
   if (input.isolated || input.noExtensions) args.push("--no-extensions");
   if (input.isolated) {
     args.push(...flavor.isolateFlags);
-  } else if (input.plan) {
+  } else if (input.plan || input.readOnly) {
     args.push("--tools", flavor.planTools.join(","));
   }
   if (input.resume?.trim()) {
@@ -165,6 +167,9 @@ export function buildPiSpawnArgs(
   }
   const model = input.model?.trim();
   if (model) args.push("--model", model);
+  if (!input.isolated && isPiThinkingLevel(input.thinking)) {
+    args.push("--thinking", input.thinking);
+  }
   return args;
 }
 

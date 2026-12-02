@@ -75,6 +75,7 @@ export async function discoverHermesModels(
             clientCapabilities: {
               fs: { readTextFile: false, writeTextFile: false },
               terminal: false,
+              session: { configOptions: { boolean: {} } },
             },
             clientInfo: { name: "monocode", version: "0.1.0" },
           },

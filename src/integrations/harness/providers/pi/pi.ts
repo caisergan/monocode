@@ -4,6 +4,7 @@ import {
   compactContext,
   forgetSession,
   respondApproval,
+  respondQuestion,
   rewindLastTurn,
   sendTurn,
   setPiBinaryResolver as setFlavorBinaryResolver,
@@ -19,6 +20,7 @@ import type {
   SendTurnInput,
   SteerTurnInput,
 } from "../../core/types";
+import type { UserQuestionReply } from "../../../../features/sessions/model/userQuestion";
 
 /**
  * Live Pi adapter. Spawns `pi --mode rpc` with the user's config and extensions
@@ -49,6 +51,14 @@ export function respondPiApproval(
   decision: ApprovalDecision,
 ): void {
   respondApproval(PI_FLAVOR, sessionId, requestId, decision);
+}
+
+export function respondPiQuestion(
+  sessionId: string,
+  requestId: number,
+  reply: UserQuestionReply,
+): void {
+  respondQuestion(PI_FLAVOR, sessionId, requestId, reply);
 }
 
 export function cancelPiTurn(sessionId: string): Promise<void> {

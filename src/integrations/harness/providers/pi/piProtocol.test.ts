@@ -72,8 +72,14 @@ describe("buildPiSpawnArgs", () => {
     ]);
   });
 
-  it("limits plan turns to each flavor's read-only tools", () => {
+  it("limits plan and read-only turns to each flavor's read-only tools", () => {
     expect(buildPiSpawnArgs(PI_FLAVOR, { plan: true })).toEqual([
+      "--mode",
+      "rpc",
+      "--tools",
+      "read,grep,find,ls",
+    ]);
+    expect(buildPiSpawnArgs(PI_FLAVOR, { readOnly: true })).toEqual([
       "--mode",
       "rpc",
       "--tools",
@@ -85,6 +91,34 @@ describe("buildPiSpawnArgs", () => {
       "--tools",
       "read,grep,glob,lsp",
     ]);
+    expect(buildPiSpawnArgs(OMP_FLAVOR, { readOnly: true })).toEqual([
+      "--mode",
+      "rpc",
+      "--tools",
+      "read,grep,glob,lsp",
+    ]);
+  });
+
+  it("passes valid --thinking levels on non-isolated spawns and ignores invalid ones", () => {
+    expect(buildPiSpawnArgs(PI_FLAVOR, { thinking: "xhigh" })).toEqual([
+      "--mode",
+      "rpc",
+      "--thinking",
+      "xhigh",
+    ]);
+    expect(buildPiSpawnArgs(OMP_FLAVOR, { thinking: "max" })).toEqual([
+      "--mode",
+      "rpc",
+      "--thinking",
+      "max",
+    ]);
+    expect(buildPiSpawnArgs(PI_FLAVOR, { thinking: "enormous" })).toEqual([
+      "--mode",
+      "rpc",
+    ]);
+    expect(
+      buildPiSpawnArgs(PI_FLAVOR, { isolated: true, thinking: "xhigh" }),
+    ).not.toContain("--thinking");
   });
 
   it("uses omp's renamed resume and context flags", () => {
