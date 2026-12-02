@@ -68,6 +68,7 @@ async function setup(options: {
   git?: boolean;
   steerable?: boolean;
   withRelay?: boolean;
+  withPi?: boolean;
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "monocode-orch-test-"));
   const repoDir = join(directory, "repo");
@@ -124,7 +125,10 @@ async function setup(options: {
     codex: claudeProvider,
     grok: grokProvider,
   };
-  const providers: RemoteProvider[] = ["claude", "codex", "grok"];
+  if (options.withPi) providersMap.pi = claudeProvider;
+  const providers: RemoteProvider[] = options.withPi
+    ? ["claude", "codex", "grok", "pi"]
+    : ["claude", "codex", "grok"];
   const engine = new HostEngine(store, providersMap);
   const project = await engine.openProject(repoDir);
 
@@ -172,6 +176,14 @@ async function setup(options: {
           harness: "grok",
           name: "Grok 4.6",
           nativeId: "grok-4.6",
+        },
+      ],
+      pi: [
+        {
+          id: "pi:deepseek/deepseek-v4",
+          harness: "pi",
+          name: "DeepSeek V4",
+          nativeId: "deepseek/deepseek-v4",
         },
       ],
     },
@@ -1277,6 +1289,47 @@ describe("allow for this session", () => {
 });
 
 describe("read-only agents", () => {
+  it("runs a read-only Pi agent with read-only tools on every turn", async () => {
+    const s = await setup({ withRelay: false, withPi: true });
+    const leadId = s.createLead("claude", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      {
+        name: "reader",
+        prompt: "Read the code",
+        harness: "pi",
+        workspace: "shared",
+        runtimeMode: "read-only",
+      },
+      "req-pi-read-only",
+    );
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "writer", prompt: "Write the code", harness: "pi", workspace: "shared" },
+      "req-pi-writer",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    const reader = s.turns.find((t) => t.input.text.includes("Read the code"))!;
+    const writer = s.turns.find((t) => t.input.text.includes("Write the code"))!;
+    expect(reader.input.intent).toBe("plan");
+    expect(writer.input.intent).toBeUndefined();
+    reader.finish();
+    writer.finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(reader.sessionId).status).toBe("idle"),
+    );
+    await s.callApp(leadId, "agents.prompt", { name: "reader", prompt: "And the tests" });
+    await vi.waitFor(() =>
+      expect(s.turns.some((t) => t.input.text === "And the tests")).toBe(true),
+    );
+    expect(s.turns.find((t) => t.input.text === "And the tests")!.input.intent).toBe(
+      "plan",
+    );
+    s.turns.forEach((turn) => turn.finish());
+  });
+
   it("denies every approval a read-only agent asks for without waking its lead", async () => {
     const s = await setup({ withRelay: false });
     const leadId = s.createLead("claude", true);

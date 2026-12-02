@@ -668,6 +668,18 @@ export function answeredTurns(session: Session): number {
   return answered;
 }
 
+/** Harnesses whose read-only agent runs with read-only tools (plan intent),
+ *  as it does on the desktop: Pi and OMP ask for no approvals that MonoCode
+ *  could deny, so only their tool list keeps them from changing files. */
+const PLAN_READ_ONLY = new Set<string>(["pi", "omp"]);
+
+function agentIntent(
+  readOnly: boolean | undefined,
+  harness: string,
+): { intent?: "plan" } {
+  return readOnly && PLAN_READ_ONLY.has(harness) ? { intent: "plan" } : {};
+}
+
 function finalMessageOf(session: Session): string {
   const start = latestTurnStartIndex(session.blocks);
   const turn = session.blocks.slice(start);
@@ -2238,6 +2250,7 @@ export class HostOrchestration {
         text: prompt,
         context: workerContext(name, checkout, branch, readOnly),
         appAccess: false,
+        ...agentIntent(readOnly, harness),
       });
 
       const result: Record<string, unknown> = {
@@ -2682,6 +2695,7 @@ export class HostOrchestration {
         sessionId: agent.agentSessionId,
         text: prompt,
         appAccess: false,
+        ...agentIntent(agent.readOnly, value.session.harness),
       });
       return { name, sessionId: agent.agentSessionId, delivered: "turn" };
     }
@@ -2901,6 +2915,7 @@ export class HostOrchestration {
           sessionId: record.agentSessionId,
           text: nextPrompt,
           appAccess: false,
+          ...agentIntent(record.readOnly, value.session.harness),
         });
         return;
       } catch {

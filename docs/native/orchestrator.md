@@ -95,6 +95,9 @@ When a remote host advertises capability `sessions.orchestration` in
 - A `read-only` agent runs Supervised (hosts have no read-only mode), and the
   host denies every approval it asks for without waking the lead, as a local
   read-only agent's are; `agents.list` shows its `runtimeMode` as `read-only`.
+  Pi and OMP ask for no approvals, so their read-only agents also run every
+  turn with plan intent, which starts them with read-only tools
+  (`read,grep,find,ls`; OMP `read,grep,glob,lsp`), as on the desktop.
 - A lead's turns run with `controlsAgents`, so a Codex lead's sandbox allows
   the loopback connection `monocode-host app` makes to the host's relay, as a
   local lead's does. Ordinary threads and agents keep the default sandbox.
