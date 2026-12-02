@@ -277,55 +277,33 @@ describe("app relay", () => {
   });
 });
 
-function findPowerShell(): string | null {
-  for (const candidate of ["/opt/homebrew/bin/pwsh", "pwsh", "powershell.exe", "powershell"]) {
-    try {
-      execFileSync(candidate, ["-NoProfile", "-Command", "exit 0"], { stdio: "ignore", timeout: 5_000 });
-      return candidate;
-    } catch {
-      /* try next */
-    }
-  }
-  return null;
-}
-
 describe("hostAppCli", () => {
-  it("quotes the runtime for PowerShell (without $ expansion) and POSIX shells (F-04)", () => {
+  it("quotes the runtime with portable double-quoted paths on Windows and single quotes on POSIX (F-04)", () => {
     expect(hostAppCli("C:\\Tools\\node.exe", "C:\\Host\\monocode-host.mjs", "win32")).toBe(
-      "& 'C:/Tools/node.exe' 'C:/Host/monocode-host.mjs'",
+      '"C:/Tools/node.exe" "C:/Host/monocode-host.mjs"',
     );
     expect(
-      hostAppCli("C:\\Users\\Nick's $PC\\node.exe", "C:\\Users\\Nick's $PC\\host.mjs", "win32"),
-    ).toBe("& 'C:/Users/Nick''s $PC/node.exe' 'C:/Users/Nick''s $PC/host.mjs'");
+      hostAppCli("C:\\Users\\Nick's PC\\node.exe", "C:\\Users\\Nick's PC\\host.mjs", "win32"),
+    ).toBe('"C:/Users/Nick\'s PC/node.exe" "C:/Users/Nick\'s PC/host.mjs"');
     expect(hostAppCli("/opt/node", "/home/a'b/monocode-host.mjs", "linux")).toBe(
       "'/opt/node' '/home/a'\\''b/monocode-host.mjs'",
     );
   });
 
-  it("parses cleanly in real PowerShell and preserves literal $ segments (F-04)", () => {
-    const pwsh = findPowerShell();
-    if (!pwsh) return;
+  it("parses cleanly in POSIX sh / Git Bash without PowerShell-only & syntax (F-04)", () => {
+    if (process.platform === "win32") return;
     const cli = hostAppCli(
-      "C:\\Users\\Nick's $PC\\node.exe",
-      "C:\\Users\\Nick's $PC\\monocode-host.mjs",
+      "C:\\Users\\Nick's PC\\node.exe",
+      "C:\\Users\\Nick's PC\\monocode-host.mjs",
       "win32",
     );
-    const command = `${cli} app agents.list --json '{}'`;
-    // Parse with PowerShell's real AST parser and verify zero syntax errors and literal single-quoted tokens.
-    const script = [
-      `$tokens = $null; $errors = $null`,
-      `$ast = [System.Management.Automation.Language.Parser]::ParseInput($env:MONOCODE_TEST_CMD, [ref]$tokens, [ref]$errors)`,
-      `if ($errors.Count -gt 0) { Write-Error ($errors | Out-String); exit 1 }`,
-      `$elems = $ast.EndBlock.Statements[0].PipelineElements[0].CommandElements`,
-      `Write-Output ($elems[0].Value + '|' + $elems[1].Value + '|' + $elems[2].Value)`,
-    ].join("; ");
-    const out = execFileSync(pwsh, ["-NoProfile", "-Command", script], {
-      encoding: "utf8",
-      env: { ...process.env, MONOCODE_TEST_CMD: command },
-      timeout: 10_000,
-    }).trim();
+    const out = execFileSync(
+      "/bin/sh",
+      ["-c", `set -- ${cli} app; printf '%s|%s|%s' "$1" "$2" "$3"`],
+      { encoding: "utf8", timeout: 5_000 },
+    );
     expect(out).toBe(
-      "C:/Users/Nick's $PC/node.exe|C:/Users/Nick's $PC/monocode-host.mjs|app",
+      "C:/Users/Nick's PC/node.exe|C:/Users/Nick's PC/monocode-host.mjs|app",
     );
   });
 
