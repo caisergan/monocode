@@ -47,7 +47,7 @@ import {
   isEditTool,
 } from "../src/integrations/harness/core/preview";
 import type { AppRelay, AppResponse } from "./app-relay";
-import type { HostEngine } from "./engine";
+import type { HostEngine, SteerOutcome } from "./engine";
 import { isChatsProjectId, type OrchestrationAgentRecord } from "./store";
 import { createHostWorktree, hostWorktrees } from "./git-worktrees";
 
@@ -292,6 +292,12 @@ type LeadRuntime = {
   heldWakeups: boolean;
   delivering: boolean;
   retryTimer?: ReturnType<typeof setTimeout>;
+  /** Updates steered into a running lead turn that the agent has not taken
+   *  yet, by steer command ID. They go back to the mailbox if it never does. */
+  inFlight: Map<string, AgentEvent[]>;
+  /** A run whose agent refused a steered update: later updates wait for the
+   *  turn to end and go out as a new turn. */
+  noSteerRunId?: string;
 };
 
 type FollowUpQueue = {
@@ -1066,6 +1072,8 @@ export class HostOrchestration {
         if (rt) rt.heldWakeups = false;
       },
       prepareSend: (session, command) => this.prepareSend(session, command),
+      onSteerOutcome: (sessionId, commandId, outcome) =>
+        this.onSteerOutcome(sessionId, commandId, outcome),
     });
     this.options.relay?.setHandler((call) => this.handleAppCall(call));
     this.stopListening = this.options.engine.store.onSessionChange((id) =>
@@ -1106,7 +1114,13 @@ export class HostOrchestration {
   private leadRuntime(leadId: string): LeadRuntime {
     let rt = this.leads.get(leadId);
     if (!rt) {
-      rt = { mailbox: [], waits: [], heldWakeups: false, delivering: false };
+      rt = {
+        mailbox: [],
+        waits: [],
+        heldWakeups: false,
+        delivering: false,
+        inFlight: new Map(),
+      };
       this.leads.set(leadId, rt);
     }
     return rt;
@@ -1566,6 +1580,7 @@ export class HostOrchestration {
     const rt = this.leadRuntime(leadSessionId);
     rt.heldWakeups = true;
     rt.mailbox = [];
+    rt.inFlight.clear();
     clearTimeout(rt.retryTimer);
     rt.retryTimer = undefined;
 
@@ -2863,7 +2878,10 @@ export class HostOrchestration {
     const harness = lead.session.harness as RemoteProvider;
     const running = lead.status === "running";
     const canSteerRunning =
-      running && !!lead.runId && this.options.engine.canSteer(harness);
+      running &&
+      !!lead.runId &&
+      lead.runId !== rt.noSteerRunId &&
+      this.options.engine.canSteer(harness);
 
     if (running && !canSteerRunning) {
       // Wait for the lead's current turn to finish; onSessionChange retries.
@@ -2880,15 +2898,22 @@ export class HostOrchestration {
     try {
       store.upsertOrchestrationLead(leadId, { wakeups: nextWakeups });
       if (canSteerRunning && lead.runId) {
-        this.options.engine.command({
-          type: "steer",
-          commandId: `orch:wake:${leadId}:${randomUUID()}`,
-          sessionId: leadId,
-          runId: lead.runId,
-          text,
-          internal: true,
-          origin: "orchestration",
-        });
+        const commandId = `orch:wake:${leadId}:${randomUUID()}`;
+        rt.inFlight.set(commandId, events);
+        try {
+          this.options.engine.command({
+            type: "steer",
+            commandId,
+            sessionId: leadId,
+            runId: lead.runId,
+            text,
+            internal: true,
+            origin: "orchestration",
+          });
+        } catch (error) {
+          rt.inFlight.delete(commandId);
+          throw error;
+        }
       } else {
         this.options.engine.command({
           type: "send",
@@ -2915,6 +2940,42 @@ export class HostOrchestration {
     } finally {
       rt.delivering = false;
     }
+  }
+
+  /** A steered update the lead's agent never took goes back to the mailbox:
+   * after a stop it waits for the user, otherwise it goes out again (as a new
+   * turn once the current one ends). */
+  private onSteerOutcome(
+    leadId: string,
+    commandId: string,
+    outcome: SteerOutcome,
+  ): void {
+    const rt = this.leads.get(leadId);
+    const events = rt?.inFlight.get(commandId);
+    if (!rt || !events) return;
+    rt.inFlight.delete(commandId);
+    if (outcome === "delivered" || this.closed) return;
+    const settled = new Set(
+      events.map((event) => `${event.sessionId}:${event.kind.type}:${event.at}`),
+    );
+    rt.mailbox = [
+      ...events,
+      ...rt.mailbox.filter(
+        (event) =>
+          !settled.has(`${event.sessionId}:${event.kind.type}:${event.at}`),
+      ),
+    ];
+    if (outcome === "stopped") {
+      rt.heldWakeups = true;
+      return;
+    }
+    try {
+      const lead = this.options.engine.store.session(leadId);
+      if (lead.status === "running" && lead.runId) rt.noSteerRunId = lead.runId;
+    } catch {
+      return;
+    }
+    queueMicrotask(() => this.deliverAgentEvents(leadId));
   }
 
   private openAgentNamed(

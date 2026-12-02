@@ -10,9 +10,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  SendTurnInput,
-  SteerTurnInput,
+import {
+  TurnNotReadyError,
+  type SendTurnInput,
+  type SteerTurnInput,
 } from "../src/integrations/harness/core/types";
 import type {
   HostBlock,
@@ -1020,5 +1021,100 @@ describe("autonomous host orchestration", () => {
     expect(rosterClosed.agents[0].branch).toBeUndefined();
 
     childTurn.finish();
+  });
+});
+
+describe("updates the lead never read", () => {
+  const startAgentAndLeadTurn = async (s: Awaited<ReturnType<typeof setup>>) => {
+    const leadId = s.createLead("claude", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-api",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    s.engine.command({
+      type: "send",
+      commandId: "lead-own-turn",
+      sessionId: leadId,
+      text: "Integrate as they land",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    return leadId;
+  };
+
+  it("holds an update a stopped lead turn never read until the user writes", async () => {
+    const s = await setup({ withRelay: false });
+    const steer = s.claudeProvider.steer as ReturnType<typeof vi.fn>;
+    steer.mockImplementation(async () => {
+      throw new TurnNotReadyError("not ready");
+    });
+    const leadId = await startAgentAndLeadTurn(s);
+
+    s.turns[0].input.onEvent({ type: "message.delta", text: "API done" });
+    s.turns[0].finish();
+    // The update is steered into the lead's running turn, which never takes it.
+    await vi.waitFor(() => expect(steer).toHaveBeenCalled());
+    const runId = s.store.session(leadId).runId!;
+    s.engine.command({
+      type: "cancel",
+      commandId: "user-stop",
+      sessionId: leadId,
+      runId,
+    });
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+    await new Promise((r) => setTimeout(r, 60));
+    const blocks = s.store.session(leadId).session.blocks;
+    expect(
+      blocks.some((b) => b.text?.includes("Your last message arrived")),
+    ).toBe(false);
+    // Stopped by the user: no wake-up turn restarts the lead on its own.
+    expect(s.turns).toHaveLength(2);
+
+    steer.mockImplementation(async (input: SteerTurnInput) => {
+      s.steers.push(input);
+    });
+    s.engine.command({
+      type: "send",
+      commandId: "user-again",
+      sessionId: leadId,
+      text: "What happened?",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    s.turns[2].input.onAccepted?.();
+    await vi.waitFor(() =>
+      expect(
+        s.steers.some((input) =>
+          input.text.includes("[Orchestration update] api finished"),
+        ),
+      ).toBe(true),
+    );
+    s.turns[2].finish();
+  });
+
+  it("sends an update the lead's agent refused as the next turn", async () => {
+    const s = await setup({ withRelay: false });
+    const steer = s.claudeProvider.steer as ReturnType<typeof vi.fn>;
+    steer.mockImplementation(async () => {
+      throw new Error("could not take it");
+    });
+    const leadId = await startAgentAndLeadTurn(s);
+    s.turns[1].input.onAccepted?.();
+
+    s.turns[0].input.onEvent({ type: "message.delta", text: "API done" });
+    s.turns[0].finish();
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 60));
+    // The refused run is not steered again.
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(s.turns).toHaveLength(2);
+
+    s.turns[1].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    expect(s.turns[2].sessionId).toBe(leadId);
+    expect(s.turns[2].input.text).toContain("[Orchestration update] api finished");
+    expect(s.turns[2].input.text).toContain("API done");
+    s.turns[2].finish();
   });
 });

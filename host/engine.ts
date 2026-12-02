@@ -438,10 +438,23 @@ export type HostEngineHooks = {
     intent?: "default" | "plan" | "build";
   };
   onUserMessage?: (sessionId: string) => void;
+  /** What became of a mid-turn message: the agent took it (or it ran as the
+   *  next turn), or it never reached the agent because the turn was stopped
+   *  or ended badly. */
+  onSteerOutcome?: (
+    sessionId: string,
+    commandId: string,
+    outcome: SteerOutcome,
+  ) => void;
 };
+
+export type SteerOutcome = "delivered" | "stopped" | "failed";
 
 /** A mid-turn message the agent has not taken yet. */
 type HeldSteer = {
+  commandId: string;
+  /** Sent by MonoCode (an orchestration update), not typed by the user. */
+  internal: boolean;
   input: SteerTurnInput;
   text: string;
   attachments: Session["blocks"][number]["attachments"];
@@ -1162,6 +1175,8 @@ export class HostEngine {
             this.live.get(id)?.speed.pause();
             effect = () =>
               this.deliverSteer(id, command.runId, {
+                commandId: command.commandId,
+                internal: isInternal,
                 input: {
                   sessionId: id,
                   cwd,
@@ -1409,6 +1424,9 @@ export class HostEngine {
         const undelivered = active.held.splice(0);
         if (undelivered.length && latest.runId === runId)
           this.continueUndelivered(session.id, undelivered, active, continues);
+        else
+          for (const message of undelivered)
+            this.steerOutcome(session.id, message, "failed");
       })
       .catch((error) => {
         clearTimeout(this.live.get(session.id)?.timer);
@@ -1448,6 +1466,7 @@ export class HostEngine {
         () => {
           active.delivering = false;
           if (active.held[0] === next) active.held.shift();
+          this.steerOutcome(id, next, "delivered");
           this.drainSteers(id, runId);
         },
         (reason) => {
@@ -1463,6 +1482,7 @@ export class HostEngine {
             return;
           }
           if (active.held[0] === next) active.held.shift();
+          this.steerOutcome(id, next, "failed");
           const harness = this.live.get(id)?.value.session.harness;
           this.event(id, runId, {
             type: "session.error",
@@ -1484,19 +1504,24 @@ export class HostEngine {
     grant: ActiveRun,
     proceed: boolean,
   ): void {
+    // MonoCode's own updates are not the user's to resend; their sender hears
+    // they were not read and sends them again.
+    const typed = held.filter((message) => !message.internal);
+    let delivered = false;
     try {
       const saved = this.store.transaction(() => {
         const value = this.store.session(id);
         // Another client started a turn first; it reads the transcript.
         if (value.status === "running") return undefined;
         if (!proceed) {
+          if (typed.length === 0) return undefined;
           const notice: HostBlock = {
             id: randomUUID(),
             role: "system",
             text:
-              held.length === 1
+              typed.length === 1
                 ? "Your last message arrived as the turn ended, so the agent did not read it. Send it again to continue."
-                : `${held.length} messages arrived as the turn ended, so the agent did not read them. Send them again to continue.`,
+                : `${typed.length} messages arrived as the turn ended, so the agent did not read them. Send them again to continue.`,
             streaming: false,
             notice: "interrupt",
           };
@@ -1510,7 +1535,7 @@ export class HostEngine {
                 blocks: [...value.session.blocks, notice],
               },
             },
-            { type: "undelivered", messages: held.length },
+            { type: "undelivered", messages: typed.length },
           );
           return undefined;
         }
@@ -1535,16 +1560,39 @@ export class HostEngine {
           { type: "continued", messages: held.length },
         );
       });
-      if (saved)
+      if (saved) {
+        delivered = true;
         this.run(
           saved,
           held.map((message) => message.text).join("\n\n"),
           undefined,
           held.flatMap((message) => message.attachments ?? []),
         );
+      }
     } catch (error) {
       console.error(
         "Could not continue undelivered messages:",
+        error instanceof Error ? error.message : "unknown error",
+      );
+    }
+    const outcome: SteerOutcome = delivered
+      ? "delivered"
+      : grant.cancelled
+        ? "stopped"
+        : "failed";
+    for (const message of held) this.steerOutcome(id, message, outcome);
+  }
+
+  private steerOutcome(
+    id: string,
+    message: HeldSteer,
+    outcome: SteerOutcome,
+  ): void {
+    try {
+      this.hooks?.onSteerOutcome?.(id, message.commandId, outcome);
+    } catch (error) {
+      console.error(
+        "Steer outcome hook failed:",
         error instanceof Error ? error.message : "unknown error",
       );
     }
