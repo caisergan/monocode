@@ -298,6 +298,9 @@ type LeadRuntime = {
   /** A run whose agent refused a steered update: later updates wait for the
    *  turn to end and go out as a new turn. */
   noSteerRunId?: string;
+  /** The lead's answered turns at the last wake-up. More since then means it
+   *  is responding to its updates, so the wake-up budget starts over. */
+  seenTurns: number;
 };
 
 type FollowUpQueue = {
@@ -629,6 +632,28 @@ function observeHostSession(
     held,
     hasCompletedTurn,
   };
+}
+
+/** Turns the agent answered with text. Steered messages join their turn. */
+export function answeredTurns(session: Session): number {
+  let answered = 0;
+  let open = false;
+  let counted = false;
+  for (const block of session.blocks) {
+    if (block.role === "user" && !block.draft && block.sentAt == null) {
+      open = true;
+      counted = false;
+    } else if (
+      open &&
+      !counted &&
+      block.role === "assistant" &&
+      block.text.trim()
+    ) {
+      answered += 1;
+      counted = true;
+    }
+  }
+  return answered;
 }
 
 function finalMessageOf(session: Session): string {
@@ -1120,6 +1145,7 @@ export class HostOrchestration {
         heldWakeups: false,
         delivering: false,
         inFlight: new Map(),
+        seenTurns: 0,
       };
       this.leads.set(leadId, rt);
     }
@@ -2873,6 +2899,14 @@ export class HostOrchestration {
       return;
     }
     if (lead.archived || lead.session.usageLimit) return;
+    // As on the desktop, the budget caps a lead that is woken but never
+    // answers; one that keeps answering its updates is not cut off mid-run.
+    const answered = answeredTurns(lead.session);
+    if (answered > rt.seenTurns && leadRecord.wakeups > 0) {
+      store.upsertOrchestrationLead(leadId, { wakeups: 0 });
+      leadRecord.wakeups = 0;
+    }
+    rt.seenTurns = answered;
     if (leadRecord.wakeups >= MAX_WAKEUPS) return;
 
     const harness = lead.session.harness as RemoteProvider;

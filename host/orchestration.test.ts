@@ -1118,3 +1118,43 @@ describe("updates the lead never read", () => {
     s.turns[2].finish();
   });
 });
+
+describe("wake-up budget", () => {
+  it("starts over while the lead answers its updates, and caps one that does not", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("grok", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-budget",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    s.turns[0].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    s.turns[1].input.onEvent({ type: "message.delta", text: "Merged api." });
+    s.turns[1].finish();
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+
+    // A budget spent by earlier runs: the lead answered since, so it goes on.
+    s.store.upsertOrchestrationLead(leadId, { wakeups: MAX_WAKEUPS });
+    await s.callApp(leadId, "agents.prompt", { name: "api", prompt: "Next" });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    s.turns[2].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(4));
+    expect(s.turns[3].sessionId).toBe(leadId);
+    expect(s.turns[3].input.text).not.toContain("This is the last automatic update");
+    expect(s.store.orchestrationLead(leadId)?.wakeups).toBe(1);
+    // This time the lead ends its turn without answering.
+    s.turns[3].finish();
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+
+    s.store.upsertOrchestrationLead(leadId, { wakeups: MAX_WAKEUPS });
+    await s.callApp(leadId, "agents.prompt", { name: "api", prompt: "Again" });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(5));
+    s.turns[4].finish();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(s.turns).toHaveLength(5);
+    expect(s.store.orchestrationLead(leadId)?.wakeups).toBe(MAX_WAKEUPS);
+  });
+});

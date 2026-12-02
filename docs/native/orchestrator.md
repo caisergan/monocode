@@ -201,9 +201,10 @@ needs input`; the lead's chat draws it as a one-line "Update from agents"
 marker that expands to the full text. A stop the lead asked for is not
 reported, and neither is a request that was decided before the lead heard about it. Reading a settled agent with `agents.read` (view `last`) counts as
 hearing about its turn, so that update is not sent again. A lead gets at most
-60 automatic wake-ups between two messages from the user; the last one tells
-it to say that updates are paused, and later updates wait until the user
-writes to it.
+60 automatic wake-ups in a row without answering one (a message from the user,
+or a lead turn that answers with text, starts the count over, on the desktop
+and on a host alike); the last one tells it to say that updates are paused,
+and later updates wait until the user writes to it.
 
 ## Restart recovery & limits
 
