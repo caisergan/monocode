@@ -9,12 +9,16 @@ import {
   askUserQuestionAllowInput,
   buildClaudeSpawnArgs,
   buildClaudeUserMessage,
+  CLAUDE_READ_ONLY_ALLOWED_TOOLS,
+  CLAUDE_READ_ONLY_TOOLS,
   claudeCommandsFromRecord,
+  claudeSettingsKey,
   contextFromResult,
   contextFromUsageReply,
   contextUsedFromAssistant,
   extractExitPlanModePlan,
   isClaudeInitMessage,
+  isClaudeReadOnlyTool,
   isSubagentMessage,
   isTodoTool,
   listModelsFromControlResponse,
@@ -44,6 +48,7 @@ import {
   turnMetricsFromResult,
   isUsageLimitResult,
   isWorkflowTaskType,
+  usageLimitFromAssistantError,
   usageLimitFromRateLimitEvent,
   workflowLaunchFromToolResult,
   isReplayedTaskNotificationResult,
@@ -51,6 +56,7 @@ import {
 
 describe("runtimeModeToPermission", () => {
   it("maps runtime modes onto Claude permission flags", () => {
+    expect(runtimeModeToPermission("read-only")).toBe("plan");
     expect(runtimeModeToPermission("supervised")).toBe("default");
     expect(runtimeModeToPermission("auto-accept-edits")).toBe("acceptEdits");
     expect(runtimeModeToPermission("auto")).toBe("auto");
@@ -1422,6 +1428,325 @@ describe("isReplayedTaskNotificationResult", () => {
     ).toBe(false);
     expect(
       isReplayedTaskNotificationResult({ type: "result", num_turns: 0 }),
+    ).toBe(false);
+  });
+});
+
+describe("read-only mode and appMcp launch args", () => {
+  const appMcp = {
+    name: "monocode_app",
+    command: "/usr/local/bin/node",
+    args: ["/host/cli.js", "app-mcp", "thread"],
+    env: {
+      MONOCODE_APP_ENDPOINT: "127.0.0.1:41234",
+      MONOCODE_APP_TOKEN: "tok_secret",
+      MONOCODE_APP_SESSION: "sess_1",
+    },
+  };
+
+  it("restricts tools and pre-allows safe read-only commands in read-only mode", () => {
+    const args = buildClaudeSpawnArgs({
+      runtimeMode: "read-only",
+      sessionId: "sess-ro",
+    });
+    expect(args).toEqual(
+      expect.arrayContaining([
+        "--permission-mode",
+        "plan",
+        "--tools",
+        CLAUDE_READ_ONLY_TOOLS,
+        "--allowedTools",
+        CLAUDE_READ_ONLY_ALLOWED_TOOLS,
+      ]),
+    );
+    expect(args).not.toContain("--allow-dangerously-skip-permissions");
+  });
+
+  it("wires appMcp into --mcp-config and --allowedTools on fresh and resumed turns", () => {
+    const fresh = buildClaudeSpawnArgs({
+      runtimeMode: "auto",
+      sessionId: "sess-lead",
+      appMcp,
+    });
+    const mcpIdx = fresh.indexOf("--mcp-config");
+    expect(mcpIdx).toBeGreaterThan(-1);
+    expect(JSON.parse(fresh[mcpIdx + 1]!)).toEqual({
+      mcpServers: {
+        monocode_app: {
+          type: "stdio",
+          command: appMcp.command,
+          args: appMcp.args,
+          env: appMcp.env,
+        },
+      },
+    });
+    expect(fresh[fresh.indexOf("--allowedTools") + 1]).toBe("mcp__monocode_app");
+
+    const resumedReadOnly = buildClaudeSpawnArgs({
+      runtimeMode: "read-only",
+      resume: "sess-prev",
+      appMcp,
+    });
+    expect(resumedReadOnly).toEqual(
+      expect.arrayContaining(["--resume", "sess-prev", "--permission-mode", "plan"]),
+    );
+    expect(resumedReadOnly[resumedReadOnly.indexOf("--tools") + 1]).toBe(
+      CLAUDE_READ_ONLY_TOOLS,
+    );
+    expect(resumedReadOnly[resumedReadOnly.indexOf("--allowedTools") + 1]).toBe(
+      `${CLAUDE_READ_ONLY_ALLOWED_TOOLS},mcp__monocode_app`,
+    );
+  });
+
+  it("omits mcp__<name> from --allowedTools when appMcp.autoApprove is false", () => {
+    const args = buildClaudeSpawnArgs({
+      runtimeMode: "supervised",
+      appMcp: { ...appMcp, autoApprove: false },
+    });
+    expect(args).toContain("--mcp-config");
+    expect(args).not.toContain("--allowedTools");
+  });
+
+  it("keeps isolated spawns free of read-only tools and appMcp", () => {
+    const args = buildClaudeSpawnArgs({
+      isolated: true,
+      runtimeMode: "read-only",
+      appMcp,
+    });
+    expect(args).not.toContain("--tools");
+    expect(args).not.toContain("--allowedTools");
+    expect(JSON.parse(args[args.indexOf("--mcp-config") + 1]!)).toEqual({
+      mcpServers: {},
+    });
+  });
+
+  it("tracks appMcp changes in claudeSettingsKey regardless of env key order", () => {
+    const base = { model: "claude-sonnet-5", runtimeMode: "auto" as const };
+    const keyNone = claudeSettingsKey(base);
+    const keyA = claudeSettingsKey({ ...base, appMcp });
+    const keyReordered = claudeSettingsKey({
+      ...base,
+      appMcp: {
+        ...appMcp,
+        env: {
+          MONOCODE_APP_SESSION: "sess_1",
+          MONOCODE_APP_ENDPOINT: "127.0.0.1:41234",
+          MONOCODE_APP_TOKEN: "tok_secret",
+        },
+      },
+    });
+    const keyNoApprove = claudeSettingsKey({
+      ...base,
+      appMcp: { ...appMcp, autoApprove: false },
+    });
+    expect(keyA).not.toBe(keyNone);
+    expect(keyA).toBe(keyReordered);
+    expect(keyA).not.toBe(keyNoApprove);
+  });
+
+  it("allows only pure read-only tools and read-only appMcp actions", () => {
+    for (const tool of [
+      "Read",
+      "Glob",
+      "Grep",
+      "LS",
+      "ToolSearch",
+      "WebFetch",
+      "WebSearch",
+    ]) {
+      expect(isClaudeReadOnlyTool(tool)).toBe(true);
+    }
+    for (const tool of ["Edit", "Write", "NotebookEdit", "Bash", "Agent", "Task"]) {
+      expect(isClaudeReadOnlyTool(tool)).toBe(false);
+    }
+    expect(
+      isClaudeReadOnlyTool(
+        "mcp__monocode_app__app",
+        { action: "sessions.read", input: { sessionId: "s1" } },
+        "monocode_app",
+      ),
+    ).toBe(true);
+    expect(
+      isClaudeReadOnlyTool(
+        "mcp__monocode_app__app",
+        { action: "agents.wait", input: {} },
+        "monocode_app",
+      ),
+    ).toBe(true);
+    expect(
+      isClaudeReadOnlyTool(
+        "mcp__monocode_app__app",
+        { action: "agents.start", input: { name: "w1" } },
+        "monocode_app",
+      ),
+    ).toBe(false);
+    expect(
+      isClaudeReadOnlyTool(
+        "mcp__monocode_app__app",
+        { action: "sessions.read" },
+        undefined,
+      ),
+    ).toBe(false);
+    expect(
+      isClaudeReadOnlyTool(
+        "mcp__other__read",
+        { action: "sessions.read" },
+        "monocode_app",
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("claudeSessionPermissions filtering", () => {
+  it("forwards only suggestions that match claudeSessionScope", () => {
+    const suggestions: Record<string, unknown>[] = [
+      {
+        type: "addRules",
+        behavior: "allow",
+        destination: "localSettings",
+        rules: [
+          { toolName: "Bash", ruleContent: "npm test:*" },
+          { toolName: "" },
+          null,
+        ],
+      },
+      {
+        type: "addRules",
+        behavior: "deny",
+        destination: "localSettings",
+        rules: [{ toolName: "Bash", ruleContent: "rm:*" }],
+      },
+      {
+        type: "removeRules",
+        behavior: "allow",
+        rules: [{ toolName: "Read" }],
+      },
+      { type: "setMode", mode: "acceptEdits", destination: "userSettings" },
+      { type: "setMode", mode: "   " },
+      {
+        type: "addDirectories",
+        directories: ["/tmp", ""],
+        destination: "localSettings",
+      },
+      { type: "unknownMutation", target: "*" },
+    ];
+    const filtered = claudeSessionPermissions(suggestions);
+    expect(filtered).toEqual([
+      {
+        type: "addRules",
+        behavior: "allow",
+        destination: "session",
+        rules: [{ toolName: "Bash", ruleContent: "npm test:*" }],
+      },
+      {
+        type: "setMode",
+        mode: "acceptEdits",
+        destination: "session",
+      },
+      {
+        type: "addDirectories",
+        directories: ["/tmp"],
+        destination: "session",
+      },
+    ]);
+    expect(claudeSessionScope(filtered)).toEqual([
+      "Bash(npm test:*)",
+      "acceptEdits mode",
+      "directory /tmp",
+    ]);
+  });
+
+  it("returns undefined when no suggestion is representable in claudeSessionScope", () => {
+    const unsupported: Record<string, unknown>[] = [
+      { type: "addRules", behavior: "deny", rules: [{ toolName: "Bash" }] },
+      { type: "addRules", behavior: "allow", rules: [] },
+      { type: "removeRules", rules: [{ toolName: "Read" }] },
+      { type: "addDirectories", directories: [] },
+      { type: "futureDirective", value: true },
+    ];
+    expect(claudeSessionPermissions(unsupported)).toBeUndefined();
+    expect(claudeSessionScope(unsupported)).toEqual([]);
+  });
+});
+
+describe("usageLimitFromAssistantError and isUsageLimitResult", () => {
+  it("extracts usage limits from assistant error codes, embedded rate_limit_info, and text", () => {
+    expect(
+      usageLimitFromAssistantError({
+        type: "assistant",
+        error: "rate_limit",
+        message: { content: [{ type: "text", text: "You've hit your session limit" }] },
+      }),
+    ).toEqual({ error: "rate_limit", usageLimit: {} });
+
+    expect(
+      usageLimitFromAssistantError({
+        type: "assistant",
+        error: "rate_limit",
+        apiErrorParams: {
+          rate_limit_info: { status: "rejected", resetsAt: "1792600200000" },
+        },
+      }),
+    ).toEqual({
+      error: "rate_limit",
+      usageLimit: { resetsAt: 1_792_600_200_000 },
+    });
+
+    expect(
+      usageLimitFromAssistantError({
+        type: "assistant",
+        error: "rate_limit",
+        quotaLimits: { status: "rejected", resetsAt: 1_792_600_200 },
+      }),
+    ).toEqual({
+      error: "rate_limit",
+      usageLimit: { resetsAt: 1_792_600_200_000 },
+    });
+
+    expect(
+      usageLimitFromAssistantError({
+        type: "assistant",
+        error: "billing_error",
+        message: { content: [{ type: "text", text: "Credit balance is too low" }] },
+      }),
+    ).toEqual({ error: "billing_error", usageLimit: {} });
+
+    expect(
+      usageLimitFromAssistantError({
+        type: "assistant",
+        error: "authentication_failed",
+      }),
+    ).toEqual({ error: "authentication_failed" });
+
+    expect(
+      usageLimitFromAssistantError({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Hello" }] },
+      }),
+    ).toBeNull();
+  });
+
+  it("recognizes bare rate_limit codes in error results", () => {
+    expect(
+      isUsageLimitResult({
+        type: "result",
+        is_error: true,
+        result: "rate_limit",
+      }),
+    ).toBe(true);
+    expect(
+      isUsageLimitResult({
+        type: "result",
+        is_error: true,
+        errors: ["You've hit your usage limit."],
+      }),
+    ).toBe(true);
+    expect(
+      isUsageLimitResult({
+        type: "result",
+        is_error: true,
+        result: "authentication_failed",
+      }),
     ).toBe(false);
   });
 });

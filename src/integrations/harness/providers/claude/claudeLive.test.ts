@@ -70,7 +70,11 @@ const { claudeCommandProvider, __claudeCommandsTestReset } =
 const { CLAUDE_MODEL_CATALOG, modelsFromClaudeListModels } = await import(
   "./claudeCatalog"
 );
-import type { HarnessEvent } from "../../core/types";
+import {
+  TurnNotReadyError,
+  type AppMcpServerSpec,
+  type HarnessEvent,
+} from "../../core/types";
 import type { RuntimeMode, TurnIntent } from "../../../../features/sessions/model/session";
 
 function parse() {
@@ -97,6 +101,7 @@ async function startTurn(
     runtimeMode?: RuntimeMode;
     intent?: TurnIntent;
     providerAccountId?: string;
+    appMcp?: AppMcpServerSpec;
   } = {},
 ) {
   const events: HarnessEvent[] = [];
@@ -108,6 +113,7 @@ async function startTurn(
     runtimeMode: options.runtimeMode ?? "supervised",
     intent: options.intent,
     providerAccountId: options.providerAccountId,
+    appMcp: options.appMcp,
     text: "explore the codebase",
     attachments: [],
     onEvent: (event) => events.push(event),
@@ -3366,5 +3372,456 @@ describe("claude workflow agents", () => {
     expect(
       rows(events).filter((block) => block.tool?.kind === "agent"),
     ).toHaveLength(5);
+  });
+});
+
+describe("claude read-only mode, appMcp, steer safety, assistant error limits, and session permission filtering", () => {
+  const appMcp: AppMcpServerSpec = {
+    name: "monocode_app",
+    command: "/usr/local/bin/node",
+    args: ["/host/cli.js", "app-mcp", "thread"],
+    env: {
+      MONOCODE_APP_ENDPOINT: "127.0.0.1:41234",
+      MONOCODE_APP_TOKEN: "tok_secret",
+      MONOCODE_APP_SESSION: "sess_1",
+    },
+  };
+
+  function controlBehavior(requestId: string): string | undefined {
+    const match = parse().find(
+      (message) =>
+        message.type === "control_response" &&
+        (message.response as Record<string, unknown>)?.request_id === requestId,
+    );
+    return (
+      (match?.response as Record<string, unknown>)?.response as Record<
+        string,
+        unknown
+      >
+    )?.behavior as string | undefined;
+  }
+
+  it("spawns read-only sessions with native flags and synchronously gates can_use_tool without prompting", async () => {
+    const { events, turn } = await startTurn("s1", {
+      runtimeMode: "read-only",
+      appMcp: { ...appMcp, autoApprove: false },
+    });
+
+    const args = spawned[0]!;
+    expect(args).toEqual(
+      expect.arrayContaining([
+        "--permission-mode",
+        "plan",
+        "--tools",
+        "Read,Glob,Grep,Bash,ToolSearch",
+      ]),
+    );
+    expect(args[args.indexOf("--allowedTools") + 1]).toContain(
+      "Read,Glob,Grep,Bash(git status *)",
+    );
+    expect(args[args.indexOf("--allowedTools") + 1]).not.toContain(
+      "mcp__monocode_app",
+    );
+
+    const requests: Array<{
+      id: string;
+      tool_name: string;
+      input: Record<string, unknown>;
+      expected: "allow" | "deny";
+    }> = [
+      { id: "ro_read", tool_name: "Read", input: { file_path: "a.ts" }, expected: "allow" },
+      { id: "ro_ls", tool_name: "LS", input: { path: "." }, expected: "allow" },
+      { id: "ro_webfetch", tool_name: "WebFetch", input: { url: "https://example.com" }, expected: "allow" },
+      { id: "ro_toolsearch", tool_name: "ToolSearch", input: { query: "app" }, expected: "allow" },
+      {
+        id: "ro_mcp_read",
+        tool_name: "mcp__monocode_app__app",
+        input: { action: "sessions.read", input: { sessionId: "1" } },
+        expected: "allow",
+      },
+      { id: "ro_write", tool_name: "Write", input: { file_path: "a.ts" }, expected: "deny" },
+      { id: "ro_edit", tool_name: "Edit", input: { file_path: "a.ts" }, expected: "deny" },
+      { id: "ro_bash", tool_name: "Bash", input: { command: "rm -rf /tmp/x" }, expected: "deny" },
+      {
+        id: "ro_mcp_write",
+        tool_name: "mcp__monocode_app__app",
+        input: { action: "agents.start", input: { name: "w1" } },
+        expected: "deny",
+      },
+    ];
+
+    for (const req of requests) {
+      emit({
+        type: "control_request",
+        request_id: req.id,
+        request: {
+          subtype: "can_use_tool",
+          tool_name: req.tool_name,
+          input: req.input,
+        },
+      });
+    }
+
+    await waitFor(
+      () =>
+        parse().filter((m) => m.type === "control_response").length >=
+        requests.length,
+      "read-only control responses",
+    );
+
+    for (const req of requests) {
+      expect(controlBehavior(req.id)).toBe(req.expected);
+    }
+    expect(events.some((event) => event.type === "approval.requested")).toBe(
+      false,
+    );
+
+    emit({ type: "result", subtype: "success", session_id: "sess_1" });
+    await turn;
+  });
+
+  it("wires appMcp on launch and restarts with --resume when appMcp is added on a later turn", async () => {
+    const first = await startTurn("s1", { runtimeMode: "auto" });
+    expect(spawned[0]).not.toContain("--mcp-config");
+    emit({ type: "result", subtype: "success", session_id: "sess_1" });
+    await first.turn;
+
+    sent.length = 0;
+    const second = sendClaudeTurn({
+      sessionId: "s1",
+      cwd: "/repo",
+      model: "claude:claude-sonnet-5",
+      modelSettings: {},
+      runtimeMode: "auto",
+      appMcp,
+      text: "list active sessions",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await waitFor(() => spawned.length === 2, "respawn with appMcp");
+    emit({ type: "system", subtype: "init", session_id: "sess_1" });
+    emit({
+      type: "control_response",
+      response: { subtype: "success", request_id: "monocode_1" },
+    });
+    await waitFor(() => parse().some((m) => m.type === "user"), "second user");
+    emit({ type: "result", subtype: "success", session_id: "sess_1" });
+    await second;
+
+    const secondArgs = spawned[1]!;
+    expect(secondArgs).toEqual(expect.arrayContaining(["--resume", "sess_1"]));
+    expect(JSON.parse(secondArgs[secondArgs.indexOf("--mcp-config") + 1]!)).toEqual({
+      mcpServers: {
+        monocode_app: {
+          type: "stdio",
+          command: appMcp.command,
+          args: appMcp.args,
+          env: appMcp.env,
+        },
+      },
+    });
+    expect(secondArgs[secondArgs.indexOf("--allowedTools") + 1]).toBe(
+      "mcp__monocode_app",
+    );
+  });
+
+  it("refuses steerClaudeTurn with TurnNotReadyError when no turn is active, settling, or cancelled", async () => {
+    await expect(
+      steerClaudeTurn({
+        sessionId: "s1",
+        cwd: "/repo",
+        model: "claude:claude-sonnet-5",
+        text: "too early",
+      }),
+    ).rejects.toBeInstanceOf(TurnNotReadyError);
+
+    // Yielded with a background bash task (turnResultSeen === true): must not accept steer.
+    const { turn } = await startTurn("s1");
+    emitBackgroundBash("b1");
+    const sentBefore = sent.length;
+    await expect(
+      steerClaudeTurn({
+        sessionId: "s1",
+        cwd: "/repo",
+        model: "claude:claude-sonnet-5",
+        text: "while yielded",
+      }),
+    ).rejects.toBeInstanceOf(TurnNotReadyError);
+    expect(sent.length).toBe(sentBefore);
+
+    // Once the background task finishes and Claude resumes a new turn, steering works again
+    // and the turn finishes cleanly on a single result without hanging.
+    emitBashFinished("b1");
+    emit({ type: "system", subtype: "init", session_id: "sess_1" });
+    await steerClaudeTurn({
+      sessionId: "s1",
+      cwd: "/repo",
+      model: "claude:claude-sonnet-5",
+      text: "mid-turn follow-up",
+    });
+    expect(
+      parse().some(
+        (m) =>
+          m.type === "user" &&
+          JSON.stringify(m.message).includes("mid-turn follow-up"),
+      ),
+    ).toBe(true);
+    emit({ type: "result", subtype: "success", session_id: "sess_1" });
+    await turn;
+
+    // Cancelled turn must refuse steer too.
+    const second = await startTurn("s1");
+    await cancelClaudeTurn("s1");
+    await second.turn;
+    await expect(
+      steerClaudeTurn({
+        sessionId: "s1",
+        cwd: "/repo",
+        model: "claude:claude-sonnet-5",
+        text: "after cancel",
+      }),
+    ).rejects.toBeInstanceOf(TurnNotReadyError);
+  });
+
+  it("throws TurnNotReadyError if the turn finishes while a steer stdin write is in flight", async () => {
+    const { turn } = await startTurn("s1");
+
+    let releaseSteerWrite!: () => void;
+    writeChild.mockImplementationOnce(
+      async (_id: string, line: string) =>
+        new Promise<void>((resolve) => {
+          sent.push(line);
+          releaseSteerWrite = resolve;
+        }),
+    );
+
+    const steerPromise = steerClaudeTurn({
+      sessionId: "s1",
+      cwd: "/repo",
+      model: "claude:claude-sonnet-5",
+      text: "racing follow-up",
+    });
+
+    // Claude finishes the active turn before writeChild resolves.
+    emit({ type: "result", subtype: "success", session_id: "sess_1" });
+    await turn;
+    releaseSteerWrite();
+
+    await expect(steerPromise).rejects.toBeInstanceOf(TurnNotReadyError);
+  });
+
+  it("captures usage limits from assistant rec.error and emits usage.limited if Claude exits before result", async () => {
+    const resetsAt = Math.floor(Date.now() / 1000) + 3_600;
+    const { events, turn } = await startTurn("s1");
+    emit({
+      type: "rate_limit_event",
+      session_id: "sess_1",
+      rate_limit_info: {
+        status: "rejected",
+        resetsAt,
+        rateLimitType: "five_hour",
+      },
+    });
+    emit({
+      type: "assistant",
+      session_id: "sess_1",
+      error: "rate_limit",
+      message: {
+        content: [{ type: "text", text: "You've hit your session limit" }],
+      },
+    });
+    onExit!(1);
+    await expect(turn).rejects.toThrow(/usage limit/i);
+
+    const limitIdx = events.findIndex((e) => e.type === "usage.limited");
+    const endedIdx = events.findIndex((e) => e.type === "session.ended");
+    expect(limitIdx).toBeGreaterThan(-1);
+    expect(endedIdx).toBeGreaterThan(limitIdx);
+    expect(events[limitIdx]).toEqual({
+      type: "usage.limited",
+      resetsAt: resetsAt * 1000,
+    });
+  });
+
+  it("extracts embedded apiErrorParams.rate_limit_info on assistant.error without rate_limit_event", async () => {
+    const { events, turn } = await startTurn("s1");
+    emit({
+      type: "assistant",
+      session_id: "sess_1",
+      error: "rate_limit",
+      apiErrorParams: {
+        rate_limit_info: {
+          status: "rejected",
+          resetsAt: "1792600200000",
+        },
+      },
+    });
+    onExit!(1);
+    await expect(turn).rejects.toThrow(/usage limit/i);
+    expect(events).toContainEqual({
+      type: "usage.limited",
+      resetsAt: 1_792_600_200_000,
+    });
+  });
+
+  it("ignores non-limit assistant errors and subagent rate limits for usage.limited", async () => {
+    const { events, turn } = await startTurn("s1");
+    emit({
+      type: "rate_limit_event",
+      session_id: "sess_1",
+      parent_tool_use_id: "toolu_child",
+      rate_limit_info: { status: "rejected", resetsAt: 1_792_600_200 },
+    });
+    emit({
+      type: "assistant",
+      session_id: "sess_1",
+      parent_tool_use_id: "toolu_child",
+      error: "rate_limit",
+    });
+    emit({
+      type: "assistant",
+      session_id: "sess_1",
+      error: "authentication_failed",
+    });
+    emit({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      errors: ["authentication_failed"],
+      session_id: "sess_1",
+    });
+    await turn;
+    expect(events.some((e) => e.type === "usage.limited")).toBe(false);
+  });
+
+  it("filters permission_suggestions in approval.requested and updatedPermissions", async () => {
+    const { events, turn } = await startTurn("s1", {
+      runtimeMode: "supervised",
+    });
+
+    // Mixed valid + unsupported suggestions: only representable allow rules pass through.
+    emit({
+      type: "control_request",
+      request_id: "perm_mixed",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        input: { command: "npm test" },
+        permission_suggestions: [
+          {
+            type: "addRules",
+            behavior: "allow",
+            destination: "localSettings",
+            rules: [{ toolName: "Bash", ruleContent: "npm test:*" }],
+          },
+          {
+            type: "addRules",
+            behavior: "deny",
+            destination: "localSettings",
+            rules: [{ toolName: "Bash", ruleContent: "rm:*" }],
+          },
+          { type: "removeRules", rules: [{ toolName: "Read" }] },
+        ],
+      },
+    });
+    await waitFor(
+      () => events.some((e) => e.type === "approval.requested"),
+      "mixed approval requested",
+    );
+    const mixedReq = events.find(
+      (e): e is Extract<HarnessEvent, { type: "approval.requested" }> =>
+        e.type === "approval.requested",
+    )!;
+    expect(mixedReq.canRemember).toBe(true);
+    expect(mixedReq.remembers).toEqual(["Bash(npm test:*)"]);
+    respondClaudeApproval("s1", mixedReq.requestId, "session");
+    await waitFor(
+      () =>
+        parse().some(
+          (m) =>
+            m.type === "control_response" &&
+            (m.response as Record<string, unknown>)?.request_id === "perm_mixed",
+        ),
+      "mixed approval response",
+    );
+    const mixedResp = (
+      parse().find(
+        (m) =>
+          m.type === "control_response" &&
+          (m.response as Record<string, unknown>)?.request_id === "perm_mixed",
+      )?.response as Record<string, unknown>
+    )?.response as Record<string, unknown>;
+    expect(mixedResp.updatedPermissions).toEqual([
+      {
+        type: "addRules",
+        behavior: "allow",
+        destination: "session",
+        rules: [{ toolName: "Bash", ruleContent: "npm test:*" }],
+      },
+    ]);
+
+    // Only unsupported suggestions: canRemember is omitted and session reply sends plain allow.
+    emit({
+      type: "control_request",
+      request_id: "perm_invalid",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        input: { command: "ls" },
+        permission_suggestions: [
+          { type: "addRules", behavior: "deny", rules: [{ toolName: "Bash" }] },
+        ],
+      },
+    });
+    await waitFor(
+      () => events.filter((e) => e.type === "approval.requested").length === 2,
+      "invalid suggestion approval requested",
+    );
+    const invalidReq = events.filter(
+      (e): e is Extract<HarnessEvent, { type: "approval.requested" }> =>
+        e.type === "approval.requested",
+    )[1]!;
+    expect(invalidReq.canRemember).toBeUndefined();
+    expect(invalidReq.remembers).toBeUndefined();
+    respondClaudeApproval("s1", invalidReq.requestId, "session");
+    await waitFor(
+      () =>
+        parse().some(
+          (m) =>
+            m.type === "control_response" &&
+            (m.response as Record<string, unknown>)?.request_id === "perm_invalid",
+        ),
+      "invalid suggestion approval response",
+    );
+    const invalidResp = (
+      parse().find(
+        (m) =>
+          m.type === "control_response" &&
+          (m.response as Record<string, unknown>)?.request_id === "perm_invalid",
+      )?.response as Record<string, unknown>
+    )?.response as Record<string, unknown>;
+    expect(invalidResp).toEqual({ behavior: "allow", updatedInput: { command: "ls" } });
+
+    emit({ type: "result", subtype: "success", session_id: "sess_1" });
+    await turn;
+  });
+
+  it("does not crash in headless Node when localStorage throws", async () => {
+    vi.stubGlobal("localStorage", {
+      getItem: () => {
+        throw new Error("localStorage unavailable");
+      },
+    });
+    try {
+      const { turn } = await startTurn("s1");
+      emit({ type: "result", subtype: "success", session_id: "sess_1" });
+      await turn;
+      const settings = JSON.parse(
+        spawned[0]![spawned[0]!.indexOf("--settings") + 1]!,
+      );
+      expect(settings.disableAllHooks).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -39,11 +39,13 @@ import {
   buildControlResponse,
   claudeCommandsFromRecord,
   claudeSettingsKey,
+  embeddedClaudeRateLimit,
   extractAskUserQuestionTitle,
   extractExitPlanModePlan,
   agentLaunchFromToolResult,
   inputJsonDeltaFromEvent,
   isAgentTaskType,
+  isClaudeReadOnlyTool,
   isClaudeUltracodeEffort,
   isReplayedTaskNotificationResult,
   isSubagentMessage,
@@ -85,6 +87,7 @@ import {
   toolTitle,
   tryParseJsonRecord,
   turnStatusFromResult,
+  usageLimitFromAssistantError,
   usageLimitFromRateLimitEvent,
   workflowLaunchFromToolResult,
   type ClaudeAgentTaskNotification,
@@ -115,6 +118,7 @@ import {
   type UserQuestionReply,
 } from "../../../../features/sessions/model/userQuestion";
 import type {
+  AppMcpServerSpec,
   ApprovalReply,
   CompactContextInput,
   HarnessEvent,
@@ -213,6 +217,7 @@ type Live = {
   providerAccountId?: string;
   runtimeMode: RuntimeMode;
   planning: boolean;
+  appMcpName?: string;
   settingsKey: string;
   onEvent: (event: HarnessEvent) => void;
   approvals: Map<number, PendingApproval>;
@@ -248,6 +253,12 @@ type Live = {
   /** TaskCreate/TaskUpdate items, keyed by Claude's task id. */
   claudeTasks: Map<string, TaskListItem>;
   turnResultSeen: boolean;
+  /** True once the active turn's initial prompt has been written to stdin. */
+  turnPromptSent: boolean;
+  /** Latest error reported on a top-level `assistant` frame for the active turn. */
+  assistantError: string | null;
+  /** True when the latest `assistant` frame carried a usage/rate limit error. */
+  assistantUsageLimited: boolean;
   /** Latest `rate_limit_event` refused requests; reported when the turn ends. */
   usageLimit: { resetsAt?: number } | null;
   /**
@@ -404,9 +415,26 @@ export async function compactClaudeContext(
   await live.turns;
 }
 
+function canSteerClaude(live: Live | undefined): live is Live {
+  return (
+    live != null &&
+    live.activeTurn &&
+    live.turnPromptSent &&
+    !live.turnResultSeen &&
+    !live.cancelled &&
+    !live.muteUpdates &&
+    !live.turnEndPending &&
+    !live.settingsCheck &&
+    !live.manualCompaction &&
+    live.turnDone !== null
+  );
+}
+
 export async function steerClaudeTurn(input: SteerTurnInput): Promise<void> {
   const live = liveByThread.get(input.sessionId);
-  if (!live?.activeTurn) throw new TurnNotReadyError("No active turn to steer");
+  if (!canSteerClaude(live)) {
+    throw new TurnNotReadyError("No active turn to steer");
+  }
 
   const message = buildClaudeUserMessage({
     text: input.text,
@@ -416,10 +444,35 @@ export async function steerClaudeTurn(input: SteerTurnInput): Promise<void> {
   const content = (message.message as { content: unknown[] }).content;
   if (content.length === 0) return;
 
+  const turnDone = live.turnDone;
   // Claude runs a command sent mid-turn once the turn it interrupted ends.
-  const switching = settingsSwitchFor(input, live.turnResultSeen ? 0 : 1);
+  const switching = settingsSwitchFor(input, 1);
   if (switching) live.settingsSwitch = switching;
-  await writeJson(input.sessionId, message);
+  try {
+    await writeJson(input.sessionId, message);
+  } catch (error) {
+    if (live.settingsSwitch === switching) live.settingsSwitch = null;
+    if (
+      liveByThread.get(input.sessionId) !== live ||
+      !canSteerClaude(live) ||
+      live.turnDone !== turnDone
+    ) {
+      throw new TurnNotReadyError(
+        "The Claude turn ended before the follow-up arrived",
+      );
+    }
+    throw error;
+  }
+  if (
+    liveByThread.get(input.sessionId) !== live ||
+    !canSteerClaude(live) ||
+    live.turnDone !== turnDone
+  ) {
+    if (live.settingsSwitch === switching) live.settingsSwitch = null;
+    throw new TurnNotReadyError(
+      "The Claude turn ended before the follow-up arrived",
+    );
+  }
 }
 
 export function respondClaudeApproval(
@@ -490,6 +543,9 @@ export async function stopClaudeSession(sessionId: string): Promise<void> {
       pending.resolve({ kind: "skipped" });
     live.questions.clear();
     live.activeTurn = false;
+    live.turnPromptSent = false;
+    live.assistantError = null;
+    live.assistantUsageLimited = false;
     live.turnDone?.();
     live.turnDone = null;
     live.turnFailed = null;
@@ -551,6 +607,9 @@ export function restoreClaudeTaskLists(
 async function ensureLive(input: HarnessSessionInput): Promise<Live> {
   const settingsKey = settingsKeyFor(input);
   const planning = input.intent === "plan";
+  const appMcpName = input.appMcp
+    ? input.appMcp.name.trim() || "monocode_app"
+    : undefined;
   const existing = liveByThread.get(input.sessionId);
   if (
     existing &&
@@ -560,6 +619,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
   ) {
     existing.onEvent = input.onEvent;
     existing.runtimeMode = input.runtimeMode;
+    existing.appMcpName = appMcpName;
     return existing;
   }
   if (existing) {
@@ -607,6 +667,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
     providerAccountId: input.providerAccountId,
     runtimeMode: input.runtimeMode,
     planning,
+    appMcpName,
     settingsKey,
     onEvent: input.onEvent,
     approvals: new Map(),
@@ -628,6 +689,9 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
     taskNotes: [],
     claudeTasks,
     turnResultSeen: false,
+    turnPromptSent: false,
+    assistantError: null,
+    assistantUsageLimited: false,
     usageLimit: null,
     refusedWindow: null,
     cancelled: false,
@@ -662,13 +726,37 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       liveByThread.delete(input.sessionId);
       const current = liveRef.current;
       if (current) stopSubagentPoll(current);
+      let emittedUsageLimit = false;
+      if (
+        current &&
+        !current.muteUpdates &&
+        !current.cancelled &&
+        current.activeTurn &&
+        !current.turnResultSeen &&
+        current.usageLimit
+      ) {
+        const limit = current.usageLimit;
+        current.usageLimit = null;
+        emittedUsageLimit = true;
+        current.onEvent({ type: "usage.limited", ...limit });
+      }
       if (!current?.muteUpdates) {
         (current?.onEvent ?? input.onEvent)({ type: "session.ended", code });
       }
-      current?.turnFailed?.(new Error("Claude Code exited"));
+      const exitError =
+        current && !current.turnResultSeen && current.assistantError
+          ? emittedUsageLimit
+            ? "Claude Code reached its usage limit. Choose another available model or retry when the limit resets."
+            : current.assistantError
+          : "Claude Code exited";
+      current?.turnFailed?.(new Error(exitError));
       if (current) failControlReplies(current, "Claude Code exited");
       current?.initDone?.();
       if (current) {
+        current.activeTurn = false;
+        current.turnPromptSent = false;
+        current.assistantError = null;
+        current.assistantUsageLimited = false;
         current.turnDone = null;
         current.turnFailed = null;
         current.initDone = null;
@@ -737,6 +825,10 @@ async function runTurn(live: Live, input: SendTurnInput): Promise<void> {
   live.backgroundKey = "";
   live.taskNotes = [];
   live.turnResultSeen = false;
+  live.turnPromptSent = false;
+  live.usageLimit = null;
+  live.assistantError = null;
+  live.assistantUsageLimited = false;
   live.settingsCheck?.settle();
   live.settingsSwitch = settingsSwitchFor(input, 0);
 
@@ -749,6 +841,7 @@ async function runTurn(live: Live, input: SendTurnInput): Promise<void> {
 
   try {
     await writeJson(input.sessionId, message);
+    live.turnPromptSent = true;
     input.onAccepted?.();
     settlePendingTurn(live);
     await turnPromise;
@@ -878,6 +971,7 @@ function handleLine(sessionId: string, live: Live, line: string): void {
     return;
   }
   if (type === "rate_limit_event") {
+    if (isSubagentMessage(rec)) return;
     live.usageLimit = usageLimitFromRateLimitEvent(rec);
     live.refusedWindow = live.usageLimit;
     return;
@@ -979,6 +1073,25 @@ function handleAssistant(live: Live, rec: Record<string, unknown>): void {
       noteSubagentTool(live, rec, use.id, use.name, use.input);
     }
     return;
+  }
+
+  const assistantError = usageLimitFromAssistantError(rec);
+  if (assistantError) {
+    live.assistantError = assistantError.error;
+    if (assistantError.usageLimit) {
+      const limit =
+        assistantError.usageLimit.resetsAt != null
+          ? assistantError.usageLimit
+          : (live.usageLimit ?? refusedWindowReset(live.refusedWindow));
+      live.usageLimit = limit;
+      if (limit.resetsAt != null) live.refusedWindow = limit;
+      live.assistantUsageLimited = true;
+    } else {
+      live.assistantUsageLimited = false;
+    }
+  } else {
+    live.assistantError = null;
+    live.assistantUsageLimited = false;
   }
 
   const used = contextUsedFromAssistant(rec);
@@ -1369,12 +1482,20 @@ function handleResult(
   }
   // A refused window can still fall back to another model, so only a turn
   // that ended in error was stopped by it.
-  const turnErrored = rec.is_error === true || result.status === "failed";
+  const turnErrored =
+    rec.is_error === true ||
+    result.status === "failed" ||
+    live.assistantUsageLimited;
+  const embeddedLimit = embeddedClaudeRateLimit(rec);
   const usageLimit =
+    embeddedLimit ??
     live.usageLimit ??
     (isUsageLimitResult(rec) ? refusedWindowReset(live.refusedWindow) : null);
   live.usageLimit = null;
+  live.assistantError = null;
+  live.assistantUsageLimited = false;
   if (usageLimit && turnErrored && !live.cancelled) {
+    if (usageLimit.resetsAt != null) live.refusedWindow = usageLimit;
     live.onEvent({ type: "usage.limited", ...usageLimit });
   }
   live.turnResultSeen = true;
@@ -1470,9 +1591,28 @@ async function handleControlRequest(
 
   applyKnownToolInput(live, toolName, input, control.toolUseId);
 
+  if (live.runtimeMode === "read-only") {
+    const decision = isClaudeReadOnlyTool(toolName, input, live.appMcpName)
+      ? "allow"
+      : "deny";
+    await writeJson(
+      sessionId,
+      buildControlResponse(
+        control.requestId,
+        toClaudePermissionResult(decision, input),
+      ),
+    );
+    return;
+  }
+
   if (live.planning) {
     const kind = toolKindFromName(toolName);
-    const decision = kind === "read" || kind === "search" ? "allow" : "deny";
+    const decision =
+      kind === "read" ||
+      kind === "search" ||
+      isClaudeReadOnlyTool(toolName, input, live.appMcpName)
+        ? "allow"
+        : "deny";
     await writeJson(
       sessionId,
       buildControlResponse(
@@ -1501,6 +1641,9 @@ async function handleControlRequest(
   const sessionPermissions = claudeSessionPermissions(
     control.permissionSuggestions,
   );
+  const remembers = sessionPermissions
+    ? claudeSessionScope(sessionPermissions)
+    : [];
   live.onEvent({
     type: "approval.requested",
     requestId: uiId,
@@ -1508,10 +1651,10 @@ async function handleControlRequest(
     kind: toolKindFromName(toolName),
     callId: control.toolUseId,
     preview: previewFromTool(toolName, input),
-    ...(sessionPermissions
+    ...(sessionPermissions && remembers.length > 0
       ? {
           canRemember: true,
-          remembers: claudeSessionScope(control.permissionSuggestions),
+          remembers,
         }
       : {}),
   });
@@ -2392,6 +2535,7 @@ function finishActiveTurn(live: Live, extraEvents: HarnessEvent[] = []): void {
   clearAwaitingResume(live);
   live.turnEndPending = false;
   live.activeTurn = false;
+  live.turnPromptSent = false;
   for (const event of extraEvents) live.onEvent(event);
   const done = live.turnDone;
   const failed = live.turnFailed;
@@ -2442,6 +2586,15 @@ function writeJson(
   return writeChild(sessionId, JSON.stringify(payload));
 }
 
+/** Safe in headless Node where `localStorage` may be absent or throw. */
+function claudeHooksEnabled(): boolean {
+  try {
+    return loadClaudeHooks();
+  } catch {
+    return true;
+  }
+}
+
 function settingsKeyFor(input: HarnessSessionInput): string {
   return `${input.providerAccountId ?? "default"}:${claudeSettingsKey({
     model: nativeModelId(input.model),
@@ -2450,7 +2603,8 @@ function settingsKeyFor(input: HarnessSessionInput): string {
     thinking: input.modelSettings?.thinking,
     context: input.modelSettings?.context,
     runtimeMode: input.runtimeMode,
-    hooks: loadClaudeHooks(),
+    hooks: claudeHooksEnabled(),
+    appMcp: input.appMcp,
   })}`;
 }
 
@@ -2462,6 +2616,8 @@ function launchOptions(
   model?: string;
   effort?: string;
   permissionMode?: ReturnType<typeof runtimeModeToPermission>;
+  runtimeMode?: RuntimeMode;
+  appMcp?: AppMcpServerSpec;
   resume?: string;
   sessionId?: string;
   settings?: ClaudeCliSettings;
@@ -2479,7 +2635,7 @@ function launchOptions(
   if (isClaudeUltracodeEffort(effortRaw)) {
     settings.ultracode = true;
   }
-  if (!loadClaudeHooks()) {
+  if (!claudeHooksEnabled()) {
     settings.disableAllHooks = true;
   }
   return {
@@ -2489,6 +2645,8 @@ function launchOptions(
       input.intent === "plan"
         ? "plan"
         : runtimeModeToPermission(input.runtimeMode),
+    runtimeMode: input.runtimeMode,
+    appMcp: input.appMcp,
     resume,
     sessionId: resume ? undefined : sessionId,
     settings: Object.keys(settings).length > 0 ? settings : undefined,

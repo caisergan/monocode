@@ -10,6 +10,7 @@ import {
   promptText,
 } from "../../../../features/sessions/model/attachments";
 import { parseResetTimestamp } from "../../../../features/providers/model/rateLimits";
+import { usageLimitFromError } from "../../../../features/sessions/model/usageLimit";
 import {
   isTaskListToolName,
   normalizeTaskListStatus,
@@ -32,6 +33,7 @@ import {
 } from "../../core/nativeCommands";
 import { streamTextDelta } from "../../core/streamText";
 import type {
+  AppMcpServerSpec,
   ApprovalReply,
   HarnessEvent,
   LiveMcpServer,
@@ -46,6 +48,76 @@ export const MINIMUM_CLAUDE_OPUS_4_8_VERSION = "2.1.154";
 export const MINIMUM_CLAUDE_OPUS_4_7_VERSION = "2.1.111";
 
 export const CLAUDE_SETTING_SOURCES = "user,project,local";
+
+/**
+ * Tool allowlist for `runtimeMode === "read-only"`. Removing Edit/Write/NotebookEdit
+ * at the CLI level enforces read-only natively; keeping ToolSearch avoids sending
+ * every deferred MCP schema up front on each request.
+ */
+export const CLAUDE_READ_ONLY_TOOLS = "Read,Glob,Grep,Bash,ToolSearch";
+
+/** Safe read-only tools pre-allowed in `runtimeMode === "read-only"` (matches Rust provider.rs). */
+export const CLAUDE_READ_ONLY_ALLOWED_TOOLS =
+  "Read,Glob,Grep,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(pwd),Bash(ls *),Bash(rg *)";
+
+const CLAUDE_READ_ONLY_TOOL_NAMES = new Set([
+  "read",
+  "glob",
+  "grep",
+  "ls",
+  "toolsearch",
+  "webfetch",
+  "websearch",
+]);
+
+const READ_ONLY_APP_ACTIONS = new Set([
+  "help",
+  "help agents",
+  "agents.help",
+  "projects.list",
+  "models.list",
+  "sessions.list",
+  "sessions.search",
+  "sessions.read",
+  "folders.list",
+  "notes.list",
+  "notes.read",
+  "worktrees.list",
+  "agents.list",
+  "agents.read",
+  "agents.wait",
+  "artifacts.list",
+  "artifacts.read",
+  "memory.read",
+  "memory.search",
+  "soul.read",
+  "habits.list",
+]);
+
+/** App actions that only inspect state (matches Rust `mono::bridge::is_read_only_app_action`). */
+export function isReadOnlyAppAction(action: string): boolean {
+  return READ_ONLY_APP_ACTIONS.has(action.trim());
+}
+
+/**
+ * Whether a `can_use_tool` request is safe to allow synchronously in `read-only` mode.
+ * Allows pure read/search tools and, when `appMcpName` is active, read-only actions on
+ * that MCP server (`mcp__<name>__*`).
+ */
+export function isClaudeReadOnlyTool(
+  toolName: string,
+  input?: Record<string, unknown>,
+  appMcpName?: string,
+): boolean {
+  const normalized = toolName.trim().toLowerCase();
+  if (CLAUDE_READ_ONLY_TOOL_NAMES.has(normalized)) return true;
+  const mcp = appMcpName?.trim().toLowerCase();
+  if (mcp && normalized.startsWith(`mcp__${mcp}__`)) {
+    const action = typeof input?.action === "string" ? input.action : "";
+    return isReadOnlyAppAction(action);
+  }
+  return false;
+}
 
 export const SUPPORTED_CLAUDE_IMAGE_MIME_TYPES = new Set([
   "image/gif",
@@ -126,6 +198,8 @@ export function runtimeModeToPermission(
   mode: RuntimeMode,
 ): ClaudePermissionMode {
   switch (mode) {
+    case "read-only":
+      return "plan";
     case "auto-accept-edits":
       return "acceptEdits";
     case "auto":
@@ -261,6 +335,10 @@ export function buildClaudeSpawnArgs(input: {
   model?: string;
   effort?: string;
   permissionMode?: ClaudePermissionMode;
+  runtimeMode?: RuntimeMode;
+  tools?: string;
+  allowedTools?: string[];
+  appMcp?: AppMcpServerSpec;
   resume?: string;
   sessionId?: string;
   settings?: ClaudeCliSettings;
@@ -299,11 +377,48 @@ export function buildClaudeSpawnArgs(input: {
   }
   if (input.model) args.push("--model", input.model);
   if (input.effort) args.push("--effort", input.effort);
-  if (input.permissionMode) {
-    args.push("--permission-mode", input.permissionMode);
+  const permissionMode =
+    input.permissionMode ??
+    (input.runtimeMode ? runtimeModeToPermission(input.runtimeMode) : undefined);
+  if (permissionMode) {
+    args.push("--permission-mode", permissionMode);
   }
-  if (input.permissionMode === "bypassPermissions") {
+  if (permissionMode === "bypassPermissions") {
     args.push("--allow-dangerously-skip-permissions");
+  }
+  if (!input.isolated) {
+    const tools =
+      input.tools ??
+      (input.runtimeMode === "read-only" ? CLAUDE_READ_ONLY_TOOLS : undefined);
+    const allowed: string[] = [...(input.allowedTools ?? [])];
+    if (
+      input.runtimeMode === "read-only" &&
+      !allowed.includes(CLAUDE_READ_ONLY_ALLOWED_TOOLS)
+    ) {
+      allowed.push(CLAUDE_READ_ONLY_ALLOWED_TOOLS);
+    }
+    if (input.appMcp) {
+      const serverName = input.appMcp.name.trim() || "monocode_app";
+      args.push(
+        "--mcp-config",
+        JSON.stringify({
+          mcpServers: {
+            [serverName]: {
+              type: "stdio",
+              command: input.appMcp.command,
+              args: input.appMcp.args,
+              env: input.appMcp.env,
+            },
+          },
+        }),
+      );
+      if (input.appMcp.autoApprove !== false) {
+        const allowEntry = `mcp__${serverName}`;
+        if (!allowed.includes(allowEntry)) allowed.push(allowEntry);
+      }
+    }
+    if (tools !== undefined) args.push("--tools", tools);
+    if (allowed.length > 0) args.push("--allowedTools", allowed.join(","));
   }
   if (input.resume) args.push("--resume", input.resume);
   if (input.sessionId) args.push("--session-id", input.sessionId);
@@ -473,16 +588,49 @@ export function isClaudeInitMessage(rec: Record<string, unknown>): boolean {
   return type === "system" && (subtype === "init" || subtype === "initialized");
 }
 
-/** Claude's suggestions, each scoped to this session. Claude proposes Bash
- *  rules for localSettings, which would outlive the session in the project's
- *  .claude/settings.local.json (for a worktree, the main checkout's). */
+/** Claude's suggestions, filtered to entries represented in `claudeSessionScope`
+ *  and scoped to this session. Claude proposes Bash rules for localSettings,
+ *  which would outlive the session in the project's .claude/settings.local.json
+ *  (for a worktree, the main checkout's). */
 export function claudeSessionPermissions(
   suggestions: Record<string, unknown>[] | undefined,
 ): Record<string, unknown>[] | undefined {
-  const scoped = (suggestions ?? []).map((update) => ({
-    ...update,
-    destination: "session",
-  }));
+  const scoped: Record<string, unknown>[] = [];
+  for (const update of suggestions ?? []) {
+    const type = update.type;
+    if (
+      (type === "addRules" || type === "replaceRules") &&
+      update.behavior === "allow"
+    ) {
+      const rules = (Array.isArray(update.rules) ? update.rules : []).filter(
+        (rule) => {
+          const record = asRecord(rule);
+          return (
+            typeof record?.toolName === "string" &&
+            record.toolName.trim().length > 0
+          );
+        },
+      );
+      if (rules.length === 0) continue;
+      scoped.push({ ...update, rules, destination: "session" });
+    } else if (
+      type === "setMode" &&
+      typeof update.mode === "string" &&
+      update.mode.trim().length > 0
+    ) {
+      scoped.push({ ...update, destination: "session" });
+    } else if (
+      type === "addDirectories" &&
+      Array.isArray(update.directories)
+    ) {
+      const directories = update.directories.filter(
+        (directory): directory is string =>
+          typeof directory === "string" && directory.trim().length > 0,
+      );
+      if (directories.length === 0) continue;
+      scoped.push({ ...update, directories, destination: "session" });
+    }
+  }
   return scoped.length ? scoped : undefined;
 }
 
@@ -496,8 +644,9 @@ export function claudeSessionScope(
     const type = update.type;
     if ((type === "addRules" || type === "replaceRules") && update.behavior === "allow") {
       for (const rule of Array.isArray(update.rules) ? update.rules : []) {
-        const record = rule as Record<string, unknown> | null;
-        const tool = typeof record?.toolName === "string" ? record.toolName : "";
+        const record = asRecord(rule);
+        const tool =
+          typeof record?.toolName === "string" ? record.toolName.trim() : "";
         if (!tool) continue;
         scope.push(
           typeof record?.ruleContent === "string"
@@ -505,11 +654,16 @@ export function claudeSessionScope(
             : tool,
         );
       }
-    } else if (type === "setMode" && typeof update.mode === "string") {
+    } else if (
+      type === "setMode" &&
+      typeof update.mode === "string" &&
+      update.mode.trim().length > 0
+    ) {
       scope.push(`${update.mode} mode`);
     } else if (type === "addDirectories" && Array.isArray(update.directories)) {
       for (const directory of update.directories)
-        if (typeof directory === "string") scope.push(`directory ${directory}`);
+        if (typeof directory === "string" && directory.trim().length > 0)
+          scope.push(`directory ${directory}`);
     }
   }
   return scope;
@@ -666,16 +820,15 @@ export function turnStatusFromResult(rec: Record<string, unknown>): {
 }
 
 /**
- * A `rate_limit_event` that refuses requests, with when its window resets.
- * `null` once requests are allowed again, while extra usage is paying for
- * them and the turn goes on, or when only the extra-usage pool is refused:
- * fast mode bills to it, and Claude Code drops to standard speed and goes on
- * under the plan.
+ * Extract a refused usage-limit window from a `rate_limit_info` / `quotaLimits`
+ * record. Returns `null` once requests are allowed again, while extra usage is
+ * paying for them and the turn goes on, or when only the extra-usage pool is
+ * refused: fast mode bills to it, and Claude Code drops to standard speed and
+ * goes on under the plan.
  */
-export function usageLimitFromRateLimitEvent(
-  rec: Record<string, unknown>,
+export function usageLimitFromRateLimitInfo(
+  info: Record<string, unknown> | null,
 ): { resetsAt?: number } | null {
-  const info = asRecord(rec.rate_limit_info);
   if (stringField(info, "status") !== "rejected") return null;
   if (info?.isUsingOverage === true) return null;
   if (stringField(info, "rateLimitType") === "overage") return null;
@@ -683,8 +836,62 @@ export function usageLimitFromRateLimitEvent(
   return resetsAt != null ? { resetsAt } : {};
 }
 
+export function usageLimitFromRateLimitEvent(
+  rec: Record<string, unknown>,
+): { resetsAt?: number } | null {
+  return usageLimitFromRateLimitInfo(asRecord(rec.rate_limit_info));
+}
+
+/** Extract embedded rate-limit info from an assistant or result error frame. */
+export function embeddedClaudeRateLimit(
+  rec: Record<string, unknown>,
+): { resetsAt?: number } | null {
+  const info =
+    asRecord(rec.rate_limit_info) ??
+    asRecord(rec.quotaLimits) ??
+    asRecord(asRecord(rec.apiErrorParams)?.rate_limit_info);
+  return usageLimitFromRateLimitInfo(info);
+}
+
 // "hit your limit", "hit your session limit", "hit your weekly limit", ...
 const USAGE_LIMIT_TEXT = /hit your (?:[\w-]+ )?limit|usage limit reached/i;
+
+function isClaudeUsageLimitText(text: string): boolean {
+  return USAGE_LIMIT_TEXT.test(text) || usageLimitFromError(text) !== undefined;
+}
+
+/**
+ * Inspect `rec.error` on an `assistant` frame (matching Rust `provider.rs` +
+ * `limits.rs`). Returns the error string and, when it represents a usage/rate
+ * limit, the extracted reset window (or `{}` when unknown).
+ */
+export function usageLimitFromAssistantError(
+  rec: Record<string, unknown>,
+): { error: string; usageLimit?: { resetsAt?: number } } | null {
+  const errObj = asRecord(rec.error);
+  const error =
+    stringField(rec, "error") ??
+    stringField(errObj, "message") ??
+    stringField(errObj, "type") ??
+    stringField(errObj, "code");
+  if (!error) return null;
+  const embedded = embeddedClaudeRateLimit(rec);
+  if (embedded) return { error, usageLimit: embedded };
+  const errors = Array.isArray(rec.errors)
+    ? rec.errors.filter((item): item is string => typeof item === "string")
+    : [];
+  const candidates = [
+    error,
+    ...(stringField(errObj, "type") ? [stringField(errObj, "type")!] : []),
+    ...(stringField(errObj, "code") ? [stringField(errObj, "code")!] : []),
+    ...errors,
+    ...assistantTextBlocks(rec),
+  ];
+  if (candidates.some(isClaudeUsageLimitText)) {
+    return { error, usageLimit: {} };
+  }
+  return { error };
+}
 
 /**
  * Claude also ends a limited turn with the limit as its error text. This is
@@ -693,11 +900,12 @@ const USAGE_LIMIT_TEXT = /hit your (?:[\w-]+ )?limit|usage limit reached/i;
  */
 export function isUsageLimitResult(rec: Record<string, unknown>): boolean {
   if (rec.is_error !== true) return false;
+  if (embeddedClaudeRateLimit(rec)) return true;
   const errors = Array.isArray(rec.errors)
     ? rec.errors.filter((item): item is string => typeof item === "string")
     : [];
-  return [stringField(rec, "result") ?? "", ...errors].some((text) =>
-    USAGE_LIMIT_TEXT.test(text),
+  return [stringField(rec, "result") ?? "", ...errors].some(
+    isClaudeUsageLimitText,
   );
 }
 
@@ -1458,6 +1666,18 @@ export function summarizeToolRequest(
   }
 }
 
+function claudeAppMcpKey(appMcp: AppMcpServerSpec | undefined): string {
+  if (!appMcp) return "";
+  const env = Object.entries(appMcp.env).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify({
+    name: appMcp.name.trim() || "monocode_app",
+    command: appMcp.command,
+    args: appMcp.args,
+    autoApprove: appMcp.autoApprove !== false,
+    env,
+  });
+}
+
 export function claudeSettingsKey(input: {
   model: string;
   effort?: string;
@@ -1466,6 +1686,7 @@ export function claudeSettingsKey(input: {
   context?: string;
   runtimeMode: RuntimeMode;
   hooks?: boolean;
+  appMcp?: AppMcpServerSpec;
 }): string {
   return [
     input.model,
@@ -1475,6 +1696,7 @@ export function claudeSettingsKey(input: {
     input.context ?? "",
     input.runtimeMode,
     input.hooks === false ? "nohooks" : "hooks",
+    ...(input.appMcp ? [claudeAppMcpKey(input.appMcp)] : []),
   ].join("|");
 }
 

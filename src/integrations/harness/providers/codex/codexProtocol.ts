@@ -22,7 +22,7 @@ import {
 } from "../../core/preview";
 import { formatShellIntent, inferShellIntent } from "../../core/shellIntent";
 import { streamTextDelta } from "../../core/streamText";
-import type { HarnessEvent } from "../../core/types";
+import type { AppMcpServerSpec, HarnessEvent } from "../../core/types";
 
 /** Codex approval / sandbox settings for thread/start and turn/start. */
 export type CodexThreadConfig = {
@@ -61,8 +61,13 @@ export function runtimeModeToCodexConfig(
 
 function baseCodexConfig(mode: RuntimeMode): CodexThreadConfig {
   switch (mode) {
-    // Temporary exhaustive fallback until Wave 2 implements native read-only per provider.
     case "read-only":
+      return {
+        approvalPolicy: "never",
+        sandbox: "read-only",
+        approvalsReviewer: "user",
+        sandboxPolicy: { type: "readOnly" },
+      };
     case "supervised":
       return {
         approvalPolicy: "untrusted",
@@ -94,6 +99,42 @@ function baseCodexConfig(mode: RuntimeMode): CodexThreadConfig {
         sandboxPolicy: { type: "dangerFullAccess" },
       };
   }
+}
+
+/** CLI arguments for launching `codex app-server`, including optional `monocode_app` MCP config. */
+export function buildCodexSpawnArgs(appMcp?: AppMcpServerSpec): string[] {
+  const args = ["app-server"];
+  if (!appMcp) return args;
+  const rawName = appMcp.name.trim() || "monocode_app";
+  const serverKey = /^[A-Za-z0-9_-]+$/.test(rawName)
+    ? rawName
+    : JSON.stringify(rawName);
+  const entries: Array<[string, unknown]> = [
+    ["command", appMcp.command],
+    ["args", appMcp.args],
+    ["env_vars", Object.keys(appMcp.env)],
+  ];
+  if (appMcp.autoApprove !== false) {
+    entries.push(["default_tools_approval_mode", "approve"]);
+  }
+  for (const [key, value] of entries) {
+    // JSON's strings and arrays are valid TOML literals for these values.
+    args.push("-c", `mcp_servers.${serverKey}.${key}=${JSON.stringify(value)}`);
+  }
+  return args;
+}
+
+/** Stable launch fingerprint for Codex's `appMcp` configuration. */
+export function codexAppMcpKey(appMcp: AppMcpServerSpec | undefined): string {
+  if (!appMcp) return "";
+  const env = Object.entries(appMcp.env).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify({
+    name: appMcp.name.trim() || "monocode_app",
+    command: appMcp.command,
+    args: appMcp.args,
+    autoApprove: appMcp.autoApprove !== false,
+    env,
+  });
 }
 
 export function buildThreadStartParams(input: {
@@ -1361,6 +1402,18 @@ function mapItemStatus(status: string | undefined, completed: boolean): string {
   return completed ? "completed" : "in_progress";
 }
 
+function codexCanRememberApproval(rec: Record<string, unknown>): boolean {
+  const decisions = Array.isArray(rec.availableDecisions)
+    ? rec.availableDecisions
+    : Array.isArray(rec.available_decisions)
+      ? rec.available_decisions
+      : null;
+  if (!decisions) return true;
+  return decisions.some(
+    (entry) => entry === "acceptForSession" || entry === "approved_for_session",
+  );
+}
+
 export function mapApprovalRequest(
   method: string,
   params: unknown,
@@ -1371,6 +1424,7 @@ export function mapApprovalRequest(
 } | null {
   const rec = asRecord(params);
   if (!rec) return null;
+  const canRemember = codexCanRememberApproval(rec);
 
   if (method === "item/commandExecution/requestApproval") {
     const command = codexCommandText(rec) ?? "Shell";
@@ -1391,7 +1445,7 @@ export function mapApprovalRequest(
         kind: "execute",
         callId,
         preview: presentation.preview,
-        canRemember: true,
+        canRemember,
       },
     };
   }
@@ -1408,7 +1462,7 @@ export function mapApprovalRequest(
         title,
         kind: "edit",
         callId,
-        canRemember: true,
+        canRemember,
       },
     };
   }
@@ -1424,7 +1478,7 @@ export function mapApprovalRequest(
         title: reason,
         kind: "other",
         callId,
-        canRemember: true,
+        canRemember,
       },
     };
   }

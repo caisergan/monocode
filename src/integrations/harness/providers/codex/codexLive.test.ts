@@ -60,7 +60,7 @@ const {
   stopCodexSession,
   __codexTestReset,
 } = await import("./codex");
-import type { HarnessEvent } from "../../core/types";
+import type { AppMcpServerSpec, HarnessEvent } from "../../core/types";
 import {
   newSession,
   type RuntimeMode,
@@ -118,6 +118,7 @@ async function startTurn(
     beforeThreadReply?: () => Promise<void>;
     onAccepted?: () => void;
     controlsAgents?: boolean;
+    appMcp?: AppMcpServerSpec;
     ephemeral?: boolean;
     codexStore?: "mono";
   } = {},
@@ -139,6 +140,7 @@ async function startTurn(
     providerAccountId: options.providerAccountId,
     runtimeMode: options.runtimeMode ?? "supervised",
     controlsAgents: options.controlsAgents,
+    appMcp: options.appMcp,
     ephemeral: options.ephemeral,
     codexStore: options.codexStore,
     intent: options.intent,
@@ -2656,5 +2658,240 @@ describe("codex subagents", () => {
           event.text.includes("Child talking."),
       ),
     ).toBe(false);
+  });
+});
+
+describe("codex read-only mode, appMcp, and availableDecisions gating", () => {
+  const appMcp: AppMcpServerSpec = {
+    name: "monocode_app",
+    command: "/usr/local/bin/node",
+    args: ["/host/cli.js", "app-mcp", "thread"],
+    env: {
+      MONOCODE_APP_ENDPOINT: "127.0.0.1:41234",
+      MONOCODE_APP_TOKEN: "tok_secret",
+      MONOCODE_APP_SESSION: "sess_1",
+    },
+  };
+
+  beforeEach(() => {
+    sent.length = 0;
+    onLine = undefined;
+    writeChild.mockClear();
+    spawnChild.mockClear();
+    __codexTestReset();
+  });
+
+  afterEach(async () => {
+    await stopCodexSession("codex-live");
+    __codexTestReset();
+  });
+
+  it("uses native read-only approvalPolicy/sandboxPolicy and synchronously denies residual approval requests", async () => {
+    const { events, turn } = await startTurn("codex-live", {
+      runtimeMode: "read-only",
+    });
+
+    expect(
+      parse().find((m) => m.method === "thread/start")?.params,
+    ).toMatchObject({
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      approvalsReviewer: "user",
+      sandboxPolicy: { type: "readOnly" },
+    });
+    expect(
+      parse().find((m) => m.method === "turn/start")?.params,
+    ).toMatchObject({
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      sandboxPolicy: { type: "readOnly" },
+    });
+
+    onLine!(
+      JSON.stringify({
+        id: 501,
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: "thr_1", itemId: "cmd_ro", command: "rm -rf /tmp/x" },
+      }),
+    );
+    onLine!(
+      JSON.stringify({
+        id: 502,
+        method: "item/fileChange/requestApproval",
+        params: { threadId: "thr_1", itemId: "fc_ro" },
+      }),
+    );
+    onLine!(
+      JSON.stringify({
+        id: 503,
+        method: "item/permissions/requestApproval",
+        params: {
+          threadId: "thr_1",
+          itemId: "perm_ro",
+          permissions: { network: true },
+        },
+      }),
+    );
+
+    await waitFor(
+      () =>
+        [501, 502, 503].every((id) => parse().some((m) => m.id === id)),
+      "read-only denial replies",
+    );
+    expect(parse().find((m) => m.id === 501)?.result).toEqual({
+      decision: "decline",
+    });
+    expect(parse().find((m) => m.id === 502)?.result).toEqual({
+      decision: "decline",
+    });
+    expect(parse().find((m) => m.id === 503)?.result).toEqual({
+      permissions: {},
+    });
+    expect(events.some((e) => e.type === "approval.requested")).toBe(false);
+
+    notify("turn/completed", { turn: { id: "turn_1", status: "completed" } });
+    await turn;
+  });
+
+  it("passes -c mcp_servers args for appMcp, keeps controlsAgents networkAccess, and respawns with resume on appMcp change", async () => {
+    const first = await startTurn("codex-live", {
+      runtimeMode: "auto",
+      controlsAgents: true,
+      appMcp,
+    });
+
+    expect(spawnChild.mock.calls[0]?.[2]).toEqual([
+      "app-server",
+      "-c",
+      'mcp_servers.monocode_app.command="/usr/local/bin/node"',
+      "-c",
+      'mcp_servers.monocode_app.args=["/host/cli.js","app-mcp","thread"]',
+      "-c",
+      'mcp_servers.monocode_app.env_vars=["MONOCODE_APP_ENDPOINT","MONOCODE_APP_TOKEN","MONOCODE_APP_SESSION"]',
+      "-c",
+      'mcp_servers.monocode_app.default_tools_approval_mode="approve"',
+    ]);
+    expect(
+      parse().find((m) => m.method === "turn/start")?.params,
+    ).toMatchObject({
+      sandboxPolicy: { type: "workspaceWrite", networkAccess: true },
+    });
+
+    notify("turn/completed", { turn: { id: "turn_1", status: "completed" } });
+    await first.turn;
+
+    // Changing appMcp.autoApprove restarts app-server with new -c flags and resumes thr_1.
+    sent.length = 0;
+    const second = sendCodexTurn({
+      sessionId: "codex-live",
+      cwd: "/repo",
+      model: "codex:gpt-5.4",
+      modelSettings: {},
+      runtimeMode: "supervised",
+      controlsAgents: true,
+      appMcp: { ...appMcp, autoApprove: false },
+      text: "check status",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await waitFor(
+      () => parse().some((m) => m.method === "initialize"),
+      "second initialize",
+    );
+    reply(parse().find((m) => m.method === "initialize")!.id as number, {});
+    await waitFor(
+      () => parse().some((m) => m.method === "thread/resume"),
+      "second thread/resume",
+    );
+    reply(parse().find((m) => m.method === "thread/resume")!.id as number, {
+      thread: { id: "thr_1" },
+    });
+    await waitFor(
+      () => parse().some((m) => m.method === "turn/start"),
+      "second turn/start",
+    );
+    reply(parse().find((m) => m.method === "turn/start")!.id as number, {
+      turn: { id: "turn_2", status: "inProgress" },
+    });
+    notify("turn/completed", { turn: { id: "turn_2", status: "completed" } });
+    await second;
+
+    expect(spawnChild).toHaveBeenCalledTimes(2);
+    const secondArgs = spawnChild.mock.calls[1]?.[2] as string[];
+    expect(secondArgs[0]).toBe("app-server");
+    expect(
+      secondArgs.some((arg) => arg.includes("default_tools_approval_mode")),
+    ).toBe(false);
+  });
+
+  it("gates canRemember and downgrades session replies when availableDecisions omits acceptForSession", async () => {
+    const { events, turn } = await startTurn("codex-live", {
+      runtimeMode: "supervised",
+    });
+
+    onLine!(
+      JSON.stringify({
+        id: 601,
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thr_1",
+          itemId: "cmd_restricted",
+          command: "sudo id",
+          availableDecisions: ["accept", "decline", "cancel"],
+        },
+      }),
+    );
+    await waitFor(
+      () => events.some((e) => e.type === "approval.requested"),
+      "restricted approval requested",
+    );
+    const restricted = events.find(
+      (e): e is Extract<HarnessEvent, { type: "approval.requested" }> =>
+        e.type === "approval.requested",
+    )!;
+    expect(restricted.canRemember).toBe(false);
+
+    // Even if a caller passes "session", Codex must receive "accept" instead of "acceptForSession".
+    respondCodexApproval("codex-live", restricted.requestId, "session");
+    await waitFor(
+      () => parse().some((m) => m.id === 601),
+      "restricted approval reply",
+    );
+    expect(parse().find((m) => m.id === 601)?.result).toEqual({
+      decision: "accept",
+    });
+
+    onLine!(
+      JSON.stringify({
+        id: 602,
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thr_1",
+          itemId: "cmd_session",
+          command: "npm test",
+          availableDecisions: ["accept", "acceptForSession", "decline"],
+        },
+      }),
+    );
+    await waitFor(
+      () => events.filter((e) => e.type === "approval.requested").length === 2,
+      "session approval requested",
+    );
+    const rememberable = events.filter(
+      (e): e is Extract<HarnessEvent, { type: "approval.requested" }> =>
+        e.type === "approval.requested",
+    )[1]!;
+    expect(rememberable.canRemember).toBe(true);
+    respondCodexApproval("codex-live", rememberable.requestId, "session");
+    await waitFor(
+      () => parse().some((m) => m.id === 602),
+      "session approval reply",
+    );
+    expect(parse().find((m) => m.id === 602)?.result).toEqual({
+      decision: "acceptForSession",
+    });
+
+    notify("turn/completed", { turn: { id: "turn_1", status: "completed" } });
+    await turn;
   });
 });

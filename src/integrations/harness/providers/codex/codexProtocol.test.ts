@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   addCodexTurnUsage,
+  buildCodexSpawnArgs,
   buildThreadStartParams,
   buildTurnStartParams,
   buildTurnSteerParams,
+  codexAppMcpKey,
   codexCommandText,
   isRecoverableThreadResumeError,
   mapApprovalRequest,
@@ -15,6 +17,21 @@ import {
 import { parseCodexModelList } from "./codexCatalog";
 
 describe("runtimeModeToCodexConfig", () => {
+  it("maps read-only to never approvalPolicy with readOnly sandbox", () => {
+    expect(runtimeModeToCodexConfig("read-only")).toEqual({
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      approvalsReviewer: "user",
+      sandboxPolicy: { type: "readOnly" },
+    });
+    expect(runtimeModeToCodexConfig("read-only", true)).toEqual({
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      approvalsReviewer: "user",
+      sandboxPolicy: { type: "readOnly", networkAccess: true },
+    });
+  });
+
   it("maps supervised to untrusted read-only", () => {
     expect(runtimeModeToCodexConfig("supervised")).toEqual({
       approvalPolicy: "untrusted",
@@ -1111,5 +1128,149 @@ describe("mapCodexSubagentSteps", () => {
   it("leaves a settled child's result off its step", () => {
     const steps = subagentBash("completed", "12 passed");
     expect(steps[0]).not.toHaveProperty("detail");
+  });
+});
+
+describe("buildCodexSpawnArgs", () => {
+  const appMcp = {
+    name: "monocode_app",
+    command: "/usr/local/bin/node",
+    args: ["/host/cli.js", "app-mcp", "thread"],
+    env: {
+      MONOCODE_APP_ENDPOINT: "127.0.0.1:41234",
+      MONOCODE_APP_TOKEN: "tok_secret",
+      MONOCODE_APP_SESSION: "sess_1",
+    },
+  };
+
+  it("returns bare app-server when appMcp is omitted", () => {
+    expect(buildCodexSpawnArgs()).toEqual(["app-server"]);
+  });
+
+  it("emits -c mcp_servers.<name>.* overrides matching Rust bridge.rs", () => {
+    expect(buildCodexSpawnArgs(appMcp)).toEqual([
+      "app-server",
+      "-c",
+      'mcp_servers.monocode_app.command="/usr/local/bin/node"',
+      "-c",
+      'mcp_servers.monocode_app.args=["/host/cli.js","app-mcp","thread"]',
+      "-c",
+      'mcp_servers.monocode_app.env_vars=["MONOCODE_APP_ENDPOINT","MONOCODE_APP_TOKEN","MONOCODE_APP_SESSION"]',
+      "-c",
+      'mcp_servers.monocode_app.default_tools_approval_mode="approve"',
+    ]);
+  });
+
+  it("omits default_tools_approval_mode when appMcp.autoApprove is false", () => {
+    const args = buildCodexSpawnArgs({ ...appMcp, autoApprove: false });
+    expect(args[0]).toBe("app-server");
+    expect(args).toContain(
+      'mcp_servers.monocode_app.env_vars=["MONOCODE_APP_ENDPOINT","MONOCODE_APP_TOKEN","MONOCODE_APP_SESSION"]',
+    );
+    expect(
+      args.some((arg) => arg.includes("default_tools_approval_mode")),
+    ).toBe(false);
+  });
+
+  it("produces stable codexAppMcpKey regardless of env key order", () => {
+    expect(codexAppMcpKey(undefined)).toBe("");
+    const reordered = {
+      ...appMcp,
+      env: {
+        MONOCODE_APP_SESSION: "sess_1",
+        MONOCODE_APP_ENDPOINT: "127.0.0.1:41234",
+        MONOCODE_APP_TOKEN: "tok_secret",
+      },
+    };
+    expect(codexAppMcpKey(appMcp)).toBe(codexAppMcpKey(reordered));
+    expect(codexAppMcpKey(appMcp)).not.toBe(
+      codexAppMcpKey({ ...appMcp, autoApprove: false }),
+    );
+  });
+});
+
+describe("approval canRemember vs availableDecisions", () => {
+  it("sets canRemember based on availableDecisions when present", () => {
+    // Omitted or non-array (legacy): true.
+    expect(
+      mapApprovalRequest(
+        "item/commandExecution/requestApproval",
+        { itemId: "c1", command: "npm test" },
+        1,
+      )?.event.canRemember,
+    ).toBe(true);
+    expect(
+      mapApprovalRequest(
+        "item/commandExecution/requestApproval",
+        { itemId: "c2", command: "npm test", availableDecisions: null },
+        2,
+      )?.event.canRemember,
+    ).toBe(true);
+
+    // Explicitly includes session acceptance: true.
+    expect(
+      mapApprovalRequest(
+        "item/commandExecution/requestApproval",
+        {
+          itemId: "c3",
+          command: "npm test",
+          availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
+        },
+        3,
+      )?.event.canRemember,
+    ).toBe(true);
+    expect(
+      mapApprovalRequest(
+        "item/commandExecution/requestApproval",
+        {
+          itemId: "c4",
+          command: "npm test",
+          availableDecisions: ["approved", "approved_for_session", "denied"],
+        },
+        4,
+      )?.event.canRemember,
+    ).toBe(true);
+
+    // Explicitly omits session acceptance (escalated / policy-restricted): false.
+    expect(
+      mapApprovalRequest(
+        "item/commandExecution/requestApproval",
+        {
+          itemId: "c5",
+          command: "sudo rm -rf /tmp/x",
+          availableDecisions: ["accept", "decline", "cancel"],
+        },
+        5,
+      )?.event.canRemember,
+    ).toBe(false);
+    expect(
+      mapApprovalRequest(
+        "item/commandExecution/requestApproval",
+        {
+          itemId: "c6",
+          command: "git push",
+          availableDecisions: [
+            "accept",
+            { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["git"] } },
+            "decline",
+          ],
+        },
+        6,
+      )?.event.canRemember,
+    ).toBe(false);
+    expect(
+      mapApprovalRequest(
+        "item/fileChange/requestApproval",
+        { itemId: "f1", availableDecisions: ["accept", "decline"] },
+        7,
+      )?.event.canRemember,
+    ).toBe(false);
+    expect(
+      mapApprovalRequest(
+        "item/permissions/requestApproval",
+        { itemId: "p1", availableDecisions: [] },
+        8,
+      )?.event.canRemember,
+    ).toBe(false);
   });
 });
