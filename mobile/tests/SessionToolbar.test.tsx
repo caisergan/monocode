@@ -858,3 +858,110 @@ it("renders iOS child agent lineage header and child ••• actions while kee
   expect(actions[2].dataset.iconProp).toBe("xmark.circle");
   expect(actions[2].dataset.destructive).toBe("true");
 });
+
+it("hides Changes button, badge, and menu item when hideChanges is true on iOS and Android", () => {
+  const leadOrch: OrchestrationInfo = {
+    enabled: true,
+    live: true,
+    agents: [
+      { sessionId: "a1", name: "api", title: "API", harness: "claude", status: "running" },
+    ],
+    runningCount: 1,
+    blockedCount: 0,
+    failedCount: 0,
+  };
+
+  // Android non-orchestrated Chats: no Changes button or badge, keeps menu actions.
+  app.os = "android";
+  act(() =>
+    root.render(
+      <SessionToolbar
+        projectId="~"
+        sessionId="chat-1"
+        session={session}
+        changed={3}
+        hideChanges
+        onSettings={settings}
+      />,
+    ),
+  );
+  expect(container.querySelector('[aria-label^="Changes"]')).toBeNull();
+  const androidTrigger = container.querySelector<HTMLButtonElement>(
+    '[aria-label="Session actions"]',
+  )!;
+  act(() => androidTrigger.click());
+  expect(container.textContent).not.toContain("Changes");
+  expect(container.textContent).toContain("Rename");
+  expect(container.textContent).toContain("Settings");
+  expect(container.textContent).toContain("Archive");
+  expect(container.textContent).toContain("Delete");
+
+  // Android orchestrated Chats: keeps Agents button, still omits Changes from menu.
+  act(() =>
+    root.render(
+      <SessionToolbar
+        projectId="~"
+        sessionId="chat-2"
+        session={session}
+        changed={3}
+        hideChanges
+        orchestration={leadOrch}
+        onOpenAgents={vi.fn()}
+        onSettings={settings}
+      />,
+    ),
+  );
+  expect(container.querySelector('[aria-label^="Agents"]')).not.toBeNull();
+  act(() =>
+    container
+      .querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!
+      .click(),
+  );
+  expect(container.textContent).not.toContain("Changes");
+
+  // iOS non-orchestrated Chats: no Changes toolbar button, keeps menu actions.
+  app.os = "ios";
+  act(() =>
+    root.render(
+      <SessionToolbar
+        projectId="~"
+        sessionId="chat-1"
+        session={session}
+        changed={3}
+        hideChanges
+        onSettings={settings}
+      />,
+    ),
+  );
+  const rightBar = container.querySelector("[data-ios-toolbar='right']")!;
+  expect(rightBar.querySelector("[data-ios-toolbar-button]")).toBeNull();
+  const iosActions = [...rightBar.querySelectorAll("[data-ios-menu-action]")].map(
+    (node) => node.textContent,
+  );
+  expect(iosActions).not.toContain("Changes");
+  expect(iosActions).toContain("Rename");
+  expect(iosActions).toContain("Archive");
+  expect(iosActions).toContain("Delete");
+
+  // iOS orchestrated Chats: keeps Orchestrator button & badge, omits Changes menu action.
+  act(() =>
+    root.render(
+      <SessionToolbar
+        projectId="~"
+        sessionId="chat-2"
+        session={session}
+        changed={3}
+        hideChanges
+        orchestration={leadOrch}
+        onOpenAgents={vi.fn()}
+        onSettings={settings}
+      />,
+    ),
+  );
+  expect(container.querySelector("[data-ios-toolbar-button]")).not.toBeNull();
+  expect(container.querySelector("[data-ios-badge]")?.textContent).toBe("1");
+  const iosLeadActions = [
+    ...container.querySelectorAll("[data-ios-menu-action]"),
+  ].map((node) => node.textContent);
+  expect(iosLeadActions).not.toContain("Changes");
+});

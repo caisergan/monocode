@@ -129,8 +129,8 @@ function useModelPicker(
   projectId: string | undefined,
   sessionId: string | undefined,
 ) {
-  const { projects } = useWorkspace();
-  const project = projectForRoute(projects, projectId);
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats);
   // A Mono's conversation needs no project: the desktop answers for it alone.
   const mono = sessionId?.startsWith("mono:")
     ? sessionId.slice("mono:".length)

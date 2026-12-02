@@ -8,19 +8,24 @@ import { useConnectionStyles } from "@/features/connection/ConnectScreen";
 import { useMonoOnlyLayout } from "@/features/settings/monoOnly";
 import { MonoHome } from "@/features/workspace/MonoHome";
 export default function Index() {
-  const [monoOnly] = useMonoOnlyLayout();
+  const [monoOnlyPref] = useMonoOnlyLayout();
+  const isMachine = Boolean(useConnection().pairing?.desktop.machine);
   // Monos only: the list of them, each chat pushed over it.
-  if (monoOnly)
+  // Remote machines don't have Monos, so always land on the workspace index.
+  if (monoOnlyPref && !isMachine)
     return <MonoHome />;
   return <WorkspaceIndex />;
 }
 
 function WorkspaceIndex() {
   const styles = useConnectionStyles();
-  const { projects, monos } = useWorkspace();
+  const { projects, monos, chats } = useWorkspace();
   // Back where the user last was, while it is still on the phone.
   const last = readLastPlace(useConnection().pairing?.desktop.fingerprint);
-  if (last?.kind === "project" && projects.some((project) => project.id === last.id))
+  if (
+    last?.kind === "project" &&
+    (projects.some((project) => project.id === last.id) || chats?.id === last.id)
+  )
     return (
       <Redirect href={{ pathname: "/project/[projectId]", params: { projectId: last.id } }} />
     );
@@ -39,6 +44,15 @@ function WorkspaceIndex() {
     return (
       <Redirect
         href={{ pathname: "/mono/[monoId]", params: { monoId: monos[0].id } }}
+      />
+    );
+  if (chats)
+    return (
+      <Redirect
+        href={{
+          pathname: "/project/[projectId]",
+          params: { projectId: chats.id },
+        }}
       />
     );
   return (

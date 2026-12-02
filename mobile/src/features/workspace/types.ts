@@ -17,16 +17,22 @@ export type Harness =
   | "antigravity"
   | "devin";
 
+export const CHATS_PROJECT_ID = "~";
+
 export type Project = {
   id: string;
   name: string;
   path: string;
+  /** Resolved home directory path on the connected host, when this entry is Chats (~). */
+  homePath?: string;
   machine: string;
   branch: string;
   /** Group color, as on the desktop rail. */
   color: string;
   /** Explicit mascot pick; otherwise hashed from the path. */
   mascot?: string;
+  /** True for the built-in project-independent Chats (~) workspace entry. */
+  isChats?: boolean;
   /** Uncommitted changes in the working tree. */
   changes?: ChangedFile[];
   additions: number;
@@ -39,6 +45,12 @@ export type Project = {
   /** The permission mode a new desktop tab would start with. */
   defaultRuntimeMode?: RuntimeMode;
 };
+
+export function isChatsProject(
+  project?: Pick<Project, "id" | "isChats"> | null,
+): boolean {
+  return Boolean(project && (project.isChats || project.id === CHATS_PROJECT_ID));
+}
 
 // Trimmed from the desktop's GitChangedFile (src/platform/tauri/fs.ts) and
 // UnifiedLine (src/features/source-control/model/unifiedDiff.ts).

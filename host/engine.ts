@@ -41,7 +41,7 @@ import {
 } from "../src/features/sessions/model/handoff";
 import { CONTINUE_PROMPT } from "../src/features/sessions/model/inFlight";
 import type { HostProvider } from "./providers";
-import { HostStore } from "./store";
+import { CHATS_PROJECT_ID, HostStore, isChatsProjectId } from "./store";
 import { parseRemoteAttachments, resolveAttachments } from "./attachments";
 
 // Streamed output is written in batches. Anything a user may need to act on
@@ -675,12 +675,15 @@ export class HostEngine {
     harness: RemoteProvider,
   ): Map<string, { sessionId: string; projectId: string }> {
     const known = new Map<string, { sessionId: string; projectId: string }>();
-    for (const project of this.store.projects())
-      for (const session of this.store.summaries(project.id))
+    for (const projectId of [
+      ...this.store.projects().map((project) => project.id),
+      CHATS_PROJECT_ID,
+    ])
+      for (const session of this.store.summaries(projectId))
         if (session.harness === harness && session.providerSessionId)
           known.set(session.providerSessionId, {
             sessionId: session.id,
-            projectId: project.id,
+            projectId,
           });
     return known;
   }
@@ -815,7 +818,15 @@ export class HostEngine {
         if (this.switchingProjects.has(project.id))
           throw new Error("Wait for the branch switch to finish");
         this.provider(command.harness);
-        const cwd = resolveHostWorktree(project.cwd, command.worktreeCwd);
+        if (
+          isChatsProjectId(project.id) &&
+          (command.worktreeCwd !== undefined ||
+            command.autoWorktreeBranch !== undefined)
+        )
+          throw new Error("Chats do not support git worktrees");
+        const cwd = isChatsProjectId(project.id)
+          ? project.cwd
+          : resolveHostWorktree(project.cwd, command.worktreeCwd);
         const now = Date.now();
         value = {
           projectId: project.id,

@@ -1,4 +1,3 @@
-import { router } from "expo-router";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Alert } from "react-native";
 import { useConnection } from "./ConnectionProvider";
@@ -11,8 +10,8 @@ import {
 /**
  * Pairs with a link opened from outside the app, as scanning its code in the
  * app does. Before the first pairing the connect screen shows how it goes;
- * paired already, the app starts over in the new one, as pairing from
- * Settings does, and says so if it fails.
+ * paired already, ConnectionProvider resets the workspace stack (or
+ * WorkspaceGate opens WorkspacePicker) atomically, and this reports errors.
  */
 export function PairingLinks() {
   const { restoring, pairing, pair, working, error } = useConnection();
@@ -27,7 +26,6 @@ export function PairingLinks() {
     void pair(link).then((paired) => {
       if (!paired) return;
       reportError.current = false;
-      if (wasPaired) router.replace("/");
     });
   }, [link, restoring, pairing, pair]);
   useEffect(() => {

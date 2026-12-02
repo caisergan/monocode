@@ -13,8 +13,8 @@ export default function FileRoute() {
   }>();
   // Router params arrive decoded, so the project's ID may come back as its
   // path; requests need the catalog's ID.
-  const { projects } = useWorkspace();
-  const project = projectForRoute(projects, projectId);
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats);
   return (
     <FileScreen
       projectId={project?.id ?? projectId}

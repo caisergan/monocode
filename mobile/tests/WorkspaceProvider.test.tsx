@@ -12,6 +12,12 @@ import type { Turn } from "@/features/workspace/types";
 
 const link = vi.hoisted(() => ({
   pairing: { desktop: { fingerprint: "desktop" } },
+  catalog: {
+    projects: [{ id: "project" }] as { id: string; isChats?: boolean }[],
+    monos: [] as { id: string }[],
+    sessions: [] as { id: string; projectId: string; title: string }[],
+  },
+  selection: { projectIds: ["project"], monoIds: [] as string[] },
   command: vi.fn(),
   refresh: vi.fn(),
   openWatch: vi.fn(),
@@ -33,8 +39,8 @@ vi.mock("expo-sqlite/kv-store", () => ({
 vi.mock("@/features/connection/ConnectionProvider", () => ({
   useConnection: () => ({
     pairing: link.pairing,
-    catalog: { projects: [{ id: "project" }], monos: [], sessions: [] },
-    selection: { projectIds: ["project"], monoIds: [] },
+    catalog: link.catalog,
+    selection: link.selection,
     command: link.command,
     refresh: link.refresh,
   }),
@@ -85,6 +91,8 @@ describe("starting mobile sessions", () => {
     vi.clearAllMocks();
     link.nativeTranscript = false;
     link.storage.clear();
+    link.catalog = { projects: [{ id: "project" }], monos: [], sessions: [] };
+    link.selection = { projectIds: ["project"], monoIds: [] };
     vi.stubGlobal("__DEV__", false);
     link.openWatch.mockResolvedValue(1);
     link.nextUpdates.mockImplementation(() => {
@@ -526,6 +534,47 @@ describe("starting mobile sessions", () => {
     expect(link.command).toHaveBeenCalledWith(
       "conversation.send",
       { conversationId: "lead-1", text: "Plan next", mode: "plan" },
+      "request-id",
+    );
+  });
+
+  it("exposes chats separately from allProjects and strips git worktree options for ~ sessions", async () => {
+    link.catalog = {
+      projects: [
+        { id: "~", isChats: true },
+        { id: "project" },
+        { id: "unselected" },
+      ],
+      monos: [],
+      sessions: [{ id: "chat-1", projectId: "~", title: "Home chat" }],
+    };
+    link.selection = { projectIds: [], monoIds: [] };
+    link.command.mockResolvedValue({ sessionId: "chat-2" });
+    render();
+
+    expect(workspace.chats).toEqual({ id: "~", isChats: true });
+    expect(workspace.projects).toEqual([]);
+    expect(workspace.allProjects).toEqual([{ id: "project" }, { id: "unselected" }]);
+    expect(workspace.sessions.map((s) => s.id)).toEqual(["chat-1"]);
+
+    await act(async () => {
+      await workspace.startSession("~", "Quick question", {
+        harness: "claude",
+        model: "claude:sonnet",
+        workspaceMode: "worktree",
+        worktreePath: "/tmp/ignored",
+        mode: "plan",
+      });
+    });
+    expect(link.command).toHaveBeenCalledWith(
+      "session.start",
+      {
+        projectId: "~",
+        text: "Quick question",
+        harness: "claude",
+        model: "claude:sonnet",
+        mode: "plan",
+      },
       "request-id",
     );
   });

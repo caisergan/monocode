@@ -34,13 +34,19 @@ export function useProjectPages(key: string, active = true) {
 export type ProjectPagesState = ReturnType<typeof useProjectPages>;
 
 /** The header's switch between a project screen's pages. */
-export function ProjectSwitch({ pages }: { pages: ProjectPagesState }) {
+export function ProjectSwitch({
+  pages,
+  isChats = false,
+}: {
+  pages: ProjectPagesState;
+  isChats?: boolean;
+}) {
   return (
     <SegmentedSwitch<ProjectView>
       value={pages.view}
       onChange={pages.setView}
       progress={pages.progress}
-      segments={projectSegments()}
+      segments={projectSegments(isChats)}
     />
   );
 }

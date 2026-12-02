@@ -36,7 +36,8 @@ export default function SettingsScreen() {
   const styles = useStyles();
   // The project open under settings, whose chat background it sets.
   const { projectId } = useLocalSearchParams<{ projectId?: string }>();
-  const project = projectForRoute(useWorkspace().projects, projectId);
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats);
   const [appearance] = useAppearancePreference();
   const theme = THEMES[useTheme()].label;
   const defaultModel = useDefaultModel();
@@ -68,16 +69,14 @@ export default function SettingsScreen() {
   const others = connection.connections.filter(
     (entry) => entry.fingerprint !== connection.pairing?.desktop.fingerprint,
   );
-  // Another desktop or machine, paired from here: the app starts over in it.
+  // Another desktop or machine, paired from here: ConnectionProvider resets
+  // the workspace stack (or WorkspaceGate opens WorkspacePicker) atomically.
   const scanner = usePairingScanner((link) => {
-    void connection.pair(link).then((paired) => {
-      if (paired) router.replace("/");
-    });
+    void connection.pair(link);
   });
   const switchTo = (fingerprint: string) =>
     void connection
       .switchTo(fingerprint)
-      .then(() => router.replace("/"))
       .catch((reason) => Alert.alert("Could not switch", String(reason)));
   const disconnect = () =>
     Alert.alert(
@@ -93,7 +92,6 @@ export default function SettingsScreen() {
           onPress: () => {
             void connection
               .disconnect()
-              .then(() => router.replace("/"))
               .catch((reason) =>
                 Alert.alert("Could not disconnect", String(reason)),
               );

@@ -49,7 +49,8 @@ export function workspacePath(
 export async function existingPath(root: string, input: unknown, allowRoot = false) {
   const path = workspacePath(root, input, allowRoot);
   const actual = await realpath(path);
-  const rel = relative(root, actual);
+  const canonicalRoot = await realpath(root).catch(() => root);
+  const rel = relative(canonicalRoot, actual);
   if (
     (!allowRoot && !rel) ||
     rel === ".." ||
@@ -118,7 +119,9 @@ export type HostFileEntry = {
 export async function listHostFiles(
   root: string,
   input: unknown,
+  options?: { git?: boolean },
 ): Promise<HostFileEntry[]> {
+  const canonicalRoot = await realpath(root).catch(() => root);
   const dir = await existingPath(root, input, true);
   if (!(await stat(dir)).isDirectory())
     throw new Error("Path is not a directory");
@@ -127,12 +130,12 @@ export async function listHostFiles(
     throw new Error("Directory has too many entries to display");
   const visible = entries.filter((entry) => entry.name !== ".DS_Store");
   const paths = visible.map((entry) =>
-    relative(root, resolve(dir, entry.name)).split(sep).join("/"),
+    relative(canonicalRoot, resolve(dir, entry.name)).split(sep).join("/"),
   );
   let ignored = new Set<string>();
-  if (paths.length) {
+  if (options?.git !== false && paths.length) {
     try {
-      const output = await git(root, ["check-ignore", "-z", "--", ...paths]);
+      const output = await git(canonicalRoot, ["check-ignore", "-z", "--", ...paths]);
       ignored = new Set(output.split("\0").filter(Boolean));
     } catch {
       /* no ignored entries or a non-Git folder */
@@ -144,7 +147,7 @@ export async function listHostFiles(
       const isDir =
         entry.isDirectory() ||
         (entry.isSymbolicLink() &&
-          (await existingPath(root, path)
+          (await existingPath(canonicalRoot, path)
             .then((actual) => stat(actual))
             .then((value) => value.isDirectory())
             .catch(() => false)));
@@ -170,14 +173,19 @@ export async function listHostFiles(
 const MAX_INDEXED_FILES = 20_000;
 
 /** Every file in the worktree, honoring .gitignore when it is a repository. */
-async function hostFilePaths(root: string): Promise<string[]> {
+async function hostFilePaths(
+  root: string,
+  options?: { git?: boolean },
+): Promise<string[]> {
   let paths: string[];
   let repository = false;
-  try {
-    repository = (await git(root, ["rev-parse", "--is-inside-work-tree"])).trim() === "true";
-  } catch (error) {
-    if (!String((error as { stderr?: string }).stderr).includes("not a git repository"))
-      throw error;
+  if (options?.git !== false) {
+    try {
+      repository = (await git(root, ["rev-parse", "--is-inside-work-tree"])).trim() === "true";
+    } catch (error) {
+      if (!String((error as { stderr?: string }).stderr).includes("not a git repository"))
+        throw error;
+    }
   }
   if (repository) {
     paths = (
@@ -209,20 +217,24 @@ async function hostFilePaths(root: string): Promise<string[]> {
 }
 
 /** Relative paths of the worktree's files, for fuzzy Go to File on the client. */
-export async function indexHostFiles(root: string): Promise<string[]> {
-  return (await hostFilePaths(root)).slice(0, MAX_INDEXED_FILES);
+export async function indexHostFiles(
+  root: string,
+  options?: { git?: boolean },
+): Promise<string[]> {
+  return (await hostFilePaths(root, options)).slice(0, MAX_INDEXED_FILES);
 }
 
 /** Bounded filename search for the remote Explorer. */
 export async function searchHostFiles(
   root: string,
   input: unknown,
+  options?: { git?: boolean },
 ): Promise<HostFileEntry[]> {
   if (typeof input !== "string" || input.length > 200)
     throw new Error("Invalid search");
   const query = input.trim().toLocaleLowerCase();
   if (!query) return [];
-  return (await hostFilePaths(root))
+  return (await hostFilePaths(root, options))
     .filter((path) => path.toLocaleLowerCase().includes(query))
     .slice(0, 200)
     .map((path) => ({
@@ -494,31 +506,35 @@ export async function createHostPath(
     )
   )
     throw new Error("Invalid file name");
+  const canonicalRoot = await realpath(root).catch(() => root);
   let directory = await existingPath(root, parent, true);
   if (!(await stat(directory)).isDirectory())
     throw new Error("Path is not a directory");
   for (const part of parts.slice(0, -1)) {
     const candidate = workspacePath(
-      root,
-      relative(root, resolve(directory, part)),
+      canonicalRoot,
+      relative(canonicalRoot, resolve(directory, part)),
     );
     await mkdir(candidate).catch((reason: NodeJS.ErrnoException) => {
       if (reason.code !== "EEXIST") throw reason;
     });
-    directory = await existingPath(root, relative(root, candidate));
+    directory = await existingPath(
+      canonicalRoot,
+      relative(canonicalRoot, candidate),
+    );
     if (!(await stat(directory)).isDirectory())
       throw new Error("Path is not a directory");
   }
   const path = workspacePath(
-    root,
-    relative(root, resolve(directory, parts.at(-1)!)),
+    canonicalRoot,
+    relative(canonicalRoot, resolve(directory, parts.at(-1)!)),
   );
   if (isDir) await mkdir(path);
   else {
     const file = await open(path, "wx");
     await file.close();
   }
-  return relative(root, path).split(sep).join("/");
+  return relative(canonicalRoot, path).split(sep).join("/");
 }
 
 function statusName(code: string): string {

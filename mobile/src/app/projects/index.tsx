@@ -20,8 +20,8 @@ export default function ProjectsScreen() {
   const colors = useColors();
   const styles = useStyles();
   const { current } = useLocalSearchParams<{ current?: string }>();
-  const { projects } = useWorkspace();
-  const selected = projectForRoute(projects, current);
+  const { projects, chats } = useWorkspace();
+  const selected = projectForRoute(projects, current, chats);
   const [switching, setSwitching] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();

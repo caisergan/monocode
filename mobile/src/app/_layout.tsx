@@ -169,14 +169,17 @@ function LinkedWorkspace() {
   const connection = useConnection();
   const { screens } = useNavigationLook();
   // Monos only: no drawer, and the frame stands aside for the list and for
-  // each chat's own frame.
-  const [monoOnly] = useMonoOnlyLayout();
+  // each chat's own frame. Remote machines don't have Monos, so always keep
+  // the workspace layout on machine hosts.
+  const [monoOnlyPref] = useMonoOnlyLayout();
+  const monoOnly = monoOnlyPref && !connection.pairing?.desktop.machine;
   // Switching layouts: covered while the app starts over in the new one.
   const changing = useLayoutChanging();
   const [covered, setCovered] = useState(changing);
   if (changing && !covered) setCovered(true);
+  const workspaceKey = `${connection.pairing?.desktop.fingerprint ?? ""}:${connection.pairing?.desktop.deviceId ?? ""}`;
   return (
-    <WorkspaceProvider key={connection.pairing?.desktop.deviceId}>
+    <WorkspaceProvider key={workspaceKey}>
       <SessionNotifications />
       <SessionActivity />
       <WorkspaceLayout sidebar={!monoOnly}>

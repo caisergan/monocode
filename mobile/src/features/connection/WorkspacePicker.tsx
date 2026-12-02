@@ -26,6 +26,7 @@ import { withAlpha, radii, themedStyles, useColors } from "@/ui/theme";
 import { useConnection, useLinkNoun } from "./ConnectionProvider";
 import { usePairingScanner } from "./PairingScanner";
 import { connectionStyleSheet } from "./ConnectScreen";
+import { CHATS_PROJECT_ID, isChatsProject } from "@/features/workspace/types";
 import { MONOS_ENABLED, type MobileSelection } from "./selection";
 
 /** Room the blur takes past the edge it covers. */
@@ -61,6 +62,10 @@ export function WorkspacePicker({
   const [error, setError] = useState("");
   const [footer, setFooter] = useState(120);
   const background = editing ? colors.sheet : colors.background;
+  const chats = connection.catalog.projects.find((project) => isChatsProject(project)) ?? null;
+  const regularProjects = connection.catalog.projects.filter(
+    (project) => !isChatsProject(project),
+  );
   const monos = MONOS_ENABLED ? connection.catalog.monos : [];
   const toggle = (field: keyof MobileSelection, id: string) => {
     void Haptics.selectionAsync();
@@ -75,7 +80,12 @@ export function WorkspacePicker({
     setSaving(true);
     setError("");
     try {
-      await connection.select(draft);
+      await connection.select({
+        projectIds: draft.projectIds.filter(
+          (id) => id !== CHATS_PROJECT_ID && (!chats || id !== chats.id),
+        ),
+        monoIds: draft.monoIds,
+      });
       onDone?.();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -85,11 +95,11 @@ export function WorkspacePicker({
   };
   const count =
     draft.projectIds.filter((id) =>
-      connection.catalog.projects.some((project) => project.id === id),
+      regularProjects.some((project) => project.id === id),
     ).length +
     draft.monoIds.filter((id) => monos.some((mono) => mono.id === id)).length;
   const disabled = saving || (!editing && !connection.connected);
-  const empty = !connection.catalog.projects.length && !monos.length;
+  const empty = !regularProjects.length && !monos.length;
   const content = (
     <>
       <ScrollView
@@ -137,9 +147,9 @@ export function WorkspacePicker({
             ))}
           </Section>
         ) : null}
-        {connection.catalog.projects.length ? (
+        {regularProjects.length ? (
           <Section title="Projects" editing={editing}>
-            {connection.catalog.projects.map((project) => (
+            {regularProjects.map((project) => (
               <PickCard
                 key={project.id}
                 editing={editing}
@@ -161,7 +171,9 @@ export function WorkspacePicker({
         {empty ? (
           connection.connected ? (
             <Text style={styles.empty}>
-              Open a project or create a mono on your desktop, then refresh.
+              {chats
+                ? "No projects yet. You can start right away in Chats (~) or add projects later in Settings."
+                : "Open a project or create a mono on your desktop, then refresh."}
             </Text>
           ) : (
             <ActivityIndicator color={colors.content} style={styles.loading} />
@@ -199,7 +211,9 @@ export function WorkspacePicker({
                   ? "Continue with " +
                     count +
                     (count === 1 ? " item" : " items")
-                  : "Choose later"}
+                  : chats
+                    ? "Continue with Chats (~)"
+                    : "Choose later"}
             </Text>
           )}
         </LiquidView>

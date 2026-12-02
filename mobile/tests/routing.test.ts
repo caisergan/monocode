@@ -5,6 +5,7 @@ import {
   projectForRoute,
   sessionRoute,
 } from "@/features/workspace/routing";
+import { CHATS_PROJECT_ID, isChatsProject } from "@/features/workspace/types";
 
 describe("desktop project routes", () => {
   it.each([
@@ -64,5 +65,21 @@ describe("desktop project routes", () => {
       params: { monoId: "m1" },
     });
     expect(notificationRoute(undefined)).toBeNull();
+  });
+
+  it("resolves Chats (~) via projectForRoute when advertised and identifies Chats entries", () => {
+    const projects = [{ id: "a", path: "/work/a" }];
+    const chats = { id: CHATS_PROJECT_ID, path: CHATS_PROJECT_ID, isChats: true };
+    expect(projectForRoute(projects, "~", chats)).toBe(chats);
+    expect(projectForRoute(projects, "a", chats)).toBe(projects[0]);
+    expect(projectForRoute(projects, "~", null)).toBeUndefined();
+    expect(projectForRoute(projects, "~")).toBeUndefined();
+
+    expect(isChatsProject(chats)).toBe(true);
+    expect(isChatsProject({ id: "~" })).toBe(true);
+    expect(isChatsProject({ id: "custom", isChats: true })).toBe(true);
+    expect(isChatsProject({ id: "a" })).toBe(false);
+    expect(isChatsProject(null)).toBe(false);
+    expect(isChatsProject(undefined)).toBe(false);
   });
 });

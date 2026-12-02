@@ -18,7 +18,8 @@ export default function SessionSheetRoute() {
   }>();
   // A Mono can start one in any of the desktop's projects, picked for the
   // phone or not.
-  const project = projectForRoute(useWorkspace().allProjects, projectId);
+  const { allProjects, chats } = useWorkspace();
+  const project = projectForRoute(allProjects, projectId, chats);
   const headerHeight = useNativeHeaderHeight();
   if (!project || !sessionId) return <Redirect href="/" />;
   return (

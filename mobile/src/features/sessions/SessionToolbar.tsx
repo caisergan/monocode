@@ -177,6 +177,7 @@ export function SessionToolbar({
   harness,
   changed,
   diffSummary,
+  hideChanges = false,
   orchestration,
   agentsPanelOpen,
   onOpenAgents,
@@ -195,6 +196,8 @@ export function SessionToolbar({
   changed: number;
   /** Compact diff summary shown as Changes subtitle inside the lead's ••• menu. */
   diffSummary?: string;
+  /** Hides git Changes controls (e.g. for project-independent Chats sessions). */
+  hideChanges?: boolean;
   /** Orchestration info when this session is a lead; swaps Changes in place for Agents. */
   orchestration?: OrchestrationInfo | null;
   /** Whether the Agents panel is currently open (for accessibility state). */
@@ -348,7 +351,7 @@ export function SessionToolbar({
         ]
       : [];
     const primarySection: MenuAction[] = [
-      ...(isOrchestratedLead
+      ...(isOrchestratedLead && !hideChanges
         ? [
             {
               label: "Changes",
@@ -415,7 +418,7 @@ export function SessionToolbar({
             >
               <Icon name="share" size={20} color={colors.content} />
             </Pressable>
-          ) : (
+          ) : !hideChanges ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`Changes, ${changed} ${changed === 1 ? "file" : "files"}`}
@@ -431,7 +434,7 @@ export function SessionToolbar({
                 />
               </Svg>
             </Pressable>
-          )}
+          ) : null}
           <ChoiceMenu
             label="Session actions"
             title="Session"
@@ -480,7 +483,7 @@ export function SessionToolbar({
               </Text>
             </View>
           ) : null
-        ) : changed > 0 ? (
+        ) : !hideChanges && changed > 0 ? (
           <View pointerEvents="none" style={styles.badge}>
             <Text style={styles.badgeText}>{changed}</Text>
           </View>
@@ -565,7 +568,7 @@ export function SessionToolbar({
             </Stack.Toolbar.Badge>
           ) : null}
         </Stack.Toolbar.Button>
-      ) : (
+      ) : !hideChanges ? (
         <Stack.Toolbar.Button
           icon="plus.forwardslash.minus"
           accessibilityLabel={`Changes, ${changed} ${changed === 1 ? "file" : "files"}`}
@@ -575,7 +578,7 @@ export function SessionToolbar({
             <Stack.Toolbar.Badge>{String(changed)}</Stack.Toolbar.Badge>
           ) : null}
         </Stack.Toolbar.Button>
-      )}
+      ) : null}
       <Stack.Toolbar.Menu icon="ellipsis" accessibilityLabel="Session actions">
         {childAgent ? (
           <Stack.Toolbar.Menu inline>
@@ -607,7 +610,7 @@ export function SessionToolbar({
             ) : null}
           </Stack.Toolbar.Menu>
         ) : null}
-        {isOrchestratedLead ? (
+        {isOrchestratedLead && !hideChanges ? (
           <Stack.Toolbar.MenuAction
             icon="plus.forwardslash.minus"
             subtitle={changesSubtitle}

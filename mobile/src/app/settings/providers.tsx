@@ -30,9 +30,9 @@ export default function ProvidersScreen() {
   const noun = useLinkNoun();
   const styles = useStyles();
   const { projectId } = useLocalSearchParams<{ projectId?: string }>();
-  const { projects } = useWorkspace();
+  const { projects, chats } = useWorkspace();
   // The desktop lists models for a project: the open one, or the first.
-  const project = projectForRoute(projects, projectId) ?? projects[0];
+  const project = projectForRoute(projects, projectId, chats) ?? projects[0] ?? chats;
   const { catalog, error } = useModelCatalog(project?.id);
   const { defaults, setProvider } = useDefaultModels();
   const [showUsageBar, setShowUsageBar] = useShowUsageBar();

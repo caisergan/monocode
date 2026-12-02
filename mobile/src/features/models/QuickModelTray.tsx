@@ -97,8 +97,8 @@ function QuickModelTraySheet({
   const insets = useSafeAreaInsets();
   const reducedMotion = useReducedMotion();
 
-  const { projects } = useWorkspace();
-  const project = projectForRoute(projects, projectId);
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats);
   const { catalog } = useModelCatalog(project?.id, sessionId);
   const { chosen, pickModel } = useSessionChoice(project, sessionId);
   const { favorites, recents, isFavorite, recordRecent } = useModelBookmarks();

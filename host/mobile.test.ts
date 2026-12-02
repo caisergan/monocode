@@ -1,13 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { SendTurnInput } from "../src/integrations/harness/core/types";
 import type { HostProvider } from "./providers";
 import { HostEngine } from "./engine";
-import { HostStore } from "./store";
+import { CHATS_PROJECT_ID, HostStore } from "./store";
 import { createHostServer } from "./server";
 import { phoneUrl, tailnetHost } from "./mobile";
 import { serveRoute } from "./tailscale";
@@ -47,7 +57,7 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function setup(options: { withRelay?: boolean; steerable?: boolean; existingDir?: string; usageFetcher?: Parameters<typeof createHostServer>[3] extends infer O ? O extends { usageFetcher?: infer U } ? U : never : never } = {}) {
+async function setup(options: { withRelay?: boolean; steerable?: boolean; existingDir?: string; skipDefaultProject?: boolean; usageFetcher?: Parameters<typeof createHostServer>[3] extends infer O ? O extends { usageFetcher?: infer U } ? U : never : never } = {}) {
   const directory = options.existingDir ?? mkdtempSync(join(tmpdir(), "monocode-phone-test-"));
   const store = new HostStore(join(directory, "host.db"));
   const turns: Array<{ input: SendTurnInput; finish: () => void }> = [];
@@ -70,7 +80,9 @@ async function setup(options: { withRelay?: boolean; steerable?: boolean; existi
     ...(options.steerable ? { steer: vi.fn(async () => {}) } : {}),
   };
   const engine = new HostEngine(store, { codex: provider });
-  const project = await engine.openProject(directory);
+  const project = (
+    options.skipDefaultProject ? undefined : await engine.openProject(directory)
+  )!;
   let relay: AppRelay | undefined;
   if (options.withRelay) {
     relay = new AppRelay();
@@ -242,6 +254,16 @@ describe("a phone working with the host's sessions", () => {
     const { call } = await pair();
     const empty = await call("workspace.list");
     expect(empty.projects).toEqual([
+      expect.objectContaining({
+        id: CHATS_PROJECT_ID,
+        path: CHATS_PROJECT_ID,
+        homePath: homedir(),
+        name: "Chats",
+        branch: "",
+        isChats: true,
+        defaultHarness: "codex",
+        defaultRuntimeMode: "supervised",
+      }),
       expect.objectContaining({ id: project.id, path: project.cwd, defaultHarness: "codex", defaultRuntimeMode: "supervised" }),
     ]);
     expect(empty).toMatchObject({ monos: [], sessions: [], push: true, approvals: true });
@@ -736,5 +758,293 @@ describe("direct mobile orchestration bridge", () => {
     await expect(
       call("accounts.usage", { projectId: project.id, provider: "cursor" }),
     ).rejects.toThrow("Usage is not available for this provider");
+  });
+});
+
+describe("built-in Chats space (~)", () => {
+  it("exposes Chats in workspace.list even with zero regular projects and keeps it out of desktop projects.list", async () => {
+    const { pair, rpc, store } = await setup({ skipDefaultProject: true });
+    const { call } = await pair();
+
+    const ws = await call("workspace.list");
+    expect(ws.projects).toEqual([
+      expect.objectContaining({
+        id: "~",
+        path: "~",
+        homePath: homedir(),
+        name: "Chats",
+        branch: "",
+        isChats: true,
+        additions: 0,
+        deletions: 0,
+        busy: false,
+        defaultHarness: "codex",
+        defaultRuntimeMode: "supervised",
+      }),
+    ]);
+    expect(ws.sessions).toEqual([]);
+    expect(store.projects()).toEqual([]);
+    expect(await rpc("projects.list")).toEqual([]);
+  });
+
+  it("starts and lists Chats sessions in homedir() with empty branch and supports models.list and push", async () => {
+    const { pair, turns, store, pushes } = await setup({ skipDefaultProject: true });
+    const { call } = await pair();
+
+    const catalog = await call("models.list", { projectId: "~" });
+    expect(catalog.harnesses).toEqual([{ id: "codex", label: "Codex" }]);
+
+    await call("device.push", { token: "ExponentPushToken[chats]", disabled: [] });
+    const { sessionId } = await call("session.start", {
+      projectId: "~",
+      text: "Hello from Chats",
+      harness: "codex",
+      model: "codex:test",
+      runtimeMode: "supervised",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    expect(turns[0].input.cwd).toBe(homedir());
+    expect(store.session(sessionId).projectId).toBe("~");
+    expect(store.session(sessionId).session.cwd).toBe(homedir());
+
+    const wsRunning = await call("workspace.list");
+    expect(wsRunning.projects[0]).toMatchObject({
+      id: "~",
+      isChats: true,
+      busy: true,
+      branch: "",
+    });
+    expect(wsRunning.sessions).toEqual([
+      expect.objectContaining({
+        id: sessionId,
+        projectId: "~",
+        branch: "",
+        busy: true,
+      }),
+    ]);
+    expect(wsRunning.sessions[0].worktreePath).toBeUndefined();
+
+    const page = await call("sessions.list", { projectId: "~", limit: 10 });
+    expect(page.sessions).toEqual([
+      expect.objectContaining({
+        id: sessionId,
+        projectId: "~",
+        branch: "",
+        busy: true,
+      }),
+    ]);
+    expect(page.sessions[0].worktreePath).toBeUndefined();
+
+    turns[0].input.onEvent({ type: "message.delta", text: "Hi there!" });
+    turns[0].finish();
+    await vi.waitFor(() => expect(store.session(sessionId).status).toBe("idle"));
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+    expect(pushes[0]).toEqual([
+      expect.objectContaining({
+        to: "ExponentPushToken[chats]",
+        subtitle: "Chats",
+        body: "Hi there!",
+        data: { projectId: "~", sessionId },
+      }),
+    ]);
+
+    const wsIdle = await call("workspace.list");
+    expect(wsIdle.projects[0]).toMatchObject({ id: "~", busy: false });
+  });
+
+  it("rejects worktree session starts and git endpoints for ~ while returning empty worktrees and changes", async () => {
+    const { pair, turns } = await setup({ skipDefaultProject: true });
+    const { call } = await pair();
+
+    await expect(
+      call("session.start", {
+        projectId: "~",
+        text: "Make a worktree",
+        workspaceMode: "worktree",
+      }),
+    ).rejects.toThrow("Chats do not support git worktrees");
+
+    await expect(
+      call("session.start", {
+        projectId: "~",
+        text: "Use a worktree",
+        worktreePath: "/tmp/wt",
+      }),
+    ).rejects.toThrow("Chats do not support git worktrees");
+
+    expect(turns).toHaveLength(0);
+
+    expect(await call("project.worktrees", { projectId: "~" })).toEqual({
+      worktrees: [],
+    });
+    expect(await call("project.changes", { projectId: "~" })).toEqual({
+      branch: "",
+      files: [],
+    });
+    await expect(call("project.git", { projectId: "~" })).rejects.toThrow(
+      "Chats do not have a git repository",
+    );
+    await expect(
+      call("project.gitAction", { projectId: "~", action: "stageAll" }),
+    ).rejects.toThrow("Chats do not have a git repository");
+
+    const homeFiles = await call("project.files", { projectId: "~" });
+    expect(Array.isArray(homeFiles.entries)).toBe(true);
+    await expect(
+      call("project.files", { projectId: "~", worktreePath: "/tmp/wt" }),
+    ).rejects.toThrow("Chats do not support git worktrees");
+  });
+
+  it("allows adding homedir() as a regular project without colliding with built-in ~", async () => {
+    const { pair, rpc, store } = await setup({ skipDefaultProject: true });
+    const { call } = await pair();
+
+    // Ensure built-in "~" row exists first.
+    await call("workspace.list");
+
+    const homeProject = store.addProject(homedir(), "home");
+    expect(homeProject.id).not.toBe("~");
+    expect(homeProject.cwd).toBe(homedir());
+    expect(homeProject.name).toBe("home");
+
+    // Desktop projects.list sees only the explicitly added home project, never "~".
+    const desktopProjects = await rpc("projects.list");
+    expect(desktopProjects).toEqual([homeProject]);
+    expect(store.projects()).toEqual([homeProject]);
+
+    // Mobile workspace.list sees both built-in Chats ("~") and the regular home project.
+    const ws = await call("workspace.list");
+    expect(ws.projects).toHaveLength(2);
+    expect(ws.projects[0]).toMatchObject({
+      id: "~",
+      path: "~",
+      homePath: homedir(),
+      name: "Chats",
+      isChats: true,
+    });
+    expect(ws.projects[1]).toMatchObject({
+      id: homeProject.id,
+      path: homedir(),
+      name: "home",
+    });
+    expect(ws.projects[1].isChats).toBeUndefined();
+  });
+
+  it("canonicalizes symlinked $HOME and symlinked workspace roots for project.files and project.file", async () => {
+    const { pair, directory, store } = await setup({ skipDefaultProject: true });
+    const { call } = await pair();
+
+    const realHome = join(directory, "real-home");
+    const linkHome = join(directory, "link-home");
+    mkdirSync(realHome, { recursive: true });
+    writeFileSync(join(realHome, "notes.txt"), "hello from symlinked home\n");
+    symlinkSync(
+      directory,
+      join(realHome, "escape"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    symlinkSync(
+      realHome,
+      linkHome,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = linkHome;
+    cleanups.push(() => {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    });
+
+    const canonicalHome = realpathSync(realHome);
+    const ws = await call("workspace.list");
+    expect(ws.projects[0]).toMatchObject({
+      id: "~",
+      homePath: canonicalHome,
+    });
+
+    const chatsFiles = await call("project.files", { projectId: "~" });
+    expect(chatsFiles.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "notes.txt", isDir: false, ignored: false }),
+      ]),
+    );
+    const chatsFile = await call("project.file", {
+      projectId: "~",
+      path: "notes.txt",
+    });
+    expect(chatsFile.text).toBe("hello from symlinked home\n");
+
+    // Also verify a project registered directly with a symlinked root works
+    // cleanly while still blocking symlinks escaping outside the workspace.
+    const linkedProject = store.addProject(linkHome, "linked");
+    const linkedFiles = await call("project.files", { projectId: linkedProject.id });
+    expect(linkedFiles.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "notes.txt", isDir: false }),
+      ]),
+    );
+    const linkedFile = await call("project.file", {
+      projectId: linkedProject.id,
+      path: "notes.txt",
+    });
+    expect(linkedFile.text).toBe("hello from symlinked home\n");
+
+    await expect(
+      call("project.file", {
+        projectId: linkedProject.id,
+        path: "escape/host.db",
+      }),
+    ).rejects.toThrow("Path is outside the workspace");
+  });
+
+  it("keeps project.files and project.search git-free for ~ even when $HOME has a dotfiles git repo", async () => {
+    const { pair, directory } = await setup({ skipDefaultProject: true });
+    const { call } = await pair();
+
+    const fakeHome = join(directory, "dotfiles-home");
+    mkdirSync(join(fakeHome, "sub"), { recursive: true });
+    const gitEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+    );
+    execFileSync("git", ["init", "-q"], { cwd: fakeHome, env: gitEnv });
+    writeFileSync(join(fakeHome, ".gitignore"), "ignored-note.txt\nsub/\n");
+    writeFileSync(join(fakeHome, "ignored-note.txt"), "visible in chats\n");
+    writeFileSync(join(fakeHome, "sub", "nested-note.txt"), "nested content\n");
+    // Corrupt the git index so any git ls-files probe would fail.
+    writeFileSync(join(fakeHome, ".git", "index"), "broken");
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    cleanups.push(() => {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    });
+
+    const listed = await call("project.files", { projectId: "~" });
+    expect(listed.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: "ignored-note.txt",
+          isDir: false,
+          ignored: false,
+        }),
+      ]),
+    );
+
+    const searched = await call("project.search", {
+      projectId: "~",
+      query: "ignored-note",
+    });
+    expect(searched.results).toEqual([
+      { path: "ignored-note.txt", name: "ignored-note.txt" },
+    ]);
+
+    const fallbackFile = await call("project.file", {
+      projectId: "~",
+      path: "nested-note.txt",
+    });
+    expect(fallbackFile.path).toBe("sub/nested-note.txt");
+    expect(fallbackFile.text).toBe("nested content\n");
   });
 });

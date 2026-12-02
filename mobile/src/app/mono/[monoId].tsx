@@ -52,7 +52,9 @@ import {
 // right as native items, and a frame of its own for its composer, so the
 // whole screen slides in and out with the push.
 export default function MonoRoute() {
-  const [monoOnly] = useMonoOnlyLayout();
+  const [monoOnlyPref] = useMonoOnlyLayout();
+  const isMachine = Boolean(useConnection().pairing?.desktop.machine);
+  const monoOnly = monoOnlyPref && !isMachine;
   return monoOnly ? <PushedMono /> : <MonoScreen monoOnly={false} />;
 }
 
@@ -77,18 +79,20 @@ function MonoScreen({ monoOnly }: { monoOnly: boolean }) {
   // The older desktop app has no profile, reset or delete for a Mono.
   const tools = useMonoTools();
   const desktop = useConnection().pairing?.desktop.fingerprint;
+  const [routeDesktop] = useState(desktop);
+  const hostChanged = Boolean(routeDesktop && desktop && routeDesktop !== desktop);
   const placeId = mono?.id;
   useEffect(() => {
-    if (placeId) rememberPlace(desktop, { kind: "mono", id: placeId });
-  }, [desktop, placeId]);
+    if (!hostChanged && placeId) rememberPlace(desktop, { kind: "mono", id: placeId });
+  }, [desktop, hostChanged, placeId]);
   // Its replies are seen as they arrive while its chat is in front, unless
   // it was just marked unread: that holds until the chat is left.
   const focused = useIsFocused();
   const keptUnread = useRef(false);
   useEffect(() => {
     if (!focused) keptUnread.current = false;
-    else if (mono && !keptUnread.current) markMonoSeen(desktop, mono);
-  }, [focused, desktop, mono]);
+    else if (!hostChanged && mono && !keptUnread.current) markMonoSeen(desktop, mono);
+  }, [focused, desktop, hostChanged, mono]);
   // A Mono's message being replied to, quoted over the next one sent.
   const [reply, setReply] = useState<string | null>(null);
   const drawer = useDrawerActions();
@@ -142,6 +146,7 @@ function MonoScreen({ monoOnly }: { monoOnly: boolean }) {
       Alert.alert("Couldn’t do that", reason instanceof Error ? reason.message : String(reason));
     }
   };
+  if (hostChanged) return null;
   if (!mono || !conversationId) return <Redirect href="/" />;
 
   const openDetails = () =>

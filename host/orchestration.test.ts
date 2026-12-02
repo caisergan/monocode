@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -13,7 +20,7 @@ import type {
   RemoteProvider,
 } from "../src/features/connections/model/protocol";
 import type { HostProvider } from "./providers";
-import { HostStore } from "./store";
+import { CHATS_PROJECT_ID, HostStore } from "./store";
 import { HostEngine } from "./engine";
 import { AppRelay } from "./app-relay";
 import { appClient } from "./app-client";
@@ -868,5 +875,150 @@ describe("autonomous host orchestration", () => {
       result: { agents: [], closedAgents: 0, closedAgentNames: [] },
     });
     s.turns[0].finish();
+  });
+
+  it("guards Chats (~) leads against git worktrees and suppresses $HOME branch leakage", async () => {
+    const s = await setup({ withRelay: false });
+
+    // Simulate a dotfiles git repository living directly in $HOME.
+    const fakeHome = join(s.directory, "fake-home");
+    mkdirSync(fakeHome, { recursive: true });
+    initGitRepo(fakeHome);
+    const canonicalHome = realpathSync(fakeHome);
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    cleanups.push(() => {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    });
+
+    const lead = s.engine.command({
+      type: "create",
+      commandId: "create-chats-lead",
+      projectId: CHATS_PROJECT_ID,
+      harness: "claude",
+      model: "claude:sonnet-5",
+      runtimeMode: "supervised",
+      orchestrator: true,
+    });
+    const leadId = lead.sessionId;
+
+    // worktrees.list returns empty without probing $HOME git repo.
+    const listed = await s.callApp(leadId, "worktrees.list", {});
+    expect(listed).toEqual({ ok: true, result: { worktrees: [] } });
+
+    // worktrees.create is refused.
+    await expect(
+      s.callApp(leadId, "worktrees.create", { branch: "bad-branch" }),
+    ).rejects.toThrow("Chats do not support git worktrees");
+
+    // Explicit worktree workspace, base, or foreign checkout are all refused.
+    await expect(
+      s.callApp(leadId, "agents.start", {
+        name: "wt-agent",
+        prompt: "Try worktree",
+        workspace: "worktree",
+      }),
+    ).rejects.toThrow("Chats do not support git worktrees");
+    await expect(
+      s.callApp(leadId, "agents.start", {
+        name: "base-agent",
+        prompt: "Try base",
+        base: "main",
+      }),
+    ).rejects.toThrow("Chats do not support git worktrees");
+    await expect(
+      s.callApp(leadId, "agents.start", {
+        name: "other-agent",
+        prompt: "Try other checkout",
+        checkout: s.repoDir,
+      }),
+    ).rejects.toThrow("Chats do not support git worktrees");
+
+    // Default workspace (omitted) runs shared in homedir() with no worktree and no branch leakage.
+    const started = (await s.callApp(
+      leadId,
+      "agents.start",
+      {
+        name: "helper",
+        prompt: "Draft a note",
+      },
+      "req-chats-default",
+    )) as {
+      ok: true;
+      result: {
+        name: string;
+        sessionId: string;
+        checkout: string;
+        branch: string | null;
+      };
+    };
+    expect(started.ok).toBe(true);
+    expect(started.result.checkout).toBe(canonicalHome);
+    expect(started.result.branch).toBeNull();
+
+    const childId = started.result.sessionId;
+    await vi.waitFor(() =>
+      expect(s.turns.some((t) => t.sessionId === childId)).toBe(true),
+    );
+    const childTurn = s.turns.find((t) => t.sessionId === childId)!;
+    expect(childTurn.input.cwd).toBe(canonicalHome);
+    expect(childTurn.input.text).not.toContain("(branch main)");
+
+    // Confirm no extra git worktree was created in $HOME.
+    const gitWorktreeList = execFileSync(
+      "git",
+      ["worktree", "list", "--porcelain"],
+      {
+        cwd: fakeHome,
+        env: gitEnv,
+        encoding: "utf8",
+      },
+    );
+    expect(gitWorktreeList.match(/^worktree /gm)).toHaveLength(1);
+
+    // Persisted agent record, agents.list, and buildInfo/roster all omit branch.
+    const agentRows = s.store.orchestrationAgents(leadId);
+    expect(agentRows).toHaveLength(1);
+    expect(agentRows[0].branch).toBeUndefined();
+
+    const listedAgents = (await s.callApp(leadId, "agents.list", {})) as {
+      ok: true;
+      result: { agents: Array<Record<string, unknown>> };
+    };
+    expect(listedAgents.result.agents[0].branch).toBeUndefined();
+
+    const rosterOpen = s.orchestration.roster(leadId);
+    expect(rosterOpen.agents).toHaveLength(1);
+    expect(rosterOpen.agents[0].branch).toBeUndefined();
+
+    // Even if a provider or legacy record carries a branch on a Chats child session,
+    // buildInfo() and agents.list still suppress branch on open and closed entries.
+    const childSnapshot = s.store.session(childId);
+    s.store.save(
+      {
+        ...childSnapshot,
+        revision: childSnapshot.revision + 1,
+        session: { ...childSnapshot.session, branch: "main" },
+      },
+      { type: "test.branch" },
+    );
+    expect(s.orchestration.roster(leadId).agents[0].branch).toBeUndefined();
+    expect(
+      (
+        (await s.callApp(leadId, "agents.list", {})) as {
+          ok: true;
+          result: { agents: Array<Record<string, unknown>> };
+        }
+      ).result.agents[0].branch,
+    ).toBeUndefined();
+
+    s.orchestration.closeAgent(leadId, "helper");
+    const rosterClosed = s.orchestration.roster(leadId);
+    expect(rosterClosed.agents).toHaveLength(1);
+    expect(rosterClosed.agents[0].status).toBe("closed");
+    expect(rosterClosed.agents[0].branch).toBeUndefined();
+
+    childTurn.finish();
   });
 });

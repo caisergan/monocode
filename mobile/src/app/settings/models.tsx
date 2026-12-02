@@ -28,8 +28,8 @@ export default function ModelsScreen() {
   const colors = useColors();
   const styles = useStyles();
   const { projectId, harness } = useLocalSearchParams<{ projectId?: string; harness: Harness }>();
-  const { projects } = useWorkspace();
-  const project = projectForRoute(projects, projectId) ?? projects[0];
+  const { projects, chats } = useWorkspace();
+  const project = projectForRoute(projects, projectId, chats) ?? projects[0] ?? chats;
   const { catalog, error } = useModelCatalog(project?.id);
   const { defaults, setModel } = useDefaultModels();
   const [query, setQuery] = useState("");
