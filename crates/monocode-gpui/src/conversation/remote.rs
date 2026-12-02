@@ -65,6 +65,11 @@ pub(crate) struct State {
     last_refresh: Option<std::time::Instant>,
     /// A reload asked for while another refresh was running.
     reload_wanted: bool,
+    /// Retry was pressed: the next refresh dials SSH again instead of
+    /// reusing the failure the connection remembers for a few seconds.
+    retry_dial: bool,
+    /// A Retry is in flight; the card shows it until its refresh lands.
+    pub(super) retrying: bool,
     pub(super) capabilities: std::collections::HashSet<String>,
     /// Providers whose running turn takes another message (`sessions.steer`).
     pub(super) steer_providers: std::collections::HashSet<String>,
@@ -75,6 +80,48 @@ impl State {
     fn legacy_recovery_error(&self) -> Option<&str> {
         self.rejected.as_ref().filter(|rejected| rejected["legacyRecovery"] == true)
             .map(|rejected| rejected["error"].as_str().unwrap_or("Older pending requests could not be linked to one conversation. Open the original desktop to recover them."))
+    }
+}
+/// What the remote card under the composer says: a short heading, the
+/// underlying detail, and whether Connections settings can fix it.
+#[derive(Debug, PartialEq)]
+pub(super) struct RemoteNotice {
+    pub(super) title: String,
+    pub(super) detail: String,
+    pub(super) connections: bool,
+    pub(super) warning: bool,
+}
+impl RemoteNotice {
+    const CONNECTIONS_HINT: &'static str =
+        "Open Settings → Connections and reconnect to check access.";
+    fn pending() -> Self {
+        Self {
+            title: "A remote command needs confirmation".into(),
+            detail: "Retry sends it again with its original command ID.".into(),
+            connections: false,
+            warning: true,
+        }
+    }
+    /// Splits a host error into a heading and its detail; the Settings hint
+    /// becomes a button instead of trailing text.
+    pub(super) fn from_error(error: &str, rejected: bool) -> Self {
+        let trimmed = error.trim();
+        let connections = trimmed.contains(Self::CONNECTIONS_HINT);
+        let detail = trimmed.replace(Self::CONNECTIONS_HINT, "");
+        let detail = detail.trim().trim_end_matches('.').trim();
+        let (title, detail) = if let Some(rest) = detail.strip_prefix("SSH connection failed:") {
+            ("Can't reach the remote machine", rest.trim())
+        } else if rejected {
+            ("The host didn't accept this message", detail)
+        } else {
+            ("Remote session error", detail)
+        };
+        Self {
+            title: title.into(),
+            detail: detail.to_owned(),
+            connections,
+            warning: false,
+        }
     }
 }
 impl Conversation {
@@ -196,6 +243,7 @@ impl Conversation {
         }
         self.remote_state.refreshing = true;
         self.remote_state.last_refresh = Some(std::time::Instant::now());
+        let retry = std::mem::take(&mut self.remote_state.retry_dial);
         if initial {
             self.loading = true;
         }
@@ -221,6 +269,9 @@ impl Conversation {
             };
             let client = client.ok_or("Remote connections are unavailable")?;
             let machine = remote.machine(&client)?;
+            if retry {
+                client.retry_machine(&machine.id);
+            }
             // A recent descriptor is reused; a later one keeps capabilities
             // current after the host is updated.
             let (descriptor, snapshot) = std::thread::scope(|scope| {
@@ -293,6 +344,8 @@ impl Conversation {
                 }
                 match result {
                     Ok((remote, settings, snapshot, history, descriptor, machine)) => {
+                        this.remote_state.retry_dial = false;
+                        this.remote_state.retrying = false;
                         this.remote_state.online = true;
                         this.remote_state.detached = false;
                         this.remote_state.machine = Some(machine);
@@ -420,7 +473,15 @@ impl Conversation {
                             this.run_history_actions(cx);
                         }
                     }
-                    Err(error) => this.remote_connection_error(&error, cx),
+                    Err(error) => {
+                        this.remote_connection_error(&error, cx);
+                        if this.remote_state.retry_dial {
+                            // Retry came while a refresh that predates it ran.
+                            this.refresh_remote_snapshot(cx);
+                        } else {
+                            this.remote_state.retrying = false;
+                        }
+                    }
                 }
                 cx.emit(SessionChanged);
                 cx.notify();
@@ -608,20 +669,128 @@ impl Conversation {
         self.settings.remote_action = Some(json!({"type":"draft"}));
         self.launch_prompt(prompt, cx);
     }
+    /// Whether the remote card under the composer is showing, so the
+    /// footer status doesn't repeat its message.
+    pub(super) fn remote_notice_shown(&self) -> bool {
+        self.is_remote()
+            && !self.busy
+            && (self.remote_state.error.is_some() || self.remote_state.pending)
+    }
     pub(super) fn remote_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.is_remote()
-            || self.busy
-            || (self.remote_state.error.is_none() && !self.remote_state.pending)
-        {
+        if !self.remote_notice_shown() {
             return None;
         }
         let legacy = self.remote_state.legacy_recovery_error();
-        Some(div().mx_2().my_2().p_3().rounded_lg().bg(content(0.04)).flex().items_center().gap_2()
-            .child(div().flex_1().text_size(px(12.)).child(if let Some(error) = legacy {error.to_owned()} else if self.remote_state.pending {"A remote command needs confirmation. Retry uses its original command ID.".to_owned()} else {self.remote_state.error.clone().unwrap_or_default()}))
-            .when(legacy.is_none(), |d| d
-            .child(crate::settings::widgets::secondary_button("remote-retry",if self.remote_state.rejected.is_some() {"Restore message"} else {"Retry"},true,false).debug_selector(|| "remote-retry".into()).child(if self.remote_state.rejected.is_some() {"Restore message"} else {"Retry"}).on_click(cx.listener(|this,_,_,cx| {
-                if this.remote_state.rejected.is_some() { this.restore_remote_message(cx); } else {this.retry_remote(cx);}
-            })))).into_any_element())
+        let rejected = self.remote_state.rejected.is_some();
+        let notice = if let Some(error) = legacy {
+            RemoteNotice::from_error(error, false)
+        } else if self.remote_state.pending {
+            RemoteNotice::pending()
+        } else {
+            RemoteNotice::from_error(
+                self.remote_state.error.as_deref().unwrap_or_default(),
+                rejected,
+            )
+        };
+        let accent = if notice.warning { AMBER_400 } else { 0xf43f5e };
+        let retrying = self.remote_state.retrying && !rejected && !self.remote_state.pending;
+        let action = if rejected {
+            "Restore message"
+        } else if retrying {
+            "Retrying…"
+        } else {
+            "Retry"
+        };
+        Some(
+            div()
+                .id("remote-notice")
+                .debug_selector(|| "remote-notice".into())
+                .role(Role::Alert)
+                .aria_label(format!("{}. {}", notice.title, notice.detail))
+                .mx_2()
+                .mt_2()
+                .px_3()
+                .py(px(10.))
+                .rounded_lg()
+                .border_1()
+                .border_color(tint(accent, 0.28))
+                .bg(tint(accent, 0.07))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(icon("circle-alert", 15.).text_color(tint(accent, 0.9)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(content(0.92))
+                                .child(notice.title),
+                        )
+                        .when(!notice.detail.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.))
+                                    .text_color(content(0.55))
+                                    .child(notice.detail),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .when(notice.connections, |d| {
+                            d.child(
+                                crate::settings::widgets::secondary_button(
+                                    "remote-open-connections",
+                                    "Open Connections settings",
+                                    false,
+                                    false,
+                                )
+                                .debug_selector(|| "remote-open-connections".into())
+                                .child("Connections")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::shell::OpenConnections),
+                                        cx,
+                                    );
+                                }),
+                            )
+                        })
+                        .when(legacy.is_none(), |d| {
+                            d.child(
+                                crate::settings::widgets::secondary_button(
+                                    "remote-retry",
+                                    action,
+                                    false,
+                                    retrying,
+                                )
+                                .debug_selector(|| "remote-retry".into())
+                                .child(action)
+                                .when(!retrying, |button| {
+                                    button.on_click(cx.listener(|this, _, _, cx| {
+                                        if this.remote_state.rejected.is_some() {
+                                            this.restore_remote_message(cx);
+                                        } else {
+                                            this.retry_remote(cx);
+                                        }
+                                    }))
+                                }),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
     }
     fn retry_remote(&mut self, cx: &mut Context<Self>) {
         if let Some(error) = self.remote_state.legacy_recovery_error() {
@@ -636,7 +805,10 @@ impl Conversation {
             self.settings.remote_action = Some(json!({"type": "retry"}));
             self.launch_prompt(String::new(), cx);
         } else {
+            self.remote_state.retry_dial = true;
+            self.remote_state.retrying = true;
             self.refresh_remote_snapshot(cx);
+            cx.notify();
         }
     }
     /// Releases the transcript with the view's rows, keeping a bounded copy

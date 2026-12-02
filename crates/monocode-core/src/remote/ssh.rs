@@ -809,6 +809,17 @@ impl Tunnels {
             current.failure = None;
         }
     }
+    /// Drops a machine's remembered failure so its next request dials again,
+    /// as a user's Retry asks. A dial already running is left alone: the
+    /// result it is about to store is fresh.
+    pub fn forget_failure(&self, id: &str) {
+        let Some(slot) = self.slots().get(id).cloned() else {
+            return;
+        };
+        if let Ok(mut current) = slot.try_lock() {
+            current.failure = None;
+        };
+    }
     pub fn clear(&self) {
         let old = std::mem::take(&mut *self.slots());
         drop(old);
@@ -924,6 +935,26 @@ mod tests {
         // The file reader must fit cmd.exe's command line, like the stdin reader.
         assert!(powershell_file_reader(".monocode-script-123-4.ps1").len() < 4096);
         assert!(bootstrap_script(HostPlatform::Windows).len() > WINDOWS_STDIN_LIMIT);
+    }
+
+    #[test]
+    fn forgetting_a_failure_lets_the_next_request_dial_again() {
+        let tunnels = Tunnels::default();
+        let slot = Arc::new(Mutex::new(Slot {
+            tunnel: None,
+            failure: Some((Instant::now(), "SSH connection failed".into())),
+            generation: 1,
+        }));
+        tunnels.slots().insert("host".into(), slot.clone());
+        {
+            // A dial in progress holds the slot; its result stays.
+            let _dialing = slot.lock().unwrap();
+            tunnels.forget_failure("host");
+        }
+        assert!(slot.lock().unwrap().failure.is_some());
+        tunnels.forget_failure("host");
+        assert!(slot.lock().unwrap().failure.is_none());
+        tunnels.forget_failure("unknown");
     }
 
     #[test]
