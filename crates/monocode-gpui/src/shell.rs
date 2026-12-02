@@ -707,6 +707,14 @@ pub(crate) struct Shell {
     remote: Arc<monocode_core::remote::Connections>,
     remote_project_picker: Option<remote_projects::Open>,
     remote_refreshing: bool,
+    /// Remote projects other than the active one whose session index is being
+    /// fetched, as when a host lead started agents this desktop has not seen.
+    remote_background_refreshes: HashSet<String>,
+    /// When each remote project was last fetched for agents it did not know.
+    remote_agent_lookups: HashMap<String, std::time::Instant>,
+    /// Host agents (`(environment_id, host_session_id)`) to open once this
+    /// desktop has their chat, as `agents.open` or `reveal` asked.
+    pending_agent_reveals: HashSet<(String, String)>,
     remote_marks: HashMap<i64, (bool, bool)>,
     /// Remote environment IDs whose host advertises `sessions.orchestration`.
     remote_host_orchestration_envs: HashSet<String>,
@@ -1139,6 +1147,9 @@ impl Shell {
             remote,
             remote_project_picker: None,
             remote_refreshing: false,
+            remote_background_refreshes: HashSet::new(),
+            remote_agent_lookups: HashMap::new(),
+            pending_agent_reveals: HashSet::new(),
             remote_marks: HashMap::new(),
             remote_host_orchestration_envs: HashSet::new(),
             remote_checked_envs: HashSet::new(),

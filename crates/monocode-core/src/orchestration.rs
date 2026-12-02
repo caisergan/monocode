@@ -717,7 +717,9 @@ pub fn validate(action: &str, input: &Value) -> Result<(), String> {
         "agents.wait" => "names until timeoutSeconds",
         "agents.approve" => "name requestId decision",
         "agents.answer" => "name requestId answers skip",
-        "agents.stop" | "agents.close" | "agents.open" => "name",
+        "agents.stop" | "agents.close" => "name",
+        // A host that runs the lead's agents adds the agent's host session ID.
+        "agents.open" => "name sessionId",
         _ => return Err("Unknown agents action. Run app help agents".into()),
     };
     let object = input.as_object().ok_or("Input must be an object")?;
@@ -1407,6 +1409,8 @@ mod tests {
         assert!(validate("agents.read", &json!({"name":"api","maxChars":100})).is_err());
         assert!(validate("agents.list", &json!({})).is_ok());
         assert!(validate("agents.open", &json!({"name":"api"})).is_ok());
+        assert!(validate("agents.open", &json!({"name":"api","sessionId":"host-1"})).is_ok());
+        assert!(validate("agents.stop", &json!({"name":"api","sessionId":"host-1"})).is_err());
         assert!(validate("agents.launch", &json!({})).is_err());
     }
 

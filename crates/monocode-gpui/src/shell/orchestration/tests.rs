@@ -1549,6 +1549,73 @@ fn remote_help_mailbox_preservation_watch_seeding_and_host_orchestration_mirrori
         .unwrap();
 }
 
+#[gpui::test]
+fn host_agents_get_chats_for_requests_and_reveals(cx: &mut TestAppContext) {
+    let (window, worker, lead) = lead(cx);
+    let project = "remote://env-1/work/repo";
+    window
+        .update(cx, |shell, _, cx| {
+            for id in [lead, worker] {
+                shell.sessions[&id].update(cx, |v, _| v.summary.cwd = project.into());
+                shell.session_summaries.get_mut(&id).unwrap().cwd = project.into();
+            }
+            shell.remote_host_orchestration_envs.insert("env-1".into());
+            shell
+                .remote_host_ids
+                .insert(("env-1".into(), "host-worker-1".into()), worker);
+            // The agent's chat was never opened on this desktop.
+            shell.sessions.remove(&worker);
+            shell.mirror_host_orchestration(
+                lead,
+                &json!({
+                    "enabled": true,
+                    "live": true,
+                    "driver": "host",
+                    "agents": [
+                        {"sessionId": "host-worker-1", "name": "backend", "harness": "codex",
+                         "status": "blocked", "waiting": "approval"},
+                        {"sessionId": "host-new", "name": "docs", "harness": "codex",
+                         "status": "running"}
+                    ]
+                }),
+                cx,
+            );
+            // Its request needs a loaded chat to raise the toast and badge.
+            assert!(shell.sessions.contains_key(&worker));
+            // An agent this desktop does not know yet makes it list the project.
+            assert!(shell.remote_agent_lookups.contains_key(project));
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let opened = call(
+        window,
+        lead,
+        "open-unknown",
+        "agents.open",
+        json!({"name": "docs", "sessionId": "host-new"}),
+        cx,
+    )
+    .unwrap();
+    assert_eq!(opened["opened"], false);
+    assert_eq!(opened["sessionId"], "host-new");
+    window
+        .update(cx, |shell, _, _| {
+            assert!(
+                shell
+                    .pending_agent_reveals
+                    .contains(&("env-1".to_owned(), "host-new".to_owned()))
+            );
+            // Once its project's index names it, the reveal is ready.
+            shell
+                .remote_host_ids
+                .insert(("env-1".into(), "host-new".into()), worker);
+            assert_eq!(shell.take_ready_agent_reveals("env-1"), vec![worker]);
+            assert!(shell.pending_agent_reveals.is_empty());
+        })
+        .unwrap();
+}
+
 #[test]
 fn extract_host_orchestration_info_accepts_direct_and_wrapped_replies() {
     let direct = json!({

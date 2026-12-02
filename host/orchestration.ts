@@ -176,7 +176,7 @@ agents.answer {name, requestId?, answers | skip:true}
 agents.stop {name}
   Stop its running turn and hold its queued messages.
 agents.open {name}
-  Select its tab on an attached desktop, if one is following this session.
+  Select its tab on the desktop that follows this session, if one does (opened:false with a note otherwise). agents.start with reveal:true does the same once the agent starts.
 agents.close {name}
   Stop it and archive its session. agents.read can still read it; the other actions cannot reach it. Its worktree and branch stay; remove them with git when merged.
 
@@ -1699,7 +1699,7 @@ export class HostOrchestration {
     requestId: string;
     action: string;
     input: Record<string, unknown>;
-  }): Promise<AppResponse | null> {
+  }): Promise<AppResponse | null | { forward: Record<string, unknown> }> {
     const { sessionId, requestId, action, input } = call;
     const store = this.options.engine.store;
     let caller: HostSession;
@@ -1832,8 +1832,9 @@ export class HostOrchestration {
         const name = String(input.name);
         const agent = this.openAgentNamed(caller.session.id, name);
         if (this.options.relay?.hasActivePoller(caller.session.id)) {
-          // Forward to the actively polling desktop so it can reveal the tab.
-          return null;
+          // The following desktop reveals the tab; the host session ID finds
+          // the agent there before its roster has caught up.
+          return { forward: { name, sessionId: agent.agentSessionId } };
         }
         return {
           ok: true,
@@ -2117,6 +2118,13 @@ export class HostOrchestration {
       };
       store.recordOrchestrationReceipt(leadId, requestId, fp, result);
       this.notifyChange(leadId);
+      if (input.reveal === true && this.options.relay?.hasActivePoller(leadId))
+        this.options.relay.forward(
+          leadId,
+          `${requestId.slice(0, 100)}-reveal`,
+          "agents.open",
+          { name, sessionId: createdSessionId },
+        );
       return { ok: true, result };
     } catch (error) {
       // Rollback any newly created child session or worktree on failure.

@@ -98,9 +98,16 @@ When a remote host advertises capability `sessions.orchestration` in
 - A lead's turns run with `controlsAgents`, so a Codex lead's sandbox allows
   the loopback connection `monocode-host app` makes to the host's relay, as a
   local lead's does. Ordinary threads and agents keep the default sandbox.
-- Desktop still polls `app.pending` when `sessions.sync` reports
-  `pendingAppRequests > 0` so desktop-local UI actions such as `agents.open`
-  continue to work.
+- A desktop that synced the lead in the last 10 s counts as following it.
+  `agents.open`, and `agents.start` with `reveal: true`, are queued for that
+  desktop with the agent's host session ID; the next `sessions.sync` reports
+  `pendingAppRequests`, the desktop collects them from `app.pending` and
+  selects the tab, first listing the project if it has not seen the agent
+  yet. Without a following desktop `agents.open` answers `opened: false`.
+- The desktop lists a remote project as soon as its host roster names an
+  agent it has no chat for, even when another project is in view, and loads
+  a waiting agent's chat so its request raises the approval toast and Dock
+  badge, as a local agent's does.
 
 ### Legacy host relay (`sessions.appAccess`)
 

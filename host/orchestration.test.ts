@@ -1314,3 +1314,58 @@ describe("read-only agents", () => {
     s.turns[0].finish();
   });
 });
+
+describe("revealing agents on the desktop", () => {
+  it("hands agents.open and reveal to the desktop that follows the lead", async () => {
+    const s = await setup({ withRelay: true });
+    const leadId = s.createLead("claude", true);
+    s.engine.command({
+      type: "send",
+      commandId: "lead-turn-open",
+      sessionId: leadId,
+      text: "Start an agent",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    // The desktop follows the lead: it syncs the session, nothing is pending yet.
+    s.relay.noteFollower(leadId);
+    expect(s.relay.pendingCount(leadId)).toBe(0);
+
+    const started = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared", reveal: true },
+      "req-reveal",
+    )) as { ok: true; result: { sessionId: string } };
+    const revealed = s.relay.take(leadId);
+    expect(revealed).toEqual([
+      expect.objectContaining({
+        requestId: "req-reveal-reveal",
+        action: "agents.open",
+        input: { name: "api", sessionId: started.result.sessionId },
+      }),
+    ]);
+    s.relay.reply(leadId, revealed[0].id, { ok: true, result: { opened: true } });
+
+    const env = s.relay.environment(leadId);
+    const opening = appClient(
+      ["agents.open", "--json", JSON.stringify({ name: "api" }), "--request-id", "open-1"],
+      env,
+    );
+    await vi.waitFor(() => expect(s.relay.pendingCount(leadId)).toBe(1));
+    const [call] = s.relay.take(leadId);
+    expect(call).toMatchObject({
+      action: "agents.open",
+      input: { name: "api", sessionId: started.result.sessionId },
+    });
+    s.relay.reply(leadId, call.id, {
+      ok: true,
+      result: { name: "api", opened: true },
+    });
+    await expect(opening).resolves.toMatchObject({
+      ok: true,
+      requestId: "open-1",
+      result: { opened: true },
+    });
+    s.turns.forEach((turn) => turn.finish());
+  });
+});

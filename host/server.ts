@@ -582,6 +582,9 @@ export function createHostServer(
                 ? Number(params.revision)
                 : undefined,
             );
+            // The desktop that reads this session follows it, so calls meant
+            // for it (agents.open) are queued; this sync reports them waiting.
+            options.relay?.noteFollower(sessionId);
             const pendingAppRequests = options.relay
               ? options.relay.pendingCount(sessionId)
               : undefined;
