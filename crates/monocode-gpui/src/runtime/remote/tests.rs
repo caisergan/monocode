@@ -1700,3 +1700,81 @@ fn sse_wake_notification_unblocks_observer_wait_immediately() {
         "SSE wake latency was {latency:?}, expected <150ms instead of sleeping 750ms"
     );
 }
+
+#[test]
+fn retrying_queued_plan_send_preserves_plan_mode_on_orchestrator_enabled_host() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut bound = binding(&store);
+    bound.session_id = Some("host-session".into());
+    // Queued while host was unreachable so `mode` was not yet populated, while
+    // `intent: "plan"` was recorded when the user ran `/plan`.
+    bound.outbox = vec![
+        json!({
+            "type": "send",
+            "commandId": "plan-send-1",
+            "sessionId": "host-session",
+            "text": "Draft a migration plan",
+            "intent": "plan"
+        }),
+        json!({
+            "type": "send",
+            "commandId": "orch-send-2",
+            "sessionId": "host-session",
+            "text": "Follow up in orchestrator mode"
+        }),
+    ];
+    journal(&store, &bound).unwrap();
+
+    let dispatched = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let recorded = dispatched.clone();
+    let descriptor = json!({
+        "protocolVersion": 1,
+        "environmentId": "env",
+        "name": "Fixture",
+        "providers": ["codex"],
+        "capabilities": [
+            "sessions",
+            monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY,
+            monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY,
+        ],
+    });
+    let host = Host::described(descriptor, move |request| {
+        match request["method"].as_str() {
+            Some("commands.dispatch") => {
+                let cmd = request["params"].clone();
+                recorded.lock().unwrap().push(cmd.clone());
+                Some(receipt(&cmd))
+            }
+            Some("sessions.sync") => {
+                Some(json!({"kind": "snapshot", "value": snapshot("idle", 2)}))
+            }
+            _ => Some(json!({})),
+        }
+    });
+
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let settings = Settings {
+        model: Some("codex:fixture".into()),
+        orchestrator_enabled: true,
+        plan: false,
+        remote_action: Some(json!({"type": "retry"})),
+        ..Default::default()
+    };
+    let updates = observe(&host, &store, &bound, controls, "", settings, |_| {});
+    assert!(updates.last().is_some_and(|u| u.finished));
+
+    let sent = dispatched.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["commandId"], "plan-send-1");
+    assert_eq!(sent[0]["intent"], "plan");
+    assert_eq!(
+        sent[0]["mode"], "plan",
+        "/plan send must preserve mode=\"plan\" on retry even when orchestrator_enabled is true"
+    );
+    assert_eq!(sent[1]["commandId"], "orch-send-2");
+    assert_eq!(
+        sent[1]["mode"], "orchestrator",
+        "non-plan send without mode gets mode=\"orchestrator\" on retry"
+    );
+}

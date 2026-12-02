@@ -1070,11 +1070,14 @@ pub(crate) fn run_with_client(
                     continue;
                 }
                 if host_orchestration {
-                    if (settings.orchestrator || settings.orchestrator_enabled)
-                        && queued.get("mode").is_none()
-                    {
-                        queued["mode"] = json!("orchestrator");
-                        updated_outbox = true;
+                    if queued.get("mode").is_none() {
+                        if queued["intent"] == "plan" || settings.plan {
+                            queued["mode"] = json!("plan");
+                            updated_outbox = true;
+                        } else if settings.orchestrator || settings.orchestrator_enabled {
+                            queued["mode"] = json!("orchestrator");
+                            updated_outbox = true;
+                        }
                     }
                     relay = remote_app_access(&settings);
                 } else if queued.get("appAccess").is_none() {

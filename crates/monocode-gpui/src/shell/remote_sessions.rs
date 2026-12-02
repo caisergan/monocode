@@ -495,19 +495,29 @@ impl Shell {
             .collect();
         self.remote_sse_streams
             .retain(|env, _| active_envs.contains(env));
+        self.remote_sse_unsupported_envs
+            .retain(|env| active_envs.contains(env));
         for machine in snapshot.machines {
             let env_id = machine.environment_id.clone();
-            if self.remote_sse_streams.contains_key(&env_id)
-                || self.remote_sse_unsupported_envs.contains(&env_id)
-            {
+            let Some(descriptor) = self.remote.cached_descriptor(&machine.id) else {
                 continue;
+            };
+            if monocode_core::remote::descriptor_has_capability(
+                &descriptor,
+                monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY,
+            ) {
+                self.remote_host_orchestration_envs.insert(env_id.clone());
+            } else {
+                self.remote_host_orchestration_envs.remove(&env_id);
             }
-            if let Some(descriptor) = self.remote.cached_descriptor(&machine.id) {
-                if monocode_core::remote::supports_events(&descriptor) {
+            if monocode_core::remote::supports_events(&descriptor) {
+                self.remote_sse_unsupported_envs.remove(&env_id);
+                if !self.remote_sse_streams.contains_key(&env_id) {
                     self.start_remote_event_stream(env_id, machine.id, cx);
-                } else {
-                    self.remote_sse_unsupported_envs.insert(env_id);
                 }
+            } else {
+                self.remote_sse_unsupported_envs.insert(env_id.clone());
+                self.remote_sse_streams.remove(&env_id);
             }
         }
     }
@@ -621,12 +631,13 @@ impl Shell {
         event: HostEvent,
         cx: &mut Context<Self>,
     ) {
-        self.reset_remote_agent_lookup_backoff_for_env(env_id);
         match event {
             HostEvent::Orchestration {
                 lead_session_id,
                 project_id,
             } => {
+                let project_key = self.resolve_remote_project_key(env_id, &project_id);
+                self.reset_remote_agent_lookup_backoff(env_id, project_key.as_deref());
                 if let Some(&desktop_id) = self
                     .remote_host_ids
                     .get(&(env_id.to_owned(), lead_session_id))
@@ -634,7 +645,7 @@ impl Shell {
                 {
                     view.update(cx, |v, cx| v.refresh_remote_from_event(false, cx));
                 }
-                if let Some(project_key) = self.resolve_remote_project_key(env_id, &project_id) {
+                if let Some(project_key) = project_key {
                     self.refresh_remote_project(project_key, cx);
                 }
             }
@@ -672,10 +683,15 @@ impl Shell {
                         should_refresh_project = true;
                     }
                 }
-                if should_refresh_project
-                    && let Some(project_key) =
-                        self.resolve_remote_project_key(env_id, &ev.project_id)
-                {
+                let project_key = if should_refresh_project {
+                    self.resolve_remote_project_key(env_id, &ev.project_id)
+                } else {
+                    None
+                };
+                if desktop_id.is_none() {
+                    self.reset_remote_agent_lookup_backoff(env_id, project_key.as_deref());
+                }
+                if let Some(project_key) = project_key {
                     self.refresh_remote_project(project_key, cx);
                 }
             }
@@ -718,6 +734,16 @@ impl Shell {
             }
         }
         to_open
+    }
+
+    /// Resets per-project unknown-agent lookup backoff for `project_key` when
+    /// known, falling back to all projects under `env_id`.
+    fn reset_remote_agent_lookup_backoff(&mut self, env_id: &str, project_key: Option<&str>) {
+        if let Some(project) = project_key {
+            self.remote_agent_lookups.remove(project);
+        } else {
+            self.reset_remote_agent_lookup_backoff_for_env(env_id);
+        }
     }
 
     /// Resets per-project unknown-agent lookup backoff for `env_id` when fresh
@@ -789,3 +815,305 @@ impl Shell {
 #[cfg(test)]
 #[path = "remote_title_tests.rs"]
 mod remote_title_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use monocode_core::remote::HostSessionEvent;
+    use monocode_core::store::Store;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    #[gpui::test]
+    fn handle_host_event_scopes_lookup_backoff_reset_to_orchestration_and_new_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project_a_rec = store
+            .remember_remote_project(
+                "env-scope",
+                &json!({"id": "proj-a", "cwd": "/work/a", "name": "A"}),
+            )
+            .unwrap();
+        let project_b_rec = store
+            .remember_remote_project(
+                "env-scope",
+                &json!({"id": "proj-b", "cwd": "/work/b", "name": "B"}),
+            )
+            .unwrap();
+        let project_a = project_a_rec.key.as_str();
+        let project_b = project_b_rec.key.as_str();
+        let known_summary = store.create("codex", project_a).unwrap();
+        let known_id = known_summary.id;
+        let summaries = store.sessions().unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-sse-scope-test-{}-{}",
+            std::process::id(),
+            monocode_core::time::now_ms()
+        ));
+        let client = Arc::new(monocode_core::remote::Connections::new(&dir));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut shell = Shell::new(store, summaries, "/work/local".into(), None, cx);
+                    shell.remote = client;
+                    shell
+                })
+            })
+            .unwrap()
+        });
+        cx.refresh().unwrap();
+
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .remote_project_keys
+                    .insert(("env-scope".into(), "proj-a".into()), project_a.into());
+                shell
+                    .remote_project_keys
+                    .insert(("env-scope".into(), "proj-b".into()), project_b.into());
+                shell
+                    .remote_host_ids
+                    .insert(("env-scope".into(), "host-known".into()), known_id);
+                // Prevent background HTTP refreshes during the unit test.
+                shell.remote_refreshes_in_flight.insert(project_a.into());
+                shell.remote_refreshes_in_flight.insert(project_b.into());
+
+                let seed_backoff = |shell: &mut Shell| {
+                    let now = Instant::now();
+                    for project in [project_a, project_b] {
+                        shell.remote_agent_lookups.insert(
+                            project.into(),
+                            RemoteAgentLookupState {
+                                unknown_ids: ["host-missing".to_owned()].into_iter().collect(),
+                                attempts: 3,
+                                last_attempt: now,
+                            },
+                        );
+                    }
+                };
+
+                seed_backoff(shell);
+
+                // 1. Routine `event: session` for a known session must NOT reset backoff.
+                shell.handle_host_event(
+                    "env-scope",
+                    HostEvent::Session(HostSessionEvent {
+                        session_id: "host-known".into(),
+                        project_id: "proj-a".into(),
+                        status: "running".into(),
+                        version: 2,
+                        has_pending_approval: false,
+                        has_pending_question: false,
+                    }),
+                    cx,
+                );
+                assert!(shell.remote_agent_lookups.contains_key(project_a));
+                assert!(shell.remote_agent_lookups.contains_key(project_b));
+
+                // 2. `event: app_pending` must NOT reset backoff.
+                shell.handle_host_event(
+                    "env-scope",
+                    HostEvent::AppPending {
+                        session_id: "host-known".into(),
+                    },
+                    cx,
+                );
+                assert!(shell.remote_agent_lookups.contains_key(project_a));
+                assert!(shell.remote_agent_lookups.contains_key(project_b));
+
+                // 3. `event: session` for a newly appearing unknown session resets ONLY its project.
+                shell.handle_host_event(
+                    "env-scope",
+                    HostEvent::Session(HostSessionEvent {
+                        session_id: "host-new-agent".into(),
+                        project_id: "proj-a".into(),
+                        status: "running".into(),
+                        version: 1,
+                        has_pending_approval: false,
+                        has_pending_question: false,
+                    }),
+                    cx,
+                );
+                assert!(!shell.remote_agent_lookups.contains_key(project_a));
+                assert!(shell.remote_agent_lookups.contains_key(project_b));
+
+                // 4. `event: orchestration` resets ONLY its resolved project.
+                seed_backoff(shell);
+                shell.handle_host_event(
+                    "env-scope",
+                    HostEvent::Orchestration {
+                        lead_session_id: "host-known".into(),
+                        project_id: "proj-a".into(),
+                    },
+                    cx,
+                );
+                assert!(!shell.remote_agent_lookups.contains_key(project_a));
+                assert!(shell.remote_agent_lookups.contains_key(project_b));
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn ensure_remote_event_streams_clears_sticky_unsupported_after_host_upgrade_and_skips_401(
+        cx: &mut TestAppContext,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let env_id = "env-upgrade-sse".to_owned();
+        let upgraded = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_upgraded = upgraded.clone();
+        let server_stop = stop.clone();
+        let server_env = env_id.clone();
+        let server = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if req_line.starts_with("POST /rpc") {
+                    let mut body = vec![0; length];
+                    let _ = reader.read_exact(&mut body);
+                    let caps = if server_upgraded.load(Ordering::Relaxed) {
+                        json!(["sessions", "sessions.events", "sessions.orchestration"])
+                    } else {
+                        json!(["sessions"])
+                    };
+                    let resp = json!({
+                        "result": {
+                            "protocolVersion": 1,
+                            "environmentId": server_env,
+                            "name": "Upgradeable Host",
+                            "providers": ["codex"],
+                            "capabilities": caps
+                        }
+                    })
+                    .to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                } else if req_line.starts_with("GET /events") {
+                    let frame = ": connected\n\n";
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                        frame.len(),
+                        frame
+                    );
+                    let _ = stream.flush();
+                    while !server_stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "monocode-sse-upgrade-test-{}-{}",
+            std::process::id(),
+            monocode_core::time::now_ms()
+        ));
+        let client = Arc::new(monocode_core::remote::Connections::new(&dir));
+        let machine = client.connect(String::new(), url, "e".repeat(43)).unwrap();
+
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summaries = store.sessions().unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let shell_client = client.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut shell = Shell::new(store, summaries, "/work/local".into(), None, cx);
+                    shell.remote = shell_client;
+                    shell
+                })
+            })
+            .unwrap()
+        });
+        cx.refresh().unwrap();
+
+        // 1. Old host lacks `sessions.events` -> marked unsupported, no SSE stream.
+        window
+            .update(cx, |shell, _, cx| {
+                shell.ensure_remote_event_streams(cx);
+                assert!(shell.remote_sse_unsupported_envs.contains(&env_id));
+                assert!(!shell.remote_host_orchestration_envs.contains(&env_id));
+                assert!(!shell.remote_sse_streams.contains_key(&env_id));
+            })
+            .unwrap();
+
+        // 2. Host upgrades and a fresh describe updates the cached descriptor ->
+        // `ensure_remote_event_streams` clears the sticky unsupported entry,
+        // refreshes `remote_host_orchestration_envs`, and starts SSE immediately.
+        upgraded.store(true, Ordering::Relaxed);
+        client.probe_health(&machine.id, &["codex"]).unwrap();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.ensure_remote_event_streams(cx);
+                assert!(
+                    !shell.remote_sse_unsupported_envs.contains(&env_id),
+                    "sticky unsupported flag must clear once host advertises sessions.events"
+                );
+                assert!(
+                    shell.remote_host_orchestration_envs.contains(&env_id),
+                    "orchestration capability must refresh after host upgrade"
+                );
+                assert!(
+                    shell.remote_sse_streams.contains_key(&env_id),
+                    "SSE stream must start immediately after host upgrade"
+                );
+                shell.remote_sse_streams.clear();
+            })
+            .unwrap();
+
+        // 3. When the host later rejects credentials (401 -> offline), `ensure_remote_event_streams`
+        // must NOT restart SSE in a reconnect loop until a fresh online descriptor arrives.
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        assert!(client.probe_health(&machine.id, &["codex"]).is_err());
+        assert!(client.cached_descriptor(&machine.id).is_none());
+        window
+            .update(cx, |shell, _, cx| {
+                shell.ensure_remote_event_streams(cx);
+                assert!(
+                    !shell.remote_sse_streams.contains_key(&env_id),
+                    "offline/revoked host must not restart SSE stream"
+                );
+            })
+            .unwrap();
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

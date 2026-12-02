@@ -1788,6 +1788,7 @@ impl Shell {
         self.invalidate_chrome(cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn close_agent(
         &mut self,
         call: Call,

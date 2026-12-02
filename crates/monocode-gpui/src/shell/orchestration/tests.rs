@@ -1889,7 +1889,9 @@ fn waiting_string_and_history_unloaded_blocked_remote_agents_reload(cx: &mut Tes
                 shell.session_summaries.get_mut(&id).unwrap().cwd = project.into();
             }
             shell.workspace.project = project.into();
-            shell.remote_host_orchestration_envs.insert("env-wait".into());
+            shell
+                .remote_host_orchestration_envs
+                .insert("env-wait".into());
             shell
                 .remote_host_ids
                 .insert(("env-wait".into(), "host-worker-evicted".into()), worker);
@@ -2061,8 +2063,9 @@ fn remote_agent_lookup_uses_exponential_backoff_and_resets_on_id_change_or_sse(
             assert!(shell.should_lookup_remote_agents_at(project, set_a.clone(), t5));
 
             // Changing the unknown host ID set resets backoff immediately.
-            let set_ab: BTreeSet<String> =
-                ["host-a".to_owned(), "host-b".to_owned()].into_iter().collect();
+            let set_ab: BTreeSet<String> = ["host-a".to_owned(), "host-b".to_owned()]
+                .into_iter()
+                .collect();
             assert!(shell.should_lookup_remote_agents_at(
                 project,
                 set_ab.clone(),

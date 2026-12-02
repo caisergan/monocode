@@ -18,7 +18,7 @@ const IDLE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(65);
 const SSE_READ_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(50)
 } else {
-    Duration::from_millis(500)
+    Duration::from_secs(3)
 };
 const RECONNECT_BACKOFF_MS: &[u64] = if cfg!(test) {
     &[20, 40, 80, 150]
@@ -263,6 +263,7 @@ fn sse_agent() -> &'static ureq::Agent {
 
 enum StreamStop {
     Cancelled,
+    Unauthorized(String),
     Fatal(String),
     Retry { connection_refused: bool },
 }
@@ -303,7 +304,7 @@ fn stream_once(
                 400 | 403 | 404 | 405 => StreamStop::Fatal(format!(
                     "Host does not support event stream (HTTP {status})"
                 )),
-                401 => StreamStop::Fatal("Device credential is invalid or revoked".into()),
+                401 => StreamStop::Unauthorized("Device credential is invalid or revoked".into()),
                 _ => StreamStop::Retry {
                     connection_refused: false,
                 },
@@ -437,7 +438,14 @@ impl super::Connections {
                 &mut on_event,
             ) {
                 StreamStop::Cancelled => return Ok(()),
-                StreamStop::Fatal(error) => return Err(error),
+                StreamStop::Unauthorized(error) => {
+                    self.record_offline(machine_id);
+                    return Err(error);
+                }
+                StreamStop::Fatal(error) => {
+                    self.mark_events_unsupported(machine_id);
+                    return Err(error);
+                }
                 StreamStop::Retry { connection_refused } => {
                     if let Some(lease) = &tunnel_lease {
                         if connection_refused

@@ -240,7 +240,11 @@ impl Connections {
         );
     }
 
-    fn record_offline(&self, machine_id: &str) {
+    pub(crate) fn record_offline(&self, machine_id: &str) {
+        self.descriptors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(machine_id);
         let mut cache = self.lock_cache();
         if cache
             .machines
@@ -268,6 +272,33 @@ impl Connections {
                 failures,
             },
         );
+    }
+
+    pub(crate) fn mark_events_unsupported(&self, machine_id: &str) {
+        let strip = |descriptor: &mut Value| {
+            if let Some(entries) = descriptor
+                .get_mut("capabilities")
+                .and_then(Value::as_array_mut)
+            {
+                entries.retain(|entry| entry.as_str() != Some(protocol::HOST_EVENTS_CAPABILITY));
+            }
+        };
+        if let Some((_, descriptor)) = self
+            .descriptors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(machine_id)
+        {
+            strip(descriptor);
+        }
+        let mut cache = self.lock_cache();
+        if let Some(MachineHealth {
+            status: CachedHealth::Online(descriptor),
+            ..
+        }) = cache.health.get_mut(machine_id)
+        {
+            strip(descriptor);
+        }
     }
 
     /// Returns the cached machine list and last-known health immediately.
@@ -303,22 +334,41 @@ impl Connections {
     }
 
     /// Returns the most recently cached `environment.describe` payload for
-    /// `machine_id`, without making any network calls.
+    /// `machine_id`, without making any network calls. Returns `None` if the
+    /// machine is currently recorded offline.
     pub fn cached_descriptor(&self, machine_id: &str) -> Option<Value> {
-        if let Some((_, descriptor)) = self
+        let health_entry = {
+            let cache = self.lock_cache();
+            match cache.health.get(machine_id) {
+                Some(MachineHealth {
+                    status: CachedHealth::Offline,
+                    ..
+                }) => return None,
+                Some(MachineHealth {
+                    status: CachedHealth::Online(descriptor),
+                    checked_at,
+                    ..
+                }) => Some((*checked_at, descriptor.clone())),
+                None => None,
+            }
+        };
+        let default_entry = self
             .descriptors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(machine_id)
-        {
-            return Some(descriptor.clone());
-        }
-        match self.lock_cache().health.get(machine_id) {
-            Some(MachineHealth {
-                status: CachedHealth::Online(descriptor),
-                ..
-            }) => Some(descriptor.clone()),
-            _ => None,
+            .cloned();
+        match (health_entry, default_entry) {
+            (Some((health_at, health_desc)), Some((desc_at, desc))) => {
+                if desc_at > health_at {
+                    Some(desc)
+                } else {
+                    Some(health_desc)
+                }
+            }
+            (Some((_, health_desc)), None) => Some(health_desc),
+            (None, Some((_, desc))) => Some(desc),
+            (None, None) => None,
         }
     }
 
@@ -728,6 +778,10 @@ impl Connections {
             .and_then(Value::as_array)
             .is_some()
         {
+            self.descriptors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(machine.id.clone(), (Instant::now(), descriptor.clone()));
             self.record_online(&machine.id, descriptor);
         }
         Ok(machine)
@@ -872,6 +926,8 @@ fn supported_remote_method(method: &str) -> bool {
             | "sessions.delete"
             | "sessions.sync"
             | "sessions.syncChunk"
+            | "agentSessions.list"
+            | "agentSessions.import"
             | "commands.dispatch"
             // An agent's `monocode-host app` calls, relayed to this desktop.
             | "app.pending"
@@ -1133,6 +1189,14 @@ impl Connections {
                     .and_then(Value::as_array)
                     .is_some()
                 {
+                    state
+                        .descriptors
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            public_machine.id.clone(),
+                            (Instant::now(), descriptor.clone()),
+                        );
                     state.record_online(&public_machine.id, descriptor);
                 }
                 Ok(public_machine)
@@ -1471,6 +1535,8 @@ mod tests {
             "orchestration.stopAgent",
             "orchestration.closeAgent",
             "orchestration.stopAll",
+            "agentSessions.list",
+            "agentSessions.import",
         ] {
             assert!(supported_remote_method(method), "{method}");
         }
@@ -1900,6 +1966,88 @@ mod tests {
             .stream_events(&machine.id, Arc::new(AtomicBool::new(false)), |_| {})
             .unwrap_err();
         assert!(err.contains("does not support event stream"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stream_events_401_clears_cached_descriptor_and_records_offline() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let token = "d".repeat(43);
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap();
+                        }
+                    }
+                }
+                if idx == 0 {
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let resp = json!({
+                        "result": {
+                            "protocolVersion": 1,
+                            "environmentId": "env-revoked",
+                            "name": "Revoked Host",
+                            "providers": ["codex"],
+                            "capabilities": ["sessions", "sessions.events"]
+                        }
+                    })
+                    .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .unwrap();
+                } else {
+                    let resp = r#"{"error":"Unauthorized"}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let connections = Connections::new(dir.path());
+        let machine = connections.connect("".into(), url, token).unwrap();
+        assert!(connections
+            .cached_descriptor(&machine.id)
+            .as_ref()
+            .is_some_and(supports_events));
+        let err = connections
+            .stream_events(&machine.id, Arc::new(AtomicBool::new(false)), |_| {})
+            .unwrap_err();
+        assert!(err.contains("invalid or revoked"), "{err}");
+        assert!(
+            connections.cached_descriptor(&machine.id).is_none(),
+            "stale descriptor must be cleared after 401"
+        );
+        assert_eq!(
+            connections
+                .cached_snapshot()
+                .health
+                .get(&machine.id)
+                .map(|h| &h.status),
+            Some(&CachedHealth::Offline),
+            "machine must be recorded offline after 401"
+        );
         server.join().unwrap();
     }
 }
