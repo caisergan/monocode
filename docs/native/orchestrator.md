@@ -86,6 +86,12 @@ When a remote host advertises capability `sessions.orchestration` in
   `orchestration.enable`, stopping an agent calls `orchestration.stopAgent`,
   closing an agent calls `orchestration.closeAgent`, and stopping a lead and its
   agents calls `orchestration.stopAll`.
+- "Allow for this session" works on the host for Claude (its own permission
+  suggestions, scoped to the session), Codex (`acceptForSession`) and
+  Antigravity (its "always allow" option). Those requests carry
+  `approval.canRemember` (and Claude's `remembers`), so `agents.list`
+  offers `session` with `sessionAllows`, and the desktop and phone cards offer
+  it too; elsewhere `session` is a plain allow.
 - A lead's turns run with `controlsAgents`, so a Codex lead's sandbox allows
   the loopback connection `monocode-host app` makes to the host's relay, as a
   local lead's does. Ordinary threads and agents keep the default sandbox.

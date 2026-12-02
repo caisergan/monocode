@@ -622,8 +622,15 @@ pub(crate) fn approvals(snapshot: &Value) -> Vec<Approval> {
                     .or(block["tool"]["detail"].as_str())
                     .unwrap_or("")
                     .into(),
-                can_remember: false,
-                remembers: Vec::new(),
+                // Hosts mark the requests their agent can allow for the rest
+                // of its session, and what that allows.
+                can_remember: approval["canRemember"] == true,
+                remembers: approval["remembers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|rule| rule.as_str().map(str::to_owned))
+                    .collect(),
             })
         })
         .collect()
@@ -1295,7 +1302,10 @@ pub(crate) fn run_with_client(
                 };
                 decision["requestId"] = json!(request);
                 match control.decision {
-                    Decision::Allow | Decision::Session => decision["decision"] = json!("allow"),
+                    Decision::Allow => decision["decision"] = json!("allow"),
+                    // Offered only where the host marked the request
+                    // `canRemember`; any other request takes it as allow.
+                    Decision::Session => decision["decision"] = json!("session"),
                     Decision::Deny
                         if current_question
                             .as_ref()

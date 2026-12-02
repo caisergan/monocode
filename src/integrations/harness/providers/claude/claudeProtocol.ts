@@ -32,7 +32,7 @@ import {
 } from "../../core/nativeCommands";
 import { streamTextDelta } from "../../core/streamText";
 import type {
-  ApprovalDecision,
+  ApprovalReply,
   HarnessEvent,
   LiveMcpServer,
 } from "../../core/types";
@@ -63,6 +63,8 @@ export type ClaudeControlRequest = {
   toolName?: string;
   input?: Record<string, unknown>;
   toolUseId?: string;
+  /** Permission updates Claude proposes for "always allow". */
+  permissionSuggestions?: Record<string, unknown>[];
 };
 
 export type ClaudeMappedLine = {
@@ -471,11 +473,61 @@ export function isClaudeInitMessage(rec: Record<string, unknown>): boolean {
   return type === "system" && (subtype === "init" || subtype === "initialized");
 }
 
+/** Claude's suggestions, each scoped to this session. Claude proposes Bash
+ *  rules for localSettings, which would outlive the session in the project's
+ *  .claude/settings.local.json (for a worktree, the main checkout's). */
+export function claudeSessionPermissions(
+  suggestions: Record<string, unknown>[] | undefined,
+): Record<string, unknown>[] | undefined {
+  const scoped = (suggestions ?? []).map((update) => ({
+    ...update,
+    destination: "session",
+  }));
+  return scoped.length ? scoped : undefined;
+}
+
+/** What "Allow for this session" allows, in Claude's notation:
+ *  `Bash(npm test:*)`, `acceptEdits mode`, `directory /tmp`. */
+export function claudeSessionScope(
+  suggestions: Record<string, unknown>[] | undefined,
+): string[] {
+  const scope: string[] = [];
+  for (const update of suggestions ?? []) {
+    const type = update.type;
+    if ((type === "addRules" || type === "replaceRules") && update.behavior === "allow") {
+      for (const rule of Array.isArray(update.rules) ? update.rules : []) {
+        const record = rule as Record<string, unknown> | null;
+        const tool = typeof record?.toolName === "string" ? record.toolName : "";
+        if (!tool) continue;
+        scope.push(
+          typeof record?.ruleContent === "string"
+            ? `${tool}(${record.ruleContent})`
+            : tool,
+        );
+      }
+    } else if (type === "setMode" && typeof update.mode === "string") {
+      scope.push(`${update.mode} mode`);
+    } else if (type === "addDirectories" && Array.isArray(update.directories)) {
+      for (const directory of update.directories)
+        if (typeof directory === "string") scope.push(`directory ${directory}`);
+    }
+  }
+  return scope;
+}
+
 export function toClaudePermissionResult(
-  decision: ApprovalDecision,
+  decision: ApprovalReply,
   input: Record<string, unknown>,
+  sessionPermissions?: Record<string, unknown>[],
 ): Record<string, unknown> {
-  if (decision === "allow") {
+  if (decision === "session" && sessionPermissions?.length) {
+    return {
+      behavior: "allow",
+      updatedInput: input,
+      updatedPermissions: sessionPermissions,
+    };
+  }
+  if (decision === "allow" || decision === "session") {
     return { behavior: "allow", updatedInput: input };
   }
   return {
@@ -502,10 +554,20 @@ export function parseControlRequest(
     asRecord(nested?.tool_input) ??
     asRecord(rec.input) ??
     {};
+  const suggestions = Array.isArray(nested?.permission_suggestions)
+    ? nested.permission_suggestions
+    : Array.isArray(rec.permission_suggestions)
+      ? rec.permission_suggestions
+      : [];
+  const permissionSuggestions = suggestions.filter(
+    (update): update is Record<string, unknown> =>
+      !!update && typeof update === "object" && !Array.isArray(update),
+  );
   return {
     requestId,
     subtype,
     toolName: stringField(nested, "tool_name") ?? stringField(rec, "tool_name"),
+    ...(permissionSuggestions.length ? { permissionSuggestions } : {}),
     input,
     toolUseId:
       stringField(nested, "tool_use_id") ??

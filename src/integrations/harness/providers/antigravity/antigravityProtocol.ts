@@ -10,7 +10,7 @@ import {
   type UserQuestionOption,
   type UserQuestionReply,
 } from "../../../../features/sessions/model/userQuestion";
-import type { ApprovalDecision, HarnessEvent } from "../../core/types";
+import type { ApprovalReply, HarnessEvent } from "../../core/types";
 import {
   composeToolTitle,
   extractSearchQuery,
@@ -126,20 +126,37 @@ export function autoPermissionOption(
 
 /** ACP option IDs are opaque; prefer the advertised semantic kind. */
 export function permissionOptionId(
-  decision: ApprovalDecision,
+  decision: ApprovalReply,
   optionIds: string[],
   optionKinds: Record<string, string> = {},
 ): string | null {
-  const kinds = decision === "allow"
-    ? ["allow_once", "allow_always"]
-    : ["reject_once", "reject_always"];
+  const kinds = decision === "session"
+    ? ["allow_always", "allow_once"]
+    : decision === "allow"
+      ? ["allow_once", "allow_always"]
+      : ["reject_once", "reject_always"];
   for (const kind of kinds) {
     const id = optionIds.find((id) => optionKinds[id] === kind);
     if (id) return id;
   }
-  return pickOption(optionIds, decision === "allow"
-    ? ["allow-once", "allow_once", "allow-always", "allow_always", "allow"]
-    : ["reject-once", "reject_once", "reject-always", "reject_always", "reject", "deny"]);
+  return pickOption(optionIds, decision === "session"
+    ? ["allow-always", "allow_always", "allow-once", "allow_once", "allow"]
+    : decision === "allow"
+      ? ["allow-once", "allow_once", "allow-always", "allow_always", "allow"]
+      : ["reject-once", "reject_once", "reject-always", "reject_always", "reject", "deny"]);
+}
+
+/** Whether the request offers an "always allow" option. */
+export function permissionCanRemember(
+  optionIds: string[],
+  optionKinds: Record<string, string> = {},
+): boolean {
+  return optionIds.some(
+    (id) =>
+      optionKinds[id] === "allow_always" ||
+      id === "allow-always" ||
+      id === "allow_always",
+  );
 }
 
 export function permissionRequestFromAcp(

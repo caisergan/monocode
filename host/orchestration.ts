@@ -170,7 +170,7 @@ agents.prompt {name, prompt, mode?}
 agents.wait {names?, until?, timeoutSeconds?}
   Returns unreported events (finished, stopped, failed, usageLimited, blocked), waiting up to timeoutSeconds (default 30, max 45) for the first one. until filters by resulting state: idle, blocked, stopped, failed, usageLimited. Returned events are not sent again as a wake-up. matched:false means it timed out.
 agents.approve {name, requestId?, decision}
-  decision: allow, session, or deny. requestId defaults to the agent's only pending approval.
+  decision: allow (this request only), session or deny. session also allows, for the rest of the agent's session, what the request's sessionAllows lists (for claude usually that exact command or its prefix, so a different command asks again); a request whose decisions do not list session takes it as allow. requestId defaults to the agent's only pending approval.
 agents.answer {name, requestId?, answers | skip:true}
   answers: one array of chosen option labels or free text per question item.
 agents.stop {name}
@@ -241,6 +241,8 @@ type PendingRequest = {
   detail: string;
   toolKind?: string;
   canRemember?: boolean;
+  /** What "session" allows for the rest of the agent's session. */
+  remembers?: string[];
   items?: unknown[];
   questionPrompt?: QuestionPrompt;
 };
@@ -431,6 +433,8 @@ function formatRequestJson(request: PendingRequest): Record<string, unknown> {
     out.decisions = request.canRemember
       ? ["allow", "session", "deny"]
       : ["allow", "deny"];
+    if (request.canRemember && request.remembers?.length)
+      out.sessionAllows = request.remembers;
   }
   return out;
 }
@@ -563,7 +567,8 @@ function extractPendingRequests(session: Session): PendingRequest[] {
         title: title.slice(0, 500),
         detail: detail && detail !== title ? detail.slice(0, 4_000) : "",
         toolKind: block.tool?.kind,
-        canRemember: false,
+        canRemember: block.approval.canRemember === true,
+        remembers: block.approval.remembers ?? [],
       });
     }
   }
@@ -2642,7 +2647,8 @@ export class HostOrchestration {
       name,
       sessionId: agent.agentSessionId,
       requestId: target.id,
-      decided: decision,
+      // An agent that cannot remember a request takes "session" as allow.
+      decided: decision === "session" && !target.canRemember ? "allow" : decision,
     };
   }
 

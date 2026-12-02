@@ -51,6 +51,7 @@ import { snapshotRemainder } from "../../core/streamText";
 import { prepareCodexMonoContext } from "./codexStore";
 import type {
   ApprovalDecision,
+  ApprovalReply,
   CompactContextInput,
   HarnessEvent,
   HarnessSessionInput,
@@ -60,7 +61,9 @@ import type {
   SteerTurnInput,
 } from "../../core/types";
 
-type ApprovalOutcome = ApprovalDecision | "cancelled";
+type ApprovalOutcome = ApprovalReply | "cancelled";
+const resolvedAs = (decision: ApprovalOutcome) =>
+  decision === "session" ? "allow" : decision;
 
 type PendingApproval = {
   rpcId: JsonRpcId;
@@ -314,7 +317,7 @@ export async function steerCodexTurn(input: SteerTurnInput): Promise<void> {
 export function respondCodexApproval(
   sessionId: string,
   requestId: number,
-  decision: ApprovalDecision,
+  decision: ApprovalReply,
 ): void {
   const live = liveByThread.get(sessionId);
   const pending = live?.approvals.get(requestId);
@@ -1479,11 +1482,15 @@ async function handleServerRequest(
       title: confirmation.title,
     });
     const decision = await pending;
-    live.onEvent({ type: "approval.resolved", requestId: uiId, decision });
+    live.onEvent({
+      type: "approval.resolved",
+      requestId: uiId,
+      decision: resolvedAs(decision),
+    });
     if (decision !== "cancelled")
       await live.rpc.respond(id, {
-        action: decision === "allow" ? "accept" : "decline",
-        content: decision === "allow" ? confirmation.content : null,
+        action: decision === "deny" ? "decline" : "accept",
+        content: decision === "deny" ? null : confirmation.content,
         _meta: null,
       });
     return;
@@ -1538,13 +1545,13 @@ async function handleServerRequest(
       live.onEvent({
         type: "approval.resolved",
         requestId: uiId,
-        decision,
+        decision: resolvedAs(decision),
       });
       if (decision === "cancelled") return;
-      if (decision === "allow") {
+      if (decision !== "deny") {
         const rec = asRecord(params);
         await live.rpc.respond(id, {
-          scope: "turn",
+          scope: decision === "session" ? "session" : "turn",
           permissions: rec?.permissions ?? {},
         });
       } else {
@@ -1575,7 +1582,7 @@ async function handleServerRequest(
   live.onEvent({
     type: "approval.resolved",
     requestId: uiId,
-    decision,
+    decision: resolvedAs(decision),
   });
   if (decision === "cancelled") return;
   await live.rpc.respond(id, {

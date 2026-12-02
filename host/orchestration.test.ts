@@ -555,14 +555,15 @@ describe("autonomous host orchestration", () => {
       s.callApp(leadId, "agents.prompt", { name: "api", prompt: "Hurry" }),
     ).rejects.toThrow(/blocked/);
 
-    // Approve via agents.approve ("session" degrades cleanly to "allow").
+    // Approve via agents.approve: this request cannot be remembered, so
+    // "session" is a plain "allow", and the result says so.
     const approved = await s.callApp(leadId, "agents.approve", {
       name: "api",
       decision: "session",
     });
     expect(approved).toMatchObject({
       ok: true,
-      result: { name: "api", requestId: "11", decided: "session" },
+      result: { name: "api", requestId: "11", decided: "allow" },
     });
     expect(s.claudeProvider.approve).toHaveBeenCalledWith(
       apiRes.result.sessionId,
@@ -1194,5 +1195,75 @@ describe("lead sandboxes", () => {
     expect(s.turns[2].input.controlsAgents).toBe(false);
     s.turns[2].finish();
     s.turns[1].finish();
+  });
+});
+
+describe("allow for this session", () => {
+  it("offers session where the agent can remember it and passes it to the agent", async () => {
+    const s = await setup({ withRelay: false });
+    const leadId = s.createLead("claude", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-session",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    const agent = s.turns[0];
+    agent.input.onEvent({
+      type: "approval.requested",
+      requestId: 1,
+      title: "npm test",
+      kind: "execute",
+      callId: "call-1",
+      canRemember: true,
+      remembers: ["Bash(npm test:*)"],
+    });
+    agent.input.onEvent({
+      type: "approval.requested",
+      requestId: 2,
+      title: "rm build",
+      kind: "execute",
+      callId: "call-2",
+    });
+    await vi.waitFor(() => {
+      const listed = s.orchestration.agentRequests(leadId);
+      expect(listed).toHaveLength(2);
+    });
+    const list = (await s.callApp(leadId, "agents.list", {})) as {
+      ok: true;
+      result: { agents: Array<{ needsInput: Array<Record<string, unknown>> }> };
+    };
+    const [remembered, once] = list.result.agents[0].needsInput;
+    expect(remembered).toMatchObject({
+      requestId: "1",
+      decisions: ["allow", "session", "deny"],
+      sessionAllows: ["Bash(npm test:*)"],
+    });
+    expect(once).toMatchObject({ requestId: "2", decisions: ["allow", "deny"] });
+    expect(once.sessionAllows).toBeUndefined();
+
+    const approve = s.claudeProvider.approve as ReturnType<typeof vi.fn>;
+    const first = (await s.callApp(leadId, "agents.approve", {
+      name: "api",
+      requestId: "1",
+      decision: "session",
+    })) as { ok: true; result: { decided: string } };
+    expect(first.result.decided).toBe("session");
+    expect(approve).toHaveBeenLastCalledWith(expect.any(String), 1, "session");
+    const second = (await s.callApp(leadId, "agents.approve", {
+      name: "api",
+      requestId: "2",
+      decision: "session",
+    })) as { ok: true; result: { decided: string } };
+    expect(second.result.decided).toBe("allow");
+    expect(approve).toHaveBeenLastCalledWith(expect.any(String), 2, "allow");
+    const blocks = s.store.session(
+      s.orchestration.roster(leadId).agents[0].sessionId,
+    ).session.blocks;
+    expect(
+      blocks.filter((b) => b.approval).map((b) => b.approval?.decided),
+    ).toEqual(["allow", "allow"]);
+    agent.finish();
   });
 });

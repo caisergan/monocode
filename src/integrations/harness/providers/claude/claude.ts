@@ -77,6 +77,8 @@ import {
   stringField,
   summarizeToolRequest,
   toClaudePermissionResult,
+  claudeSessionPermissions,
+  claudeSessionScope,
   toolKindFromName,
   toolResultsFromUserMessage,
   toolStartFromEvent,
@@ -113,7 +115,7 @@ import {
   type UserQuestionReply,
 } from "../../../../features/sessions/model/userQuestion";
 import type {
-  ApprovalDecision,
+  ApprovalReply,
   CompactContextInput,
   HarnessEvent,
   HarnessSessionInput,
@@ -127,7 +129,7 @@ import type {
  * then cancels the control request out from under us. That is not a rejection,
  * so it gets its own outcome instead of being folded into "deny".
  */
-type ApprovalOutcome = ApprovalDecision | "cancelled";
+type ApprovalOutcome = ApprovalReply | "cancelled";
 
 type PendingApproval = {
   requestId: string;
@@ -423,7 +425,7 @@ export async function steerClaudeTurn(input: SteerTurnInput): Promise<void> {
 export function respondClaudeApproval(
   sessionId: string,
   requestId: number,
-  decision: ApprovalDecision,
+  decision: ApprovalReply,
 ): void {
   const live = liveByThread.get(sessionId);
   const pending = live?.approvals.get(requestId);
@@ -1494,6 +1496,11 @@ async function handleControlRequest(
 
   const uiId = live.nextApprovalUiId++;
   const pending = waitApproval(live, uiId, control.requestId, input);
+  // Claude can remember only what it suggested; without a suggestion a
+  // session decision is a plain allow.
+  const sessionPermissions = claudeSessionPermissions(
+    control.permissionSuggestions,
+  );
   live.onEvent({
     type: "approval.requested",
     requestId: uiId,
@@ -1501,15 +1508,25 @@ async function handleControlRequest(
     kind: toolKindFromName(toolName),
     callId: control.toolUseId,
     preview: previewFromTool(toolName, input),
+    ...(sessionPermissions
+      ? {
+          canRemember: true,
+          remembers: claudeSessionScope(control.permissionSuggestions),
+        }
+      : {}),
   });
   const decision = await pending;
-  live.onEvent({ type: "approval.resolved", requestId: uiId, decision });
+  live.onEvent({
+    type: "approval.resolved",
+    requestId: uiId,
+    decision: decision === "session" ? "allow" : decision,
+  });
   if (decision === "cancelled") return;
   await writeJson(
     sessionId,
     buildControlResponse(
       control.requestId,
-      toClaudePermissionResult(decision, input),
+      toClaudePermissionResult(decision, input, sessionPermissions),
     ),
   );
 }

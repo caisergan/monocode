@@ -33,6 +33,7 @@ import {
   isAntigravityEffortKey,
   nearestAntigravityEffort,
   permissionOptionId,
+  permissionCanRemember,
   permissionRequestFromAcp,
   readAvailableModes,
   readConfigOptions,
@@ -43,7 +44,7 @@ import {
 } from "./antigravityProtocol";
 import {
   TurnNotReadyError,
-  type ApprovalDecision,
+  type ApprovalReply,
   type HarnessEvent,
   type SendTurnInput,
   type SteerTurnInput,
@@ -92,7 +93,7 @@ type Live = {
   runtimeMode: RuntimeMode;
   planning: boolean;
   onEvent: (event: HarnessEvent) => void;
-  approvals: Map<number, (decision: ApprovalDecision) => void>;
+  approvals: Map<number, (decision: ApprovalReply) => void>;
   questions: Map<number, PendingQuestion>;
   visibleQuestionId: number | null;
   usedRequestIds: Set<number>;
@@ -335,7 +336,7 @@ export async function steerAntigravityTurn(
 export function respondAntigravityApproval(
   sessionId: string,
   requestId: number,
-  decision: ApprovalDecision,
+  decision: ApprovalReply,
 ) {
   liveByThread.get(sessionId)?.approvals.get(requestId)?.(decision);
 }
@@ -1245,7 +1246,7 @@ async function handlePermission(
     );
     if (!optionId) {
       const requestId = allocateRequestId(live, wireId);
-      const pending = new Promise<ApprovalDecision>((resolve) => {
+      const pending = new Promise<ApprovalReply>((resolve) => {
         live.approvals.set(requestId, resolve);
       });
       live.onEvent({
@@ -1255,6 +1256,9 @@ async function handlePermission(
         kind: request.kind,
         callId: request.callId,
         preview: request.preview,
+        ...(permissionCanRemember(request.optionIds, request.optionKinds)
+          ? { canRemember: true }
+          : {}),
       });
       const decision = await pending;
       live.approvals.delete(requestId);
@@ -1262,7 +1266,11 @@ async function handlePermission(
       noteActivity(live);
       // Always close the card — even a cancelled/exited turn must not leave a
       // pending approval rendered as actionable.
-      live.onEvent({ type: "approval.resolved", requestId, decision });
+      live.onEvent({
+        type: "approval.resolved",
+        requestId,
+        decision: decision === "session" ? "allow" : decision,
+      });
       optionId = live.cancelled ? null : permissionOptionId(
         decision, request.optionIds, request.optionKinds,
       );

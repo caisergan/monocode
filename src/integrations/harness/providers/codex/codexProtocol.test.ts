@@ -854,6 +854,25 @@ describe("mapCodexNotification", () => {
 });
 
 describe("approvals", () => {
+  it("allows commands and file changes for the session", () => {
+    expect(toCodexApprovalDecision("session", "command")).toBe("acceptForSession");
+    expect(toCodexApprovalDecision("session", "file-change")).toBe("acceptForSession");
+    expect(toCodexApprovalDecision("session", "permissions")).toBe("accept");
+    expect(toCodexApprovalDecision("allow", "command")).toBe("accept");
+    expect(toCodexApprovalDecision("deny", "command")).toBe("decline");
+    expect(
+      mapApprovalRequest(
+        "item/commandExecution/requestApproval",
+        { itemId: "cmd_2", command: "npm test" },
+        8,
+      )?.event.canRemember,
+    ).toBe(true);
+    expect(
+      mapApprovalRequest("item/fileChange/requestApproval", { itemId: "f1" }, 9)
+        ?.event.canRemember,
+    ).toBe(true);
+  });
+
   it("maps command approval requests", () => {
     const mapped = mapApprovalRequest(
       "item/commandExecution/requestApproval",

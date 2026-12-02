@@ -35,6 +35,8 @@ import {
   statusTextFromSystem,
   streamDeltaFromEvent,
   toClaudePermissionResult,
+  claudeSessionPermissions,
+  claudeSessionScope,
   toolKindFromName,
   toolStartFromEvent,
   toolTitle,
@@ -325,6 +327,48 @@ describe("control protocol", () => {
       toolName: "Bash",
       input: { command: "ls" },
     });
+  });
+
+  it("allows for the session what Claude suggested, scoped to the session", () => {
+    const parsed = parseControlRequest({
+      type: "control_request",
+      request_id: "req_2",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        input: { command: "npm test" },
+        permission_suggestions: [
+          {
+            type: "addRules",
+            behavior: "allow",
+            destination: "localSettings",
+            rules: [{ toolName: "Bash", ruleContent: "npm test:*" }],
+          },
+          { type: "setMode", mode: "acceptEdits", destination: "session" },
+          "not an update",
+        ],
+      },
+    });
+    expect(parsed?.permissionSuggestions).toHaveLength(2);
+    const scoped = claudeSessionPermissions(parsed?.permissionSuggestions);
+    expect(scoped?.every((update) => update.destination === "session")).toBe(true);
+    expect(claudeSessionScope(parsed?.permissionSuggestions)).toEqual([
+      "Bash(npm test:*)",
+      "acceptEdits mode",
+    ]);
+    expect(
+      toClaudePermissionResult("session", { command: "npm test" }, scoped),
+    ).toEqual({
+      behavior: "allow",
+      updatedInput: { command: "npm test" },
+      updatedPermissions: scoped,
+    });
+    // Nothing to remember: a plain allow.
+    expect(toClaudePermissionResult("session", { command: "ls" })).toEqual({
+      behavior: "allow",
+      updatedInput: { command: "ls" },
+    });
+    expect(claudeSessionPermissions(undefined)).toBeUndefined();
   });
 
   it("maps allow/deny onto SDK permission results", () => {

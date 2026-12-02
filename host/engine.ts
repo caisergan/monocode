@@ -1198,15 +1198,25 @@ export class HostEngine {
                 !block.approval.decided,
             );
             if (!pending) throw new Error("Approval is already resolved");
-            // Host providers take allow/deny; session degrades cleanly to allow.
+            // "Allow for this session" reaches agents that offered it; for any
+            // other request it is a plain allow.
+            const remembers = value.session.blocks.some(
+              (block) =>
+                block.approval?.requestId === command.requestId &&
+                block.approval.canRemember === true,
+            );
             const providerDecision =
-              command.decision === "deny" ? "deny" : "allow";
+              command.decision === "deny"
+                ? "deny"
+                : command.decision === "session" && remembers
+                  ? "session"
+                  : "allow";
             value = {
               ...value,
               session: applyHarnessEvent(value.session, {
                 type: "approval.resolved",
                 requestId: command.requestId,
-                decision: providerDecision,
+                decision: providerDecision === "deny" ? "deny" : "allow",
               }),
             };
             effect = () =>

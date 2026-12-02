@@ -919,6 +919,18 @@ function patchStreaming(
   return { ...session, blocks };
 }
 
+function approvalOf(
+  event: Extract<HarnessEvent, { type: "approval.requested" }>,
+): NonNullable<Block["approval"]> {
+  return {
+    requestId: event.requestId,
+    ...(event.canRemember ? { canRemember: true } : {}),
+    ...(event.canRemember && event.remembers?.length
+      ? { remembers: event.remembers }
+      : {}),
+  };
+}
+
 function attachApproval(
   session: Session,
   event: Extract<HarnessEvent, { type: "approval.requested" }>,
@@ -953,7 +965,7 @@ function attachApproval(
               ...(preview ? { preview } : {}),
             }
           : prev.tool,
-      approval: { requestId: event.requestId },
+      approval: approvalOf(event),
     };
     return { ...session, blocks };
   }
@@ -971,7 +983,7 @@ function attachApproval(
       kind: event.kind,
       ...(preview ? { preview } : {}),
     },
-    approval: { requestId: event.requestId },
+    approval: approvalOf(event),
   });
 }
 
