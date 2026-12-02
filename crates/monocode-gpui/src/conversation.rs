@@ -3632,6 +3632,9 @@ impl Conversation {
                     .when(
                         self.status != "Ready"
                             && !self.busy
+                            && !(self.remote_notice_shown()
+                                && self.remote_state.error.as_deref()
+                                    == Some(self.status.as_str()))
                             && !self.loading
                             && self.settings.usage_limit.is_none(),
                         |d| {

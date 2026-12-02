@@ -932,3 +932,44 @@ fn a_send_the_host_found_running_goes_first_in_the_queue(cx: &mut TestAppContext
         })
     });
 }
+
+#[test]
+fn remote_notice_splits_ssh_failures_into_a_heading_and_detail() {
+    let notice = super::RemoteNotice::from_error(
+        "SSH connection failed: ssh: connect to host 100.76.150.69 port 22: Operation timed out. Open Settings → Connections and reconnect to check access.",
+        false,
+    );
+    assert_eq!(notice.title, "Can't reach the remote machine");
+    assert_eq!(
+        notice.detail,
+        "ssh: connect to host 100.76.150.69 port 22: Operation timed out"
+    );
+    assert!(notice.connections);
+    let other = super::RemoteNotice::from_error("Session is busy.", true);
+    assert_eq!(other.title, "The host didn't accept this message");
+    assert_eq!(other.detail, "Session is busy");
+    assert!(!other.connections);
+}
+
+#[gpui::test]
+fn retry_redials_and_shows_progress_until_the_refresh_lands(cx: &mut TestAppContext) {
+    let view = conversation(cx);
+    view.update(cx, |view, cx| {
+        view.remote_state.online = false;
+        view.remote_state.error = Some("SSH connection failed: timed out.".into());
+        // A refresh already running predates the press: it can't settle it.
+        view.remote_state.refreshing = true;
+        view.retry_remote(cx);
+        assert!(view.remote_state.retrying);
+        assert!(view.remote_state.retry_dial);
+        view.remote_state.refreshing = false;
+        view.refresh_remote_snapshot(cx);
+        assert!(!view.remote_state.retry_dial, "the next refresh takes the redial");
+        assert!(view.remote_state.retrying);
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, _| {
+        assert!(!view.remote_state.retrying);
+        assert!(view.remote_state.error.is_some());
+    });
+}

@@ -266,6 +266,12 @@ impl Connections {
             .ok_or_else(|| "Machine is no longer connected".into())
     }
 
+    /// A user's Retry: the next request to this machine dials SSH again
+    /// instead of returning the failure remembered for a few seconds.
+    pub fn retry_machine(&self, machine_id: &str) {
+        self.tunnels.forget_failure(machine_id);
+    }
+
     pub fn shutdown(&self) {
         if let Ok(jobs) = self.jobs.lock() {
             for job in jobs.values() {
