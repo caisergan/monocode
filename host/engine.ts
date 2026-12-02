@@ -438,6 +438,9 @@ export type HostEngineHooks = {
     intent?: "default" | "plan" | "build";
   };
   onUserMessage?: (sessionId: string) => void;
+  /** Whether this session drives agents through the app CLI, which reaches
+   *  the host over loopback; sandboxes that deny network need to allow it. */
+  controlsAgents?: (sessionId: string) => boolean;
   /** What became of a mid-turn message: the agent took it (or it ran as the
    *  next turn), or it never reached the agent because the turn was stopped
    *  or ended badly. */
@@ -1355,6 +1358,11 @@ export class HostEngine {
               modelSettings: session.modelSettings,
               runtimeMode: session.runtimeMode,
               intent,
+              // A lead's app CLI connects to the host's loopback relay.
+              controlsAgents:
+                active.appAccess &&
+                !value.agentOf &&
+                this.hooks?.controlsAgents?.(session.id) === true,
               onEvent: (event) => this.event(session.id, runId!, event),
             };
             if (prompt === null) await provider.compact!(input);

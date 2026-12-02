@@ -1099,6 +1099,10 @@ export class HostOrchestration {
       prepareSend: (session, command) => this.prepareSend(session, command),
       onSteerOutcome: (sessionId, commandId, outcome) =>
         this.onSteerOutcome(sessionId, commandId, outcome),
+      // Only leads get the network allowance, as on the desktop: an ordinary
+      // thread's first agents.start may still need the user's approval.
+      controlsAgents: (sessionId) =>
+        !!this.options.engine.store.orchestrationLead(sessionId)?.enabled,
     });
     this.options.relay?.setHandler((call) => this.handleAppCall(call));
     this.stopListening = this.options.engine.store.onSessionChange((id) =>

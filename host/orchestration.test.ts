@@ -1158,3 +1158,41 @@ describe("wake-up budget", () => {
     expect(s.store.orchestrationLead(leadId)?.wakeups).toBe(MAX_WAKEUPS);
   });
 });
+
+describe("lead sandboxes", () => {
+  it("lets only a lead's turns reach the app relay through a network-denying sandbox", async () => {
+    const s = await setup({ withRelay: true });
+    const leadId = s.createLead("codex", true);
+    const threadId = s.createLead("codex", false);
+    s.engine.command({
+      type: "send",
+      commandId: "thread-turn",
+      sessionId: threadId,
+      text: "Just a question",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    expect(s.turns[0].input.controlsAgents).toBe(false);
+    s.turns[0].finish();
+
+    s.engine.command({
+      type: "send",
+      commandId: "lead-turn",
+      sessionId: leadId,
+      text: "Plan the work",
+      mode: "orchestrator",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    expect(s.turns[1].input.controlsAgents).toBe(true);
+
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-sandbox",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    expect(s.turns[2].input.controlsAgents).toBe(false);
+    s.turns[2].finish();
+    s.turns[1].finish();
+  });
+});

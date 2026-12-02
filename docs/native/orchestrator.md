@@ -86,6 +86,9 @@ When a remote host advertises capability `sessions.orchestration` in
   `orchestration.enable`, stopping an agent calls `orchestration.stopAgent`,
   closing an agent calls `orchestration.closeAgent`, and stopping a lead and its
   agents calls `orchestration.stopAll`.
+- A lead's turns run with `controlsAgents`, so a Codex lead's sandbox allows
+  the loopback connection `monocode-host app` makes to the host's relay, as a
+  local lead's does. Ordinary threads and agents keep the default sandbox.
 - Desktop still polls `app.pending` when `sessions.sync` reports
   `pendingAppRequests > 0` so desktop-local UI actions such as `agents.open`
   continue to work.
