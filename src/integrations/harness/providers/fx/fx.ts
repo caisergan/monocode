@@ -10,6 +10,8 @@ import {
   watchChild,
 } from "../../core/child";
 import {
+  acpMcpServers,
+  appMcpKey,
   autoPermissionOption,
   eventsFromAcpUpdate,
   extractModelConfigId,
@@ -40,6 +42,7 @@ type Live = {
   acp: AcpClient;
   acpSessionId: string;
   cwd: string;
+  appMcpKey: string;
   modelConfigId: string;
   configOptions: SessionConfigOption[];
   muteUpdates: boolean;
@@ -106,7 +109,7 @@ export async function sendFxTurn(input: SendTurnInput): Promise<void> {
 
   live.onEvent = input.onEvent;
   live.runtimeMode = input.runtimeMode;
-  live.planning = input.intent === "plan";
+  live.planning = input.intent === "plan" || input.runtimeMode === "read-only";
   live.turns = live.turns
     .catch(() => undefined)
     .then(async () => {
@@ -118,7 +121,7 @@ export async function sendFxTurn(input: SendTurnInput): Promise<void> {
         await applyRuntimeMode(
           live,
           input.runtimeMode,
-          input.intent === "plan",
+          live.planning,
         );
         if (live.cancelled) return;
         await prompt(live, input);
@@ -192,13 +195,20 @@ export function bindFxSession(
 
 async function ensureLive(input: SendTurnInput): Promise<Live> {
   const existing = liveByThread.get(input.sessionId);
-  if (existing && existing.cwd === input.cwd) {
+  const mcpKey = appMcpKey(input.appMcp);
+  if (
+    existing &&
+    existing.cwd === input.cwd &&
+    existing.appMcpKey === mcpKey
+  ) {
     existing.onEvent = input.onEvent;
     existing.runtimeMode = input.runtimeMode;
+    existing.planning =
+      input.intent === "plan" || input.runtimeMode === "read-only";
     return existing;
   }
   if (existing) {
-    resumeByThread.delete(input.sessionId);
+    if (existing.cwd !== input.cwd) resumeByThread.delete(input.sessionId);
     await stopFxSession(input.sessionId);
   }
 
@@ -286,6 +296,7 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
     let setup: SessionSetupResult | undefined;
     let acpSessionId: string | undefined;
     let didLoad = false;
+    const mcpServers = acpMcpServers(input.appMcp);
 
     if (canLoad && resume) {
       try {
@@ -304,7 +315,7 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
             {
               sessionId: resume.acpSessionId,
               cwd: input.cwd,
-              mcpServers: [],
+              mcpServers,
             },
             SESSION_TIMEOUT_MS,
           );
@@ -323,7 +334,7 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
     if (!acpSessionId) {
       setup = await acp.request<SessionSetupResult>(
         "session/new",
-        { cwd: input.cwd, mcpServers: [] },
+        { cwd: input.cwd, mcpServers },
         SESSION_TIMEOUT_MS,
       );
       acpSessionId = sessionIdFromResult(setup);
@@ -336,12 +347,13 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
       acp,
       acpSessionId,
       cwd: input.cwd,
+      appMcpKey: mcpKey,
       modelConfigId: extractModelConfigId(configOptions),
       configOptions,
       muteUpdates: didLoad,
       cancelled: false,
       runtimeMode: input.runtimeMode,
-      planning: input.intent === "plan",
+      planning: input.intent === "plan" || input.runtimeMode === "read-only",
       onEvent: input.onEvent,
       turns: Promise.resolve(),
     };
@@ -513,13 +525,19 @@ async function handlePermission(live: Live, id: number, params: unknown) {
       preview: request.preview,
     });
   }
-  const optionId = live.planning
+  const readOnly = live.planning || live.runtimeMode === "read-only";
+  const kind = (request.kind ?? "").toLowerCase();
+  const optionId = readOnly
     ? permissionOptionId(
-        request.kind === "read" || request.kind === "search" ? "allow" : "deny",
+        kind === "read" || kind === "search" ? "allow" : "deny",
         request.optionIds,
+        request.optionKinds,
       )
-    : (autoPermissionOption(live.runtimeMode, request.optionIds) ??
-      permissionOptionId("allow", request.optionIds));
+    : (autoPermissionOption(
+        live.runtimeMode,
+        request.optionIds,
+        request.optionKinds,
+      ) ?? permissionOptionId("allow", request.optionIds, request.optionKinds));
   await live.acp.respond(id, {
     outcome: { outcome: "selected", optionId },
   });

@@ -28,11 +28,17 @@ import {
 } from "./cursorSubagents";
 import { stopCursorTitleGeneration } from "./cursorTitle";
 import type {
-  ApprovalDecision,
+  ApprovalReply,
   HarnessEvent,
   SendTurnInput,
   SteerTurnInput,
 } from "../../core/types";
+import {
+  acpMcpServers,
+  appMcpKey,
+  permissionCanRemember,
+  permissionOptionId,
+} from "../grok/grokProtocol";
 import {
   CUSTOM_OPTION_ID,
   questionPromptTitle,
@@ -74,6 +80,7 @@ type Live = {
   acp: AcpClient;
   acpSessionId: string;
   cwd: string;
+  appMcpKey: string;
   modelConfigId: string;
   configOptions: SessionConfigOption[];
   muteUpdates: boolean;
@@ -81,7 +88,7 @@ type Live = {
   runtimeMode: RuntimeMode;
   planning: boolean;
   onEvent: (event: HarnessEvent) => void;
-  approvals: Map<number, (decision: ApprovalDecision) => void>;
+  approvals: Map<number, (decision: ApprovalReply) => void>;
   questions: Map<number, (reply: UserQuestionReply) => void>;
   enrichedTools: Set<string>;
   pendingToolEnrichments: Map<string, PendingToolEnrichment>;
@@ -128,7 +135,7 @@ export async function sendCursorTurn(input: SendTurnInput): Promise<void> {
 
   live.onEvent = input.onEvent;
   live.runtimeMode = input.runtimeMode;
-  live.planning = input.intent === "plan";
+  live.planning = input.intent === "plan" || input.runtimeMode === "read-only";
   live.turns = live.turns
     .catch(() => undefined)
     .then(async () => {
@@ -168,7 +175,7 @@ export async function steerCursorTurn(input: SteerTurnInput): Promise<void> {
 export function respondCursorApproval(
   sessionId: string,
   requestId: number,
-  decision: ApprovalDecision,
+  decision: ApprovalReply,
 ) {
   liveByThread.get(sessionId)?.approvals.get(requestId)?.(decision);
 }
@@ -250,14 +257,20 @@ export function bindCursorSession(
 
 async function ensureLive(input: SendTurnInput): Promise<Live> {
   const existing = liveByThread.get(input.sessionId);
-  if (existing && existing.cwd === input.cwd) {
+  const mcpKey = appMcpKey(input.appMcp);
+  if (
+    existing &&
+    existing.cwd === input.cwd &&
+    existing.appMcpKey === mcpKey
+  ) {
     existing.onEvent = input.onEvent;
     existing.runtimeMode = input.runtimeMode;
-    existing.planning = input.intent === "plan";
+    existing.planning =
+      input.intent === "plan" || input.runtimeMode === "read-only";
     return existing;
   }
   if (existing) {
-    resumeByThread.delete(input.sessionId);
+    if (existing.cwd !== input.cwd) resumeByThread.delete(input.sessionId);
     await stopCursorSession(input.sessionId);
   }
 
@@ -324,6 +337,7 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
     let setup: SessionSetupResult | undefined;
     let acpSessionId: string | undefined;
     let didLoad = false;
+    const mcpServers = acpMcpServers(input.appMcp);
 
     if (canLoad && resume) {
       muteGate.current = true;
@@ -331,7 +345,7 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
         setup = await acp.request<SessionSetupResult>("session/load", {
           sessionId: resume.acpSessionId,
           cwd: input.cwd,
-          mcpServers: [],
+          mcpServers,
         });
         acpSessionId = resume.acpSessionId;
         didLoad = true;
@@ -347,7 +361,7 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
     if (!acpSessionId) {
       setup = await acp.request<SessionSetupResult>("session/new", {
         cwd: input.cwd,
-        mcpServers: [],
+        mcpServers,
       });
       acpSessionId = setup.sessionId?.trim();
     }
@@ -358,12 +372,13 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
       acp,
       acpSessionId,
       cwd: input.cwd,
+      appMcpKey: mcpKey,
       modelConfigId: extractModelConfigId(setup),
       configOptions: readConfigOptions(setup?.configOptions),
       muteUpdates: didLoad,
       cancelled: false,
       runtimeMode: input.runtimeMode,
-      planning: input.intent === "plan",
+      planning: input.intent === "plan" || input.runtimeMode === "read-only",
       onEvent: input.onEvent,
       approvals: new Map(),
       questions: new Map(),
@@ -714,26 +729,36 @@ async function handlePermission(live: Live, id: number, params: unknown) {
   }
 
   const options = Array.isArray(rec?.options) ? rec.options : [];
-  const optionIds = options
-    .map((item) => asRecord(item)?.optionId)
-    .filter((value): value is string => typeof value === "string");
+  const optionIds: string[] = [];
+  const optionKinds: Record<string, string> = {};
+  for (const item of options) {
+    const option = asRecord(item);
+    const optionId = option?.optionId ?? option?.option_id;
+    if (typeof optionId !== "string") continue;
+    optionIds.push(optionId);
+    if (typeof option?.kind === "string") {
+      optionKinds[optionId] = option.kind;
+    }
+  }
 
-  if (live.planning) {
+  if (live.planning || live.runtimeMode === "read-only") {
     const normalized = (preview?.kind ?? kind ?? "").toLowerCase();
     const readOnly = normalized === "read" || normalized === "search";
-    const optionId = readOnly
-      ? pickOption(optionIds, ["allow-once", "allow_once", "allow"])
-      : pickOption(optionIds, ["reject-once", "reject_once", "reject-always"]);
+    const optionId = permissionOptionId(
+      readOnly ? "allow" : "deny",
+      optionIds,
+      optionKinds,
+    );
     await live.acp.respond(id, {
       outcome: {
         outcome: "selected",
-        optionId: optionId ?? (readOnly ? "allow-once" : "reject-once"),
+        optionId,
       },
     });
     return;
   }
 
-  const auto = pickAutoOption(live.runtimeMode, kind, optionIds);
+  const auto = pickAutoOption(live.runtimeMode, kind, optionIds, optionKinds);
   if (auto) {
     await live.acp.respond(id, {
       outcome: { outcome: "selected", optionId: auto },
@@ -748,29 +773,27 @@ async function handlePermission(live: Live, id: number, params: unknown) {
     kind,
     callId,
     preview,
+    ...(permissionCanRemember(optionIds, optionKinds)
+      ? { canRemember: true }
+      : {}),
   });
 
-  const decision = await new Promise<ApprovalDecision>((resolve) => {
+  const decision = await new Promise<ApprovalReply>((resolve) => {
     live.approvals.set(id, resolve);
   });
   live.approvals.delete(id);
-  live.onEvent({ type: "approval.resolved", requestId: id, decision });
+  live.onEvent({
+    type: "approval.resolved",
+    requestId: id,
+    decision: decision === "session" ? "allow" : decision,
+  });
 
-  const optionId =
-    decision === "allow"
-      ? pickOption(optionIds, [
-          "allow-once",
-          "allow_once",
-          "allow-always",
-          "allow_always",
-        ])
-      : pickOption(optionIds, ["reject-once", "reject_once", "reject-always"]);
+  const optionId = permissionOptionId(decision, optionIds, optionKinds);
 
   await live.acp.respond(id, {
     outcome: {
       outcome: "selected",
-      optionId:
-        optionId ?? (decision === "allow" ? "allow-once" : "reject-once"),
+      optionId,
     },
   });
 }
@@ -1236,15 +1259,24 @@ function pickAutoOption(
   runtimeMode: RuntimeMode,
   kind: string | undefined,
   optionIds: string[],
+  optionKinds: Record<string, string> = {},
 ): string | null {
   if (optionIds.length === 0) return null;
   const tool = (kind ?? "").toLowerCase();
-  if (runtimeMode === "supervised") return null;
+  if (runtimeMode === "supervised" || runtimeMode === "read-only") return null;
   if (
     runtimeMode === "auto-accept-edits" &&
     (tool === "execute" || tool === "other")
   ) {
     return null;
+  }
+  const preferredKinds =
+    runtimeMode === "full-access"
+      ? ["allow_always", "allow_once"]
+      : ["allow_once", "allow_always"];
+  for (const targetKind of preferredKinds) {
+    const matched = optionIds.find((id) => optionKinds[id] === targetKind);
+    if (matched) return matched;
   }
   if (runtimeMode === "full-access") {
     return pickOption(optionIds, [

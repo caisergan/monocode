@@ -7,7 +7,7 @@ import * as antigravity from "./antigravityProtocol";
 const providers = [
   { id: "antigravity", protocol: antigravity, mode: antigravity.antigravityModeId,
     blocks: antigravity.antigravityPromptBlocks,
-    modes: ["default", "default", "accept-edits", "auto", "auto"], plan: "plan" },
+    modes: ["plan", "default", "accept-edits", "auto", "auto"], plan: "plan" },
 ] as const;
 
 describe.each(providers)("$id ACP protocol", ({ id, protocol, mode, blocks, modes, plan }) => {
@@ -30,6 +30,32 @@ describe.each(providers)("$id ACP protocol", ({ id, protocol, mode, blocks, mode
     expect(mode("full-access", false, ["default", "plan"])).toBe("default");
     expect(mode("auto", false, ["default", "accept-edits", "plan"])).toBe("auto");
     expect(mode("full-access", true, ["default", "accept-edits", "plan"])).toBe("plan");
+    expect(mode("read-only", false, ["default", "accept-edits", "plan"])).toBe("plan");
+  });
+
+  it("converts appMcp specs into ACP stdio mcpServers entries", () => {
+    expect(protocol.acpMcpServers(undefined)).toEqual([]);
+    expect(
+      protocol.acpMcpServers({
+        name: "monocode_app",
+        command: "/usr/local/bin/monocode-host",
+        args: ["app-mcp", "thread"],
+        env: {
+          MONOCODE_APP_ENDPOINT: "127.0.0.1:4321",
+          MONOCODE_APP_TOKEN: "secret",
+        },
+      }),
+    ).toEqual([
+      {
+        name: "monocode_app",
+        command: "/usr/local/bin/monocode-host",
+        args: ["app-mcp", "thread"],
+        env: [
+          { name: "MONOCODE_APP_ENDPOINT", value: "127.0.0.1:4321" },
+          { name: "MONOCODE_APP_TOKEN", value: "secret" },
+        ],
+      },
+    ]);
   });
 
   it("delivers image-only prompts and leaves attachments enabled", () => {

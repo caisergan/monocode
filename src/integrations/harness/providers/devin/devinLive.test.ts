@@ -828,4 +828,119 @@ describe("Devin live ACP sequence", () => {
       vi.useRealTimers();
     }
   });
+
+  it("sets plan mode, allows read with one-time option, and denies writes in read-only mode", async () => {
+    const events: HarnessEvent[] = [];
+    const turn = sendDevinTurn({
+      sessionId: "devin-thread",
+      cwd: "/repo",
+      model: "devin:glm-5-2",
+      runtimeMode: "read-only",
+      text: "inspect only",
+      onEvent: (event) => events.push(event),
+    });
+
+    await startSession();
+    await answer("session/set_mode", {});
+    expect(request("session/set_mode")!.params.modeId).toBe("plan");
+    await waitFor(() => !!request("session/prompt"), "session/prompt");
+
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-read",
+        method: "session/request_permission",
+        params: {
+          sessionId: "devin-1",
+          toolCall: { toolCallId: "call-r", kind: "read", title: "Read file" },
+          options: [
+            { optionId: "switch_bypass", name: "Bypass", kind: "allow_always" },
+            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-edit",
+        method: "session/request_permission",
+        params: {
+          sessionId: "devin-1",
+          toolCall: { toolCallId: "call-e", kind: "edit", title: "Edit file" },
+          options: [
+            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () =>
+        parse().some((m) => m.id === "perm-read" && m.result) &&
+        parse().some((m) => m.id === "perm-edit" && m.result),
+      "read-only permission replies",
+    );
+    expect(parse().find((m) => m.id === "perm-read")!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+    expect(parse().find((m) => m.id === "perm-edit")!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    expect(events.some((event) => event.type === "approval.requested")).toBe(false);
+
+    reply(request("session/prompt")!.id, { stopReason: "end_turn" });
+    await turn;
+  });
+
+  it("passes appMcp into ACP mcpServers on session/new and session/load", async () => {
+    const appMcp = {
+      name: "monocode_app",
+      command: "/usr/local/bin/monocode-host",
+      args: ["app-mcp", "thread"],
+      env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:8080" },
+    };
+    const expectedMcp = [
+      {
+        name: "monocode_app",
+        command: "/usr/local/bin/monocode-host",
+        args: ["app-mcp", "thread"],
+        env: [{ name: "MONOCODE_APP_ENDPOINT", value: "127.0.0.1:8080" }],
+      },
+    ];
+
+    const turn1 = sendDevinTurn({
+      sessionId: "devin-thread",
+      cwd: "/repo",
+      model: "devin:glm-5-2",
+      runtimeMode: "auto",
+      appMcp,
+      text: "hello",
+      onEvent: () => undefined,
+    });
+    await startSession();
+    expect(request("session/new")!.params.mcpServers).toEqual(expectedMcp);
+    await answer("session/set_mode", {});
+    await answer("session/prompt", { stopReason: "end_turn" });
+    await turn1;
+
+    await stopDevinSession("devin-thread");
+    sent.length = 0;
+    bindDevinSession("devin-thread", "devin-1", "/repo");
+    const turn2 = sendDevinTurn({
+      sessionId: "devin-thread",
+      cwd: "/repo",
+      model: "devin:glm-5-2",
+      runtimeMode: "auto",
+      appMcp,
+      text: "again",
+      onEvent: () => undefined,
+    });
+    await startSession(true);
+    expect(request("session/load")!.params.mcpServers).toEqual(expectedMcp);
+    await answer("session/set_mode", {});
+    await answer("session/prompt", { stopReason: "end_turn" });
+    await turn2;
+  });
 });

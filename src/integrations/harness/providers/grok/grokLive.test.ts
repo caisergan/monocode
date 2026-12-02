@@ -1,12 +1,15 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
 const sent: string[] = [];
+const spawnedArgs: string[][] = [];
 let onLine: ((line: string) => void) | undefined;
 let onExit: ((code: number | null) => void) | undefined;
 
 vi.mock("../../core/child", () => ({
   resolveGrokBinary: async () => ({ path: "/fake/grok" }),
-  spawnChild: async () => undefined,
+  spawnChild: async (_id: string, _path: string, args: string[]) => {
+    spawnedArgs.push(args);
+  },
   killChild: async () => undefined,
   unwatchChild: () => undefined,
   watchChild: (
@@ -23,6 +26,7 @@ vi.mock("../../core/child", () => ({
 }));
 
 const {
+  bindGrokSession,
   compactGrokContext,
   sendGrokTurn,
   respondGrokApproval,
@@ -86,6 +90,7 @@ async function handshake() {
 describe("grok live turn sequence", () => {
   beforeEach(() => {
     sent.length = 0;
+    spawnedArgs.length = 0;
   });
 
   it("authenticates, selects the model, and prompts", async () => {
@@ -337,5 +342,235 @@ describe("grok live turn sequence", () => {
       vi.useRealTimers();
       await stopGrokSession("t-long");
     }
+  });
+
+  it("runs read-only mode in plan permission mode and denies mutating permissions synchronously", async () => {
+    const events: HarnessEvent[] = [];
+    const turn = sendGrokTurn({
+      sessionId: "t-ro",
+      cwd: "/repo",
+      model: "grok:grok-4.6",
+      runtimeMode: "read-only",
+      text: "inspect",
+      attachments: [],
+      onEvent: (e) => events.push(e),
+    });
+    await handshake();
+    expect(spawnedArgs.at(-1)).toContain("--permission-mode");
+    expect(spawnedArgs.at(-1)).toContain("plan");
+    expect(spawnedArgs.at(-1)).not.toContain("--always-approve");
+    await waitFor(
+      () => parse().some((m) => m.method === "session/prompt"),
+      "prompt",
+    );
+    const promptId = parse().find((m) => m.method === "session/prompt")!.id;
+
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "session/request_permission",
+        params: {
+          sessionId: "S1",
+          toolCall: { toolCallId: "c_read", kind: "read", title: "Read file" },
+          options: [
+            { optionId: "opt-allow", kind: "allow_once" },
+            { optionId: "opt-deny", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "session/request_permission",
+        params: {
+          sessionId: "S1",
+          toolCall: { toolCallId: "c_exec", kind: "execute", title: "Run rm" },
+          options: [
+            { optionId: "opt-allow", kind: "allow_once" },
+            { optionId: "opt-deny", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () =>
+        parse().some((m) => m.id === 21 && m.result) &&
+        parse().some((m) => m.id === 22 && m.result),
+      "read-only replies",
+    );
+    expect(parse().find((m) => m.id === 21 && m.result).result.outcome.optionId).toBe(
+      "opt-allow",
+    );
+    expect(parse().find((m) => m.id === 22 && m.result).result.outcome.optionId).toBe(
+      "opt-deny",
+    );
+    expect(events.some((e) => e.type === "approval.requested")).toBe(false);
+
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+    await stopGrokSession("t-ro");
+  });
+
+  it("emits canRemember and selects allow_always on session approval replies", async () => {
+    const events: HarnessEvent[] = [];
+    const turn = sendGrokTurn({
+      sessionId: "t-remember",
+      cwd: "/repo",
+      model: "grok:grok-4.6",
+      runtimeMode: "supervised",
+      text: "run tests",
+      attachments: [],
+      onEvent: (e) => events.push(e),
+    });
+    await handshake();
+    await waitFor(
+      () => parse().some((m) => m.method === "session/prompt"),
+      "prompt",
+    );
+    const promptId = parse().find((m) => m.method === "session/prompt")!.id;
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 31,
+        method: "session/request_permission",
+        params: {
+          sessionId: "S1",
+          toolCall: {
+            toolCallId: "call_rem",
+            title: "Execute `npm test`",
+            kind: "execute",
+            rawInput: { variant: "Bash", command: "npm test" },
+          },
+          options: [
+            { optionId: "once-1", kind: "allow_once" },
+            { optionId: "always-2", kind: "allow_always" },
+            { optionId: "no-3", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () => events.some((e) => e.type === "approval.requested"),
+      "approval.requested",
+    );
+    const asked = events.find(
+      (e): e is Extract<HarnessEvent, { type: "approval.requested" }> =>
+        e.type === "approval.requested",
+    )!;
+    expect(asked.canRemember).toBe(true);
+
+    respondGrokApproval("t-remember", 31, "session");
+    await waitFor(
+      () => parse().some((m) => m.id === 31 && m.result),
+      "session permission response",
+    );
+    expect(parse().find((m) => m.id === 31 && m.result).result.outcome.optionId).toBe(
+      "always-2",
+    );
+    expect(events).toContainEqual({
+      type: "approval.resolved",
+      requestId: 31,
+      decision: "allow",
+    });
+
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+    await stopGrokSession("t-remember");
+  });
+
+  it("passes appMcp into ACP mcpServers on session/new and session/load", async () => {
+    const appMcp = {
+      name: "monocode_app",
+      command: "/usr/local/bin/monocode-host",
+      args: ["app-mcp", "thread"],
+      env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:7000" },
+    };
+    const expectedMcp = [
+      {
+        name: "monocode_app",
+        command: "/usr/local/bin/monocode-host",
+        args: ["app-mcp", "thread"],
+        env: [{ name: "MONOCODE_APP_ENDPOINT", value: "127.0.0.1:7000" }],
+      },
+    ];
+
+    const turn1 = sendGrokTurn({
+      sessionId: "t-mcp",
+      cwd: "/repo",
+      model: "grok:grok-4.6",
+      runtimeMode: "supervised",
+      appMcp,
+      text: "hello",
+      onEvent: () => undefined,
+    });
+    await handshake();
+    expect(parse().find((m) => m.method === "session/new")!.params.mcpServers).toEqual(
+      expectedMcp,
+    );
+    await waitFor(
+      () => parse().some((m) => m.method === "session/prompt"),
+      "prompt 1",
+    );
+    reply(parse().find((m) => m.method === "session/prompt")!.id, {
+      stopReason: "end_turn",
+    });
+    await turn1;
+    await stopGrokSession("t-mcp");
+
+    sent.length = 0;
+    bindGrokSession("t-mcp", "S1", "/repo");
+    const turn2 = sendGrokTurn({
+      sessionId: "t-mcp",
+      cwd: "/repo",
+      model: "grok:grok-4.6",
+      runtimeMode: "supervised",
+      appMcp,
+      text: "again",
+      onEvent: () => undefined,
+    });
+    await waitFor(
+      () => parse().some((m) => m.method === "initialize"),
+      "initialize 2",
+    );
+    reply(parse().find((m) => m.method === "initialize")!.id, initResult);
+    await waitFor(
+      () => parse().some((m) => m.method === "authenticate"),
+      "authenticate 2",
+    );
+    reply(parse().find((m) => m.method === "authenticate")!.id, {});
+    await waitFor(
+      () => parse().some((m) => m.method === "session/resume"),
+      "session/resume",
+    );
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: parse().find((m) => m.method === "session/resume")!.id,
+        error: { code: -32601, message: "unsupported" },
+      }),
+    );
+    await waitFor(
+      () => parse().some((m) => m.method === "session/load"),
+      "session/load",
+    );
+    expect(parse().find((m) => m.method === "session/load")!.params.mcpServers).toEqual(
+      expectedMcp,
+    );
+    reply(parse().find((m) => m.method === "session/load")!.id, {
+      sessionId: "S1",
+      models: { currentModelId: "grok-4.6" },
+    });
+    await waitFor(
+      () => parse().some((m) => m.method === "session/prompt"),
+      "prompt 2",
+    );
+    reply(parse().find((m) => m.method === "session/prompt")!.id, {
+      stopReason: "end_turn",
+    });
+    await turn2;
+    await stopGrokSession("t-mcp");
   });
 });

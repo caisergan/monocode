@@ -3,7 +3,16 @@ import type { AgentModel, ModelSetting, ModelSettingChoice } from "../../../../f
 import type { Attachment, RuntimeMode, ToolPreview } from "../../../../features/sessions/model/session";
 import { normalizeTaskListStatus } from "../../../../features/sessions/model/taskList";
 import { acpAgentInfo } from "../../core/acpSubagents";
-import type { ApprovalDecision, HarnessEvent } from "../../core/types";
+import type {
+  AppMcpServerSpec,
+  ApprovalReply,
+  HarnessEvent,
+} from "../../core/types";
+import {
+  acpMcpServers,
+  appMcpKey,
+  type AcpMcpServer,
+} from "../antigravity/antigravityProtocol";
 import type { UserQuestion, UserQuestionReply } from "../../../../features/sessions/model/userQuestion";
 import { questionsFromUnknown, selectedAnswerLabels } from "../../../../features/sessions/model/userQuestion";
 import {
@@ -48,12 +57,16 @@ const EFFORT_LABELS: Record<string, string> = {
   low: "Low",
 };
 
+export { acpMcpServers, appMcpKey, type AcpMcpServer };
+
 export type GrokPermissionRequest = {
   title: string;
   kind?: string;
   callId?: string;
   preview?: ToolPreview;
   optionIds: string[];
+  optionKinds: Record<string, string>;
+  canRemember: boolean;
 };
 
 export type GrokAskQuestion = UserQuestion;
@@ -122,8 +135,12 @@ export function grokTextSpawnArgs(): string[] {
 export function grokSessionNewParams(
   cwd: string,
   runtimeMode: RuntimeMode,
+  appMcp?: AppMcpServerSpec,
 ): Record<string, unknown> {
-  const params: Record<string, unknown> = { cwd, mcpServers: [] };
+  const params: Record<string, unknown> = {
+    cwd,
+    mcpServers: acpMcpServers(appMcp),
+  };
   if (runtimeMode === "full-access") {
     params._meta = { yoloMode: true };
   } else if (runtimeMode === "auto") {
@@ -181,15 +198,24 @@ export function pickAutoOption(
   runtimeMode: RuntimeMode,
   kind: string | undefined,
   optionIds: string[],
+  optionKinds: Record<string, string> = {},
 ): string | null {
   if (optionIds.length === 0) return null;
   const tool = (kind ?? "").toLowerCase();
-  if (runtimeMode === "supervised") return null;
+  if (runtimeMode === "supervised" || runtimeMode === "read-only") return null;
   if (
     runtimeMode === "auto-accept-edits" &&
     (tool === "execute" || tool === "other" || tool === "fetch")
   ) {
     return null;
+  }
+  const preferredKinds =
+    runtimeMode === "full-access"
+      ? ["allow_always", "allow_once"]
+      : ["allow_once", "allow_always"];
+  for (const targetKind of preferredKinds) {
+    const matched = optionIds.find((id) => optionKinds[id] === targetKind);
+    if (matched) return matched;
   }
   if (runtimeMode === "full-access") {
     return pickOption(optionIds, [
@@ -209,10 +235,44 @@ export function pickAutoOption(
   ]);
 }
 
-export function permissionOptionId(
-  decision: ApprovalDecision,
+/** Whether the request offers an "always allow" option. */
+export function permissionCanRemember(
   optionIds: string[],
+  optionKinds: Record<string, string> = {},
+): boolean {
+  return optionIds.some(
+    (id) =>
+      optionKinds[id] === "allow_always" ||
+      (!optionKinds[id] && (id === "allow-always" || id === "allow_always")),
+  );
+}
+
+export function permissionOptionId(
+  decision: ApprovalReply,
+  optionIds: string[],
+  optionKinds: Record<string, string> = {},
 ): string {
+  const kinds =
+    decision === "session"
+      ? ["allow_always", "allow_once"]
+      : decision === "allow"
+        ? ["allow_once", "allow_always"]
+        : ["reject_once", "reject_always"];
+  for (const kind of kinds) {
+    const matched = optionIds.find((id) => optionKinds[id] === kind);
+    if (matched) return matched;
+  }
+  if (decision === "session") {
+    return (
+      pickOption(optionIds, [
+        "allow-always",
+        "allow_always",
+        "allow-once",
+        "allow_once",
+        "allow",
+      ]) ?? "allow-always"
+    );
+  }
   if (decision === "allow") {
     return (
       pickOption(optionIds, [
@@ -269,9 +329,17 @@ export function permissionRequestFromAcp(
     toolLabel(tool) ||
     "Permission";
   const options = Array.isArray(rec?.options) ? rec.options : [];
-  const optionIds = options
-    .map((item) => asRecord(item)?.optionId ?? asRecord(item)?.option_id)
-    .filter((value): value is string => typeof value === "string");
+  const optionIds: string[] = [];
+  const optionKinds: Record<string, string> = {};
+  for (const item of options) {
+    const option = asRecord(item);
+    const id = option?.optionId ?? option?.option_id;
+    if (typeof id !== "string") continue;
+    optionIds.push(id);
+    if (typeof option?.kind === "string") {
+      optionKinds[id] = option.kind;
+    }
+  }
 
   return {
     title,
@@ -283,6 +351,8 @@ export function permissionRequestFromAcp(
       stringField(rec ?? {}, "toolCallId"),
     preview: mergePreview(preview, grok.path, grok.query, kind),
     optionIds,
+    optionKinds,
+    canRemember: permissionCanRemember(optionIds, optionKinds),
   };
 }
 

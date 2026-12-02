@@ -23,7 +23,7 @@ export function devinModeId(
   runtimeMode: RuntimeMode,
   planning = false,
 ): DevinModeId {
-  if (planning) return "plan";
+  if (planning || runtimeMode === "read-only") return "plan";
   if (runtimeMode === "full-access") return "bypass";
   if (runtimeMode === "auto") return "smart";
   return "accept-edits";

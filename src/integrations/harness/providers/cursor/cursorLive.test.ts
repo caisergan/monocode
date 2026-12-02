@@ -29,8 +29,10 @@ vi.mock("./cursorStore", () => ({
 }));
 
 const {
+  bindCursorSession,
   sendCursorTurn,
   cancelCursorTurn,
+  respondCursorApproval,
   stopCursorSession,
   __cursorTestReset,
 } = await import("./cursor");
@@ -639,5 +641,225 @@ describe("cursor background subagents", () => {
     reply(promptId, { stopReason: "end_turn" });
     await turn;
     expect(agentEvents(events).at(-1)).toMatchObject({ status: "completed" });
+  });
+});
+
+describe("cursor read-only, session approvals, and appMcp", () => {
+  it("synchronously allows read/search and denies mutating permissions in read-only mode", async () => {
+    const events: HarnessEvent[] = [];
+    const turn = sendCursorTurn({
+      sessionId: "cursor-ro",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      modelSettings: {},
+      runtimeMode: "read-only",
+      text: "audit code",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+
+    await waitFor(() => !!outboundRequest("initialize"), "initialize");
+    reply(outboundRequest("initialize")!.id as number, {});
+    await waitFor(() => !!outboundRequest("authenticate"), "authenticate");
+    reply(outboundRequest("authenticate")!.id as number, {});
+    await waitFor(() => !!outboundRequest("session/new"), "session/new");
+    reply(outboundRequest("session/new")!.id as number, {
+      sessionId: "cursor_ro",
+      configOptions: [{ id: "model", category: "model", currentValue: "composer-2.5" }],
+    });
+    await waitFor(() => !!outboundRequest("session/prompt"), "session/prompt");
+    const promptId = outboundRequest("session/prompt")!.id as number;
+
+    request(201, "session/request_permission", {
+      toolCall: { toolCallId: "c_read", kind: "read", title: "Read file" },
+      options: [
+        { optionId: "opt-allow", kind: "allow_once" },
+        { optionId: "opt-deny", kind: "reject_once" },
+      ],
+    });
+    request(202, "session/request_permission", {
+      toolCall: { toolCallId: "c_search", kind: "search", title: "Search" },
+      options: [
+        { optionId: "opt-allow", kind: "allow_once" },
+        { optionId: "opt-deny", kind: "reject_once" },
+      ],
+    });
+    request(203, "session/request_permission", {
+      toolCall: { toolCallId: "c_edit", kind: "edit", title: "Edit file" },
+      options: [
+        { optionId: "opt-allow", kind: "allow_once" },
+        { optionId: "opt-deny", kind: "reject_once" },
+      ],
+    });
+    request(204, "session/request_permission", {
+      toolCall: { toolCallId: "c_exec", kind: "execute", title: "Run shell" },
+      options: [
+        { optionId: "opt-allow", kind: "allow_once" },
+        { optionId: "opt-deny", kind: "reject_once" },
+      ],
+    });
+
+    await waitFor(
+      () =>
+        [201, 202, 203, 204].every((id) =>
+          parse().some((message) => message.id === id && "result" in message),
+        ),
+      "read-only permission replies",
+    );
+    const replyOption = (id: number) =>
+      (parse().find((m) => m.id === id && "result" in m)?.result as { outcome?: { optionId?: string } })?.outcome?.optionId;
+    expect(replyOption(201)).toBe("opt-allow");
+    expect(replyOption(202)).toBe("opt-allow");
+    expect(replyOption(203)).toBe("opt-deny");
+    expect(replyOption(204)).toBe("opt-deny");
+    expect(events.some((event) => event.type === "approval.requested")).toBe(false);
+
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+    await stopCursorSession("cursor-ro");
+  });
+
+  it("advertises canRemember when allow_always is offered and maps session replies to allow_always", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+
+    request(301, "session/request_permission", {
+      toolCall: { toolCallId: "c_cmd", kind: "execute", title: "Run tests" },
+      options: [
+        { optionId: "yes-once-1", kind: "allow_once" },
+        { optionId: "yes-session-2", kind: "allow_always" },
+        { optionId: "no-once-3", kind: "reject_once" },
+      ],
+    });
+    await waitFor(
+      () =>
+        events.some(
+          (event) => event.type === "approval.requested" && event.requestId === 301,
+        ),
+      "approval 301",
+    );
+    const req301 = events.find(
+      (event): event is Extract<HarnessEvent, { type: "approval.requested" }> =>
+        event.type === "approval.requested" && event.requestId === 301,
+    )!;
+    expect(req301.canRemember).toBe(true);
+
+    respondCursorApproval("cursor-live", 301, "session");
+    await waitFor(
+      () => parse().some((message) => message.id === 301 && "result" in message),
+      "session permission reply",
+    );
+    expect(parse().find((m) => m.id === 301 && "result" in m)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "yes-session-2" },
+    });
+    expect(events).toContainEqual({
+      type: "approval.resolved",
+      requestId: 301,
+      decision: "allow",
+    });
+
+    // Without allow_always, canRemember must not be set.
+    request(302, "session/request_permission", {
+      toolCall: { toolCallId: "c_cmd2", kind: "execute", title: "Run build" },
+      options: [
+        { optionId: "yes-once-1", kind: "allow_once" },
+        { optionId: "no-once-3", kind: "reject_once" },
+      ],
+    });
+    await waitFor(
+      () =>
+        events.some(
+          (event) => event.type === "approval.requested" && event.requestId === 302,
+        ),
+      "approval 302",
+    );
+    const req302 = events.find(
+      (event): event is Extract<HarnessEvent, { type: "approval.requested" }> =>
+        event.type === "approval.requested" && event.requestId === 302,
+    )!;
+    expect(req302.canRemember).toBeUndefined();
+    respondCursorApproval("cursor-live", 302, "deny");
+    await waitFor(
+      () => parse().some((message) => message.id === 302 && "result" in message),
+      "deny reply",
+    );
+    expect(parse().find((m) => m.id === 302 && "result" in m)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "no-once-3" },
+    });
+
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+  });
+
+  it("passes appMcp into ACP mcpServers on session/new and session/load", async () => {
+    const appMcp = {
+      name: "monocode_app",
+      command: "/usr/local/bin/monocode-host",
+      args: ["app-mcp", "thread"],
+      env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:6100", MONOCODE_APP_TOKEN: "t" },
+    };
+    const expectedMcp = [
+      {
+        name: "monocode_app",
+        command: "/usr/local/bin/monocode-host",
+        args: ["app-mcp", "thread"],
+        env: [
+          { name: "MONOCODE_APP_ENDPOINT", value: "127.0.0.1:6100" },
+          { name: "MONOCODE_APP_TOKEN", value: "t" },
+        ],
+      },
+    ];
+
+    const turn1 = sendCursorTurn({
+      sessionId: "cursor-mcp",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      runtimeMode: "supervised",
+      appMcp,
+      text: "hi",
+      onEvent: () => undefined,
+    });
+    await waitFor(() => !!outboundRequest("initialize"), "initialize 1");
+    reply(outboundRequest("initialize")!.id as number, {});
+    await waitFor(() => !!outboundRequest("authenticate"), "authenticate 1");
+    reply(outboundRequest("authenticate")!.id as number, {});
+    await waitFor(() => !!outboundRequest("session/new"), "session/new");
+    expect((outboundRequest("session/new")!.params as Record<string, unknown>).mcpServers).toEqual(
+      expectedMcp,
+    );
+    reply(outboundRequest("session/new")!.id as number, {
+      sessionId: "cursor_mcp_1",
+      configOptions: [{ id: "model", category: "model", currentValue: "composer-2.5" }],
+    });
+    await waitFor(() => !!outboundRequest("session/prompt"), "prompt 1");
+    reply(outboundRequest("session/prompt")!.id as number, { stopReason: "end_turn" });
+    await turn1;
+    await stopCursorSession("cursor-mcp");
+
+    sent.length = 0;
+    bindCursorSession("cursor-mcp", "cursor_mcp_1", "/repo");
+    const turn2 = sendCursorTurn({
+      sessionId: "cursor-mcp",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      runtimeMode: "supervised",
+      appMcp,
+      text: "next",
+      onEvent: () => undefined,
+    });
+    await waitFor(() => !!outboundRequest("initialize"), "initialize 2");
+    reply(outboundRequest("initialize")!.id as number, {});
+    await waitFor(() => !!outboundRequest("authenticate"), "authenticate 2");
+    reply(outboundRequest("authenticate")!.id as number, {});
+    await waitFor(() => !!outboundRequest("session/load"), "session/load");
+    expect((outboundRequest("session/load")!.params as Record<string, unknown>).mcpServers).toEqual(
+      expectedMcp,
+    );
+    reply(outboundRequest("session/load")!.id as number, {
+      configOptions: [{ id: "model", category: "model", currentValue: "composer-2.5" }],
+    });
+    await waitFor(() => !!outboundRequest("session/prompt"), "prompt 2");
+    reply(outboundRequest("session/prompt")!.id as number, { stopReason: "end_turn" });
+    await turn2;
+    await stopCursorSession("cursor-mcp");
   });
 });

@@ -10,7 +10,11 @@ import {
   type UserQuestionOption,
   type UserQuestionReply,
 } from "../../../../features/sessions/model/userQuestion";
-import type { ApprovalReply, HarnessEvent } from "../../core/types";
+import type {
+  AppMcpServerSpec,
+  ApprovalReply,
+  HarnessEvent,
+} from "../../core/types";
 import {
   composeToolTitle,
   extractSearchQuery,
@@ -52,6 +56,35 @@ export type SessionConfigOption = {
   choices?: string[];
 };
 
+export type AcpMcpServer = {
+  name: string;
+  command: string;
+  args: string[];
+  env: Array<{ name: string; value: string }>;
+};
+
+export function acpMcpServers(spec?: AppMcpServerSpec): AcpMcpServer[] {
+  if (!spec) return [];
+  return [
+    {
+      name: spec.name,
+      command: spec.command,
+      args: [...spec.args],
+      env: Object.entries(spec.env).map(([name, value]) => ({ name, value })),
+    },
+  ];
+}
+
+export function appMcpKey(spec?: AppMcpServerSpec): string {
+  if (!spec) return "";
+  return JSON.stringify([
+    spec.name,
+    spec.command,
+    spec.args,
+    Object.entries(spec.env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  ]);
+}
+
 export function antigravityPromptBlocks(
   text: string,
   attachments: Attachment[] = [],
@@ -90,8 +123,8 @@ export function antigravityModeId(
   planning = false,
   availableModes?: readonly string[],
 ): AntigravityModeId {
-  // The client still denies non-read permissions while planning.
-  if (planning) return "plan";
+  // The client still denies non-read permissions while planning or read-only.
+  if (planning || runtimeMode === "read-only") return "plan";
   if (runtimeMode === "full-access") {
     // No mode skips every prompt: full access prefers auto and approves the
     // rest. When auto is unavailable (e.g. Windows 10 without the OS terminal
