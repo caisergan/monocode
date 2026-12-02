@@ -237,7 +237,12 @@ and later updates wait until the user writes to it.
   persisted `SummaryTask` status so turns that finished while the desktop was
   closed still emit `Finished` on legacy hosts. On `sessions.orchestration`
   hosts, the host drives wake-ups autonomously while the desktop is offline and
-  re-syncs the roster on reconnect. Transient `load_session` failures retry with
+  re-syncs the roster on reconnect. The host keeps each lead's undelivered
+  updates, its wake-up hold and each agent's queued follow-ups in `host.db`,
+  so a host restart (Update Host) loses none of them. Agents whose turn the
+  restart stopped are reported to their lead as `stopped (MonoCode Host
+  restarted)` shortly after start-up, with their queued follow-ups held, so
+  the lead can resume them. Transient `load_session` failures retry with
   backoff and mark the session detached rather than dropping straight to `Idle`
   and emitting false `Finished` wake-ups. If the remote host itself restarts,
   interrupted notice blocks project as error rows so they classify as

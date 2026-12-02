@@ -790,7 +790,7 @@ describe("autonomous host orchestration", () => {
     s.turns[5].finish();
   });
 
-  it("persists roster across host restart and reconciles interrupted agents without phantom wake-ups", async () => {
+  it("persists roster across host restart and tells the lead which agents the restart stopped", async () => {
     const s = await setup({ withRelay: false, steerable: false });
     const leadId = s.createLead("grok", true);
     const started = (await s.callApp(
@@ -828,6 +828,7 @@ describe("autonomous host orchestration", () => {
       providers: ["grok", "claude"],
       catalogs: async () => ({ models: {}, errors: {} }),
       appCli: () => "monocode-host",
+      restartWakeDelayMs: 10,
     });
     cleanups.push(async () => {
       orch2.close();
@@ -850,9 +851,16 @@ describe("autonomous host orchestration", () => {
       status: "stopped",
     });
 
-    // No phantom wake-up fired on restart.
-    await new Promise((r) => setTimeout(r, 80));
-    expect(turns2).toHaveLength(0);
+    // The lead hears that the restart stopped api (not that it finished),
+    // and api itself is not restarted behind its lead's back.
+    await vi.waitFor(() =>
+      expect(turns2.some((t) => t.sessionId === leadId)).toBe(true),
+    );
+    const wake = turns2.find((t) => t.sessionId === leadId)!;
+    expect(wake.text).toContain("[Orchestration update] api stopped");
+    expect(wake.text).toContain("api was stopped (MonoCode Host restarted).");
+    expect(wake.text).not.toContain("api finished");
+    expect(turns2.filter((t) => t.sessionId === childId)).toHaveLength(0);
 
     // Clean up initial engine turn.
     s.turns[0].finish();
@@ -1367,5 +1375,91 @@ describe("revealing agents on the desktop", () => {
       result: { opened: true },
     });
     s.turns.forEach((turn) => turn.finish());
+  });
+});
+
+describe("host restarts", () => {
+  it("keeps undelivered updates and queued follow-ups across a restart", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("grok", true);
+    const api = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-api-restart",
+    )) as { ok: true; result: { sessionId: string } };
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "web", prompt: "Work too", workspace: "shared" },
+      "req-web-restart",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    // The lead is busy and cannot take a steer, so api's update waits.
+    s.engine.command({
+      type: "send",
+      commandId: "lead-busy",
+      sessionId: leadId,
+      text: "Keep integrating",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    const queued = (await s.callApp(leadId, "agents.prompt", {
+      name: "web",
+      prompt: "Then add tests",
+      mode: "queue",
+    })) as { ok: true; result: { delivered: string } };
+    expect(queued.result.delivered).toBe("queued");
+    const apiTurn = s.turns.find((t) => t.sessionId === api.result.sessionId)!;
+    apiTurn.input.onEvent({ type: "message.delta", text: "API shipped" });
+    apiTurn.finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(api.result.sessionId).status).toBe("idle"),
+    );
+
+    s.orchestration.close();
+    await s.engine.close();
+    s.store.close();
+
+    const store2 = new HostStore(s.dbPath);
+    const turns2: SendTurnInput[] = [];
+    const provider2: HostProvider = {
+      send: vi.fn(async (input) => {
+        turns2.push(input);
+      }),
+      cancel: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      bind: vi.fn(),
+      approve: vi.fn(),
+      answer: vi.fn(),
+    };
+    const engine2 = new HostEngine(store2, { grok: provider2 });
+    const orch2 = new HostOrchestration({
+      engine: engine2,
+      providers: ["grok"],
+      catalogs: async () => ({ models: {}, errors: {} }),
+      appCli: () => "monocode-host",
+      restartWakeDelayMs: 10,
+    });
+    cleanups.push(async () => {
+      orch2.close();
+      await engine2.close();
+      store2.close();
+    });
+
+    await vi.waitFor(() =>
+      expect(turns2.some((t) => t.sessionId === leadId)).toBe(true),
+    );
+    const wake = turns2.find((t) => t.sessionId === leadId)!.text;
+    expect(wake).toContain("api finished");
+    expect(wake).toContain("API shipped");
+    expect(wake).toContain("web was stopped (MonoCode Host restarted).");
+    const listed = (await orch2.handleAppCall({
+      sessionId: leadId,
+      requestId: "list-after-restart",
+      action: "agents.list",
+      input: {},
+    })) as { ok: true; result: { agents: Array<Record<string, unknown>> } };
+    const web = listed.result.agents.find((a) => a.name === "web")!;
+    expect(web).toMatchObject({ state: "stopped", heldMessages: 1 });
   });
 });

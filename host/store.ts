@@ -48,6 +48,8 @@ export type OrchestrationAgentRecord = {
   branch?: string;
   /** Started read-only: MonoCode denies every approval it asks for. */
   readOnly?: boolean;
+  /** Follow-ups queued for it (agents.prompt mode queue), as JSON. */
+  queue?: string;
   createdAt: number;
   updatedAt: number;
 };
@@ -112,6 +114,14 @@ export class HostStore {
     if (!agentColumns.some((column) => column.name === "read_only"))
       this.db.exec(
         "ALTER TABLE orchestration_agents ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
+      );
+    if (!agentColumns.some((column) => column.name === "queue"))
+      this.db.exec("ALTER TABLE orchestration_agents ADD COLUMN queue TEXT");
+    if (!leadColumns.some((column) => column.name === "mailbox"))
+      this.db.exec("ALTER TABLE orchestration_leads ADD COLUMN mailbox TEXT");
+    if (!leadColumns.some((column) => column.name === "held_wakeups"))
+      this.db.exec(
+        "ALTER TABLE orchestration_leads ADD COLUMN held_wakeups INTEGER NOT NULL DEFAULT 0",
       );
     this.db
       .prepare("INSERT OR IGNORE INTO metadata VALUES ('environmentId', ?)")
@@ -536,6 +546,43 @@ export class HostStore {
       }));
   }
 
+  /** A lead's undelivered agent events (JSON) and whether its wake-ups wait
+   *  for the user, kept so a host restart loses neither. */
+  orchestrationRuntime(
+    sessionId: string,
+  ): { mailbox?: string; heldWakeups: boolean } | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT mailbox, held_wakeups FROM orchestration_leads WHERE session_id=?",
+      )
+      .get(sessionId);
+    if (!row) return undefined;
+    return {
+      ...(row.mailbox == null ? {} : { mailbox: String(row.mailbox) }),
+      heldWakeups: Number(row.held_wakeups) !== 0,
+    };
+  }
+
+  saveOrchestrationRuntime(
+    sessionId: string,
+    mailbox: string | null,
+    heldWakeups: boolean,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE orchestration_leads SET mailbox=?, held_wakeups=? WHERE session_id=?",
+      )
+      .run(mailbox, heldWakeups ? 1 : 0, sessionId);
+  }
+
+  saveOrchestrationQueue(agentSessionId: string, queue: string | null): void {
+    this.db
+      .prepare(
+        "UPDATE orchestration_agents SET queue=? WHERE agent_session_id=? AND status<>'closed'",
+      )
+      .run(queue, agentSessionId);
+  }
+
   upsertOrchestrationLead(
     sessionId: string,
     patch: {
@@ -623,7 +670,7 @@ export class HostStore {
     }
     this.db
       .prepare(
-        "INSERT INTO orchestration_agents (lead_session_id, name, agent_session_id, title, harness, model, status, outcome, checkout, branch, read_only, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(lead_session_id, name) DO UPDATE SET agent_session_id=excluded.agent_session_id, title=excluded.title, harness=excluded.harness, model=excluded.model, status=excluded.status, outcome=excluded.outcome, checkout=excluded.checkout, branch=excluded.branch, read_only=excluded.read_only, created_at=excluded.created_at, updated_at=excluded.updated_at",
+        "INSERT INTO orchestration_agents (lead_session_id, name, agent_session_id, title, harness, model, status, outcome, checkout, branch, read_only, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(lead_session_id, name) DO UPDATE SET agent_session_id=excluded.agent_session_id, title=excluded.title, harness=excluded.harness, model=excluded.model, status=excluded.status, outcome=excluded.outcome, checkout=excluded.checkout, branch=excluded.branch, read_only=excluded.read_only, queue=CASE WHEN orchestration_agents.agent_session_id=excluded.agent_session_id THEN orchestration_agents.queue ELSE NULL END, created_at=excluded.created_at, updated_at=excluded.updated_at",
       )
       .run(
         record.leadSessionId,
@@ -811,6 +858,7 @@ function toAgentRecord(row: Record<string, unknown>): OrchestrationAgentRecord {
     checkout: row.checkout == null ? undefined : String(row.checkout),
     branch: row.branch == null ? undefined : String(row.branch),
     ...(Number(row.read_only) ? { readOnly: true } : {}),
+    ...(row.queue == null ? {} : { queue: String(row.queue) }),
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
   };

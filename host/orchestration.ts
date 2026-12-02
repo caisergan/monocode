@@ -271,7 +271,13 @@ type AgentEvent = {
   at: number;
   report: string;
   elapsed?: number;
+  /** Why it happened, when MonoCode knows (the host restarted). */
+  note?: string;
 };
+
+/** How much of an agent's report a saved event keeps. */
+const SAVED_REPORT_CHARS = 8_000;
+export const HOST_RESTARTED = "MonoCode Host restarted";
 
 type Watch = {
   state: AgentState;
@@ -454,6 +460,7 @@ function formatEventJson(
     out.elapsedSeconds = Math.floor(event.elapsed / 1_000);
   if (event.kind.type === "failed")
     out.error = limitText(event.kind.error, 2_000);
+  if (event.note) out.note = event.note;
   if (event.kind.type === "blocked")
     out.needsInput = formatRequestJson(event.kind.request);
   if (event.report) {
@@ -493,7 +500,7 @@ export function wakeMessage(
         line = `${event.name} finished its turn${elapsed}.`;
         break;
       case "stopped":
-        line = `${event.name} was stopped${elapsed}.`;
+        line = `${event.name} was stopped${elapsed}${event.note ? ` (${event.note})` : ""}.`;
         break;
       case "failed":
         line = `${event.name} failed${elapsed}: ${limitText(event.kind.error.trim(), 600)}`;
@@ -1058,6 +1065,8 @@ export type HostOrchestrationOptions = {
   appCli: () => string;
   relay?: AppRelay;
   onWorktreeChanged?: () => void;
+  /** How long after start-up a lead hears about agents the restart stopped. */
+  restartWakeDelayMs?: number;
 };
 
 /**
@@ -1078,6 +1087,10 @@ export class HostOrchestration {
   private readonly stopListening: () => void;
   private nextWaitId = 1;
   private closed = false;
+  /** What was last written for each lead's mailbox and each agent's queue. */
+  private savedMailboxes = new Map<string, string | null>();
+  private savedQueues = new Map<string, string | null>();
+  private restartTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly options: HostOrchestrationOptions) {
     this.reconcileAfterRestart();
@@ -1116,7 +1129,9 @@ export class HostOrchestration {
   }
 
   close(): void {
+    this.persist();
     this.closed = true;
+    clearTimeout(this.restartTimer);
     this.stopListening();
     this.options.relay?.setHandler(undefined);
     this.options.engine.setHooks(undefined);
@@ -1136,6 +1151,7 @@ export class HostOrchestration {
   }
 
   private notifyChange(leadSessionId: string): void {
+    this.persist();
     for (const listener of this.listeners) {
       try {
         listener(leadSessionId);
@@ -1161,13 +1177,42 @@ export class HostOrchestration {
     return rt;
   }
 
-  /** Reconcile persisted open agents after a host restart: running/queued
-   * sessions do not survive restarts and read as stopped without phantom wake-ups. */
+  /** Reconcile persisted open agents after a host restart. Undelivered
+   * events, held wake-ups and queued follow-ups come back; agents whose turn
+   * the restart stopped are reported to their lead, which can resume them. */
   private reconcileAfterRestart(): void {
     const store = this.options.engine.store;
     const now = Date.now();
+    for (const lead of store.orchestrationLeads()) {
+      const saved = store.orchestrationRuntime(lead.sessionId);
+      if (!saved) continue;
+      let mailbox: unknown = [];
+      try {
+        mailbox = saved.mailbox ? JSON.parse(saved.mailbox) : [];
+      } catch {
+        mailbox = [];
+      }
+      if ((Array.isArray(mailbox) && mailbox.length) || saved.heldWakeups) {
+        const rt = this.leadRuntime(lead.sessionId);
+        rt.mailbox = Array.isArray(mailbox) ? (mailbox as AgentEvent[]) : [];
+        rt.heldWakeups = saved.heldWakeups;
+      }
+    }
     for (const record of store.orchestrationAgents()) {
       if (record.status === "closed") continue;
+      if (record.queue) {
+        try {
+          const queue = JSON.parse(record.queue) as { messages?: unknown };
+          const messages = Array.isArray(queue.messages)
+            ? queue.messages.filter((m): m is string => typeof m === "string")
+            : [];
+          // Held: the turn they waited behind is gone; the lead resumes it.
+          if (messages.length)
+            this.queues.set(record.agentSessionId, { messages, held: true });
+        } catch {
+          /* unreadable queue */
+        }
+      }
       let session: HostSession | undefined;
       try {
         session = store.session(record.agentSessionId);
@@ -1183,13 +1228,34 @@ export class HostOrchestration {
       }
       const obs = observeHostSession(session, 0, false);
       let state = classify(obs);
-      if (
+      const interrupted =
         (record.status === "running" ||
           record.status === "queued" ||
           record.status === "blocked") &&
-        session.status !== "running"
-      ) {
-        if (state === "idle") state = "stopped";
+        session.status !== "running";
+      if (interrupted && state !== "failed" && state !== "usageLimited")
+        state = "stopped";
+      if (interrupted && store.orchestrationLead(record.leadSessionId)?.enabled) {
+        const rt = this.leadRuntime(record.leadSessionId);
+        // Its requests ended with the turn; what it reported before stays.
+        rt.mailbox = rt.mailbox.filter(
+          (event) =>
+            event.sessionId !== record.agentSessionId ||
+            event.kind.type !== "blocked",
+        );
+        rt.mailbox.push({
+          sessionId: record.agentSessionId,
+          name: record.name,
+          kind:
+            state === "failed"
+              ? { type: "failed", error: obs.error ?? HOST_RESTARTED }
+              : state === "usageLimited"
+                ? { type: "usageLimited" }
+                : { type: "stopped" },
+          at: now,
+          report: tailText(finalMessageOf(session.session), SAVED_REPORT_CHARS),
+          note: HOST_RESTARTED,
+        });
       }
       const status = toAgentStatus(state);
       if (status !== record.status) {
@@ -1205,6 +1271,63 @@ export class HostOrchestration {
         since: record.updatedAt || now,
         quietStop: false,
       });
+    }
+    // Leads hear what they missed once the host is serving again.
+    if ([...this.leads.values()].some((rt) => rt.mailbox.length)) {
+      this.restartTimer = setTimeout(() => {
+        for (const leadId of [...this.leads.keys()])
+          this.deliverAgentEvents(leadId);
+      }, this.options.restartWakeDelayMs ?? 2_000);
+      this.restartTimer.unref?.();
+    }
+  }
+
+  /** Writes each lead's undelivered events and wake-up hold, and each agent's
+   * queued follow-ups, when they changed, so a host restart keeps them. */
+  private persist(): void {
+    if (this.closed) return;
+    const store = this.options.engine.store;
+    for (const [leadId, rt] of this.leads) {
+      // An update in flight may not have reached the agent; a duplicate
+      // after a restart is better than a lost one.
+      const events = [...[...rt.inFlight.values()].flat(), ...rt.mailbox];
+      // Events do not change once made, so their identities tell whether the
+      // mailbox did; this runs on every session change.
+      const key = `${rt.heldWakeups}:${events
+        .map((event) => `${event.sessionId}/${event.kind.type}/${event.at}`)
+        .join(",")}`;
+      if (this.savedMailboxes.get(leadId) === key) continue;
+      const mailbox = events.length ? JSON.stringify(events) : null;
+      try {
+        store.saveOrchestrationRuntime(leadId, mailbox, rt.heldWakeups);
+        this.savedMailboxes.set(leadId, key);
+      } catch {
+        /* lead deleted */
+      }
+    }
+    for (const [agentId, queue] of this.queues) {
+      const key = queue.messages.length
+        ? `${queue.held}:${queue.messages.length}:${queue.messages[0].length}:${queue.messages.at(-1)!.length}`
+        : null;
+      if (this.savedQueues.get(agentId) === key) continue;
+      const saved = queue.messages.length
+        ? JSON.stringify({ messages: queue.messages, held: queue.held })
+        : null;
+      try {
+        store.saveOrchestrationQueue(agentId, saved);
+        this.savedQueues.set(agentId, key);
+      } catch {
+        /* agent deleted */
+      }
+    }
+    for (const [agentId, saved] of this.savedQueues) {
+      if (this.queues.has(agentId) || saved === null) continue;
+      try {
+        store.saveOrchestrationQueue(agentId, null);
+      } catch {
+        /* agent deleted */
+      }
+      this.savedQueues.set(agentId, null);
     }
   }
 
@@ -1695,6 +1818,19 @@ export class HostOrchestration {
   // MARK: native `monocode-host app` call dispatch
 
   async handleAppCall(call: {
+    sessionId: string;
+    requestId: string;
+    action: string;
+    input: Record<string, unknown>;
+  }): Promise<AppResponse | null | { forward: Record<string, unknown> }> {
+    try {
+      return await this.dispatchAppCall(call);
+    } finally {
+      this.persist();
+    }
+  }
+
+  private async dispatchAppCall(call: {
     sessionId: string;
     requestId: string;
     action: string;
@@ -2720,6 +2856,7 @@ export class HostOrchestration {
     if (rt && rt.mailbox.length > 0) {
       this.deliverAgentEvents(sessionId);
     }
+    this.persist();
   }
 
   private observeAgent(record: OrchestrationAgentRecord): void {
@@ -2819,7 +2956,8 @@ export class HostOrchestration {
           name: record.name,
           kind,
           at: now,
-          report: settled ? report : "",
+          // As much as any update or agents.wait shows; agents.read has all.
+          report: settled ? tailText(report, SAVED_REPORT_CHARS) : "",
           elapsed: settled ? elapsed : undefined,
         });
       }
@@ -2934,6 +3072,11 @@ export class HostOrchestration {
   }
 
   private deliverAgentEvents(leadId: string): void {
+    this.deliverAgentEventsNow(leadId);
+    this.persist();
+  }
+
+  private deliverAgentEventsNow(leadId: string): void {
     if (this.closed) return;
     this.dropAnswered(leadId);
     const rt = this.leads.get(leadId);
@@ -3054,6 +3197,7 @@ export class HostOrchestration {
     ];
     if (outcome === "stopped") {
       rt.heldWakeups = true;
+      this.persist();
       return;
     }
     try {
