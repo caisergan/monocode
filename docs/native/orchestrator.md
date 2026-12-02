@@ -87,8 +87,8 @@ When a remote host advertises capability `sessions.orchestration` in
   closing an agent calls `orchestration.closeAgent`, and stopping a lead and its
   agents calls `orchestration.stopAll`.
 - "Allow for this session" works on the host for Claude (its own permission
-  suggestions, scoped to the session), Codex (`acceptForSession`) and
-  Antigravity (its "always allow" option). Those requests carry
+  suggestions, scoped to the session), Codex (`acceptForSession`),
+  Antigravity and Hermes (their "always allow" option). Those requests carry
   `approval.canRemember` (and Claude's `remembers`), so `agents.list`
   offers `session` with `sessionAllows`, and the desktop and phone cards offer
   it too; elsewhere `session` is a plain allow.
@@ -98,6 +98,11 @@ When a remote host advertises capability `sessions.orchestration` in
   Pi and OMP ask for no approvals, so their read-only agents also run every
   turn with plan intent, which starts them with read-only tools
   (`read,grep,find,ls`; OMP `read,grep,glob,lsp`), as on the desktop.
+- A steered update counts as delivered only once the agent has it: Pi
+  reports its steering queue (`queue_update`), and a steer still queued when
+  Pi's turn ends runs as the next turn; Hermes's turn stays open until Hermes
+  answers every prompt sent into it, so a prompt it queued is not lost when
+  its process stops.
 - A lead's turns run with `controlsAgents`, so a Codex lead's sandbox allows
   the loopback connection `monocode-host app` makes to the host's relay, as a
   local lead's does. Ordinary threads and agents keep the default sandbox.

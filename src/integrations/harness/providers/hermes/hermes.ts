@@ -14,6 +14,7 @@ import {
 import {
   HERMES_AUTH_HELP,
   hermesBackgroundDispatch,
+  hermesAlwaysAllowOption,
   hermesCurrentModelId,
   hermesModeId,
   hermesPromptBlocks,
@@ -29,7 +30,7 @@ import {
   pickAutoOption,
 } from "../grok/grokProtocol";
 import type {
-  ApprovalDecision,
+  ApprovalReply,
   HarnessEvent,
   HarnessSessionInput,
   SendTurnInput,
@@ -49,8 +50,16 @@ type Live = {
   runtimeMode: RuntimeMode;
   planning: boolean;
   onEvent: (event: HarnessEvent) => void;
-  approvals: Map<number, (decision: ApprovalDecision) => void>;
+  approvals: Map<number, (decision: ApprovalReply) => void>;
   turns: Promise<void>;
+  /** A MonoCode turn is running its prompts. */
+  promptActive: boolean;
+  /** Mid-turn prompts Hermes has not answered yet. The turn waits for them:
+   *  a message Hermes queued runs before the turn ends instead of being lost
+   *  when its process stops. */
+  steers: Set<Promise<unknown>>;
+  /** When Hermes last reported progress. */
+  lastActivity: number;
 };
 
 type Resume = { acpSessionId: string; cwd: string };
@@ -58,6 +67,11 @@ type Resume = { acpSessionId: string; cwd: string };
 const INIT_TIMEOUT_MS = 20_000;
 const SESSION_TIMEOUT_MS = 45_000;
 const CONTROL_TIMEOUT_MS = 20_000;
+/** Hermes refuses a mid-turn prompt at once; after this it has taken it. */
+const STEER_ACCEPT_MS = 2_000;
+/** A turn stops waiting for unanswered mid-turn prompts after this much
+ *  silence from Hermes. */
+const STEER_IDLE_MS = 60_000;
 const BACKGROUND_POLL_MS = 500;
 const TRANSCRIPT_TAIL_CHARS = 6_000;
 
@@ -114,20 +128,57 @@ export async function sendHermesTurn(input: SendTurnInput): Promise<void> {
 /** Hermes redirects a concurrent text prompt, or queues it when redirect is unavailable. */
 export async function steerHermesTurn(input: SteerTurnInput): Promise<void> {
   const live = liveByThread.get(input.sessionId);
-  if (!live) throw new TurnNotReadyError("No active Hermes Agent session");
+  // Between turns a prompt would start a Hermes turn nobody follows; the
+  // message runs as the next turn instead.
+  if (!live || !live.promptActive || live.cancelled)
+    throw new TurnNotReadyError("No active Hermes Agent turn");
   const blocks = hermesPromptBlocks(input.text, input.attachments);
   if (blocks.length === 0) return;
-  await live.acp.request(
-    "session/prompt",
-    { sessionId: live.acpSessionId, prompt: blocks },
-    CONTROL_TIMEOUT_MS,
-  );
+  // No control timeout: Hermes answers a redirected or queued prompt only
+  // when it has handled it, which a timeout would misreport as a failure.
+  const response = live.acp.request("session/prompt", {
+    sessionId: live.acpSessionId,
+    prompt: blocks,
+  });
+  live.steers.add(response);
+  live.lastActivity = Date.now();
+  void response
+    .catch(() => undefined)
+    .finally(() => live.steers.delete(response));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      response,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, STEER_ACCEPT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Waits for Hermes to answer the prompts sent during this turn, unless it
+ *  goes quiet for STEER_IDLE_MS. */
+async function settleSteers(live: Live): Promise<void> {
+  while (live.steers.size > 0 && !live.cancelled) {
+    const quiet = Date.now() - live.lastActivity;
+    if (quiet >= STEER_IDLE_MS) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled([...live.steers]),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.min(1_000, STEER_IDLE_MS - quiet));
+      }),
+    ]);
+    clearTimeout(timer);
+  }
 }
 
 export function respondHermesApproval(
   sessionId: string,
   requestId: number,
-  decision: ApprovalDecision,
+  decision: ApprovalReply,
 ): void {
   liveByThread.get(sessionId)?.approvals.get(requestId)?.(decision);
 }
@@ -325,6 +376,9 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       onEvent: input.onEvent,
       approvals: new Map(),
       turns: Promise.resolve(),
+      promptActive: false,
+      steers: new Set(),
+      lastActivity: Date.now(),
     };
     liveRef.current = live;
     liveByThread.set(input.sessionId, live);
@@ -372,6 +426,8 @@ async function applyRuntimeMode(
 }
 
 async function prompt(live: Live, input: SendTurnInput): Promise<void> {
+  live.promptActive = true;
+  live.lastActivity = Date.now();
   try {
     let blocks = hermesPromptBlocks(input.text, input.attachments);
     if (blocks.length === 0) return;
@@ -386,6 +442,8 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
         input.onAccepted?.();
       }
       await pending;
+      if (live.cancelled) return;
+      await settleSteers(live);
       if (live.cancelled) return;
       // Close this assistant bubble without ending MonoCode's busy turn. A
       // background handoff opens a fresh assistant bubble after it arrives.
@@ -407,11 +465,14 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
         : detail,
     });
     throw error;
+  } finally {
+    live.promptActive = false;
   }
 }
 
 function handleNotification(live: Live, method: string, params: unknown): void {
   if (method !== "session/update") return;
+  live.lastActivity = Date.now();
   const dispatch = hermesBackgroundDispatch(params);
   if (dispatch) live.background.set(dispatch.delegationId, dispatch);
   const events = eventsFromAcpUpdate(params).map((event) =>
@@ -592,6 +653,8 @@ async function handlePermission(
     return;
   }
 
+  // "Allow for this session" picks Hermes's own always-allow option.
+  const always = hermesAlwaysAllowOption(params);
   live.onEvent({
     type: "approval.requested",
     requestId: id,
@@ -599,16 +662,23 @@ async function handlePermission(
     kind: request.kind,
     callId: request.callId,
     preview: request.preview,
+    ...(always ? { canRemember: true } : {}),
   });
-  const decision = await new Promise<ApprovalDecision>((resolve) => {
+  const decision = await new Promise<ApprovalReply>((resolve) => {
     live.approvals.set(id, resolve);
   });
   live.approvals.delete(id);
-  live.onEvent({ type: "approval.resolved", requestId: id, decision });
+  live.onEvent({
+    type: "approval.resolved",
+    requestId: id,
+    decision: decision === "session" ? "allow" : decision,
+  });
   await respondPermission(
     live,
     id,
-    permissionOptionId(decision, request.optionIds),
+    decision === "session" && always
+      ? always
+      : permissionOptionId(decision === "deny" ? "deny" : "allow", request.optionIds),
   );
 }
 
