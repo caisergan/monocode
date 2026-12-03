@@ -13,26 +13,36 @@
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
 
-  /* Core obsidian palette */
-  --bg-canvas: #06070A;
+  /* Core obsidian palette calibrated with MonoCode Native translucent neutral ink */
+  --bg-canvas: #07080A;
   --bg-elevated: #0E1015;
-  --bg-sidebar: #090B0F;
+  --bg-sidebar: #090A0E;
+  --mc-ink: #EBEBEB;
+  --mc-ink-03: rgba(235, 235, 235, 0.03);
+  --mc-ink-045: rgba(235, 235, 235, 0.045);
+  --mc-ink-06: rgba(235, 235, 235, 0.06);
+  --mc-ink-075: rgba(235, 235, 235, 0.075);
+  --mc-ink-09: rgba(235, 235, 235, 0.09);
+  --mc-ink-10: rgba(235, 235, 235, 0.10);
+  --mc-muted: #8E93A0;
+  --mc-diff-add: #10B981;
+  --mc-diff-del: #F43F5E;
   --plate-bg: rgba(21, 23, 29, 0.84);
   --plate-bg-solid: #15171D;
-  --plate-border: rgba(255, 255, 255, 0.085);
-  --plate-hover: rgba(255, 255, 255, 0.055);
-  --glass-bg: rgba(20, 22, 28, 0.78);
-  --glass-bg-strong: rgba(16, 18, 24, 0.90);
-  --glass-border: rgba(255, 255, 255, 0.11);
-  --glass-border-strong: rgba(255, 255, 255, 0.18);
-  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  --hairline: rgba(255, 255, 255, 0.075);
+  --plate-border: rgba(235, 235, 235, 0.085);
+  --plate-hover: rgba(235, 235, 235, 0.055);
+  --glass-bg: rgba(18, 20, 25, 0.82);
+  --glass-bg-strong: rgba(15, 17, 22, 0.92);
+  --glass-border: rgba(235, 235, 235, 0.10);
+  --glass-border-strong: rgba(235, 235, 235, 0.17);
+  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --hairline: rgba(235, 235, 235, 0.075);
 
   /* Text hierarchy */
-  --text-primary: #F5F7FA;
-  --text-secondary: #A1A8B5;
-  --text-muted: #6E7685;
-  --text-faint: #4A515E;
+  --text-primary: #EBEBEB;
+  --text-secondary: #A5AAB6;
+  --text-muted: #8E93A0;
+  --text-faint: #596070;
 
   /* Tactile metallic materials */
   --silver-plate: linear-gradient(140deg, #F6F7F9 0%, #DCE1E8 52%, #BDC4CF 100%);
@@ -1069,7 +1079,29 @@ html[data-viewport="ipad"] .seg-switch button {
   margin: 4px 6px;
 }
 
+/* MonoCode Native AsciiField top-fading wave haze on Home */
+.ascii-field-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 48%;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 1;
+  -webkit-mask-image: linear-gradient(180deg, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.62) 48%, rgba(0,0,0,0) 100%);
+  mask-image: linear-gradient(180deg, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.62) 48%, rgba(0,0,0,0) 100%);
+}
+.ascii-field-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  opacity: 0.17;
+}
+
 .home-center {
+  position: relative;
+  z-index: 5;
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -1401,17 +1433,30 @@ html[data-viewport="ipad"] .seg-switch button {
 .composer-tools-left {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex: 1;
+  overflow-x: auto;
+  flex-wrap: nowrap;
+  padding-right: 16px;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
+}
+html[data-viewport="ipad"] .composer-tools-left {
+  padding-right: 4px;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.composer-tools-left > * {
+  flex-shrink: 0;
 }
 
 .composer-round {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.075);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--mc-ink-06);
+  border: 1px solid var(--mc-ink-09);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1419,8 +1464,129 @@ html[data-viewport="ipad"] .seg-switch button {
   flex-shrink: 0;
   position: relative;
 }
+.composer-round.sm {
+  width: 28px;
+  height: 28px;
+}
 .composer-round:hover {
-  background: rgba(255, 255, 255, 0.13);
+  background: var(--mc-ink-10);
+}
+.composer-slash-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--mc-ink-045);
+  border: 1px solid var(--mc-ink-09);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.composer-slash-btn:hover,
+.composer-slash-btn.active {
+  background: var(--mc-ink-10);
+  color: var(--mc-ink);
+  border-color: rgba(235, 235, 235, 0.18);
+}
+.composer-tool-pill {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--mc-ink-06);
+  border: 1px solid var(--mc-ink-09);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.composer-tool-pill:hover {
+  background: var(--mc-ink-10);
+  color: var(--mc-ink);
+}
+.composer-tool-pill.fast-on {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+.composer-tool-pill.access-full {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+.composer-tool-pill.warm-max {
+  color: var(--amber);
+  border-color: var(--amber-border);
+}
+.composer-tool-pill.warm-ultra {
+  color: var(--ultra);
+  border-color: var(--ultra-border);
+}
+
+/* Slash Commands / Skills Popover above composer */
+.slash-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  border-radius: 16px;
+  background: #101218;
+  border: 1px solid rgba(235, 235, 235, 0.14);
+  box-shadow: var(--glass-specular), 0 20px 52px rgba(0, 0, 0, 0.85);
+  padding: 6px;
+  z-index: 48;
+  animation: fadeSlideUp 0.16s var(--ease-spring);
+}
+.slash-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  text-align: left;
+  transition: background-color 0.14s ease;
+}
+.slash-row:hover {
+  background: var(--mc-ink-075);
+}
+.slash-row-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.slash-cmd {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--mc-ink);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--mc-ink-075);
+  border: 1px solid var(--mc-ink-09);
+  flex-shrink: 0;
+}
+.slash-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slash-hint {
+  font-size: 10.5px;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  flex-shrink: 0;
 }
 .composer-round.primary {
   background: var(--platinum-cta);
@@ -1434,22 +1600,23 @@ html[data-viewport="ipad"] .seg-switch button {
 }
 
 .model-chip {
-  height: 30px;
-  padding: 0 9px;
+  height: 28px;
+  padding: 0 8px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.065);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: var(--mc-ink-06);
+  border: 1px solid var(--mc-ink-09);
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 550;
   color: var(--text-primary);
-  max-width: 175px;
+  max-width: 155px;
   min-width: 0;
+  flex-shrink: 0;
 }
 .model-chip:hover {
-  background: rgba(255, 255, 255, 0.11);
+  background: var(--mc-ink-10);
 }
 .model-chip.full-access {
   border-color: var(--amber-border);
@@ -1468,14 +1635,14 @@ html[data-viewport="ipad"] .seg-switch button {
 .model-chip-effort.warm-ultra { color: var(--ultra); }
 
 .mode-chip {
-  height: 30px;
-  padding: 0 9px;
+  height: 28px;
+  padding: 0 8px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--mc-ink-045);
+  border: 1px solid var(--mc-ink-09);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-secondary);
@@ -1572,24 +1739,74 @@ html[data-surface="bento"] .floating-quota-wrap {
 
 .floating-quota-pill {
   height: 34px;
-  padding: 0 14px;
+  padding: 0 5px 0 12px;
   border-radius: 999px;
-  background: rgba(20, 22, 29, 0.86);
+  background: rgba(18, 20, 26, 0.88);
   backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(235, 235, 235, 0.13);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
     0 10px 26px rgba(0, 0, 0, 0.56);
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 0;
   font-size: 12.5px;
   color: var(--text-secondary);
+  max-width: 100%;
 }
 .floating-quota-pill:hover {
-  background: rgba(28, 31, 40, 0.92);
-  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(26, 29, 38, 0.92);
+  border-color: rgba(235, 235, 235, 0.21);
+}
+.fq-main-btn {
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding-right: 9px;
+  color: inherit;
+  font-size: inherit;
+  white-space: nowrap;
+}
+.fq-divider {
+  width: 1px;
+  height: 14px;
+  background: rgba(235, 235, 235, 0.12);
+  flex-shrink: 0;
+}
+.fq-cycle-btn {
+  height: 26px;
+  padding: 0 7px 0 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.fq-cycle-btn:hover {
+  background: var(--mc-ink-075);
+  color: var(--mc-ink);
+}
+.fq-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.fq-dot {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 50%;
+  background: rgba(235, 235, 235, 0.22);
+  transition: background-color 0.16s ease, transform 0.16s ease;
+}
+.fq-dot.active {
+  background: #EBEBEB;
+  transform: scale(1.2);
+}
+.fq-dot.active.amber {
+  background: var(--amber);
 }
 .fq-pct {
   color: #FFFFFF;
@@ -1597,7 +1814,7 @@ html[data-surface="bento"] .floating-quota-wrap {
 }
 .fq-reset {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 11.5px;
 }
 .quota-ring-svg {
   flex-shrink: 0;
@@ -1675,68 +1892,128 @@ html[data-viewport="ipad"] .filter-rail {
   gap: 0;
 }
 html[data-surface="bento"] .sessions-list {
-  gap: 8px;
+  gap: 7px;
+}
+
+/* MonoCode Native Age Group Headings (Active / Today / Yesterday) */
+.session-age-group {
+  display: flex;
+  flex-direction: column;
+}
+.session-age-group + .session-age-group {
+  margin-top: 10px;
+}
+.session-age-heading {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  padding: 4px 6px 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+html[data-surface="bento"] .session-age-heading {
+  padding: 4px 4px 6px;
 }
 
 .session-item {
   position: relative;
-  padding: 13px 6px;
+  padding: 11px 6px;
   border-bottom: 1px solid var(--hairline);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 5px;
   cursor: pointer;
   transition: background-color 0.16s ease, transform 0.14s var(--ease-spring);
+  min-width: 0;
 }
 .session-item:last-child {
   border-bottom: none;
 }
 .session-item:hover {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--mc-ink-03);
+}
+.session-item.is-selected {
+  background: var(--mc-ink-045);
+  border-radius: 12px;
+  padding: 11px 9px;
+  border-bottom-color: transparent;
 }
 html[data-surface="bento"] .session-item {
-  padding: 13px 14px;
-  border-radius: 16px;
+  padding: 12px 13px;
+  border-radius: 15px;
   background: var(--section-bg);
   border: 1px solid var(--section-border);
   box-shadow: var(--section-shadow);
 }
+html[data-surface="bento"] .session-item.is-selected {
+  border-color: rgba(235, 235, 235, 0.16);
+}
 
-.session-top {
+/* Line 1: Provider emblem + Model name on left; status / relative time on right */
+.session-line-1 {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
-.session-title {
-  font-size: 14.5px;
-  font-weight: 600;
-  color: var(--text-primary);
+.session-provider-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--mc-muted);
+}
+.session-provider-meta > span:last-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 1;
+}
+.session-line-1-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* Line 2: Crisp bold session title */
+.session-title {
+  font-size: 14px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+  color: var(--mc-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   min-width: 0;
 }
 .session-status {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 .session-status.amber { color: var(--amber); }
-.session-status.emerald { color: var(--emerald); }
+.session-status.emerald { color: var(--mc-diff-add); }
 .session-status.muted { color: var(--text-muted); font-weight: 500; }
 
+/* Line 3: Git branch + tabular diffstat + orchestration chip */
 .session-bottom {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
+  gap: 6px;
+  font-size: 11.5px;
   color: var(--text-muted);
+  min-width: 0;
 }
 .session-meta-left {
   display: flex;
@@ -1753,9 +2030,8 @@ html[data-surface="bento"] .session-item {
   font-size: 11px;
   color: var(--text-muted);
   min-width: 0;
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   overflow: hidden;
-  max-width: 155px;
 }
 .session-branch svg {
   flex-shrink: 0;
@@ -1768,19 +2044,31 @@ html[data-surface="bento"] .session-item {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.session-diffstat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.diff-add-ink { color: var(--mc-diff-add); }
+.diff-del-ink { color: var(--mc-diff-del); }
 .orch-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 21px;
+  height: 20px;
   padding: 0 7px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.065);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  font-size: 11px;
+  background: var(--mc-ink-06);
+  border: 1px solid var(--mc-ink-09);
+  font-size: 10.5px;
   font-weight: 550;
   color: var(--text-secondary);
   flex-shrink: 0;
+  white-space: nowrap;
 }
 .orch-badge.blocked {
   background: var(--amber-soft);
@@ -1788,7 +2076,7 @@ html[data-surface="bento"] .session-item {
   color: #FBD38D;
 }
 .orch-badge:hover {
-  background: rgba(255, 255, 255, 0.13);
+  background: var(--mc-ink-10);
   color: #FFFFFF;
 }
 
@@ -1931,20 +2219,21 @@ html[data-surface="bento"] .session-item {
   padding-bottom: 10px;
 }
 
+/* Authentic MonoCode restrained dark card for user turns */
 .user-bubble {
   align-self: flex-end;
-  max-width: 84%;
-  padding: 10px 14px;
-  border-radius: 18px 18px 6px 18px;
-  background: #1B1E26;
-  border: 1px solid rgba(255, 255, 255, 0.095);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  font-size: 14px;
-  line-height: 1.45;
-  color: var(--text-primary);
+  max-width: 88%;
+  padding: 10px 13px;
+  border-radius: 14px;
+  background: var(--mc-ink-075);
+  border: 1px solid var(--mc-ink-09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  font-size: 13.5px;
+  line-height: 1.46;
+  color: var(--mc-ink);
 }
 
-/* Work & Tool Rail (1px vertical rail, zero neon border-left stripes!) */
+/* Quiet Work Phase Rows directly on canvas (MonoCode Native transcript style) */
 .tool-rail-wrap {
   display: flex;
   flex-direction: column;
@@ -1953,23 +2242,23 @@ html[data-surface="bento"] .session-item {
 .tool-rail-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   font-size: 12px;
-  font-weight: 550;
-  color: var(--text-muted);
-  padding: 3px 0;
+  font-weight: 500;
+  color: var(--mc-muted);
+  padding: 2px 0;
   align-self: flex-start;
 }
 .tool-rail-toggle:hover {
-  color: var(--text-secondary);
+  color: var(--mc-ink);
 }
 .tool-rail-body {
   margin-left: 6px;
-  padding-left: 12px;
-  border-left: 1px solid rgba(255, 255, 255, 0.12);
+  padding-left: 11px;
+  border-left: 1px solid rgba(235, 235, 235, 0.11);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   animation: fadeSlideUp 0.18s var(--ease-spring);
 }
 .tool-step {
@@ -1982,21 +2271,22 @@ html[data-surface="bento"] .session-item {
   gap: 7px;
 }
 .tool-verb {
-  color: var(--text-muted);
+  color: var(--text-faint);
   min-width: 36px;
   flex-shrink: 0;
 }
 .tool-pass {
-  color: var(--emerald);
+  color: var(--mc-diff-add);
 }
 
 .assistant-block {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  font-size: 14px;
+  font-size: 13.8px;
   line-height: 1.54;
-  color: #E8ECF2;
+  color: var(--mc-ink);
+  min-width: 0;
 }
 .assistant-block ul {
   padding-left: 18px;
@@ -2006,8 +2296,16 @@ html[data-surface="bento"] .session-item {
   color: var(--text-secondary);
 }
 .assistant-block strong {
-  color: var(--text-primary);
+  color: #FFFFFF;
   font-weight: 620;
+}
+.assistant-block code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--mc-ink-06);
+  color: var(--mc-ink);
 }
 
 .file-ref-chip {
@@ -2016,29 +2314,124 @@ html[data-surface="bento"] .session-item {
   gap: 4px;
   padding: 1px 7px;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.075);
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: var(--mc-ink-075);
+  border: 1px solid var(--mc-ink-10);
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: #E2E7F0;
+  color: var(--mc-ink);
   vertical-align: baseline;
 }
 .file-ref-chip:hover {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(235, 235, 235, 0.14);
 }
 
-.code-card {
-  border-radius: 14px;
-  background: #0D0F14;
-  border: 1px solid rgba(255, 255, 255, 0.085);
+/* MonoCode Desktop Inline File Diff Snippet Card inside Assistant Reply */
+.inline-diff-card {
+  border-radius: 12px;
+  background: #0D0F13;
+  border: 1px solid var(--mc-ink-10);
   overflow: hidden;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+  max-width: 100%;
+}
+.inline-diff-card:hover {
+  border-color: rgba(235, 235, 235, 0.20);
+}
+.inline-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--mc-ink-03);
+  border-bottom: 1px solid rgba(235, 235, 235, 0.07);
+  min-width: 0;
+}
+.inline-diff-head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.file-type-badge {
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  background: #3178C6;
+  color: #FFFFFF;
+  font-family: var(--font-sans);
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.file-type-badge.rs { background: #CE6A36; }
+.file-type-badge.tsx { background: #2D79C7; }
+.inline-diff-path {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--mc-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inline-diff-body {
+  padding: 4px 0;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.56;
+}
+.inline-diff-row {
+  display: flex;
+  align-items: baseline;
+  padding: 0.5px 10px 0.5px 6px;
+  white-space: pre;
+  min-width: max-content;
+}
+.inline-diff-row.add {
+  background: rgba(16, 185, 129, 0.12);
+}
+.inline-diff-row.del {
+  background: rgba(244, 63, 94, 0.13);
+}
+.inline-diff-ln {
+  width: 22px;
+  text-align: right;
+  padding-right: 7px;
+  color: rgba(235, 235, 235, 0.30);
+  flex-shrink: 0;
+  user-select: none;
+}
+.inline-diff-sign {
+  width: 12px;
+  flex-shrink: 0;
+  font-weight: 600;
+}
+.inline-diff-row.add .inline-diff-sign { color: var(--mc-diff-add); }
+.inline-diff-row.del .inline-diff-sign { color: var(--mc-diff-del); }
+.inline-diff-row.ctx .inline-diff-sign { color: transparent; }
+
+.code-card {
+  border-radius: 12px;
+  background: #0D0F13;
+  border: 1px solid var(--mc-ink-10);
+  overflow: hidden;
+  max-width: 100%;
 }
 .code-card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 7px 11px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--mc-ink-03);
+  border-bottom: 1px solid rgba(235, 235, 235, 0.06);
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
@@ -2046,18 +2439,18 @@ html[data-surface="bento"] .session-item {
 .copy-btn {
   padding: 2px 8px;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--mc-ink-075);
   font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 600;
   color: var(--text-secondary);
 }
 .copy-btn:hover {
-  background: rgba(255,255,255,0.13);
+  background: rgba(235, 235, 235, 0.14);
   color: #FFFFFF;
 }
 .copy-btn.copied {
-  color: var(--emerald);
+  color: var(--mc-diff-add);
 }
 .code-pre {
   padding: 10px 12px;
@@ -2067,21 +2460,25 @@ html[data-surface="bento"] .session-item {
   overflow-x: auto;
   color: #D9DFE9;
 }
-.tok-kw { color: #A6B4D0; font-weight: 600; }
-.tok-str { color: #8AE8A4; }
-.tok-num { color: #F5C374; }
-.tok-cmt { color: #5C6575; }
+/* VS Code Dark+ syntax colors matching MonoCode Desktop */
+.tok-kw { color: #569CD6; }
+.tok-fn { color: #DCDCAA; }
+.tok-str { color: #CE9178; }
+.tok-type { color: #4EC9B0; }
+.tok-prop { color: #9CDCFE; }
+.tok-num { color: #B5CEA8; }
+.tok-cmt { color: #6A737D; }
 
 /* Collapsible Update From Agents notice */
 .agent-update-row {
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.075);
+  background: var(--mc-ink-03);
+  border: 1px solid var(--mc-ink-09);
   overflow: hidden;
 }
 .agent-update-btn {
   width: 100%;
-  padding: 9px 11px;
+  padding: 8px 11px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2096,15 +2493,58 @@ html[data-surface="bento"] .session-item {
   min-width: 0;
 }
 .agent-update-body {
-  padding: 0 11px 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.055);
-  padding-top: 8px;
+  padding: 8px 11px 10px;
+  border-top: 1px solid rgba(235, 235, 235, 0.06);
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.48;
   animation: fadeSlideUp 0.16s var(--ease-spring);
 }
 
+/* Quiet Work Receipt Row ("✓ Worked for 2m 39s · 84.2 tok/s · 94% cached") */
+.work-receipt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+  flex-wrap: wrap;
+}
+.work-receipt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 2px 0;
+  text-align: left;
+}
+.work-receipt-btn:hover {
+  color: var(--mc-ink);
+}
+.work-receipt-check {
+  color: var(--text-faint);
+  display: inline-flex;
+}
+.live-speed-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-faint);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.live-speed-badge.streaming {
+  color: var(--mc-diff-add);
+}
+.braille-spinner {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--mc-diff-add);
+  display: inline-block;
+  width: 11px;
+  text-align: center;
+}
 .turn-metrics {
   font-size: 11px;
   color: var(--text-faint);
@@ -2112,6 +2552,402 @@ html[data-surface="bento"] .session-item {
   align-items: center;
   gap: 6px;
   padding-top: 2px;
+}
+
+/* ==========================================================================
+   MONOCODE NATIVE COMPOSER LEDGE SYSTEM (ChangesShelf + Subagent + Context + /btw)
+   ========================================================================== */
+.mc-ledge-bar {
+  margin: 0 2px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  position: relative;
+}
+.mc-ledge-pill {
+  height: 30px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(18, 20, 25, 0.90);
+  border: 1px solid var(--mc-ink-10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.mc-ledge-pill:hover,
+.mc-ledge-pill.open {
+  background: var(--mc-ink-09);
+  border-color: rgba(235, 235, 235, 0.22);
+  color: var(--mc-ink);
+}
+.mc-ledge-pill.subagent-flex {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  justify-content: flex-start;
+  padding: 0 7px;
+}
+.mc-subagent-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  color: var(--mc-ink);
+  font-weight: 550;
+}
+.mc-subagent-clock {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.mc-subagent-warn {
+  color: var(--amber);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.mc-subagent-more {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* Signature 5-square GitHub diffstat bar (changes_shelf.rs: 6x6px, radius 1.5px, gap 1.5px) */
+.diff-squares {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.5px;
+  flex-shrink: 0;
+}
+.diff-sq {
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+  background: rgba(235, 235, 235, 0.12);
+}
+.diff-sq.add { background: var(--mc-diff-add); }
+.diff-sq.del { background: var(--mc-diff-del); }
+
+.mc-btw-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 8px;
+}
+
+/* Docked ChangesShelf Card above Composer (changes_shelf.rs + docs/screenshot.jpg) */
+.changes-shelf-card {
+  margin: 0 6px -2px;
+  border-radius: 14px;
+  background: rgba(15, 17, 22, 0.96);
+  border: 1px solid var(--mc-ink-10);
+  box-shadow: var(--glass-specular), 0 14px 34px rgba(0, 0, 0, 0.52);
+  overflow: hidden;
+  animation: fadeSlideUp 0.18s var(--ease-spring);
+}
+.changes-shelf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  background: var(--mc-ink-03);
+  border-bottom: 1px solid rgba(235, 235, 235, 0.07);
+}
+.changes-shelf-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mc-ink);
+}
+.changes-shelf-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.shelf-ghost-btn {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--text-muted);
+}
+.shelf-ghost-btn:hover {
+  background: var(--mc-ink-075);
+  color: var(--mc-ink);
+}
+.shelf-review-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  background: rgba(235, 235, 235, 0.12);
+  border: 1px solid rgba(235, 235, 235, 0.14);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mc-ink);
+}
+.shelf-review-btn:hover {
+  background: rgba(235, 235, 235, 0.18);
+}
+.changes-shelf-list {
+  max-height: 184px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+.changes-shelf-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(235, 235, 235, 0.05);
+  font-size: 12px;
+  text-align: left;
+  width: 100%;
+}
+.changes-shelf-file:last-child {
+  border-bottom: none;
+}
+.changes-shelf-file:hover {
+  background: var(--mc-ink-045);
+}
+.changes-shelf-file-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.changes-shelf-fname {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--mc-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.changes-shelf-dir {
+  font-size: 10.5px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Floating ContextMeter & Prompt Cache Popover (context_meter.rs + cache_hit.rs) */
+.context-popover-card {
+  position: absolute;
+  right: 2px;
+  bottom: calc(100% + 8px);
+  width: 256px;
+  max-width: calc(100% - 8px);
+  border-radius: 15px;
+  background: #101218;
+  border: 1px solid rgba(235, 235, 235, 0.14);
+  box-shadow: var(--glass-specular), 0 20px 52px rgba(0, 0, 0, 0.84);
+  padding: 11px 12px;
+  z-index: 44;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: fadeSlideUp 0.16s var(--ease-spring);
+}
+.ctx-pop-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ctx-pop-nums {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--mc-ink);
+}
+.ctx-pop-bar {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(235, 235, 235, 0.10);
+  overflow: hidden;
+}
+.ctx-pop-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: rgba(235, 235, 235, 0.70);
+  transition: width 0.3s var(--ease-spring);
+}
+.ctx-pop-cache {
+  padding-top: 8px;
+  border-top: 1px solid rgba(235, 235, 235, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ctx-cache-headline {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--mc-ink);
+}
+.ctx-cache-line {
+  font-size: 11px;
+  color: rgba(235, 235, 235, 0.55);
+}
+.ctx-cache-ttl {
+  font-size: 11px;
+  color: var(--mc-diff-add);
+  margin-top: 1px;
+}
+.ctx-cache-ttl.warn {
+  color: var(--amber);
+}
+
+/* Sleek MonoCode /btw Side-Question Floating Sheet (btw.rs) */
+.btw-overlay-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  background: rgba(4, 5, 9, 0.56);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: 50px 8px 8px;
+  animation: fadeSlideUp 0.2s var(--ease-spring);
+}
+.btw-sheet {
+  width: 100%;
+  max-height: 76%;
+  border-radius: 20px;
+  background: rgba(14, 16, 21, 0.98);
+  border: 1px solid rgba(235, 235, 235, 0.13);
+  box-shadow: var(--glass-specular), 0 24px 60px rgba(0, 0, 0, 0.78);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.btw-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 9px 10px;
+  border-bottom: 1px solid rgba(235, 235, 235, 0.08);
+  background: var(--mc-ink-03);
+  flex-shrink: 0;
+}
+.btw-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.btw-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--mc-ink);
+  padding: 3px 7px;
+  border-radius: 7px;
+  background: var(--mc-ink-10);
+  flex-shrink: 0;
+}
+.btw-tab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--mc-ink-06);
+  font-size: 11.5px;
+  color: var(--mc-ink);
+  min-width: 0;
+  overflow: hidden;
+}
+.btw-tab-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.btw-header-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.btw-model-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--mc-ink-06);
+  border: 1px solid var(--mc-ink-10);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.btw-model-chip:hover {
+  background: var(--mc-ink-10);
+  color: var(--mc-ink);
+}
+.btw-subnote {
+  padding: 6px 12px 2px;
+  font-size: 11px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+.btw-stream {
+  flex: 1;
+  min-height: 110px;
+  overflow-y: auto;
+  padding: 8px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.btw-input-bar {
+  padding: 8px 10px;
+  border-top: 1px solid rgba(235, 235, 235, 0.08);
+  background: var(--mc-ink-03);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.btw-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: rgba(7, 8, 10, 0.72);
+  border: 1px solid var(--mc-ink-09);
+  font-size: 12.5px;
+  color: var(--mc-ink);
+}
+.btw-input::placeholder {
+  color: var(--text-faint);
 }
 
 /* Interactive Approval Card */
@@ -3264,6 +4100,118 @@ html[data-viewport="ipad"] .drawer-panel {
   padding: 0 12px 8px;
   flex-shrink: 0;
 }
+
+/* MonoCode Native KeepAwake Host Strip & 5-Tile Mode Picker (keep_awake.rs) */
+.ka-strip {
+  padding: 0 12px 8px;
+  flex-shrink: 0;
+  position: relative;
+}
+.ka-chip {
+  width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--mc-ink-03);
+  border: 1px solid var(--mc-ink-09);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.ka-chip:hover {
+  background: var(--mc-ink-06);
+  color: var(--mc-ink);
+}
+.ka-chip.active {
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.24);
+  color: #B4F5D8;
+}
+.ka-chip-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ka-chip-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.ka-picker-card {
+  margin-top: 6px;
+  padding: 10px;
+  border-radius: 13px;
+  background: rgba(16, 18, 23, 0.96);
+  border: 1px solid var(--mc-ink-10);
+  box-shadow: var(--glass-specular), 0 10px 26px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  animation: fadeSlideUp 0.16s var(--ease-spring);
+}
+.ka-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ka-hero-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--mc-ink);
+}
+.ka-hero-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+.ka-tiles-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+}
+.ka-tile {
+  height: 44px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--mc-ink-03);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 550;
+  color: var(--text-muted);
+  transition: all 0.14s ease;
+}
+.ka-tile:hover {
+  background: var(--mc-ink-06);
+  color: var(--mc-ink);
+}
+.ka-tile.active {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.34);
+  color: #6EE7B7;
+}
+.ka-foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--text-faint);
+  padding-top: 6px;
+  border-top: 1px solid rgba(235, 235, 235, 0.06);
+}
 .drawer-list {
   flex: 1;
   min-height: 0;
@@ -4022,6 +4970,19 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
                 <button type="button" data-val="offline">Offline</button>
               </div>
             </div>
+            <div class="wb-control-row">
+              <div class="wb-control-title">MonoCode Native Shelves</div>
+              <div class="wb-nav-grid">
+                <button id="wbOpenBtwBtn" class="wb-nav-btn span-2 pressable" type="button">
+                  <span>Open /btw Sheet</span>
+                  <span class="wb-badge emerald">btw</span>
+                </button>
+                <button id="wbToggleChangesShelfBtn" class="wb-nav-btn span-2 pressable" type="button">
+                  <span>Toggle Changes Shelf</span>
+                  <span class="wb-badge emerald">+184</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -4171,6 +5132,12 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     edit: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M11 2.8l2.2 2.2-7.3 7.3-2.7.5.5-2.7L11 2.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`,
     trash: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3.2 4.5h9.6M6 4.5V3.2h4v1.3M4.8 4.5l.6 8.3h5.2l.6-8.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     overview: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.2h11M2.5 8h7.5M2.5 11.8h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
+    gauge: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M2.6 11.2a5.8 5.8 0 1 1 10.8 0" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><path d="M8 9.2L10.9 6.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="9.4" r="1.2" fill="currentColor"/></svg>`,
+    lock: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><rect x="3.4" y="7.2" width="9.2" height="6.4" rx="1.7" stroke="currentColor" stroke-width="1.35"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+    sparkles: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2.2l1.15 3.65L12.8 7l-3.65 1.15L8 11.8l-1.15-3.65L3.2 7l3.65-1.15L8 2.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.6 2.6v2M11.6 3.6h2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>`,
+    clock: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.35"/><path d="M8 4.8V8l2.2 1.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    infinity: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M5.2 10.5a2.5 2.5 0 1 1 0-5c1.6 0 2.6 2.5 2.8 2.5s1.2-2.5 2.8-2.5a2.5 2.5 0 1 1 0 5c-1.6 0-2.6-2.5-2.8-2.5s-1.2 2.5-2.8 2.5Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+    alert: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.35"/><path d="M8 5v3.4M8 10.8v.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
   };
 
   // Authentic 8x8 Pixel Mascots directly from mobile/src/features/mascots/projectMascots.ts
@@ -4262,6 +5229,106 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       <circle cx="8" cy="8" r="${r}" stroke="${stroke}" stroke-width="2.2" stroke-linecap="round"
         stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${dash.toFixed(2)}" transform="rotate(-90 8 8)"/>
     </svg>`;
+  }
+
+  // Authentic MonoCode Native ContextMeter ring (context_meter.rs: 14px, 2px stroke, 25% track, clockwise from 12)
+  function contextRingSvg(ratio, size = 14) {
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const r = 5.6;
+    const c = 2 * Math.PI * r;
+    const dash = c * (1 - clamped);
+    const stroke = clamped >= 0.9 ? "#F87171" : clamped >= 0.75 ? "#FBBF24" : "rgba(235, 235, 235, 0.58)";
+    const track = clamped >= 0.9 ? "rgba(248, 113, 113, 0.25)" : clamped >= 0.75 ? "rgba(251, 191, 36, 0.25)" : "rgba(235, 235, 235, 0.16)";
+    return `<svg width="${size}" height="${size}" viewBox="0 0 14 14" fill="none" style="flex-shrink:0" aria-hidden="true">
+      <circle cx="7" cy="7" r="${r}" stroke="${track}" stroke-width="2"/>
+      <circle cx="7" cy="7" r="${r}" stroke="${stroke}" stroke-width="2" stroke-linecap="round"
+        stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${dash.toFixed(2)}" transform="rotate(-90 7 7)"/>
+    </svg>`;
+  }
+
+  // Exact GitHub 5-square diffstat algorithm from crates/monocode-gpui/src/conversation/changes_shelf.rs
+  function diffStatSquaresHtml(additions, deletions) {
+    const total = Math.max(0, additions) + Math.max(0, deletions);
+    const squares = ["empty", "empty", "empty", "empty", "empty"];
+    if (total > 0) {
+      let add = Math.max(additions > 0 ? 1 : 0, Math.round((Math.max(0, additions) / total) * 5));
+      let del = Math.max(deletions > 0 ? 1 : 0, Math.round((Math.max(0, deletions) / total) * 5));
+      while (add + del > 5) {
+        if (add >= del) add--;
+        else del--;
+      }
+      for (let i = 0; i < 5; i++) {
+        squares[i] = i < add ? "add" : i < add + del ? "del" : "empty";
+      }
+    }
+    return `<span class="diff-squares" aria-hidden="true">${squares.map((sq) => `<span class="diff-sq ${sq === "empty" ? "" : sq}"></span>`).join("")}</span>`;
+  }
+
+  function formatElapsedClock(totalSec) {
+    const s = Math.max(0, Math.floor(totalSec));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${String(rem).padStart(2, "0")}s`;
+  }
+
+  function formatCacheLifetime(sec) {
+    if (sec <= 0) return "Cache expired";
+    if (sec < 60) return "Cache expires in under a minute";
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `Cache expires in ${m}m ${String(s).padStart(2, "0")}s`;
+  }
+
+  // Authentic MonoCode AsciiField.tsx top-fading wave field renderer (zero overflow canvas)
+  function drawHomeAsciiField() {
+    const canvas = document.getElementById("homeAsciiCanvas");
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+
+    const RAMP = " .·:-=+*";
+    const HUES = ["#D5DCE6", "#A6B5CA", "#8B9CB8", "#B4C2D6", "#98B8B0"];
+    const fontSize = 10;
+    const lineHeight = 12;
+    const charWidth = 6.2;
+    const cols = Math.floor(rect.width / charWidth);
+    const rows = Math.ceil(rect.height / lineHeight);
+    const cx = cols / 2;
+    const cy = -rows * 0.1;
+    const t = 1.8;
+
+    ctx.font = `${fontSize}px "SF Mono", Menlo, Monaco, Consolas, monospace`;
+    ctx.textBaseline = "top";
+
+    for (let y = 0; y < rows; y++) {
+      const fade = Math.pow(1 - y / Math.max(1, rows), 1.55);
+      if (fade <= 0.02) continue;
+      for (let x = 0; x < cols; x++) {
+        const dx = x - cx;
+        const dy = (y - cy) * 2;
+        const wave =
+          Math.sin(x * 0.11 + t * 0.6) +
+          Math.sin(y * 0.23 - t * 0.45) +
+          Math.sin((x + y * 2) * 0.07 + t * 0.3) +
+          Math.sin(Math.sqrt(dx * dx + dy * dy) * 0.16 - t * 0.9) +
+          Math.sin(x * 0.42 - y * 0.6 + t * 1.3) * 0.6;
+        const level = Math.pow(Math.max(0, (wave + 4.6) / 9.2), 1.35) * fade;
+        const charIdx = Math.min(RAMP.length - 1, Math.floor(level * RAMP.length));
+        const ch = RAMP[charIdx];
+        if (ch === " ") continue;
+        const sweep = ((x * 0.012 + y * 0.025 + wave * 0.05 - t * 0.04) % 1 + 1) % 1;
+        ctx.fillStyle = HUES[Math.floor(sweep * HUES.length)];
+        ctx.fillText(ch, x * charWidth, y * lineHeight);
+      }
+    }
   }
 
   /* ========================================================================
@@ -4391,6 +5458,37 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       drawerOpen: false,
       activeSheet: null, // null | agents | models | diff | commit | settings | monoProfile | monoDoc
       popover: null, // null | worktree | attach | siblings | txMore | drawerHost | newMono
+      transcriptLedge: null, // Rule of One: null | changes | context | btw | slash
+
+      // MonoCode Native telemetry & controls
+      shelfStatus: "active", // active | kept | undone
+      savedChangedFilesBackup: null,
+      contextUsedK: 292,
+      contextWindowK: 1000,
+      cacheHitLatest: 94,
+      cacheHitSession: 68,
+      cacheExpiresSec: 252, // 4m 12s live ticking countdown
+      subagentElapsedSec: 74, // 1m 14s live ticking clock
+      keepAwakeMode: "agents", // off | agents | 1h | 2h | 4h | always
+      keepAwakePickerOpen: false,
+      settingsKeepAwakeOpen: false,
+
+      // /btw isolated side-question threads (btw.rs)
+      btwModel: "Haiku 5", // Haiku 5 | Gemini 4 Flash
+      btwDraft: "",
+      btwStreaming: false,
+      btwActiveId: "btw-1",
+      btwThreads: [
+        {
+          id: "btw-1",
+          title: "Why 7-row heatmap?",
+          status: "completed",
+          messages: [
+            { role: "user", text: "Does the 7-row token heatmap need horizontal scroll on 393px iPhone?" },
+            { role: "assistant", text: "No. Packing 26 columns across 365px gives ~11px squares with 3px gaps, keeping Ref 2 proportions while guaranteeing scrollWidth <= clientWidth on 393px iPhone." },
+          ],
+        },
+      ],
 
       // Reference A/B toggles
       surface: "frameless", // frameless | bento
@@ -4451,6 +5549,8 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           harness: "claude",
           model: "Claude Opus 5.5",
           updatedLabel: "Just now",
+          ageGroup: "Active",
+          diff: { add: 184, del: 42 },
           waiting: "approval",
           busy: true,
           orchestration: { total: 3, running: 1, blocked: 1 },
@@ -4459,31 +5559,45 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           messages: [
             {
               role: "user",
-              text: "Adopt the Obsidian Instrument language across UsageDeck and AgentsDock. Keep Frameless Obsidian as default with crisp brushed-silver hardware plates and emerald quota telemetry.",
+              text: "Adopt the Obsidian Instrument language across UsageDeck and AgentsDock. Keep Frameless Obsidian as default with brushed-silver hardware plates and emerald quota telemetry.",
             },
             {
               role: "assistant",
-              toolSummary: "Inspected 6 files · Ran vitest (14 passed)",
+              toolSummary: "+3 previous tool calls",
               toolSteps: [
                 { verb: "read", detail: "mobile/src/ui/theme.ts (214 lines)" },
-                { verb: "read", detail: "mobile/src/features/models/UsageDeck.tsx" },
-                { verb: "edit", detail: "mobile/src/features/models/UsageDeck.tsx (+94 -18)" },
-                { verb: "edit", detail: "mobile/src/ui/theme.ts (+38 -12)" },
+                { verb: "edit", detail: "mobile/src/features/models/UsageDeck.tsx (+84 -18)" },
                 { verb: "shell", detail: "npx vitest run UsageDeck.test.tsx", status: "14 passed · 1.2s" },
               ],
-              bodyHtml: `Updated the mobile telemetry surface to breathe directly on <strong>#06070A</strong> obsidian canvas while elevating only the inset Account hardware plate and floating capsules.
+              bodyHtml: `Updated the mobile telemetry surface to breathe directly on <strong>#07080A</strong> obsidian canvas while calibrating translucent content-ink ledges and brushed-silver plates.
               <ul>
-                <li>Extracted brushed-silver metallic gradients and specular top-rim tokens in <button class="file-ref-chip" data-open-diff="mobile/src/ui/theme.ts">theme.ts</button>.</li>
-                <li>Rebuilt the Weekly Quota bar and 7-row platinum activity matrix inside <button class="file-ref-chip" data-open-diff="mobile/src/features/models/UsageDeck.tsx">UsageDeck.tsx</button>.</li>
+                <li>Calibrated neutral translucent ink tokens and Dark+ diff surfaces in <button class="file-ref-chip" data-open-diff="mobile/src/ui/theme.ts">theme.ts</button>.</li>
+                <li>Preserved the Weekly Quota bar and 7-row platinum matrix inside <button class="file-ref-chip" data-open-diff="mobile/src/features/models/UsageDeck.tsx">UsageDeck.tsx</button>.</li>
                 <li>Delegated verification and token sweeps to <strong>api-refactor</strong> and <strong>ui-tokens</strong>.</li>
               </ul>`,
-              codeTitle: "mobile/src/ui/theme.ts",
-              codeRaw: `export const obsidianTokens = {\n  canvas: "#06070A",\n  plate: "rgba(21, 23, 29, 0.86)",\n  specularRim: "rgba(255, 255, 255, 0.12)",\n  quotaEmerald: "#18E642",\n  quotaAmber: "#F5A524",\n  silverPlate: ["#F6F7F9", "#DCE1E8", "#BDC4CF"],\n} as const;`,
+              inlineDiff: {
+                fileType: "TS",
+                path: "mobile/src/ui/theme.ts",
+                add: 48,
+                del: 12,
+                lines: [
+                  { type: "del", ln: 29, text: `  background: "#111216",` },
+                  { type: "del", ln: 30, text: `  surface: "#1A1C22",` },
+                  { type: "add", ln: 29, text: `  background: "#07080A",` },
+                  { type: "add", ln: 30, text: `  inkLedge: "rgba(235, 235, 235, 0.03)",` },
+                  { type: "add", ln: 31, text: `  inkBorder: "rgba(235, 235, 235, 0.10)",` },
+                  { type: "add", ln: 32, text: `  quotaLive: "#18E642",` },
+                ],
+              },
               agentUpdate: {
                 summary: "ui-tokens completed · committed 4a9e12b",
                 detail: "Aligned 7-row platinum luminance stops, verified tabular-nums across UsageDeck and SessionCard, and checked iPad Split 740pt breakpoint padding.",
               },
-              metrics: "18.4k tok · 12.4s · $0.09 · 18:04",
+              workDuration: "2m 39s",
+              liveSpeed: "84.2 tok/s",
+              cacheNote: "94% cached",
+              metrics: "18.4k tok · $0.09 · 18:04",
+              metricsExpanded: false,
             },
           ],
         },
@@ -4495,6 +5609,8 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           harness: "codex",
           model: "Codex 5.4",
           updatedLabel: "2m",
+          ageGroup: "Active",
+          diff: { add: 48, del: 14 },
           waiting: null,
           busy: true,
           orchestration: { total: 2, running: 2, blocked: 0 },
@@ -4504,7 +5620,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             { role: "user", text: "Cap exponential QUIC reconnect jitter at 4s when switching WiFi to Tailscale on iOS resume." },
             {
               role: "assistant",
-              toolSummary: "Inspected 3 files · Cargo check passed",
+              toolSummary: "+2 previous tool calls",
               toolSteps: [
                 { verb: "read", detail: "crates/mobile-link/src/transport.rs" },
                 { verb: "edit", detail: "crates/mobile-link/src/transport.rs (+24 -9)" },
@@ -4512,7 +5628,10 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
               bodyHtml: `Clamped reconnect backoff to <strong>4000ms</strong> with full jitter and immediate foreground wake probing on <code>NWPathMonitor</code> transitions.`,
               codeTitle: "crates/mobile-link/src/transport.rs",
               codeRaw: `const MAX_BACKOFF_MS: u64 = 4_000;\nlet delay = base_ms.saturating_mul(1 << attempt.min(4)).min(MAX_BACKOFF_MS);`,
-              metrics: "9.2k tok · 6.1s · $0.04 · 17:58",
+              workDuration: "48s",
+              liveSpeed: "96.5 tok/s",
+              cacheNote: "88% cached",
+              metrics: "9.2k tok · $0.04 · 17:58",
             },
           ],
         },
@@ -4524,6 +5643,8 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           harness: "antigravity",
           model: "Gemini 4 Neon",
           updatedLabel: "9m",
+          ageGroup: "Active",
+          diff: { add: 19, del: 8 },
           waiting: "question",
           busy: false,
           orchestration: null,
@@ -4533,10 +5654,13 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             { role: "user", text: "Check whether the 3-column token strip reads cleaner with vertical hairlines or open whitespace on 393pt screens." },
             {
               role: "assistant",
-              toolSummary: "Analyzed 2 layouts · Rendered contrast pass",
+              toolSummary: "+1 previous tool call",
               toolSteps: [{ verb: "read", detail: "mobile/src/features/models/UsageDeck.tsx" }],
               bodyHtml: `On 393pt viewports, open whitespace matches the Frameless Obsidian look (Ref 2) while 1px hairlines anchor the Bento Card mode (Ref 1). Should I tie hairline visibility to the surface mode token?`,
-              metrics: "4.6k tok · 3.8s · $0.02 · 17:51",
+              workDuration: "18s",
+              liveSpeed: "112.0 tok/s",
+              cacheNote: "91% cached",
+              metrics: "4.6k tok · $0.02 · 17:51",
             },
           ],
         },
@@ -4548,6 +5672,8 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           harness: "claude",
           model: "Claude Sonnet 5.5",
           updatedLabel: "14m",
+          ageGroup: "Today",
+          diff: { add: 31, del: 22 },
           waiting: null,
           busy: false,
           orchestration: null,
@@ -4557,10 +5683,13 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             { role: "user", text: "Switch turn footer metrics to tabular-nums with middle dot separators." },
             {
               role: "assistant",
-              toolSummary: "Edited TranscriptTurn.tsx · 8 tests passed",
+              toolSummary: "+1 previous tool call",
               toolSteps: [{ verb: "edit", detail: "mobile/src/features/sessions/TranscriptTurn.tsx (+11 -14)" }],
               bodyHtml: `Updated <strong>TurnMetricsSheet</strong> and inline turn footers to use <code>fontVariant: ["tabular-nums"]</code> with compact middle-dot separators.`,
-              metrics: "5.1k tok · 4.2s · $0.02 · 17:46",
+              workDuration: "32s",
+              liveSpeed: "79.4 tok/s",
+              cacheNote: "92% cached",
+              metrics: "5.1k tok · $0.02 · 17:46",
             },
           ],
         },
@@ -4572,6 +5701,8 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           harness: "deepseek",
           model: "DeepSeek V4.1",
           updatedLabel: "2h",
+          ageGroup: "Today",
+          diff: { add: 72, del: 11 },
           waiting: null,
           busy: false,
           orchestration: null,
@@ -4581,10 +5712,42 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             { role: "user", text: "Add prefix matching for branch and model names in mobile session search." },
             {
               role: "assistant",
-              toolSummary: "Updated FTS5 tokenizer · Benchmark 0.9ms",
+              toolSummary: "+2 previous tool calls",
               toolSteps: [{ verb: "edit", detail: "crates/monocode-core/src/search.rs (+19 -4)" }],
               bodyHtml: `Indexed <code>branch</code> and <code>model_name</code> columns using <code>unicode61 tokenchars '-_/'</code> so branch prefixes match instantly.`,
-              metrics: "7.8k tok · 5.4s · $0.01 · 16:02",
+              workDuration: "1m 12s",
+              liveSpeed: "64.8 tok/s",
+              cacheNote: "85% cached",
+              metrics: "7.8k tok · $0.01 · 16:02",
+            },
+          ],
+        },
+        {
+          id: "sess-6",
+          title: "Migrate session store to WAL mode",
+          projectId: "monocode",
+          branch: "perf/sqlite-wal",
+          harness: "codex",
+          model: "Codex 5.4",
+          updatedLabel: "1d",
+          ageGroup: "Yesterday",
+          diff: { add: 64, del: 19 },
+          waiting: null,
+          busy: false,
+          orchestration: null,
+          toolExpanded: false,
+          agentNoticeExpanded: false,
+          messages: [
+            { role: "user", text: "Enable SQLite WAL journaling and synchronous=NORMAL for concurrent subagent writes." },
+            {
+              role: "assistant",
+              toolSummary: "+2 previous tool calls",
+              toolSteps: [{ verb: "edit", detail: "crates/monocode-core/src/store.rs (+64 -19)" }],
+              bodyHtml: `Configured <code>PRAGMA journal_mode=WAL</code> and <code>busy_timeout=5000</code> during store initialization so concurrent agent writes never lock the UI reader.`,
+              workDuration: "54s",
+              liveSpeed: "98.2 tok/s",
+              cacheNote: "89% cached",
+              metrics: "6.2k tok · $0.03 · Yesterday",
             },
           ],
         },
@@ -4672,14 +5835,14 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           name: "UsageDeck.tsx",
           dir: "mobile/src/features/models",
           status: "M",
-          additions: 94,
+          additions: 84,
           deletions: 18,
           staged: true,
           hunk: "@@ -112,8 +112,16 @@ export function UsageDeck({ slides, activeProviderId }) {",
           diffLines: [
             { type: "ctx", ln: 112, text: "  const activeSlide = slides[activeIndex];" },
             { type: "del", ln: 113, text: "  const cardBg = withAlpha(colors.content, 0.06);" },
-            { type: "add", ln: 113, text: "  const canvasBg = surfaceMode === 'frameless' ? '#06070A' : '#0B0C10';" },
+            { type: "add", ln: 113, text: "  const canvasBg = surfaceMode === 'frameless' ? '#07080A' : '#0B0C10';" },
             { type: "add", ln: 114, text: "  const quotaColor = pct <= 20 ? colors.caution : '#18E642';" },
             { type: "ctx", ln: 115, text: "  const primaryMeter = snapshot?.meters[0];" },
             { type: "del", ln: 116, text: "  return <View style={styles.legacyCard}>" },
@@ -4695,7 +5858,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           name: "theme.ts",
           dir: "mobile/src/ui",
           status: "M",
-          additions: 38,
+          additions: 48,
           deletions: 12,
           staged: true,
           hunk: "@@ -28,7 +28,12 @@ export const darkColors = {",
@@ -4703,9 +5866,9 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             { type: "ctx", ln: 28, text: "  scheme: 'dark'," },
             { type: "del", ln: 29, text: "  background: '#111216'," },
             { type: "del", ln: 30, text: "  surface: '#1A1C22'," },
-            { type: "add", ln: 29, text: "  background: '#06070A'," },
-            { type: "add", ln: 30, text: "  surface: 'rgba(21, 23, 29, 0.86)'," },
-            { type: "add", ln: 31, text: "  specularRim: 'rgba(255, 255, 255, 0.12)'," },
+            { type: "add", ln: 29, text: "  background: '#07080A'," },
+            { type: "add", ln: 30, text: "  inkLedge: 'rgba(235, 235, 235, 0.03)'," },
+            { type: "add", ln: 31, text: "  inkBorder: 'rgba(235, 235, 235, 0.10)'," },
             { type: "add", ln: 32, text: "  quotaLive: '#18E642'," },
             { type: "ctx", ln: 33, text: "  caution: '#F5A524'," },
           ],
@@ -4938,6 +6101,135 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     return { files, add, del };
   }
 
+  const BRAILLE_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+  const KEEP_AWAKE_MODES = [
+    { id: "agents", tile: "Agents", name: "While agents work", icon: "sparkles" },
+    { id: "1h", tile: "1 h", name: "For 1 hour", icon: "clock" },
+    { id: "2h", tile: "2 h", name: "For 2 hours", icon: "clock" },
+    { id: "4h", tile: "4 h", name: "For 4 hours", icon: "clock" },
+    { id: "always", tile: "Always", name: "Until turned off", icon: "infinity" },
+  ];
+
+  const SLASH_COMMANDS = [
+    { cmd: "/btw", title: "Side question", desc: "Isolated thread", hint: "isolated" },
+    { cmd: "/plan", title: "Plan mode", desc: "Plan before edits", hint: "mode" },
+    { cmd: "/compact", title: "Compact context", desc: "Free context window", hint: "context" },
+    { cmd: "/review", title: "Review changes", desc: "Open 4 changed files", hint: "diff" },
+  ];
+
+  const USAGE_STRIP_ORDER = ["codex", "claude", "antigravity", "deepseek"];
+
+  // Rule of One Open Ledge: opening any ledge/popover/sheet closes all others cleanly
+  function setTranscriptLedge(next) {
+    state.transcriptLedge = state.transcriptLedge === next ? null : next;
+    state.popover = null;
+    if (state.transcriptLedge) {
+      state.activeSheet = null;
+    }
+  }
+
+  function runSlashCommand(cmd) {
+    state.composerDraft = "";
+    state.transcriptLedge = null;
+    state.popover = null;
+    if (cmd === "/btw") {
+      if (state.screen !== "transcript") {
+        state.prevScreen = state.screen;
+        state.screen = "transcript";
+      }
+      state.activeSheet = null;
+      state.composerExpanded = false;
+      state.transcriptLedge = "btw";
+      renderAll();
+      setTimeout(() => {
+        const inp = document.getElementById("btwInput");
+        if (inp) inp.focus();
+      }, 30);
+      return;
+    }
+    if (cmd === "/plan") {
+      state.composerMode = "plan";
+      showToast("Plan mode enabled", "amber");
+      renderAll();
+      return;
+    }
+    if (cmd === "/compact") {
+      state.contextUsedK = 118;
+      state.cacheHitLatest = 97;
+      showToast("Compacted context to 118k (12%)", "emerald");
+      renderAll();
+      return;
+    }
+    if (cmd === "/review") {
+      if (state.screen !== "transcript") {
+        state.prevScreen = state.screen;
+        state.screen = "transcript";
+      }
+      state.activeSheet = null;
+      state.composerExpanded = false;
+      state.transcriptLedge = "changes";
+      showToast("Opened Changes shelf");
+      renderAll();
+    }
+  }
+
+  function sendBtwMessage() {
+    const text = state.btwDraft.trim();
+    if (!text || state.btwStreaming) return;
+    if (state.hostMode === "offline") {
+      showToast("Reconnect host to ask /btw", "crimson");
+      return;
+    }
+    let thread = state.btwThreads.find((t) => t.id === state.btwActiveId);
+    if (!thread) {
+      thread = state.btwThreads[0];
+      state.btwActiveId = thread.id;
+    }
+    if (thread.messages.length === 0) {
+      thread.title = text.length > 26 ? text.slice(0, 26).trim() + "…" : text;
+    }
+    thread.messages.push({ role: "user", text });
+    const reply = {
+      role: "assistant",
+      streaming: true,
+      spinnerIdx: 0,
+      text: "",
+    };
+    thread.messages.push(reply);
+    thread.status = "running";
+    state.btwDraft = "";
+    state.btwStreaming = true;
+    renderContentPane();
+
+    const fullAnswer = `Answered via ${state.btwModel} without touching the main turn: the current branch (${state.branch}) keeps all 4 modified files cleanly staged for review while leaving your lead turn uninterrupted.`;
+    const chunks = [
+      `Answered via ${state.btwModel} without touching the main turn: `,
+      `the current branch (${state.branch}) keeps all 4 modified files cleanly ready for review `,
+      `while leaving your lead turn uninterrupted.`,
+    ];
+    let step = 0;
+    const tick = setInterval(() => {
+      step++;
+      reply.spinnerIdx = step % BRAILLE_FRAMES.length;
+      if (step <= chunks.length) {
+        reply.text = chunks.slice(0, step).join("");
+        renderContentPane();
+        const sc = document.getElementById("btwStream");
+        if (sc) sc.scrollTop = sc.scrollHeight;
+      } else {
+        clearInterval(tick);
+        reply.streaming = false;
+        reply.text = fullAnswer;
+        thread.status = "completed";
+        state.btwStreaming = false;
+        renderContentPane();
+        const sc = document.getElementById("btwStream");
+        if (sc) sc.scrollTop = sc.scrollHeight;
+      }
+    }, 240);
+  }
+
   function navigateTo(screen, opts = {}) {
     if (screen === "drawer") {
       if (state.viewport === "ipad") {
@@ -4945,6 +6237,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       } else {
         state.activeSheet = null;
         state.popover = null;
+        state.transcriptLedge = null;
         state.drawerOpen = true;
       }
       renderAll();
@@ -4953,18 +6246,26 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     if (screen === "models" || screen === "settings") {
       state.drawerOpen = false;
       state.popover = null;
+      state.transcriptLedge = null;
       state.activeSheet = screen;
       renderAll();
       return;
     }
     if (state.screen !== screen) {
       state.prevScreen = state.screen;
+      if (!state.composerDraft.trim() && state.composerAttachments.length === 0) {
+        state.composerExpanded = false;
+      }
     }
     state.screen = screen;
     state.drawerOpen = false;
     state.popover = null;
+    if (!opts.keepLedge) state.transcriptLedge = null;
     if (!opts.keepSheet) state.activeSheet = null;
-    if (opts.openAgentsSheet) state.activeSheet = "agents";
+    if (opts.openAgentsSheet) {
+      state.transcriptLedge = null;
+      state.activeSheet = "agents";
+    }
     renderAll();
   }
 
@@ -5007,6 +6308,13 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
   function sendComposerMessage() {
     const text = state.composerDraft.trim();
     if (!text && state.composerAttachments.length === 0) return;
+    if (text.startsWith("/")) {
+      const cmd = text.split(/\s+/)[0].toLowerCase();
+      if (SLASH_COMMANDS.some((s) => s.cmd === cmd)) {
+        runSlashCommand(cmd);
+        return;
+      }
+    }
     if (state.hostMode === "offline") {
       showToast(`Reconnecting to ${currentHostInfo().noun}…`, "crimson");
       return;
@@ -5018,6 +6326,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     state.composerAttachments = [];
     state.composerExpanded = false;
     state.popover = null;
+    state.transcriptLedge = null;
 
     if (state.screen === "home") {
       const newId = "sess-" + Date.now();
@@ -5031,6 +6340,8 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         harness: mod.harness,
         model: mod.fullName,
         updatedLabel: "Just now",
+        ageGroup: "Active",
+        diff: { add: 12, del: 4 },
         waiting: null,
         busy: true,
         orchestration: isOrch ? { total: 2, running: 1, blocked: 0 } : null,
@@ -5058,40 +6369,61 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
   function simulateStreamReply(target, promptText, mod) {
     const replyMsg = {
       role: "assistant",
-      toolSummary: `Working with ${mod.name} (${EFFORT_LABELS[state.effort]?.full || state.effort})…`,
+      streaming: true,
+      spinnerIdx: 0,
+      elapsedSec: 1,
+      liveSpeed: "74.6 tok/s",
+      toolSummary: "+2 previous tool calls",
       toolSteps: [
         { verb: "read", detail: "mobile/src/ui/theme.ts" },
         { verb: "plan", detail: `Scoped response for "${promptText.slice(0, 34)}"` },
       ],
       bodyHtml: `<span class="shimmer-label">Thinking…</span>`,
-      metrics: "Streaming…",
+      workDuration: null,
+      cacheNote: "94% cached",
+      metrics: "2.1k tok · $0.01 · Just now",
     };
     target.messages.push(replyMsg);
     renderAll();
     scrollTranscriptBottom();
 
     const finalChunks = [
-      `Checked the current branch <code>${escapeHtml(state.branch)}</code> on <strong>${escapeHtml(currentHostInfo().name)}</strong>. `,
+      `Checked branch <code>${escapeHtml(state.branch)}</code> on <strong>${escapeHtml(currentHostInfo().name)}</strong>. `,
       `Using <strong>${escapeHtml(mod.fullName)}</strong> (${escapeHtml(EFFORT_LABELS[state.effort]?.full || state.effort)}${state.fastMode ? " · Fast" : ""}), `,
-      `here is the next scoped step: keep obsidian specular surfaces strictly top-lit, preserve <code>tabular-nums</code> on all telemetry counters, and verify zero overlap across both 393pt and iPad Split layouts.`,
+      `the obsidian translucent ink hierarchy, docked ChangesShelf, and <code>tabular-nums</code> telemetry meters are verified with zero overflow across 393px iPhone and iPad Split.`,
     ];
-
+    const speedReadings = ["78.4 tok/s", "86.9 tok/s", "91.4 tok/s"];
     let step = 0;
+
+    // Fast braille spinner + smooth live tok/s & elapsed progression settling into "Worked for 4s · 91.4 tok/s"
+    const spinTimer = setInterval(() => {
+      replyMsg.spinnerIdx = (replyMsg.spinnerIdx + 1) % BRAILLE_FRAMES.length;
+      document.querySelectorAll("[data-live-spinner='stream']").forEach((el) => {
+        el.textContent = BRAILLE_FRAMES[replyMsg.spinnerIdx];
+      });
+    }, 90);
+
     const tick = setInterval(() => {
       step++;
+      replyMsg.elapsedSec = Math.min(4, step + 1);
       if (step <= finalChunks.length) {
         replyMsg.bodyHtml = finalChunks.slice(0, step).join("");
+        replyMsg.liveSpeed = speedReadings[step - 1] || "91.4 tok/s";
         renderContentPane();
         scrollTranscriptBottom();
       } else {
         clearInterval(tick);
-        replyMsg.toolSummary = `Inspected 2 files · Completed with ${mod.name}`;
-        replyMsg.metrics = `2.1k tok · 1.8s · $0.01 · Just now`;
+        clearInterval(spinTimer);
+        replyMsg.streaming = false;
+        replyMsg.workDuration = "4s";
+        replyMsg.liveSpeed = "91.4 tok/s";
+        replyMsg.cacheNote = "95% cached";
+        state.contextUsedK = Math.min(state.contextWindowK, state.contextUsedK + 6);
         if ("busy" in target) target.busy = false;
         renderAll();
         scrollTranscriptBottom();
       }
-    }, 340);
+    }, 420);
   }
 
   function scrollTranscriptBottom() {
@@ -5163,12 +6495,22 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
 
   function renderComposer({ showContext = true, orchestratorActive = false } = {}) {
     const mod = currentModel();
-    const eff = EFFORT_LABELS[state.effort] || { short: state.effort, warm: null };
+    const eff = EFFORT_LABELS[state.effort] || { short: state.effort, full: state.effort, warm: null };
     const host = currentHostInfo();
     const proj = currentProject();
     const expanded = state.composerExpanded || state.composerDraft.length > 0 || state.composerAttachments.length > 0;
     const hasDraft = state.composerDraft.trim().length > 0 || state.composerAttachments.length > 0;
     const fullAccess = state.accessMode === "full-access";
+    const slashOpen = state.transcriptLedge === "slash";
+    const ctxRatio = state.contextUsedK / state.contextWindowK;
+    const ctxPct = Math.round(ctxRatio * 100);
+    const accessShort = state.accessMode === "full-access"
+      ? "Full"
+      : state.accessMode === "auto"
+        ? "Auto"
+        : state.accessMode === "auto-accept-edits"
+          ? "Auto-edit"
+          : "Supervised";
 
     if (state.dictating) {
       return `
@@ -5198,8 +6540,29 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           : "Mode";
     const modeIcon = state.composerMode === "plan" && !orchestratorActive ? ICONS.plan : ICONS.agents;
 
+    const filteredSlash = state.composerDraft.trim().startsWith("/")
+      ? SLASH_COMMANDS.filter((c) => c.cmd.startsWith(state.composerDraft.trim().toLowerCase()))
+      : SLASH_COMMANDS;
+    const slashList = filteredSlash.length > 0 ? filteredSlash : SLASH_COMMANDS;
+
     return `
       <div class="composer-shell ${expanded ? "expanded" : ""}" id="composerShell">
+        ${state.screen !== "transcript" && state.transcriptLedge === "context" ? renderContextPopover() : ""}
+        ${slashOpen ? `
+          <div class="slash-popover" role="listbox" aria-label="Slash commands and skills">
+            <div class="pop-label">Slash Commands · Skills</div>
+            ${slashList.map((item) => `
+              <button class="slash-row pressable" type="button" data-action="pick-slash" data-cmd="${item.cmd}">
+                <span class="slash-row-left">
+                  <span class="slash-cmd">${item.cmd}</span>
+                  <span class="slash-desc">${escapeHtml(item.title)} · ${escapeHtml(item.desc)}</span>
+                </span>
+                <span class="slash-hint">${item.hint}</span>
+              </button>
+            `).join("")}
+          </div>
+        ` : ""}
+
         ${state.popover === "attach" ? `
           <div class="popover-menu align-left bottom-anchor" style="width:210px">
             <div class="pop-label">Attach to prompt</div>
@@ -5220,14 +6583,20 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
 
         ${showContext ? `
           <div class="composer-context-row">
-            <div class="composer-ctx-left">
-              <strong style="color:var(--text-primary);font-weight:600">${escapeHtml(proj.name)}</strong>
-              <span style="opacity:0.4">·</span>
-              <span style="display:inline-flex;align-items:center;gap:4px">${ICONS.branch}<span class="composer-ctx-branch">${escapeHtml(state.branch)}</span></span>
+            <div class="composer-ctx-left" style="min-width:0;overflow:hidden">
+              <span style="display:inline-flex;flex-shrink:0;opacity:0.85">${monocodeMarkSvg(14)}</span>
+              <span style="font-family:var(--font-mono);font-size:11px;color:var(--mc-ink);flex-shrink:0">~/${escapeHtml(proj.name)}</span>
+              <span style="display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden">${ICONS.branch}<span class="composer-ctx-branch">${escapeHtml(state.branch)}</span></span>
             </div>
-            <button class="more-dots-btn pressable" type="button" data-action="collapse-composer" title="Collapse composer" aria-label="Collapse composer">
-              ${ICONS.chevDown}
-            </button>
+            <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
+              <button class="more-dots-btn pressable" style="width:auto;padding:0 5px;gap:4px;color:var(--text-muted);font-size:10.5px" type="button" data-action="toggle-context-pop" title="Context window: ${ctxPct}%">
+                ${contextRingSvg(ctxRatio, 13)}
+                <span class="tabular">${ctxPct}%</span>
+              </button>
+              <button class="more-dots-btn pressable" type="button" data-action="collapse-composer" title="Collapse composer" aria-label="Collapse composer">
+                ${ICONS.chevDown}
+              </button>
+            </div>
           </div>
         ` : ""}
 
@@ -5252,8 +6621,11 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             id="composerInput"
             class="composer-input"
             rows="${expanded ? 2 : 1}"
-            placeholder="${!host.online ? `Reconnecting to ${host.noun}…` : "Plan, ask, build…"}"
+            placeholder="${!host.online ? `Reconnecting to ${host.noun}…` : "Ask, build, / for skills..."}"
           >${escapeHtml(state.composerDraft)}</textarea>
+
+          <!-- Collapsed subtle / Skills trigger -->
+          <button class="composer-slash-btn composer-collapsed-btn pressable ${slashOpen ? "active" : ""}" type="button" data-action="toggle-slash-pop" title="Slash commands and skills" aria-label="Slash commands">/</button>
 
           <!-- Collapsed Trailing Mic / Send -->
           <button class="composer-round composer-collapsed-btn pressable ${hasDraft ? "primary" : ""} ${!host.online && hasDraft ? "disabled" : ""}" type="button"
@@ -5261,19 +6633,36 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             ${hasDraft ? ICONS.send : ICONS.mic}
           </button>
 
-          <!-- Expanded Bottom Toolbar -->
+          <!-- Expanded Bottom Toolbar (Authentic MonoCode Desktop Controls adapted for Mobile) -->
           <div class="composer-toolbar composer-toolbar-expanded">
-            <div class="composer-tools-left">
-              <button class="composer-round pressable" type="button" data-action="toggle-attach" aria-label="Attach">
+            <div class="composer-tools-left no-scroll">
+              <button class="composer-round sm pressable" type="button" data-action="toggle-attach" aria-label="Attach">
                 ${ICONS.plus}
               </button>
 
+              <button class="composer-slash-btn pressable ${slashOpen ? "active" : ""}" type="button" data-action="toggle-slash-pop" title="Slash commands" aria-label="Slash commands">/</button>
+
               <button class="model-chip pressable ${fullAccess ? "full-access" : ""}" type="button" data-action="open-models" aria-label="Select model">
-                ${providerBadgeHtml(mod.harness, 16)}
-                <span class="model-chip-name">${escapeHtml(mod.name)} <span class="model-chip-effort ${eff.warm ? "warm-" + eff.warm : ""}">· ${escapeHtml(eff.short.toLowerCase())}</span></span>
-                ${state.fastMode ? `<span style="color:var(--amber);display:inline-flex">${ICONS.bolt}</span>` : ""}
-                ${fullAccess ? `<span class="dot-ind amber" style="width:6px;height:6px"></span>` : ""}
+                ${providerBadgeHtml(mod.harness, 15)}
+                <span class="model-chip-name">${escapeHtml(mod.name)}</span>
                 <span style="color:var(--text-muted);display:inline-flex">${ICONS.chevDown}</span>
+              </button>
+
+              <button class="composer-tool-pill pressable ${eff.warm ? "warm-" + eff.warm : ""}" type="button" data-action="cycle-effort-quick" title="Reasoning effort">
+                ${ICONS.gauge}
+                <span>${escapeHtml(eff.full)}</span>
+              </button>
+
+              ${mod.supportsFast ? `
+                <button class="composer-tool-pill pressable ${state.fastMode ? "fast-on" : ""}" type="button" data-action="toggle-fast" title="Toggle Fast mode" aria-label="Toggle Fast mode">
+                  ${ICONS.bolt}
+                  <span>Fast</span>
+                </button>
+              ` : ""}
+
+              <button class="composer-tool-pill pressable ${fullAccess ? "access-full" : ""}" type="button" data-action="cycle-access-quick" title="Cycle access level">
+                ${ICONS.lock}
+                <span>${accessShort}</span>
               </button>
 
               <button class="mode-chip pressable ${modeCls}" type="button" data-action="${orchestratorActive ? "open-agents" : "cycle-mode"}">
@@ -5282,7 +6671,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
               </button>
             </div>
 
-            <button class="composer-round pressable ${hasDraft ? "primary" : ""} ${!host.online && hasDraft ? "disabled" : ""}" type="button"
+            <button class="composer-round sm pressable ${hasDraft ? "primary" : ""} ${!host.online && hasDraft ? "disabled" : ""}" type="button"
               data-action="${hasDraft ? "composer-send" : "dictate-start"}" aria-label="${hasDraft ? "Send" : "Dictate"}">
               ${hasDraft ? ICONS.send : ICONS.mic}
             </button>
@@ -5294,15 +6683,31 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
 
   function renderFloatingQuotaPill({ compact = false } = {}) {
     const snap = activeUsageSnapshot();
-    const label = state.usageTab === "overview" && state.screen === "usage"
-      ? `<span>All Providers</span><span class="fq-pct tabular">4 active</span><span class="fq-reset">· $2,453 / 30d</span>`
-      : `<span>Weekly</span><span class="fq-pct tabular">${snap.acc.remaining}%</span><span class="fq-reset">· ${snap.acc.shortReset}</span>`;
+    const activeProvId = snap.prov.id;
+    const isOverviewUsage = state.usageTab === "overview" && state.screen === "usage";
+    const shortName = snap.prov.id === "claude" ? "Claude" : snap.prov.name;
+    const label = isOverviewUsage
+      ? `<span>All Providers</span><span class="fq-pct tabular">4 active</span><span class="fq-reset">· $2,453</span>`
+      : `<span>${escapeHtml(shortName)}</span><span class="fq-pct tabular" style="${snap.isLow ? "color:var(--amber)" : ""}">${snap.acc.remaining}%</span><span class="fq-reset">· ${snap.acc.shortReset}</span>`;
     return `
       <div class="floating-quota-wrap ${compact ? "hidden-smooth" : ""}">
-        <button class="floating-quota-pill pressable" type="button" data-action="open-usage" aria-label="Open Usage and Quota">
-          ${quotaRingSvg(snap.acc.remaining, 15, snap.isLow)}
-          ${label}
-        </button>
+        <div class="floating-quota-pill">
+          <button class="fq-main-btn pressable" type="button" data-action="open-usage" aria-label="Open Usage and Quota">
+            ${quotaRingSvg(snap.acc.remaining, 15, snap.isLow)}
+            ${label}
+          </button>
+          <span class="fq-divider" aria-hidden="true"></span>
+          <button class="fq-cycle-btn pressable" type="button" data-action="cycle-usage-strip" title="Peek next provider quota" aria-label="Cycle provider quota">
+            <span class="fq-dots" aria-hidden="true">
+              ${USAGE_STRIP_ORDER.map((pid) => {
+                const isAct = pid === activeProvId;
+                const isLowDot = pid === "antigravity";
+                return `<span class="fq-dot ${isAct ? "active" : ""} ${isAct && isLowDot ? "amber" : ""}"></span>`;
+              }).join("")}
+            </span>
+            ${ICONS.chevRight}
+          </button>
+        </div>
       </div>
     `;
   }
@@ -5328,6 +6733,11 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     ];
 
     return `
+      <!-- MonoCode Native Top-Fading AsciiField Wave Haze (0..48% height) -->
+      <div class="ascii-field-layer" aria-hidden="true">
+        <canvas id="homeAsciiCanvas" class="ascii-field-canvas"></canvas>
+      </div>
+
       ${renderTopHeader("home")}
 
       <!-- Worktree & Diff Sub-header Pill -->
@@ -5504,55 +6914,97 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           <div style="text-align:center;padding:48px 16px;color:var(--text-muted);font-size:13.5px">
             No sessions match this filter.
           </div>
-        ` : `
-          <div class="sessions-list">
-            ${filtered.map((s) => {
-              const isNeeds = s.id === "sess-1" ? state.pendingApproval : Boolean(s.waiting);
-              const isWork = state.agentsWorking && s.busy && !state.stoppedWorkingIds.includes(s.id);
-              const blockedCount = s.id === "sess-1" ? (state.pendingApproval ? 1 : 0) : (s.orchestration?.blocked || 0);
-              const statusHtml = isNeeds
-                ? `<span class="session-status amber"><span class="dot-ind amber" style="width:6px;height:6px"></span>${s.waiting === "question" ? "Needs answer" : "Needs approval"}</span>`
-                : isWork
-                  ? `<span class="session-status emerald"><span class="dot-ind emerald" style="width:6px;height:6px"></span>${s.orchestration ? `${s.orchestration.running} working` : "Working…"}</span>`
-                  : `<span class="session-status muted tabular">${escapeHtml(s.updatedLabel)}</span>`;
-              const actionsOpen = state.sessionActionsRowId === s.id;
+        ` : (() => {
+          const groupOrder = ["Active", "Today", "Yesterday"];
+          const grouped = groupOrder
+            .map((grp) => ({
+              label: grp,
+              items: filtered.filter((s) => {
+                const isNeeds = s.id === "sess-1" ? state.pendingApproval : Boolean(s.waiting);
+                const isWork = state.agentsWorking && s.busy && !state.stoppedWorkingIds.includes(s.id);
+                const derived = (isNeeds || isWork) ? "Active" : (s.ageGroup === "Yesterday" ? "Yesterday" : "Today");
+                return derived === grp;
+              }),
+            }))
+            .filter((g) => g.items.length > 0);
 
-              return `
-                <div class="session-item" data-action="open-session" data-id="${s.id}">
-                  <div class="session-top">
-                    <div class="session-title">${escapeHtml(s.title)}</div>
-                    ${statusHtml}
+          return `
+            <div class="sessions-list">
+              ${grouped.map((g) => `
+                <div class="session-age-group">
+                  <div class="session-age-heading">
+                    <span>${g.label}</span>
+                    <span class="tabular" style="opacity:0.6">${g.items.length}</span>
                   </div>
-                  <div class="session-bottom">
-                    <div class="session-meta-left">
-                      <span class="session-branch">${ICONS.branch}<span>${escapeHtml(s.branch)}</span></span>
-                      ${s.orchestration ? `
-                        <button class="orch-badge pressable ${blockedCount > 0 ? "blocked" : ""}" type="button" data-action="open-session-agents" data-id="${s.id}">
-                          ${ICONS.agents}
-                          <span class="tabular">${s.orchestration.total} agents${blockedCount > 0 ? ` · ${blockedCount} blocked` : ""}</span>
-                        </button>
-                      ` : ""}
-                    </div>
-                    <div class="session-meta-right">
-                      <span class="session-model-txt">${escapeHtml(s.model.replace(/^Claude\s+/, ""))}</span>
-                      ${providerBadgeHtml(s.harness, 16)}
-                      <button class="more-dots-btn pressable" type="button" data-action="toggle-row-actions" data-id="${s.id}" aria-label="Row actions">
-                        ${ICONS.dots}
-                      </button>
-                    </div>
-                  </div>
-                  ${actionsOpen ? `
-                    <div class="row-actions-inline">
-                      <button class="row-action-btn pressable" type="button" data-action="rename-session" data-id="${s.id}">${ICONS.edit}<span>Rename</span></button>
-                      <button class="row-action-btn danger pressable" type="button" data-action="delete-session" data-id="${s.id}">${ICONS.trash}<span>Delete</span></button>
-                      <button class="row-action-btn pressable" style="margin-left:auto" type="button" data-action="toggle-row-actions" data-id="${s.id}">Done</button>
-                    </div>
-                  ` : ""}
+                  ${g.items.map((s) => {
+                    const isNeeds = s.id === "sess-1" ? state.pendingApproval : Boolean(s.waiting);
+                    const isWork = state.agentsWorking && s.busy && !state.stoppedWorkingIds.includes(s.id);
+                    const blockedCount = s.id === "sess-1" ? (state.pendingApproval ? 1 : 0) : (s.orchestration?.blocked || 0);
+                    const statusHtml = isNeeds
+                      ? `<span class="session-status amber"><span class="dot-ind amber" style="width:6px;height:6px"></span>${s.waiting === "question" ? "Needs answer" : "Needs approval"}</span>`
+                      : isWork
+                        ? `<span class="session-status emerald"><span class="braille-spinner" data-live-spinner="session">⠋</span>${s.orchestration ? `${s.orchestration.running} working` : "Working"}</span>`
+                        : `<span class="session-status muted tabular">${escapeHtml(s.updatedLabel)}</span>`;
+                    const actionsOpen = state.sessionActionsRowId === s.id;
+                    const diffAdd = s.id === "sess-1" ? getTotalChangedSummary().add : (s.diff?.add || 0);
+                    const diffDel = s.id === "sess-1" ? getTotalChangedSummary().del : (s.diff?.del || 0);
+                    const isSel = s.id === state.activeSessionId;
+
+                    return `
+                      <div class="session-item ${isSel ? "is-selected" : ""}" data-action="open-session" data-id="${s.id}">
+                        <!-- Line 1 (micro metadata): Provider emblem + Model name | live status or relative time -->
+                        <div class="session-line-1">
+                          <div class="session-provider-meta">
+                            ${providerBadgeHtml(s.harness, 15)}
+                            <span>${escapeHtml(s.model)}</span>
+                          </div>
+                          <div class="session-line-1-right">
+                            ${statusHtml}
+                            <button class="more-dots-btn pressable" type="button" data-action="toggle-row-actions" data-id="${s.id}" aria-label="Row actions">
+                              ${ICONS.dots}
+                            </button>
+                          </div>
+                        </div>
+
+                        <!-- Line 2 (primary): Bold crisp Session Title -->
+                        <div class="session-title">${escapeHtml(s.title)}</div>
+
+                        <!-- Line 3 (git + diffstat + orchestration): branch | +add -del + orchestration chip -->
+                        <div class="session-bottom">
+                          <div class="session-meta-left">
+                            <span class="session-branch">${ICONS.branch}<span>${escapeHtml(s.branch)}</span></span>
+                          </div>
+                          <div class="session-meta-right">
+                            ${diffAdd > 0 || diffDel > 0 ? `
+                              <span class="session-diffstat tabular">
+                                <span class="diff-add-ink">+${diffAdd}</span>
+                                <span class="diff-del-ink">-${diffDel}</span>
+                              </span>
+                            ` : ""}
+                            ${s.orchestration ? `
+                              <button class="orch-badge pressable ${blockedCount > 0 ? "blocked" : ""}" type="button" data-action="open-session-agents" data-id="${s.id}">
+                                ${ICONS.agents}
+                                <span class="tabular">${s.orchestration.total} agents${blockedCount > 0 ? ` · ${blockedCount} blocked` : ""}</span>
+                              </button>
+                            ` : ""}
+                          </div>
+                        </div>
+
+                        ${actionsOpen ? `
+                          <div class="row-actions-inline">
+                            <button class="row-action-btn pressable" type="button" data-action="rename-session" data-id="${s.id}">${ICONS.edit}<span>Rename</span></button>
+                            <button class="row-action-btn danger pressable" type="button" data-action="delete-session" data-id="${s.id}">${ICONS.trash}<span>Delete</span></button>
+                            <button class="row-action-btn pressable" style="margin-left:auto" type="button" data-action="toggle-row-actions" data-id="${s.id}">Done</button>
+                          </div>
+                        ` : ""}
+                      </div>
+                    `;
+                  }).join("")}
                 </div>
-              `;
-            }).join("")}
-          </div>
-        `}
+              `).join("")}
+            </div>
+          `;
+        })()}
       </div>
 
       <div class="floating-search-bar">
@@ -5660,6 +7112,8 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             }
             const toolOpen = Boolean(m.toolOpen);
             const updateOpen = Boolean(m.agentNoticeOpen);
+            const metricsOpen = Boolean(m.metricsExpanded);
+            const spinnerChar = BRAILLE_FRAMES[(m.spinnerIdx || 0) % BRAILLE_FRAMES.length];
             return `
               <div class="assistant-block">
                 ${m.toolSummary ? `
@@ -5682,6 +7136,30 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
                 ` : ""}
 
                 <div>${m.bodyHtml}</div>
+
+                ${m.inlineDiff ? `
+                  <div class="inline-diff-card" role="button" tabindex="0" data-open-diff="${escapeHtml(m.inlineDiff.path)}" aria-label="Open full diff for ${escapeHtml(m.inlineDiff.path)}">
+                    <div class="inline-diff-head">
+                      <div class="inline-diff-head-left">
+                        <span class="file-type-badge ${m.inlineDiff.fileType.toLowerCase()}">${escapeHtml(m.inlineDiff.fileType)}</span>
+                        <span class="inline-diff-path">${escapeHtml(m.inlineDiff.path)}</span>
+                      </div>
+                      <span class="session-diffstat tabular">
+                        <span class="diff-add-ink">+${m.inlineDiff.add}</span>
+                        <span class="diff-del-ink">-${m.inlineDiff.del}</span>
+                      </span>
+                    </div>
+                    <div class="inline-diff-body no-scroll">
+                      ${m.inlineDiff.lines.map((dl) => `
+                        <div class="inline-diff-row ${dl.type} tabular">
+                          <span class="inline-diff-ln">${dl.ln}</span>
+                          <span class="inline-diff-sign">${dl.type === "add" ? "+" : dl.type === "del" ? "-" : " "}</span>
+                          <span>${highlightCode(dl.text)}</span>
+                        </div>
+                      `).join("")}
+                    </div>
+                  </div>
+                ` : ""}
 
                 ${m.codeRaw ? `
                   <div class="code-card">
@@ -5706,16 +7184,36 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
                   </div>
                 ` : ""}
 
-                ${m.metrics ? `<div class="turn-metrics tabular">${escapeHtml(m.metrics)}</div>` : ""}
+                ${m.streaming ? `
+                  <div class="work-receipt-row">
+                    <span class="work-receipt-btn" style="cursor:default">
+                      <span class="braille-spinner" data-live-spinner="stream">${spinnerChar}</span>
+                      <span class="tabular" style="color:var(--text-secondary)">Working · ${m.elapsedSec || 1}s</span>
+                    </span>
+                    <span class="live-speed-badge streaming tabular">${escapeHtml(m.liveSpeed || "82.4 tok/s")}</span>
+                  </div>
+                ` : m.workDuration ? `
+                  <div class="work-receipt-row">
+                    <button class="work-receipt-btn pressable" type="button" data-action="toggle-msg-metrics" data-msg-idx="${idx}">
+                      <span class="work-receipt-check">${ICONS.check}</span>
+                      <span class="tabular">Worked for ${escapeHtml(m.workDuration)}</span>
+                    </button>
+                    <span class="live-speed-badge tabular">
+                      ${m.liveSpeed ? `<span>${escapeHtml(m.liveSpeed)}</span>` : ""}
+                      ${m.cacheNote ? `<span>· ${escapeHtml(m.cacheNote)}</span>` : ""}
+                    </span>
+                  </div>
+                  ${metricsOpen && m.metrics ? `<div class="turn-metrics tabular">${escapeHtml(m.metrics)}</div>` : ""}
+                ` : m.metrics ? `<div class="turn-metrics tabular">${escapeHtml(m.metrics)}</div>` : ""}
               </div>
             `;
           }).join("")}
         </div>
       </div>
 
-      <!-- Bottom Dock: Approval Card + Agents Dock (Coexistence Strip or Folded Peeking Deck) + Composer -->
+      <!-- Bottom Dock: Approval Card + MonoCode Native Ledge (ChangesShelf / ContextPopover) + Ledge Utility Bar + Composer -->
       <div class="bottom-dock">
-        ${hasApprovalHere ? `
+        ${hasApprovalHere && state.transcriptLedge !== "changes" && state.transcriptLedge !== "context" ? `
           <div class="approval-card" role="region" aria-label="Approval request">
             <div class="approval-head">
               ${ICONS.terminal}
@@ -5732,51 +7230,227 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           </div>
         ` : ""}
 
-        ${isLead && liveAgents.length > 0 ? (hasApprovalHere ? `
-          <button class="coexist-strip pressable" type="button" data-action="open-agents">
-            <span class="coexist-left">
-              ${ICONS.agents}
-              <span><strong style="color:var(--amber)">${needsCount} agent needs you</strong>${workingCount > 0 ? ` · ${workingCount} working` : ""}</span>
-            </span>
-            <span style="display:inline-flex;align-items:center;gap:4px;font-weight:600;color:var(--text-primary)">Agents ${ICONS.chevUp}</span>
-          </button>
-        ` : renderFoldedAgentsDeck(liveAgents)) : ""}
+        ${state.transcriptLedge === "changes" ? renderChangesShelfLedge() : ""}
+
+        ${renderTranscriptLedgeBar({ isLead, liveAgents, needsCount })}
 
         ${renderComposer({ showContext: true, orchestratorActive: isLead && totalAgents > 0 })}
+      </div>
+
+      ${state.transcriptLedge === "btw" ? renderBtwFloatingSheet() : ""}
+    `;
+  }
+
+  function renderTranscriptLedgeBar({ isLead, liveAgents, needsCount }) {
+    const sum = getTotalChangedSummary();
+    const changesOpen = state.transcriptLedge === "changes";
+    const contextOpen = state.transcriptLedge === "context";
+    const btwOpen = state.transcriptLedge === "btw";
+    const ctxRatio = state.contextUsedK / state.contextWindowK;
+    const ctxPct = Math.round(ctxRatio * 100);
+
+    // Subagent Dock Pill summary (subagent_dock.rs)
+    const apiBlocked = isLead && state.pendingApproval;
+    const uiWorking = isLead && state.agentsWorking && state.agents.some((a) => a.id === "ag-ui" && a.status === "working");
+    const extraCount = Math.max(0, liveAgents.length > 0 ? state.agents.length - 2 : 0);
+
+    let subagentInner = "";
+    if (apiBlocked) {
+      subagentInner = `
+        <span class="dot-ind amber" style="width:6px;height:6px"></span>
+        <span class="mc-subagent-name">api-refactor</span>
+        <span class="mc-subagent-warn" aria-hidden="true">⚠</span>
+        <span class="mc-subagent-more tabular">+${Math.max(2, extraCount)}</span>
+      `;
+    } else if (uiWorking) {
+      subagentInner = `
+        <span class="dot-ind emerald" style="width:6px;height:6px"></span>
+        <span class="mc-subagent-name">ui-tokens</span>
+        <span class="mc-subagent-clock tabular" data-live-clock="subagent">${formatElapsedClock(state.subagentElapsedSec)}</span>
+      `;
+    } else {
+      subagentInner = `
+        <span style="color:var(--text-muted);display:inline-flex">${ICONS.check}</span>
+        <span class="mc-subagent-name" style="color:var(--text-muted)">Agents</span>
+        <span class="mc-subagent-more tabular">${state.agents.length}</span>
+      `;
+    }
+
+    const changesLabel = state.shelfStatus === "active" && sum.files > 0
+      ? `
+        <span class="tabular" style="display:inline-flex;align-items:center;gap:3px;font-family:var(--font-mono);font-size:11px;font-weight:600">
+          <span class="diff-add-ink">+${sum.add}</span>
+          <span class="diff-del-ink">-${sum.del}</span>
+        </span>
+        ${diffStatSquaresHtml(sum.add, sum.del)}
+        <span style="display:inline-flex;opacity:0.75">${changesOpen ? ICONS.chevUp : ICONS.chevDown}</span>
+      `
+      : `
+        <span style="color:${state.shelfStatus === "kept" ? "var(--mc-diff-add)" : "var(--amber)"};display:inline-flex">${state.shelfStatus === "kept" ? ICONS.check : ICONS.refresh}</span>
+        <span style="font-size:11px">${state.shelfStatus === "kept" ? "Kept" : "Undone"}</span>
+        <span style="font-size:10px;color:var(--text-faint)">· Restore</span>
+      `;
+
+    return `
+      <div class="mc-ledge-bar" role="toolbar" aria-label="Session tools">
+        ${contextOpen ? renderContextPopover() : ""}
+
+        <button class="mc-ledge-pill pressable ${changesOpen ? "open" : ""}" type="button"
+          data-action="${state.shelfStatus === "active" && sum.files > 0 ? "toggle-changes-shelf" : "restore-shelf-changes"}"
+          aria-expanded="${changesOpen}" aria-label="Changes shelf">
+          ${changesLabel}
+        </button>
+
+        <button class="mc-ledge-pill subagent-flex pressable" type="button" data-action="open-agents" aria-label="Open subagents panel">
+          ${subagentInner}
+        </button>
+
+        <button class="mc-ledge-pill pressable ${contextOpen ? "open" : ""}" type="button" data-action="toggle-context-pop"
+          aria-expanded="${contextOpen}" aria-label="Context and prompt cache meter">
+          ${contextRingSvg(ctxRatio, 14)}
+          <span class="tabular" style="font-size:11px">${ctxPct}%</span>
+        </button>
+
+        <button class="mc-ledge-pill mc-btw-pill pressable ${btwOpen ? "open" : ""}" type="button" data-action="toggle-btw-sheet"
+          aria-expanded="${btwOpen}" aria-label="Ask isolated side question">
+          <span>btw</span>
+        </button>
       </div>
     `;
   }
 
-  function renderFoldedAgentsDeck(liveAgents) {
-    const top = liveAgents[0];
-    if (!top) return "";
-    const topNeeds = top.id === "ag-api" && state.pendingApproval;
-    const rest = liveAgents.length - 1;
-    const peeks = Math.min(2, state.agents.length - 1);
+  function renderChangesShelfLedge() {
+    const files = state.changedFiles;
     return `
-      <div class="folded-deck-wrap">
-        ${peeks >= 2 ? `<div class="deck-peek deck-peek-2"></div>` : ""}
-        ${peeks >= 1 ? `<div class="deck-peek deck-peek-1"></div>` : ""}
-        <button class="deck-front pressable" type="button" data-action="open-agents">
-          <span class="deck-avatar ${topNeeds ? "caution" : ""}">${providerBadgeHtml(top.harness, 18)}</span>
-          <span class="deck-copy">
-            <span class="deck-name-row">
-              <span class="deck-name">${escapeHtml(top.name)}</span>
-              <span class="deck-model">${escapeHtml(top.model)}</span>
-            </span>
-            <span class="deck-sub ${topNeeds ? "amber" : ""}">${topNeeds ? "Needs approval · shell" : escapeHtml(top.step)}</span>
-          </span>
-          ${rest > 0 ? `<span class="deck-count-pill tabular">+${rest}</span>` : ""}
-          <span style="color:var(--text-muted);display:inline-flex">${ICONS.chevUp}</span>
-        </button>
+      <div class="changes-shelf-card" role="region" aria-label="Changes review shelf">
+        <div class="changes-shelf-head">
+          <button class="changes-shelf-title pressable" type="button" data-action="toggle-changes-shelf">
+            <span>${ICONS.chevDown}</span>
+            <span class="tabular">${files.length} ${files.length === 1 ? "File" : "Files"}</span>
+          </button>
+          <div class="changes-shelf-actions">
+            <button class="shelf-ghost-btn pressable" type="button" data-action="shelf-undo-all">Undo All</button>
+            <button class="shelf-ghost-btn pressable" type="button" data-action="shelf-keep-all">Keep All</button>
+            <button class="shelf-review-btn pressable" type="button" data-action="shelf-review">Review</button>
+          </div>
+        </div>
+        <div class="changes-shelf-list no-scroll">
+          ${files.map((f) => {
+            const ext = f.name.endsWith(".tsx") ? "TSX" : f.name.endsWith(".rs") ? "RS" : "TS";
+            return `
+              <button class="changes-shelf-file pressable" type="button" data-open-diff="${escapeHtml(f.relative)}">
+                <span class="changes-shelf-file-left">
+                  <span class="file-type-badge ${ext.toLowerCase()}">${ext}</span>
+                  <span style="min-width:0;display:flex;flex-direction:column;gap:1px">
+                    <span class="changes-shelf-fname">${escapeHtml(f.name)}</span>
+                    <span class="changes-shelf-dir">${escapeHtml(f.dir)}</span>
+                  </span>
+                </span>
+                <span class="session-diffstat tabular">
+                  ${f.additions > 0 ? `<span class="diff-add-ink">+${f.additions}</span>` : ""}
+                  ${f.deletions > 0 ? `<span class="diff-del-ink">-${f.deletions}</span>` : ""}
+                </span>
+              </button>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderContextPopover() {
+    const ratio = state.contextUsedK / state.contextWindowK;
+    const pct = Math.round(ratio * 100);
+    const windowStr = state.contextWindowK >= 1000 ? `${state.contextWindowK / 1000}M` : `${state.contextWindowK}k`;
+    const ttlWarn = state.cacheExpiresSec < 60;
+    return `
+      <div class="context-popover-card" role="dialog" aria-label="Context window and prompt cache">
+        <div class="ctx-pop-top">
+          <div class="ctx-pop-nums tabular">
+            ${contextRingSvg(ratio, 16)}
+            <span>${state.contextUsedK}k / ${windowStr} · ${pct}%</span>
+          </div>
+          <button class="shelf-ghost-btn pressable" style="background:var(--mc-ink-06);color:var(--mc-ink)" type="button" data-action="pick-slash" data-cmd="/compact">Compact</button>
+        </div>
+        <div class="ctx-pop-bar">
+          <div class="ctx-pop-fill" style="width:${Math.min(100, pct)}%"></div>
+        </div>
+        <div class="ctx-pop-cache">
+          <div class="ctx-cache-headline tabular">${state.cacheHitLatest}% cache hit</div>
+          <div class="ctx-cache-line tabular">Latest turn · ${state.cacheHitSession}% this session</div>
+          <div class="ctx-cache-ttl tabular ${ttlWarn ? "warn" : ""}" data-live-clock="cache-ttl">${formatCacheLifetime(state.cacheExpiresSec)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderBtwFloatingSheet() {
+    const thread = state.btwThreads.find((t) => t.id === state.btwActiveId) || state.btwThreads[0];
+    const hasBtwDraft = state.btwDraft.trim().length > 0;
+    const modelHarness = state.btwModel === "Haiku 5" ? "claude" : "antigravity";
+    return `
+      <div class="btw-overlay-backdrop" id="btwBackdrop">
+        <div class="btw-sheet" role="dialog" aria-label="Side question">
+          <div class="btw-header">
+            <div class="btw-header-left">
+              <span class="btw-tag">/btw</span>
+              <span class="btw-tab-chip">
+                <span class="dot-ind ${thread.status === "running" ? "amber" : "emerald"}" style="width:5.5px;height:5.5px"></span>
+                <span>${escapeHtml(thread.title)}</span>
+              </span>
+            </div>
+            <div class="btw-header-right">
+              <button class="btw-model-chip pressable" type="button" data-action="cycle-btw-model" title="Switch side-question model">
+                ${providerBadgeHtml(modelHarness, 13)}
+                <span>${escapeHtml(state.btwModel)}</span>
+              </button>
+              <button class="more-dots-btn pressable" type="button" data-action="btw-new-thread" title="New side question" aria-label="New side question">
+                ${ICONS.plus}
+              </button>
+              <button class="more-dots-btn pressable" type="button" data-action="close-btw-sheet" title="Fold back into composer" aria-label="Close side question">
+                ${ICONS.chevDown}
+              </button>
+            </div>
+          </div>
+          <div class="btw-subnote">Isolated read-only side thread · won't interrupt the main turn</div>
+          <div id="btwStream" class="btw-stream no-scroll">
+            ${thread.messages.length === 0 ? `
+              <div style="padding:18px 8px;text-align:center;font-size:12px;color:var(--text-faint)">
+                Ask a quick question using a snapshot of this session.
+              </div>
+            ` : thread.messages.map((msg) => {
+              if (msg.role === "user") {
+                return `<div class="user-bubble" style="font-size:12.5px;padding:8px 11px">${escapeHtml(msg.text)}</div>`;
+              }
+              return `
+                <div class="assistant-block" style="font-size:12.5px;line-height:1.5;gap:5px">
+                  <div style="display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--text-muted)">
+                    ${providerBadgeHtml(modelHarness, 13)}
+                    <span>${escapeHtml(state.btwModel)}</span>
+                    ${msg.streaming ? `<span class="braille-spinner">${BRAILLE_FRAMES[(msg.spinnerIdx || 0) % BRAILLE_FRAMES.length]}</span>` : ""}
+                  </div>
+                  <div>${escapeHtml(msg.text || "Thinking…")}</div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+          <div class="btw-input-bar">
+            <input id="btwInput" class="btw-input" type="text" placeholder="Ask a side question without interrupting this turn..." value="${escapeHtml(state.btwDraft)}" />
+            <button class="composer-round sm pressable ${hasBtwDraft ? "primary" : ""}" type="button" data-action="btw-send" aria-label="Send side question">
+              ${ICONS.send}
+            </button>
+          </div>
+        </div>
       </div>
     `;
   }
 
   function highlightCode(raw) {
     let html = escapeHtml(raw);
-    html = html.replace(/(".*?"|'.*?')/g, `<span class="tok-str">$1</span>`);
-    html = html.replace(/\b(export|const|let|as|return|import|from|function)\b/g, `<span class="tok-kw">$1</span>`);
+    html = html.replace(/(&quot;.*?&quot;|'.*?')/g, `<span class="tok-str">$1</span>`);
+    html = html.replace(/\b(export|type|interface|const|let|as|return|import|from|function)\b/g, `<span class="tok-kw">$1</span>`);
+    html = html.replace(/\b(ArcadeResult|ArcadeScene|ObsidianTokens|UsageDeck|Float32Array)\b/g, `<span class="tok-type">$1</span>`);
+    html = html.replace(/(^|\s)([a-zA-Z_][\w]*)(?=\s*:)/g, `$1<span class="tok-prop">$2</span>`);
     html = html.replace(/\b(\d+[_.\d]*)\b/g, `<span class="tok-num">$1</span>`);
     return html;
   }
@@ -6258,6 +7932,66 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     `;
   }
 
+  // Shared MonoCode Native KeepAwake Host Control (keep_awake.rs) for Drawer, iPad Sidebar & Settings
+  function renderKeepAwakeControl(scope) {
+    const isOff = state.keepAwakeMode === "off";
+    const meta = KEEP_AWAKE_MODES.find((m) => m.id === state.keepAwakeMode);
+    const open = scope === "settings" ? state.settingsKeepAwakeOpen : state.keepAwakePickerOpen;
+    const workingCount = getWorkingSessions().length;
+    const chipText = isOff ? "Keep Awake · Off" : `Awake · ${meta ? meta.tile : "Agents"}`;
+    const heroTitle = isOff ? "Sleeping normally" : "Awake";
+    const heroSub = isOff
+      ? "Host follows system sleep schedule"
+      : state.keepAwakeMode === "agents"
+        ? (workingCount > 0 ? `While agents work · ${workingCount} active` : "While agents work · Ready")
+        : meta ? meta.name : "While agents work";
+    const toggleAction = scope === "settings" ? "toggle-settings-keepawake" : "toggle-drawer-keepawake";
+
+    return `
+      <div class="${scope === "settings" ? "" : "ka-strip"}">
+        <button class="ka-chip pressable ${!isOff ? "active" : ""}" type="button" data-action="${toggleAction}" aria-expanded="${open}">
+          <span class="ka-chip-left">
+            <span style="display:inline-flex;color:${!isOff ? "var(--mc-diff-add)" : "var(--text-muted)"}">${ICONS.sparkles}</span>
+            <span>${escapeHtml(chipText)}</span>
+          </span>
+          <span class="ka-chip-right tabular">
+            ${!isOff && state.keepAwakeMode === "agents" && workingCount > 0 ? `<span>${workingCount} working</span>` : ""}
+            <span>${open ? ICONS.chevUp : ICONS.chevDown}</span>
+          </span>
+        </button>
+
+        ${open ? `
+          <div class="ka-picker-card" role="dialog" aria-label="Keep host awake mode">
+            <div class="ka-hero">
+              <div style="min-width:0">
+                <div class="ka-hero-title">${heroTitle}</div>
+                <div class="ka-hero-sub">${escapeHtml(heroSub)}</div>
+              </div>
+              <button class="ios-switch ${!isOff ? "on" : ""}" type="button" data-action="toggle-keepawake-power" role="switch" aria-checked="${!isOff}" aria-label="Toggle Keep Awake"></button>
+            </div>
+
+            <div class="ka-tiles-grid" role="radiogroup" aria-label="Keep awake duration">
+              ${KEEP_AWAKE_MODES.map((m) => {
+                const sel = state.keepAwakeMode === m.id;
+                return `
+                  <button type="button" class="ka-tile pressable ${sel ? "active" : ""}" data-action="set-keepawake-mode" data-mode="${m.id}" aria-label="${m.name}">
+                    <span style="display:inline-flex">${ICONS[m.icon]}</span>
+                    <span>${m.tile}</span>
+                  </button>
+                `;
+              }).join("")}
+            </div>
+
+            <div class="ka-foot-row">
+              <span>${escapeHtml(currentHostInfo().name)} · idle sleep guard</span>
+              ${!isOff ? `<button type="button" style="color:var(--text-muted);font-weight:600" data-action="set-keepawake-mode" data-mode="off">Turn off</button>` : `<span>Off</span>`}
+            </div>
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }
+
   /* ========================================================================
      6. WORKSPACE DRAWER / IPAD PERSISTENT SIDEBAR
      ======================================================================== */
@@ -6311,6 +8045,8 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             </div>
           ` : ""}
         </div>
+
+        ${renderKeepAwakeControl("drawer")}
 
         <div class="drawer-filters">
           ${["all", "unread", "working"].map((f) => `
@@ -6781,6 +8517,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
               <button class="btn-secondary pressable" style="flex:1" type="button" data-action="reconnect-host">Reconnect</button>
               <button class="btn-secondary pressable" style="flex:1;color:#FCA5B0" type="button" data-action="disconnect-host">Disconnect</button>
             </div>
+            ${renderKeepAwakeControl("settings")}
           </div>
 
           <div>
@@ -6950,6 +8687,9 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     if (sc && prevScroll > 0) sc.scrollTop = prevScroll;
     lastRenderedScreen = state.screen;
     bindLiveInputs();
+    if (state.screen === "home") {
+      requestAnimationFrame(drawHomeAsciiField);
+    }
   }
 
   function renderDrawerAndSidebar() {
@@ -7075,9 +8815,18 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       });
       ci.addEventListener("input", (e) => {
         const hadDraft = state.composerDraft.trim().length > 0;
+        const hadSlash = state.transcriptLedge === "slash";
         state.composerDraft = e.target.value;
         const hasDraftNow = state.composerDraft.trim().length > 0;
-        if (hadDraft !== hasDraftNow) {
+        const wantsSlash = state.composerDraft.startsWith("/") && !state.composerDraft.includes(" ");
+        if (wantsSlash && !hadSlash) {
+          state.transcriptLedge = "slash";
+          state.popover = null;
+        } else if (!wantsSlash && hadSlash) {
+          state.transcriptLedge = null;
+        }
+        const slashChanged = hadSlash !== (state.transcriptLedge === "slash");
+        if (hadDraft !== hasDraftNow || slashChanged || wantsSlash) {
           const pos = e.target.selectionStart;
           renderContentPane();
           const nextCi = document.getElementById("composerInput");
@@ -7088,9 +8837,41 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         }
       });
       ci.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && state.transcriptLedge === "slash") {
+          state.transcriptLedge = null;
+          renderContentPane();
+          return;
+        }
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           sendComposerMessage();
+        }
+      });
+    }
+
+    const btwInp = document.getElementById("btwInput");
+    if (btwInp) {
+      btwInp.addEventListener("input", (e) => {
+        const had = state.btwDraft.trim().length > 0;
+        state.btwDraft = e.target.value;
+        const hasNow = state.btwDraft.trim().length > 0;
+        if (had !== hasNow) {
+          const pos = e.target.selectionStart;
+          renderContentPane();
+          const nextBtw = document.getElementById("btwInput");
+          if (nextBtw) {
+            nextBtw.focus();
+            nextBtw.setSelectionRange(pos, pos);
+          }
+        }
+      });
+      btwInp.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          state.transcriptLedge = null;
+          renderContentPane();
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          sendBtwMessage();
         }
       });
     }
@@ -7181,10 +8962,18 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       return;
     }
 
+    // Close /btw floating sheet when clicking outside panel
+    if (e.target.id === "btwBackdrop") {
+      state.transcriptLedge = null;
+      renderContentPane();
+      return;
+    }
+
     // Open inline file diff chip inside transcript
     const diffChip = e.target.closest("[data-open-diff]");
     if (diffChip) {
       state.activeDiffPath = diffChip.getAttribute("data-open-diff");
+      state.transcriptLedge = null;
       state.activeSheet = "diff";
       renderAll();
       return;
@@ -7199,9 +8988,19 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
 
     const actEl = e.target.closest("[data-action]");
     if (!actEl) {
-      // Dismiss open popovers on outside click
+      // Dismiss open popovers / floating ledges on outside click
+      let changed = false;
       if (state.popover && !e.target.closest(".popover-menu")) {
         state.popover = null;
+        changed = true;
+      }
+      if ((state.transcriptLedge === "context" || state.transcriptLedge === "slash")
+          && !e.target.closest(".context-popover-card")
+          && !e.target.closest(".slash-popover")) {
+        state.transcriptLedge = null;
+        changed = true;
+      }
+      if (changed) {
         renderContentPane();
         renderDrawerAndSidebar();
       }
@@ -7215,6 +9014,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       "open-session-agents", "toggle-row-actions", "rename-session", "delete-session",
       "toggle-stage-file", "stage-all", "unstage-all", "toggle-star", "stop-working",
       "skip-working", "open-child-agent", "stop-single-agent", "approve-decision",
+      "cycle-usage-strip",
     ].includes(action)) {
       e.stopPropagation();
     }
@@ -7223,21 +9023,25 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       case "open-drawer":
         state.drawerOpen = true;
         state.popover = null;
+        state.transcriptLedge = null;
         renderAll();
         break;
       case "open-settings":
         state.drawerOpen = false;
         state.popover = null;
+        state.transcriptLedge = null;
         state.activeSheet = "settings";
         renderAll();
         break;
       case "open-models":
         state.popover = null;
+        state.transcriptLedge = null;
         state.activeSheet = "models";
         renderAll();
         break;
       case "open-agents":
         state.popover = null;
+        state.transcriptLedge = null;
         state.activeSheet = "agents";
         renderAll();
         break;
@@ -7800,6 +9604,143 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         state.openAfterStarting = state.openAfterStarting === "Session" ? "Stay on Home" : "Session";
         renderActiveSheet();
         break;
+
+      // MonoCode Native Slash Commands, Ledge Shelves, ContextMeter, /btw, KeepAwake & UsageStrip
+      case "toggle-slash-pop":
+        setTranscriptLedge("slash");
+        renderContentPane();
+        break;
+      case "pick-slash":
+        runSlashCommand(actEl.getAttribute("data-cmd"));
+        break;
+      case "toggle-changes-shelf":
+        setTranscriptLedge("changes");
+        renderContentPane();
+        break;
+      case "shelf-keep-all":
+        state.savedChangedFilesBackup = state.changedFiles.map((f) => ({ ...f }));
+        state.shelfStatus = "kept";
+        state.transcriptLedge = null;
+        showToast(`Kept ${state.changedFiles.length} changed files`, "emerald");
+        renderAll();
+        break;
+      case "shelf-undo-all":
+        state.savedChangedFilesBackup = state.changedFiles.map((f) => ({ ...f }));
+        state.shelfStatus = "undone";
+        state.transcriptLedge = null;
+        showToast(`Reverted ${state.changedFiles.length} changed files`, "amber");
+        renderAll();
+        break;
+      case "restore-shelf-changes":
+        if (state.savedChangedFilesBackup) {
+          state.changedFiles = state.savedChangedFilesBackup.map((f) => ({ ...f }));
+        }
+        state.shelfStatus = "active";
+        state.transcriptLedge = "changes";
+        showToast("Restored 4 changed files", "emerald");
+        renderAll();
+        break;
+      case "shelf-review":
+        state.transcriptLedge = null;
+        navigateTo("changes");
+        break;
+      case "toggle-context-pop":
+        setTranscriptLedge("context");
+        renderContentPane();
+        break;
+      case "toggle-btw-sheet":
+        setTranscriptLedge("btw");
+        renderContentPane();
+        if (state.transcriptLedge === "btw") {
+          setTimeout(() => {
+            const inp = document.getElementById("btwInput");
+            if (inp) inp.focus();
+          }, 30);
+        }
+        break;
+      case "close-btw-sheet":
+        state.transcriptLedge = null;
+        renderContentPane();
+        break;
+      case "cycle-btw-model":
+        state.btwModel = state.btwModel === "Haiku 5" ? "Gemini 4 Flash" : "Haiku 5";
+        showToast(`/btw model: ${state.btwModel}`);
+        renderContentPane();
+        break;
+      case "btw-new-thread": {
+        const nid = "btw-" + Date.now();
+        state.btwThreads.push({ id: nid, title: "New question", status: "draft", messages: [] });
+        state.btwActiveId = nid;
+        state.btwDraft = "";
+        renderContentPane();
+        setTimeout(() => {
+          const inp = document.getElementById("btwInput");
+          if (inp) inp.focus();
+        }, 20);
+        break;
+      }
+      case "btw-send":
+        sendBtwMessage();
+        break;
+      case "toggle-msg-metrics": {
+        const midx = Number(actEl.getAttribute("data-msg-idx"));
+        const target = state.activeChildAgentId
+          ? state.agents.find((a) => a.id === state.activeChildAgentId)
+          : activeSession();
+        if (target && target.messages[midx]) {
+          target.messages[midx].metricsExpanded = !target.messages[midx].metricsExpanded;
+        }
+        renderContentPane();
+        break;
+      }
+      case "cycle-effort-quick": {
+        const mod = currentModel();
+        const idx = mod.efforts.indexOf(state.effort);
+        state.effort = mod.efforts[(idx + 1) % mod.efforts.length];
+        state.effortWhisper = null;
+        showToast(`Effort: ${EFFORT_LABELS[state.effort]?.full || state.effort}`);
+        renderAll();
+        break;
+      }
+      case "cycle-access-quick": {
+        const order = ["supervised", "auto-accept-edits", "auto", "full-access"];
+        const next = order[(order.indexOf(state.accessMode) + 1) % order.length];
+        state.accessMode = next;
+        showToast(next === "full-access" ? "Full access enabled" : `Access: ${next}`, next === "full-access" ? "amber" : "neutral");
+        renderAll();
+        break;
+      }
+      case "toggle-drawer-keepawake":
+        state.keepAwakePickerOpen = !state.keepAwakePickerOpen;
+        state.popover = null;
+        renderDrawerAndSidebar();
+        break;
+      case "toggle-settings-keepawake":
+        state.settingsKeepAwakeOpen = !state.settingsKeepAwakeOpen;
+        renderActiveSheet();
+        break;
+      case "toggle-keepawake-power":
+        state.keepAwakeMode = state.keepAwakeMode === "off" ? "agents" : "off";
+        showToast(state.keepAwakeMode === "off" ? "Keep Awake off" : "Keep Awake · While agents work", state.keepAwakeMode === "off" ? "neutral" : "emerald");
+        renderAll();
+        break;
+      case "set-keepawake-mode": {
+        const mode = actEl.getAttribute("data-mode");
+        state.keepAwakeMode = mode;
+        const m = KEEP_AWAKE_MODES.find((x) => x.id === mode);
+        showToast(mode === "off" ? "Keep Awake off" : `Keep Awake · ${m ? m.name : mode}`, mode === "off" ? "neutral" : "emerald");
+        renderAll();
+        break;
+      }
+      case "cycle-usage-strip": {
+        const cur = state.usageTab === "overview" ? "codex" : state.usageTab;
+        const next = USAGE_STRIP_ORDER[(USAGE_STRIP_ORDER.indexOf(cur) + 1) % USAGE_STRIP_ORDER.length];
+        state.usageTab = next;
+        state.selectedSparkIdx = null;
+        state.selectedHeatmapCell = null;
+        renderAll();
+        break;
+      }
       default:
         break;
     }
@@ -7885,6 +9826,9 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     state.viewport = btn.getAttribute("data-val");
     if (state.viewport === "ipad") state.drawerOpen = false;
     renderAll();
+    if (state.screen === "home") {
+      setTimeout(drawHomeAsciiField, 410);
+    }
   });
   document.getElementById("wbHostSeg").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-val]");
@@ -7927,6 +9871,34 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     renderAll();
   });
 
+  document.getElementById("wbOpenBtwBtn").addEventListener("click", () => {
+    state.activeSessionId = "sess-1";
+    state.activeChildAgentId = null;
+    state.drawerOpen = false;
+    state.activeSheet = null;
+    state.popover = null;
+    state.screen = "transcript";
+    state.transcriptLedge = state.transcriptLedge === "btw" ? null : "btw";
+    renderAll();
+  });
+
+  document.getElementById("wbToggleChangesShelfBtn").addEventListener("click", () => {
+    state.activeSessionId = "sess-1";
+    state.activeChildAgentId = null;
+    state.drawerOpen = false;
+    state.activeSheet = null;
+    state.popover = null;
+    state.screen = "transcript";
+    if (state.shelfStatus !== "active") {
+      if (state.savedChangedFilesBackup) {
+        state.changedFiles = state.savedChangedFilesBackup.map((f) => ({ ...f }));
+      }
+      state.shelfStatus = "active";
+    }
+    state.transcriptLedge = state.transcriptLedge === "changes" ? null : "changes";
+    renderAll();
+  });
+
   document.getElementById("wbResetBtn").addEventListener("click", () => {
     const keepScreen = state.screen;
     state = createInitialState();
@@ -7935,6 +9907,35 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     renderAll();
   });
 
+  // Live 1Hz clocks for SubagentDock elapsed timer & ContextMeter cache TTL (targeted DOM update, zero re-render!)
+  setInterval(() => {
+    if (state.agentsWorking) {
+      state.subagentElapsedSec++;
+      document.querySelectorAll('[data-live-clock="subagent"]').forEach((el) => {
+        el.textContent = formatElapsedClock(state.subagentElapsedSec);
+      });
+    }
+    if (state.cacheExpiresSec > 0) {
+      state.cacheExpiresSec--;
+      const text = formatCacheLifetime(state.cacheExpiresSec);
+      const warn = state.cacheExpiresSec < 60;
+      document.querySelectorAll('[data-live-clock="cache-ttl"]').forEach((el) => {
+        el.textContent = text;
+        el.classList.toggle("warn", warn);
+      });
+    }
+  }, 1000);
+
+  // Subtle braille spinner ticker for live working sessions on Sessions screen
+  let sessionSpinnerTick = 0;
+  setInterval(() => {
+    if (!state.agentsWorking || state.screen !== "sessions") return;
+    sessionSpinnerTick = (sessionSpinnerTick + 1) % BRAILLE_FRAMES.length;
+    document.querySelectorAll('[data-live-spinner="session"]').forEach((el) => {
+      el.textContent = BRAILLE_FRAMES[sessionSpinnerTick];
+    });
+  }, 110);
+
   // Boot directly on Home (or respect URL query params for fast A/B testing!)
   const params = new URLSearchParams(window.location.search);
   const pSurface = params.get("surface");
@@ -7942,14 +9943,24 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
   const pViewport = params.get("viewport");
   const pSheet = params.get("sheet");
   const pHost = params.get("host");
+  const pLedge = params.get("ledge");
+  const pKeepAwake = params.get("keepawake");
   if (pSurface === "bento" || pSurface === "frameless") state.surface = pSurface;
   if (pHeatmap === "cobalt" || pHeatmap === "platinum") state.heatmapTone = pHeatmap;
   if (pViewport === "ipad" || pViewport === "iphone") state.viewport = pViewport;
   if (pHost === "offline" || pHost === "tailscale" || pHost === "quic") state.hostMode = pHost;
+  if (pKeepAwake === "open") {
+    state.keepAwakePickerOpen = true;
+    state.settingsKeepAwakeOpen = true;
+  }
 
   const startScreen = params.get("screen");
   if (startScreen && ["home", "sessions", "transcript", "usage", "changes", "mono", "drawer", "models", "settings"].includes(startScreen)) {
-    navigateTo(startScreen, { openAgentsSheet: pSheet === "agents" });
+    navigateTo(startScreen, { openAgentsSheet: pSheet === "agents", keepLedge: Boolean(pLedge) });
+    if (pLedge && ["changes", "context", "btw", "slash"].includes(pLedge)) {
+      state.transcriptLedge = pLedge;
+      renderAll();
+    }
   } else {
     renderAll();
   }
