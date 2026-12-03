@@ -47,7 +47,7 @@ import {
   isEditTool,
 } from "../src/integrations/harness/core/preview";
 import type { AppRelay, AppResponse } from "./app-relay";
-import type { HostEngine } from "./engine";
+import type { HostEngine, SteerOutcome } from "./engine";
 import { isChatsProjectId, type OrchestrationAgentRecord } from "./store";
 import { createHostWorktree, hostWorktrees } from "./git-worktrees";
 
@@ -170,13 +170,13 @@ agents.prompt {name, prompt, mode?}
 agents.wait {names?, until?, timeoutSeconds?}
   Returns unreported events (finished, stopped, failed, usageLimited, blocked), waiting up to timeoutSeconds (default 30, max 45) for the first one. until filters by resulting state: idle, blocked, stopped, failed, usageLimited. Returned events are not sent again as a wake-up. matched:false means it timed out.
 agents.approve {name, requestId?, decision}
-  decision: allow, session, or deny. requestId defaults to the agent's only pending approval.
+  decision: allow (this request only), session or deny. session also allows, for the rest of the agent's session, what the request's sessionAllows lists (for claude usually that exact command or its prefix, so a different command asks again); a request whose decisions do not list session takes it as allow. requestId defaults to the agent's only pending approval.
 agents.answer {name, requestId?, answers | skip:true}
   answers: one array of chosen option labels or free text per question item.
 agents.stop {name}
   Stop its running turn and hold its queued messages.
 agents.open {name}
-  Select its tab on an attached desktop, if one is following this session.
+  Select its tab on the desktop that follows this session, if one does (opened:false with a note otherwise). agents.start with reveal:true does the same once the agent starts.
 agents.close {name}
   Stop it and archive its session. agents.read can still read it; the other actions cannot reach it. Its worktree and branch stay; remove them with git when merged.
 
@@ -228,7 +228,7 @@ export function workerContext(
 ): string {
   const place = branch ? `${checkout} (branch ${branch})` : checkout;
   const modeNote = readOnly
-    ? " Work in read-only mode: inspect without modifying files."
+    ? " Work in read-only mode: inspect without modifying files. MonoCode denies every approval you ask for."
     : "";
   return `You are agent \`${name}\`, started by an orchestrator session in MonoCode. Your checkout is ${place}. Other agents may work in parallel in their own checkouts; touch only what your task needs.${modeNote} Do not push, open pull requests or deploy. The orchestrator reads your final message as your report.`;
 }
@@ -241,6 +241,8 @@ type PendingRequest = {
   detail: string;
   toolKind?: string;
   canRemember?: boolean;
+  /** What "session" allows for the rest of the agent's session. */
+  remembers?: string[];
   items?: unknown[];
   questionPrompt?: QuestionPrompt;
 };
@@ -269,7 +271,13 @@ type AgentEvent = {
   at: number;
   report: string;
   elapsed?: number;
+  /** Why it happened, when MonoCode knows (the host restarted). */
+  note?: string;
 };
+
+/** How much of an agent's report a saved event keeps. */
+const SAVED_REPORT_CHARS = 8_000;
+export const HOST_RESTARTED = "MonoCode Host restarted";
 
 type Watch = {
   state: AgentState;
@@ -292,6 +300,15 @@ type LeadRuntime = {
   heldWakeups: boolean;
   delivering: boolean;
   retryTimer?: ReturnType<typeof setTimeout>;
+  /** Updates steered into a running lead turn that the agent has not taken
+   *  yet, by steer command ID. They go back to the mailbox if it never does. */
+  inFlight: Map<string, AgentEvent[]>;
+  /** A run whose agent refused a steered update: later updates wait for the
+   *  turn to end and go out as a new turn. */
+  noSteerRunId?: string;
+  /** The lead's answered turns at the last wake-up. More since then means it
+   *  is responding to its updates, so the wake-up budget starts over. */
+  seenTurns: number;
 };
 
 type FollowUpQueue = {
@@ -422,6 +439,8 @@ function formatRequestJson(request: PendingRequest): Record<string, unknown> {
     out.decisions = request.canRemember
       ? ["allow", "session", "deny"]
       : ["allow", "deny"];
+    if (request.canRemember && request.remembers?.length)
+      out.sessionAllows = request.remembers;
   }
   return out;
 }
@@ -441,6 +460,7 @@ function formatEventJson(
     out.elapsedSeconds = Math.floor(event.elapsed / 1_000);
   if (event.kind.type === "failed")
     out.error = limitText(event.kind.error, 2_000);
+  if (event.note) out.note = event.note;
   if (event.kind.type === "blocked")
     out.needsInput = formatRequestJson(event.kind.request);
   if (event.report) {
@@ -480,7 +500,7 @@ export function wakeMessage(
         line = `${event.name} finished its turn${elapsed}.`;
         break;
       case "stopped":
-        line = `${event.name} was stopped${elapsed}.`;
+        line = `${event.name} was stopped${elapsed}${event.note ? ` (${event.note})` : ""}.`;
         break;
       case "failed":
         line = `${event.name} failed${elapsed}: ${limitText(event.kind.error.trim(), 600)}`;
@@ -554,7 +574,8 @@ function extractPendingRequests(session: Session): PendingRequest[] {
         title: title.slice(0, 500),
         detail: detail && detail !== title ? detail.slice(0, 4_000) : "",
         toolKind: block.tool?.kind,
-        canRemember: false,
+        canRemember: block.approval.canRemember === true,
+        remembers: block.approval.remembers ?? [],
       });
     }
   }
@@ -623,6 +644,40 @@ function observeHostSession(
     held,
     hasCompletedTurn,
   };
+}
+
+/** Turns the agent answered with text. Steered messages join their turn. */
+export function answeredTurns(session: Session): number {
+  let answered = 0;
+  let open = false;
+  let counted = false;
+  for (const block of session.blocks) {
+    if (block.role === "user" && !block.draft && block.sentAt == null) {
+      open = true;
+      counted = false;
+    } else if (
+      open &&
+      !counted &&
+      block.role === "assistant" &&
+      block.text.trim()
+    ) {
+      answered += 1;
+      counted = true;
+    }
+  }
+  return answered;
+}
+
+/** Harnesses whose read-only agent runs with read-only tools (plan intent),
+ *  as it does on the desktop: Pi and OMP ask for no approvals that MonoCode
+ *  could deny, so only their tool list keeps them from changing files. */
+const PLAN_READ_ONLY = new Set<string>(["pi", "omp"]);
+
+function agentIntent(
+  readOnly: boolean | undefined,
+  harness: string,
+): { intent?: "plan" } {
+  return readOnly && PLAN_READ_ONLY.has(harness) ? { intent: "plan" } : {};
 }
 
 function finalMessageOf(session: Session): string {
@@ -1022,6 +1077,8 @@ export type HostOrchestrationOptions = {
   appCli: () => string;
   relay?: AppRelay;
   onWorktreeChanged?: () => void;
+  /** How long after start-up a lead hears about agents the restart stopped. */
+  restartWakeDelayMs?: number;
 };
 
 /**
@@ -1042,6 +1099,10 @@ export class HostOrchestration {
   private readonly stopListening: () => void;
   private nextWaitId = 1;
   private closed = false;
+  /** What was last written for each lead's mailbox and each agent's queue. */
+  private savedMailboxes = new Map<string, string | null>();
+  private savedQueues = new Map<string, string | null>();
+  private restartTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly options: HostOrchestrationOptions) {
     this.reconcileAfterRestart();
@@ -1066,6 +1127,12 @@ export class HostOrchestration {
         if (rt) rt.heldWakeups = false;
       },
       prepareSend: (session, command) => this.prepareSend(session, command),
+      onSteerOutcome: (sessionId, commandId, outcome) =>
+        this.onSteerOutcome(sessionId, commandId, outcome),
+      // Only leads get the network allowance, as on the desktop: an ordinary
+      // thread's first agents.start may still need the user's approval.
+      controlsAgents: (sessionId) =>
+        !!this.options.engine.store.orchestrationLead(sessionId)?.enabled,
     });
     this.options.relay?.setHandler((call) => this.handleAppCall(call));
     this.stopListening = this.options.engine.store.onSessionChange((id) =>
@@ -1074,7 +1141,9 @@ export class HostOrchestration {
   }
 
   close(): void {
+    this.persist();
     this.closed = true;
+    clearTimeout(this.restartTimer);
     this.stopListening();
     this.options.relay?.setHandler(undefined);
     this.options.engine.setHooks(undefined);
@@ -1094,6 +1163,7 @@ export class HostOrchestration {
   }
 
   private notifyChange(leadSessionId: string): void {
+    this.persist();
     for (const listener of this.listeners) {
       try {
         listener(leadSessionId);
@@ -1106,19 +1176,55 @@ export class HostOrchestration {
   private leadRuntime(leadId: string): LeadRuntime {
     let rt = this.leads.get(leadId);
     if (!rt) {
-      rt = { mailbox: [], waits: [], heldWakeups: false, delivering: false };
+      rt = {
+        mailbox: [],
+        waits: [],
+        heldWakeups: false,
+        delivering: false,
+        inFlight: new Map(),
+        seenTurns: 0,
+      };
       this.leads.set(leadId, rt);
     }
     return rt;
   }
 
-  /** Reconcile persisted open agents after a host restart: running/queued
-   * sessions do not survive restarts and read as stopped without phantom wake-ups. */
+  /** Reconcile persisted open agents after a host restart. Undelivered
+   * events, held wake-ups and queued follow-ups come back; agents whose turn
+   * the restart stopped are reported to their lead, which can resume them. */
   private reconcileAfterRestart(): void {
     const store = this.options.engine.store;
     const now = Date.now();
+    for (const lead of store.orchestrationLeads()) {
+      const saved = store.orchestrationRuntime(lead.sessionId);
+      if (!saved) continue;
+      let mailbox: unknown = [];
+      try {
+        mailbox = saved.mailbox ? JSON.parse(saved.mailbox) : [];
+      } catch {
+        mailbox = [];
+      }
+      if ((Array.isArray(mailbox) && mailbox.length) || saved.heldWakeups) {
+        const rt = this.leadRuntime(lead.sessionId);
+        rt.mailbox = Array.isArray(mailbox) ? (mailbox as AgentEvent[]) : [];
+        rt.heldWakeups = saved.heldWakeups;
+      }
+    }
     for (const record of store.orchestrationAgents()) {
       if (record.status === "closed") continue;
+      if (record.queue) {
+        try {
+          const queue = JSON.parse(record.queue) as { messages?: unknown };
+          const messages = Array.isArray(queue.messages)
+            ? queue.messages.filter((m): m is string => typeof m === "string")
+            : [];
+          // Held: the turn they waited behind is gone; the lead resumes it.
+          if (messages.length)
+            this.queues.set(record.agentSessionId, { messages, held: true });
+        } catch {
+          /* unreadable queue */
+        }
+      }
       let session: HostSession | undefined;
       try {
         session = store.session(record.agentSessionId);
@@ -1134,13 +1240,34 @@ export class HostOrchestration {
       }
       const obs = observeHostSession(session, 0, false);
       let state = classify(obs);
-      if (
+      const interrupted =
         (record.status === "running" ||
           record.status === "queued" ||
           record.status === "blocked") &&
-        session.status !== "running"
-      ) {
-        if (state === "idle") state = "stopped";
+        session.status !== "running";
+      if (interrupted && state !== "failed" && state !== "usageLimited")
+        state = "stopped";
+      if (interrupted && store.orchestrationLead(record.leadSessionId)?.enabled) {
+        const rt = this.leadRuntime(record.leadSessionId);
+        // Its requests ended with the turn; what it reported before stays.
+        rt.mailbox = rt.mailbox.filter(
+          (event) =>
+            event.sessionId !== record.agentSessionId ||
+            event.kind.type !== "blocked",
+        );
+        rt.mailbox.push({
+          sessionId: record.agentSessionId,
+          name: record.name,
+          kind:
+            state === "failed"
+              ? { type: "failed", error: obs.error ?? HOST_RESTARTED }
+              : state === "usageLimited"
+                ? { type: "usageLimited" }
+                : { type: "stopped" },
+          at: now,
+          report: tailText(finalMessageOf(session.session), SAVED_REPORT_CHARS),
+          note: HOST_RESTARTED,
+        });
       }
       const status = toAgentStatus(state);
       if (status !== record.status) {
@@ -1156,6 +1283,63 @@ export class HostOrchestration {
         since: record.updatedAt || now,
         quietStop: false,
       });
+    }
+    // Leads hear what they missed once the host is serving again.
+    if ([...this.leads.values()].some((rt) => rt.mailbox.length)) {
+      this.restartTimer = setTimeout(() => {
+        for (const leadId of [...this.leads.keys()])
+          this.deliverAgentEvents(leadId);
+      }, this.options.restartWakeDelayMs ?? 2_000);
+      this.restartTimer.unref?.();
+    }
+  }
+
+  /** Writes each lead's undelivered events and wake-up hold, and each agent's
+   * queued follow-ups, when they changed, so a host restart keeps them. */
+  private persist(): void {
+    if (this.closed) return;
+    const store = this.options.engine.store;
+    for (const [leadId, rt] of this.leads) {
+      // An update in flight may not have reached the agent; a duplicate
+      // after a restart is better than a lost one.
+      const events = [...[...rt.inFlight.values()].flat(), ...rt.mailbox];
+      // Events do not change once made, so their identities tell whether the
+      // mailbox did; this runs on every session change.
+      const key = `${rt.heldWakeups}:${events
+        .map((event) => `${event.sessionId}/${event.kind.type}/${event.at}`)
+        .join(",")}`;
+      if (this.savedMailboxes.get(leadId) === key) continue;
+      const mailbox = events.length ? JSON.stringify(events) : null;
+      try {
+        store.saveOrchestrationRuntime(leadId, mailbox, rt.heldWakeups);
+        this.savedMailboxes.set(leadId, key);
+      } catch {
+        /* lead deleted */
+      }
+    }
+    for (const [agentId, queue] of this.queues) {
+      const key = queue.messages.length
+        ? `${queue.held}:${queue.messages.length}:${queue.messages[0].length}:${queue.messages.at(-1)!.length}`
+        : null;
+      if (this.savedQueues.get(agentId) === key) continue;
+      const saved = queue.messages.length
+        ? JSON.stringify({ messages: queue.messages, held: queue.held })
+        : null;
+      try {
+        store.saveOrchestrationQueue(agentId, saved);
+        this.savedQueues.set(agentId, key);
+      } catch {
+        /* agent deleted */
+      }
+    }
+    for (const [agentId, saved] of this.savedQueues) {
+      if (this.queues.has(agentId) || saved === null) continue;
+      try {
+        store.saveOrchestrationQueue(agentId, null);
+      } catch {
+        /* agent deleted */
+      }
+      this.savedQueues.set(agentId, null);
     }
   }
 
@@ -1566,6 +1750,7 @@ export class HostOrchestration {
     const rt = this.leadRuntime(leadSessionId);
     rt.heldWakeups = true;
     rt.mailbox = [];
+    rt.inFlight.clear();
     clearTimeout(rt.retryTimer);
     rt.retryTimer = undefined;
 
@@ -1649,7 +1834,20 @@ export class HostOrchestration {
     requestId: string;
     action: string;
     input: Record<string, unknown>;
-  }): Promise<AppResponse | null> {
+  }): Promise<AppResponse | null | { forward: Record<string, unknown> }> {
+    try {
+      return await this.dispatchAppCall(call);
+    } finally {
+      this.persist();
+    }
+  }
+
+  private async dispatchAppCall(call: {
+    sessionId: string;
+    requestId: string;
+    action: string;
+    input: Record<string, unknown>;
+  }): Promise<AppResponse | null | { forward: Record<string, unknown> }> {
     const { sessionId, requestId, action, input } = call;
     const store = this.options.engine.store;
     let caller: HostSession;
@@ -1782,8 +1980,9 @@ export class HostOrchestration {
         const name = String(input.name);
         const agent = this.openAgentNamed(caller.session.id, name);
         if (this.options.relay?.hasActivePoller(caller.session.id)) {
-          // Forward to the actively polling desktop so it can reveal the tab.
-          return null;
+          // The following desktop reveals the tab; the host session ID finds
+          // the agent there before its roster has caught up.
+          return { forward: { name, sessionId: agent.agentSessionId } };
         }
         return {
           ok: true,
@@ -2032,6 +2231,7 @@ export class HostOrchestration {
         status: "queued",
         checkout,
         branch: branch ?? undefined,
+        ...(readOnly ? { readOnly: true } : {}),
         createdAt: now,
         updatedAt: now,
       });
@@ -2050,6 +2250,7 @@ export class HostOrchestration {
         text: prompt,
         context: workerContext(name, checkout, branch, readOnly),
         appAccess: false,
+        ...agentIntent(readOnly, harness),
       });
 
       const result: Record<string, unknown> = {
@@ -2066,6 +2267,13 @@ export class HostOrchestration {
       };
       store.recordOrchestrationReceipt(leadId, requestId, fp, result);
       this.notifyChange(leadId);
+      if (input.reveal === true && this.options.relay?.hasActivePoller(leadId))
+        this.options.relay.forward(
+          leadId,
+          `${requestId.slice(0, 100)}-reveal`,
+          "agents.open",
+          { name, sessionId: createdSessionId },
+        );
       return { ok: true, result };
     } catch (error) {
       // Rollback any newly created child session or worktree on failure.
@@ -2309,9 +2517,11 @@ export class HostOrchestration {
           ? { resolvedModel }
           : {}),
         ...(effort ? { effort } : {}),
-        ...(value?.session.runtimeMode
-          ? { runtimeMode: value.session.runtimeMode }
-          : {}),
+        ...(row.readOnly
+          ? { runtimeMode: "read-only" }
+          : value?.session.runtimeMode
+            ? { runtimeMode: value.session.runtimeMode }
+            : {}),
         state,
         ...(since > 0 ? { since } : {}),
         checkout: value?.session.cwd ?? row.checkout,
@@ -2485,6 +2695,7 @@ export class HostOrchestration {
         sessionId: agent.agentSessionId,
         text: prompt,
         appAccess: false,
+        ...agentIntent(agent.readOnly, value.session.harness),
       });
       return { name, sessionId: agent.agentSessionId, delivered: "turn" };
     }
@@ -2597,7 +2808,8 @@ export class HostOrchestration {
       name,
       sessionId: agent.agentSessionId,
       requestId: target.id,
-      decided: decision,
+      // An agent that cannot remember a request takes "session" as allow.
+      decided: decision === "session" && !target.canRemember ? "allow" : decision,
     };
   }
 
@@ -2658,6 +2870,7 @@ export class HostOrchestration {
     if (rt && rt.mailbox.length > 0) {
       this.deliverAgentEvents(sessionId);
     }
+    this.persist();
   }
 
   private observeAgent(record: OrchestrationAgentRecord): void {
@@ -2669,6 +2882,10 @@ export class HostOrchestration {
       this.onSessionDeleted(record.agentSessionId);
       return;
     }
+
+    // A read-only agent changes nothing: as on the desktop, each approval it
+    // asks for is denied at once, without waking its lead.
+    if (record.readOnly && this.denyApprovals(value)) return;
 
     const queue = this.queues.get(record.agentSessionId);
     const obs = observeHostSession(
@@ -2698,6 +2915,7 @@ export class HostOrchestration {
           sessionId: record.agentSessionId,
           text: nextPrompt,
           appAccess: false,
+          ...agentIntent(record.readOnly, value.session.harness),
         });
         return;
       } catch {
@@ -2753,7 +2971,8 @@ export class HostOrchestration {
           name: record.name,
           kind,
           at: now,
-          report: settled ? report : "",
+          // As much as any update or agents.wait shows; agents.read has all.
+          report: settled ? tailText(report, SAVED_REPORT_CHARS) : "",
           elapsed: settled ? elapsed : undefined,
         });
       }
@@ -2765,6 +2984,34 @@ export class HostOrchestration {
     }
 
     this.notifyChange(record.leadSessionId);
+  }
+
+  /** Denies a read-only agent's pending approvals; true when there were any. */
+  private denyApprovals(value: HostSession): boolean {
+    const runId = value.runId;
+    if (value.status !== "running" || !runId) return false;
+    const approvals = extractPendingRequests(value.session).filter(
+      (request) => request.kind === "approval",
+    );
+    if (approvals.length === 0) return false;
+    const sessionId = value.session.id;
+    queueMicrotask(() => {
+      for (const request of approvals) {
+        try {
+          this.options.engine.command({
+            type: "approve",
+            commandId: `orch:read-only:${sessionId}:${runId}:${request.id}`,
+            sessionId,
+            runId,
+            requestId: request.requestId,
+            decision: "deny",
+          });
+        } catch {
+          /* decided or settled meanwhile */
+        }
+      }
+    });
+    return true;
   }
 
   private dropAnswered(leadId: string): void {
@@ -2840,6 +3087,11 @@ export class HostOrchestration {
   }
 
   private deliverAgentEvents(leadId: string): void {
+    this.deliverAgentEventsNow(leadId);
+    this.persist();
+  }
+
+  private deliverAgentEventsNow(leadId: string): void {
     if (this.closed) return;
     this.dropAnswered(leadId);
     const rt = this.leads.get(leadId);
@@ -2858,12 +3110,23 @@ export class HostOrchestration {
       return;
     }
     if (lead.archived || lead.session.usageLimit) return;
+    // As on the desktop, the budget caps a lead that is woken but never
+    // answers; one that keeps answering its updates is not cut off mid-run.
+    const answered = answeredTurns(lead.session);
+    if (answered > rt.seenTurns && leadRecord.wakeups > 0) {
+      store.upsertOrchestrationLead(leadId, { wakeups: 0 });
+      leadRecord.wakeups = 0;
+    }
+    rt.seenTurns = answered;
     if (leadRecord.wakeups >= MAX_WAKEUPS) return;
 
     const harness = lead.session.harness as RemoteProvider;
     const running = lead.status === "running";
     const canSteerRunning =
-      running && !!lead.runId && this.options.engine.canSteer(harness);
+      running &&
+      !!lead.runId &&
+      lead.runId !== rt.noSteerRunId &&
+      this.options.engine.canSteer(harness);
 
     if (running && !canSteerRunning) {
       // Wait for the lead's current turn to finish; onSessionChange retries.
@@ -2880,15 +3143,22 @@ export class HostOrchestration {
     try {
       store.upsertOrchestrationLead(leadId, { wakeups: nextWakeups });
       if (canSteerRunning && lead.runId) {
-        this.options.engine.command({
-          type: "steer",
-          commandId: `orch:wake:${leadId}:${randomUUID()}`,
-          sessionId: leadId,
-          runId: lead.runId,
-          text,
-          internal: true,
-          origin: "orchestration",
-        });
+        const commandId = `orch:wake:${leadId}:${randomUUID()}`;
+        rt.inFlight.set(commandId, events);
+        try {
+          this.options.engine.command({
+            type: "steer",
+            commandId,
+            sessionId: leadId,
+            runId: lead.runId,
+            text,
+            internal: true,
+            origin: "orchestration",
+          });
+        } catch (error) {
+          rt.inFlight.delete(commandId);
+          throw error;
+        }
       } else {
         this.options.engine.command({
           type: "send",
@@ -2915,6 +3185,43 @@ export class HostOrchestration {
     } finally {
       rt.delivering = false;
     }
+  }
+
+  /** A steered update the lead's agent never took goes back to the mailbox:
+   * after a stop it waits for the user, otherwise it goes out again (as a new
+   * turn once the current one ends). */
+  private onSteerOutcome(
+    leadId: string,
+    commandId: string,
+    outcome: SteerOutcome,
+  ): void {
+    const rt = this.leads.get(leadId);
+    const events = rt?.inFlight.get(commandId);
+    if (!rt || !events) return;
+    rt.inFlight.delete(commandId);
+    if (outcome === "delivered" || this.closed) return;
+    const settled = new Set(
+      events.map((event) => `${event.sessionId}:${event.kind.type}:${event.at}`),
+    );
+    rt.mailbox = [
+      ...events,
+      ...rt.mailbox.filter(
+        (event) =>
+          !settled.has(`${event.sessionId}:${event.kind.type}:${event.at}`),
+      ),
+    ];
+    if (outcome === "stopped") {
+      rt.heldWakeups = true;
+      this.persist();
+      return;
+    }
+    try {
+      const lead = this.options.engine.store.session(leadId);
+      if (lead.status === "running" && lead.runId) rt.noSteerRunId = lead.runId;
+    } catch {
+      return;
+    }
+    queueMicrotask(() => this.deliverAgentEvents(leadId));
   }
 
   private openAgentNamed(

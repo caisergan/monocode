@@ -403,6 +403,9 @@ export type Block = {
   approval?: {
     requestId: number;
     decided?: "allow" | "deny" | "cancelled";
+    /** The agent can allow this request for the rest of its session. */
+    canRemember?: boolean;
+    remembers?: string[];
   };
   /** Inner activity of a delegated run. Present on Agent/Task tool blocks. */
   agentRun?: AgentRunMeta;

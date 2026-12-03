@@ -33,9 +33,10 @@ const {
   bindHermesSession,
   respondHermesApproval,
   sendHermesTurn,
+  steerHermesTurn,
   stopHermesSession,
 } = await import("./hermes");
-import type { HarnessEvent } from "../../core/types";
+import { TurnNotReadyError, type HarnessEvent } from "../../core/types";
 
 const parse = () => sent.map((line) => JSON.parse(line));
 
@@ -266,6 +267,128 @@ describe("Hermes live ACP sequence", () => {
 
     await turn;
     await stopHermesSession("hermes-live-permission");
+  });
+
+  it("allows a request for the session with Hermes's always option", async () => {
+    const events: HarnessEvent[] = [];
+    const turn = sendHermesTurn({
+      sessionId: "hermes-live-always",
+      cwd: "/repo",
+      model: "hermes:nous:hermes-4",
+      runtimeMode: "supervised",
+      text: "run tests",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+    await initialize();
+    await newSession();
+    await waitFor(
+      () => parse().some((message) => message.method === "session/set_mode"),
+      "session/set_mode",
+    );
+    reply(parse().find((message) => message.method === "session/set_mode")!.id, {});
+    await waitFor(
+      () => parse().some((message) => message.method === "session/prompt"),
+      "session/prompt",
+    );
+    const prompt = parse().find((message) => message.method === "session/prompt")!;
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 92,
+        method: "session/request_permission",
+        params: {
+          sessionId: "hermes-session-1",
+          toolCall: { toolCallId: "tool-2", title: "Run npm test", kind: "execute" },
+          options: [
+            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+            { optionId: "always-7", name: "Always allow", kind: "allow_always" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () => events.some((event) => event.type === "approval.requested"),
+      "approval.requested",
+    );
+    expect(events.find((event) => event.type === "approval.requested")).toMatchObject({
+      canRemember: true,
+    });
+    respondHermesApproval("hermes-live-always", 92, "session");
+    await waitFor(
+      () => parse().some((message) => message.id === 92 && message.result),
+      "permission response",
+    );
+    expect(
+      parse().find((message) => message.id === 92 && message.result)!.result.outcome
+        .optionId,
+    ).toBe("always-7");
+    expect(events).toContainEqual({
+      type: "approval.resolved",
+      requestId: 92,
+      decision: "allow",
+    });
+    reply(prompt.id, { stopReason: "end_turn" });
+    await turn;
+    await stopHermesSession("hermes-live-always");
+  });
+
+  it("keeps the turn open until Hermes answers a mid-turn prompt", async () => {
+    const turn = sendHermesTurn({
+      sessionId: "hermes-live-steer",
+      cwd: "/repo",
+      model: "hermes:nous:hermes-4",
+      runtimeMode: "supervised",
+      text: "first",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await initialize();
+    await newSession();
+    await waitFor(
+      () => parse().some((message) => message.method === "session/set_mode"),
+      "session/set_mode",
+    );
+    reply(parse().find((message) => message.method === "session/set_mode")!.id, {});
+    await waitFor(
+      () => parse().some((message) => message.method === "session/prompt"),
+      "session/prompt",
+    );
+    const main = parse().find((message) => message.method === "session/prompt")!;
+
+    const steered = steerHermesTurn({
+      sessionId: "hermes-live-steer",
+      cwd: "/repo",
+      model: "hermes:nous:hermes-4",
+      text: "also this",
+    });
+    await waitFor(
+      () => parse().filter((message) => message.method === "session/prompt").length === 2,
+      "steer prompt",
+    );
+    const steer = parse().filter((message) => message.method === "session/prompt")[1];
+    expect(steer.params.prompt).toEqual([{ type: "text", text: "also this" }]);
+
+    let finished = false;
+    void turn.then(() => (finished = true));
+    // Hermes queued it: the first prompt ends, the turn waits for the second.
+    reply(main.id, { stopReason: "end_turn" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(finished).toBe(false);
+    reply(steer.id, { stopReason: "end_turn" });
+    await steered;
+    await turn;
+
+    await expect(
+      steerHermesTurn({
+        sessionId: "hermes-live-steer",
+        cwd: "/repo",
+        model: "hermes:nous:hermes-4",
+        text: "between turns",
+      }),
+    ).rejects.toBeInstanceOf(TurnNotReadyError);
+    await stopHermesSession("hermes-live-steer");
   });
 
   it("stays busy and resumes after Hermes background subagents finish", async () => {

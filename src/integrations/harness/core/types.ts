@@ -119,6 +119,11 @@ export type HarnessEvent =
       kind?: string;
       callId?: string;
       preview?: ToolPreview;
+      /** The agent can allow this for the rest of its session. */
+      canRemember?: boolean;
+      /** What allowing it for the session allows, in the agent's notation
+       *  (`Bash(npm test:*)`, `acceptEdits mode`). */
+      remembers?: string[];
     }
   | {
       type: "approval.resolved";
@@ -172,6 +177,9 @@ export type HarnessEvent =
   | ({ type: "turn.metrics" } & TurnMetrics);
 
 export type ApprovalDecision = "allow" | "deny";
+/** A decision with "allow for this session", for agents that offer it
+ *  (`canRemember` on their request). */
+export type ApprovalReply = ApprovalDecision | "session";
 
 /** The turn is connecting or has just ended; retain the follow-up for later. */
 export class TurnNotReadyError extends Error {}

@@ -116,6 +116,20 @@ describe.each(providers)("$id ACP protocol", ({ id, protocol, mode, blocks, mode
     expect(protocol.permissionOptionId("allow", request.optionIds, request.optionKinds)).toBe("yes-7");
     expect(protocol.permissionOptionId("deny", request.optionIds, request.optionKinds)).toBe("no-9");
     expect(protocol.permissionOptionId("deny", ["allow_once"])).toBeNull();
+    // No "always" option: nothing to remember, session falls back to once.
+    expect(protocol.permissionCanRemember(request.optionIds, request.optionKinds)).toBe(false);
+    expect(protocol.permissionOptionId("session", request.optionIds, request.optionKinds)).toBe("yes-7");
+    const always = protocol.permissionRequestFromAcp({
+      toolCall: { toolCallId: "t2", title: "Run", kind: "execute" },
+      options: [
+        { optionId: "once-1", kind: "allow_once" },
+        { optionId: "always-2", kind: "allow_always" },
+        { optionId: "no-3", kind: "reject_once" },
+      ],
+    });
+    expect(protocol.permissionCanRemember(always.optionIds, always.optionKinds)).toBe(true);
+    expect(protocol.permissionOptionId("session", always.optionIds, always.optionKinds)).toBe("always-2");
+    expect(protocol.permissionOptionId("allow", always.optionIds, always.optionKinds)).toBe("once-1");
     expect(protocol.permissionOptionId("allow", [])).toBeNull();
     expect(protocol.autoPermissionOption("supervised", "edit", request.optionIds, request.optionKinds)).toBeNull();
     expect(protocol.autoPermissionOption("auto", "execute", request.optionIds, request.optionKinds)).toBeNull();

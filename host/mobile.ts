@@ -1635,7 +1635,7 @@ export function pendingApproval(session: Session): PhoneApproval | undefined {
     title: title.slice(0, 500),
     ...(detail && detail !== title ? { detail: detail.slice(0, 4_000) } : {}),
     ...(block.tool?.kind ? { kind: block.tool.kind } : {}),
-    canRemember: false,
+    canRemember: block.approval.canRemember === true,
   };
 }
 

@@ -45,6 +45,24 @@ export function hermesPromptBlocks(
 }
 
 /** Map MonoCode access levels to Hermes' edit-approval modes. */
+/** The request's "always allow" option, when Hermes offers one: the one
+ *  "Allow for this session" picks. */
+export function hermesAlwaysAllowOption(params: unknown): string | null {
+  const options = asRecord(params)?.options;
+  for (const item of Array.isArray(options) ? options : []) {
+    const option = asRecord(item);
+    const id = option?.optionId ?? option?.option_id;
+    if (typeof id !== "string") continue;
+    if (
+      option?.kind === "allow_always" ||
+      id === "allow_always" ||
+      id === "allow-always"
+    )
+      return id;
+  }
+  return null;
+}
+
 export function hermesModeId(
   runtimeMode: RuntimeMode,
   planning = false,

@@ -30,12 +30,13 @@ vi.mock("./piClient", () => ({
 
     request = mocks.request;
     close = mocks.close;
+    cancelRequest = vi.fn();
     pushLine = vi.fn();
   },
 }));
 
-import { compactPiContext, stopPiSession } from "./pi";
-import type { HarnessEvent } from "../../core/types";
+import { compactPiContext, sendPiTurn, steerPiTurn, stopPiSession } from "./pi";
+import { TurnNotReadyError, type HarnessEvent } from "../../core/types";
 
 describe("Pi live session", () => {
   beforeEach(() => {
@@ -193,5 +194,60 @@ describe("Pi live session", () => {
       { type: "status", key: "caveman", text: "" },
     ]);
     await stopPiSession("pi-caveman");
+  });
+
+  it("counts a steer delivered once Pi reads it, and returns one it never read", async () => {
+    let reportsQueue = true;
+    const queue: string[] = [];
+    mocks.request.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "get_state")
+        return { data: { sessionId: "pi_steer", model: { contextWindow: 200_000 } } };
+      if (command.type === "steer" && reportsQueue) {
+        queue.push(String(command.message));
+        mocks.frames[0]!({ type: "queue_update", steering: [...queue], followUp: [] });
+        return { data: { disposition: "queued" } };
+      }
+      return { data: {} };
+    });
+    const turn = sendPiTurn({
+      sessionId: "pi-steer",
+      cwd: "/repo",
+      model: "pi:default",
+      runtimeMode: "supervised",
+      text: "Work",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "prompt" }),
+        15_000,
+      ),
+    );
+    const steer = (text: string) =>
+      steerPiTurn({ sessionId: "pi-steer", cwd: "/repo", model: "pi:default", text });
+
+    let readSettled = false;
+    const read = steer("Read this").then(() => (readSettled = true));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(readSettled).toBe(false);
+    // Pi takes it into the turn.
+    queue.shift();
+    mocks.frames[0]!({ type: "queue_update", steering: [...queue], followUp: [] });
+    await read;
+
+    // A Pi that does not report its queue: its answer is trusted.
+    reportsQueue = false;
+    await steer("Old Pi");
+    reportsQueue = true;
+
+    const unread = steer("Too late");
+    await new Promise((r) => setTimeout(r, 10));
+    mocks.frames[0]!({ type: "agent_settled" });
+    await expect(unread).rejects.toBeInstanceOf(TurnNotReadyError);
+    await turn;
+    // It runs as the next turn, so Pi must not read it from its queue too.
+    expect(mocks.request).toHaveBeenCalledWith({ type: "clear_queue" });
+    await stopPiSession("pi-steer");
   });
 });

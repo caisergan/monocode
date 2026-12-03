@@ -10,9 +10,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  SendTurnInput,
-  SteerTurnInput,
+import {
+  TurnNotReadyError,
+  type SendTurnInput,
+  type SteerTurnInput,
 } from "../src/integrations/harness/core/types";
 import type {
   HostBlock,
@@ -67,6 +68,7 @@ async function setup(options: {
   git?: boolean;
   steerable?: boolean;
   withRelay?: boolean;
+  withPi?: boolean;
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "monocode-orch-test-"));
   const repoDir = join(directory, "repo");
@@ -123,7 +125,10 @@ async function setup(options: {
     codex: claudeProvider,
     grok: grokProvider,
   };
-  const providers: RemoteProvider[] = ["claude", "codex", "grok"];
+  if (options.withPi) providersMap.pi = claudeProvider;
+  const providers: RemoteProvider[] = options.withPi
+    ? ["claude", "codex", "grok", "pi"]
+    : ["claude", "codex", "grok"];
   const engine = new HostEngine(store, providersMap);
   const project = await engine.openProject(repoDir);
 
@@ -171,6 +176,14 @@ async function setup(options: {
           harness: "grok",
           name: "Grok 4.6",
           nativeId: "grok-4.6",
+        },
+      ],
+      pi: [
+        {
+          id: "pi:deepseek/deepseek-v4",
+          harness: "pi",
+          name: "DeepSeek V4",
+          nativeId: "deepseek/deepseek-v4",
         },
       ],
     },
@@ -554,14 +567,15 @@ describe("autonomous host orchestration", () => {
       s.callApp(leadId, "agents.prompt", { name: "api", prompt: "Hurry" }),
     ).rejects.toThrow(/blocked/);
 
-    // Approve via agents.approve ("session" degrades cleanly to "allow").
+    // Approve via agents.approve: this request cannot be remembered, so
+    // "session" is a plain "allow", and the result says so.
     const approved = await s.callApp(leadId, "agents.approve", {
       name: "api",
       decision: "session",
     });
     expect(approved).toMatchObject({
       ok: true,
-      result: { name: "api", requestId: "11", decided: "session" },
+      result: { name: "api", requestId: "11", decided: "allow" },
     });
     expect(s.claudeProvider.approve).toHaveBeenCalledWith(
       apiRes.result.sessionId,
@@ -788,7 +802,7 @@ describe("autonomous host orchestration", () => {
     s.turns[5].finish();
   });
 
-  it("persists roster across host restart and reconciles interrupted agents without phantom wake-ups", async () => {
+  it("persists roster across host restart and tells the lead which agents the restart stopped", async () => {
     const s = await setup({ withRelay: false, steerable: false });
     const leadId = s.createLead("grok", true);
     const started = (await s.callApp(
@@ -826,6 +840,7 @@ describe("autonomous host orchestration", () => {
       providers: ["grok", "claude"],
       catalogs: async () => ({ models: {}, errors: {} }),
       appCli: () => "monocode-host",
+      restartWakeDelayMs: 10,
     });
     cleanups.push(async () => {
       orch2.close();
@@ -848,9 +863,16 @@ describe("autonomous host orchestration", () => {
       status: "stopped",
     });
 
-    // No phantom wake-up fired on restart.
-    await new Promise((r) => setTimeout(r, 80));
-    expect(turns2).toHaveLength(0);
+    // The lead hears that the restart stopped api (not that it finished),
+    // and api itself is not restarted behind its lead's back.
+    await vi.waitFor(() =>
+      expect(turns2.some((t) => t.sessionId === leadId)).toBe(true),
+    );
+    const wake = turns2.find((t) => t.sessionId === leadId)!;
+    expect(wake.text).toContain("[Orchestration update] api stopped");
+    expect(wake.text).toContain("api was stopped (MonoCode Host restarted).");
+    expect(wake.text).not.toContain("api finished");
+    expect(turns2.filter((t) => t.sessionId === childId)).toHaveLength(0);
 
     // Clean up initial engine turn.
     s.turns[0].finish();
@@ -1020,5 +1042,477 @@ describe("autonomous host orchestration", () => {
     expect(rosterClosed.agents[0].branch).toBeUndefined();
 
     childTurn.finish();
+  });
+});
+
+describe("updates the lead never read", () => {
+  const startAgentAndLeadTurn = async (s: Awaited<ReturnType<typeof setup>>) => {
+    const leadId = s.createLead("claude", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-api",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    s.engine.command({
+      type: "send",
+      commandId: "lead-own-turn",
+      sessionId: leadId,
+      text: "Integrate as they land",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    return leadId;
+  };
+
+  it("holds an update a stopped lead turn never read until the user writes", async () => {
+    const s = await setup({ withRelay: false });
+    const steer = s.claudeProvider.steer as ReturnType<typeof vi.fn>;
+    steer.mockImplementation(async () => {
+      throw new TurnNotReadyError("not ready");
+    });
+    const leadId = await startAgentAndLeadTurn(s);
+
+    s.turns[0].input.onEvent({ type: "message.delta", text: "API done" });
+    s.turns[0].finish();
+    // The update is steered into the lead's running turn, which never takes it.
+    await vi.waitFor(() => expect(steer).toHaveBeenCalled());
+    const runId = s.store.session(leadId).runId!;
+    s.engine.command({
+      type: "cancel",
+      commandId: "user-stop",
+      sessionId: leadId,
+      runId,
+    });
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+    await new Promise((r) => setTimeout(r, 60));
+    const blocks = s.store.session(leadId).session.blocks;
+    expect(
+      blocks.some((b) => b.text?.includes("Your last message arrived")),
+    ).toBe(false);
+    // Stopped by the user: no wake-up turn restarts the lead on its own.
+    expect(s.turns).toHaveLength(2);
+
+    steer.mockImplementation(async (input: SteerTurnInput) => {
+      s.steers.push(input);
+    });
+    s.engine.command({
+      type: "send",
+      commandId: "user-again",
+      sessionId: leadId,
+      text: "What happened?",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    s.turns[2].input.onAccepted?.();
+    await vi.waitFor(() =>
+      expect(
+        s.steers.some((input) =>
+          input.text.includes("[Orchestration update] api finished"),
+        ),
+      ).toBe(true),
+    );
+    s.turns[2].finish();
+  });
+
+  it("sends an update the lead's agent refused as the next turn", async () => {
+    const s = await setup({ withRelay: false });
+    const steer = s.claudeProvider.steer as ReturnType<typeof vi.fn>;
+    steer.mockImplementation(async () => {
+      throw new Error("could not take it");
+    });
+    const leadId = await startAgentAndLeadTurn(s);
+    s.turns[1].input.onAccepted?.();
+
+    s.turns[0].input.onEvent({ type: "message.delta", text: "API done" });
+    s.turns[0].finish();
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 60));
+    // The refused run is not steered again.
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(s.turns).toHaveLength(2);
+
+    s.turns[1].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    expect(s.turns[2].sessionId).toBe(leadId);
+    expect(s.turns[2].input.text).toContain("[Orchestration update] api finished");
+    expect(s.turns[2].input.text).toContain("API done");
+    s.turns[2].finish();
+  });
+});
+
+describe("wake-up budget", () => {
+  it("starts over while the lead answers its updates, and caps one that does not", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("grok", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-budget",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    s.turns[0].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    s.turns[1].input.onEvent({ type: "message.delta", text: "Merged api." });
+    s.turns[1].finish();
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+
+    // A budget spent by earlier runs: the lead answered since, so it goes on.
+    s.store.upsertOrchestrationLead(leadId, { wakeups: MAX_WAKEUPS });
+    await s.callApp(leadId, "agents.prompt", { name: "api", prompt: "Next" });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    s.turns[2].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(4));
+    expect(s.turns[3].sessionId).toBe(leadId);
+    expect(s.turns[3].input.text).not.toContain("This is the last automatic update");
+    expect(s.store.orchestrationLead(leadId)?.wakeups).toBe(1);
+    // This time the lead ends its turn without answering.
+    s.turns[3].finish();
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+
+    s.store.upsertOrchestrationLead(leadId, { wakeups: MAX_WAKEUPS });
+    await s.callApp(leadId, "agents.prompt", { name: "api", prompt: "Again" });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(5));
+    s.turns[4].finish();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(s.turns).toHaveLength(5);
+    expect(s.store.orchestrationLead(leadId)?.wakeups).toBe(MAX_WAKEUPS);
+  });
+});
+
+describe("lead sandboxes", () => {
+  it("lets only a lead's turns reach the app relay through a network-denying sandbox", async () => {
+    const s = await setup({ withRelay: true });
+    const leadId = s.createLead("codex", true);
+    const threadId = s.createLead("codex", false);
+    s.engine.command({
+      type: "send",
+      commandId: "thread-turn",
+      sessionId: threadId,
+      text: "Just a question",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    expect(s.turns[0].input.controlsAgents).toBe(false);
+    s.turns[0].finish();
+
+    s.engine.command({
+      type: "send",
+      commandId: "lead-turn",
+      sessionId: leadId,
+      text: "Plan the work",
+      mode: "orchestrator",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    expect(s.turns[1].input.controlsAgents).toBe(true);
+
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-sandbox",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    expect(s.turns[2].input.controlsAgents).toBe(false);
+    s.turns[2].finish();
+    s.turns[1].finish();
+  });
+});
+
+describe("allow for this session", () => {
+  it("offers session where the agent can remember it and passes it to the agent", async () => {
+    const s = await setup({ withRelay: false });
+    const leadId = s.createLead("claude", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-session",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    const agent = s.turns[0];
+    agent.input.onEvent({
+      type: "approval.requested",
+      requestId: 1,
+      title: "npm test",
+      kind: "execute",
+      callId: "call-1",
+      canRemember: true,
+      remembers: ["Bash(npm test:*)"],
+    });
+    agent.input.onEvent({
+      type: "approval.requested",
+      requestId: 2,
+      title: "rm build",
+      kind: "execute",
+      callId: "call-2",
+    });
+    await vi.waitFor(() => {
+      const listed = s.orchestration.agentRequests(leadId);
+      expect(listed).toHaveLength(2);
+    });
+    const list = (await s.callApp(leadId, "agents.list", {})) as {
+      ok: true;
+      result: { agents: Array<{ needsInput: Array<Record<string, unknown>> }> };
+    };
+    const [remembered, once] = list.result.agents[0].needsInput;
+    expect(remembered).toMatchObject({
+      requestId: "1",
+      decisions: ["allow", "session", "deny"],
+      sessionAllows: ["Bash(npm test:*)"],
+    });
+    expect(once).toMatchObject({ requestId: "2", decisions: ["allow", "deny"] });
+    expect(once.sessionAllows).toBeUndefined();
+
+    const approve = s.claudeProvider.approve as ReturnType<typeof vi.fn>;
+    const first = (await s.callApp(leadId, "agents.approve", {
+      name: "api",
+      requestId: "1",
+      decision: "session",
+    })) as { ok: true; result: { decided: string } };
+    expect(first.result.decided).toBe("session");
+    expect(approve).toHaveBeenLastCalledWith(expect.any(String), 1, "session");
+    const second = (await s.callApp(leadId, "agents.approve", {
+      name: "api",
+      requestId: "2",
+      decision: "session",
+    })) as { ok: true; result: { decided: string } };
+    expect(second.result.decided).toBe("allow");
+    expect(approve).toHaveBeenLastCalledWith(expect.any(String), 2, "allow");
+    const blocks = s.store.session(
+      s.orchestration.roster(leadId).agents[0].sessionId,
+    ).session.blocks;
+    expect(
+      blocks.filter((b) => b.approval).map((b) => b.approval?.decided),
+    ).toEqual(["allow", "allow"]);
+    agent.finish();
+  });
+});
+
+describe("read-only agents", () => {
+  it("runs a read-only Pi agent with read-only tools on every turn", async () => {
+    const s = await setup({ withRelay: false, withPi: true });
+    const leadId = s.createLead("claude", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      {
+        name: "reader",
+        prompt: "Read the code",
+        harness: "pi",
+        workspace: "shared",
+        runtimeMode: "read-only",
+      },
+      "req-pi-read-only",
+    );
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "writer", prompt: "Write the code", harness: "pi", workspace: "shared" },
+      "req-pi-writer",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    const reader = s.turns.find((t) => t.input.text.includes("Read the code"))!;
+    const writer = s.turns.find((t) => t.input.text.includes("Write the code"))!;
+    expect(reader.input.intent).toBe("plan");
+    expect(writer.input.intent).toBeUndefined();
+    reader.finish();
+    writer.finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(reader.sessionId).status).toBe("idle"),
+    );
+    await s.callApp(leadId, "agents.prompt", { name: "reader", prompt: "And the tests" });
+    await vi.waitFor(() =>
+      expect(s.turns.some((t) => t.input.text === "And the tests")).toBe(true),
+    );
+    expect(s.turns.find((t) => t.input.text === "And the tests")!.input.intent).toBe(
+      "plan",
+    );
+    s.turns.forEach((turn) => turn.finish());
+  });
+
+  it("denies every approval a read-only agent asks for without waking its lead", async () => {
+    const s = await setup({ withRelay: false });
+    const leadId = s.createLead("claude", true);
+    const started = (await s.callApp(
+      leadId,
+      "agents.start",
+      {
+        name: "scout",
+        prompt: "Look around",
+        workspace: "shared",
+        runtimeMode: "read-only",
+      },
+      "req-read-only",
+    )) as { ok: true; result: { sessionId: string; runtimeMode: string } };
+    expect(started.result.runtimeMode).toBe("read-only");
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    expect(s.turns[0].input.text).toContain("MonoCode denies every approval");
+    s.turns[0].input.onEvent({
+      type: "approval.requested",
+      requestId: 4,
+      title: "Edit README.md",
+      kind: "edit",
+      callId: "edit-1",
+    });
+    const approve = s.claudeProvider.approve as ReturnType<typeof vi.fn>;
+    await vi.waitFor(() =>
+      expect(approve).toHaveBeenCalledWith(started.result.sessionId, 4, "deny"),
+    );
+    const list = (await s.callApp(leadId, "agents.list", {})) as {
+      ok: true;
+      result: { agents: Array<Record<string, unknown>> };
+    };
+    expect(list.result.agents[0]).toMatchObject({
+      name: "scout",
+      runtimeMode: "read-only",
+      state: "working",
+    });
+    expect(list.result.agents[0].needsInput).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 60));
+    // The lead heard nothing about it.
+    expect(s.turns.filter((t) => t.sessionId === leadId)).toHaveLength(0);
+    expect(s.store.orchestrationAgentBySession(started.result.sessionId)?.readOnly).toBe(true);
+    s.turns[0].finish();
+  });
+});
+
+describe("revealing agents on the desktop", () => {
+  it("hands agents.open and reveal to the desktop that follows the lead", async () => {
+    const s = await setup({ withRelay: true });
+    const leadId = s.createLead("claude", true);
+    s.engine.command({
+      type: "send",
+      commandId: "lead-turn-open",
+      sessionId: leadId,
+      text: "Start an agent",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    // The desktop follows the lead: it syncs the session, nothing is pending yet.
+    s.relay.noteFollower(leadId);
+    expect(s.relay.pendingCount(leadId)).toBe(0);
+
+    const started = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared", reveal: true },
+      "req-reveal",
+    )) as { ok: true; result: { sessionId: string } };
+    const revealed = s.relay.take(leadId);
+    expect(revealed).toEqual([
+      expect.objectContaining({
+        requestId: "req-reveal-reveal",
+        action: "agents.open",
+        input: { name: "api", sessionId: started.result.sessionId },
+      }),
+    ]);
+    s.relay.reply(leadId, revealed[0].id, { ok: true, result: { opened: true } });
+
+    const env = s.relay.environment(leadId);
+    const opening = appClient(
+      ["agents.open", "--json", JSON.stringify({ name: "api" }), "--request-id", "open-1"],
+      env,
+    );
+    await vi.waitFor(() => expect(s.relay.pendingCount(leadId)).toBe(1));
+    const [call] = s.relay.take(leadId);
+    expect(call).toMatchObject({
+      action: "agents.open",
+      input: { name: "api", sessionId: started.result.sessionId },
+    });
+    s.relay.reply(leadId, call.id, {
+      ok: true,
+      result: { name: "api", opened: true },
+    });
+    await expect(opening).resolves.toMatchObject({
+      ok: true,
+      requestId: "open-1",
+      result: { opened: true },
+    });
+    s.turns.forEach((turn) => turn.finish());
+  });
+});
+
+describe("host restarts", () => {
+  it("keeps undelivered updates and queued follow-ups across a restart", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("grok", true);
+    const api = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-api-restart",
+    )) as { ok: true; result: { sessionId: string } };
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "web", prompt: "Work too", workspace: "shared" },
+      "req-web-restart",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    // The lead is busy and cannot take a steer, so api's update waits.
+    s.engine.command({
+      type: "send",
+      commandId: "lead-busy",
+      sessionId: leadId,
+      text: "Keep integrating",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    const queued = (await s.callApp(leadId, "agents.prompt", {
+      name: "web",
+      prompt: "Then add tests",
+      mode: "queue",
+    })) as { ok: true; result: { delivered: string } };
+    expect(queued.result.delivered).toBe("queued");
+    const apiTurn = s.turns.find((t) => t.sessionId === api.result.sessionId)!;
+    apiTurn.input.onEvent({ type: "message.delta", text: "API shipped" });
+    apiTurn.finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(api.result.sessionId).status).toBe("idle"),
+    );
+
+    s.orchestration.close();
+    await s.engine.close();
+    s.store.close();
+
+    const store2 = new HostStore(s.dbPath);
+    const turns2: SendTurnInput[] = [];
+    const provider2: HostProvider = {
+      send: vi.fn(async (input) => {
+        turns2.push(input);
+      }),
+      cancel: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      bind: vi.fn(),
+      approve: vi.fn(),
+      answer: vi.fn(),
+    };
+    const engine2 = new HostEngine(store2, { grok: provider2 });
+    const orch2 = new HostOrchestration({
+      engine: engine2,
+      providers: ["grok"],
+      catalogs: async () => ({ models: {}, errors: {} }),
+      appCli: () => "monocode-host",
+      restartWakeDelayMs: 10,
+    });
+    cleanups.push(async () => {
+      orch2.close();
+      await engine2.close();
+      store2.close();
+    });
+
+    await vi.waitFor(() =>
+      expect(turns2.some((t) => t.sessionId === leadId)).toBe(true),
+    );
+    const wake = turns2.find((t) => t.sessionId === leadId)!.text;
+    expect(wake).toContain("api finished");
+    expect(wake).toContain("API shipped");
+    expect(wake).toContain("web was stopped (MonoCode Host restarted).");
+    const listed = (await orch2.handleAppCall({
+      sessionId: leadId,
+      requestId: "list-after-restart",
+      action: "agents.list",
+      input: {},
+    })) as { ok: true; result: { agents: Array<Record<string, unknown>> } };
+    const web = listed.result.agents.find((a) => a.name === "web")!;
+    expect(web).toMatchObject({ state: "stopped", heldMessages: 1 });
   });
 });

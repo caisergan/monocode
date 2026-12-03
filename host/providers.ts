@@ -13,7 +13,7 @@ import type {
   SendTurnInput,
   SteerTurnInput,
   CompactContextInput,
-  ApprovalDecision,
+  ApprovalReply,
 } from "../src/integrations/harness/core/types";
 import type { UserQuestionReply } from "../src/features/sessions/model/userQuestion";
 import type { RemoteProvider } from "../src/features/connections/model/protocol";
@@ -43,7 +43,8 @@ export interface HostProvider {
   cancel(id: string): Promise<void>;
   stop(id: string): Promise<void>;
   bind(id: string, providerId: string, cwd: string): void;
-  approve(id: string, request: number, decision: ApprovalDecision): void;
+  /** "session" reaches only requests that offered it (`canRemember`). */
+  approve(id: string, request: number, decision: ApprovalReply): void;
   answer(id: string, request: number, reply: UserQuestionReply): void;
   generateTitle?(input: {
     sessionId: string;

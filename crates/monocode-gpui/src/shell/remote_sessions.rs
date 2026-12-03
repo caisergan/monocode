@@ -4,11 +4,28 @@ use serde_json::json;
 
 impl Shell {
     pub(super) fn refresh_remote_projects(&mut self, cx: &mut Context<Self>) {
-        if self.remote_refreshing || !self.workspace.project.starts_with("remote://") {
+        if !self.workspace.project.starts_with("remote://") {
             return;
         }
-        self.remote_refreshing = true;
-        let project_key = self.workspace.project.clone();
+        self.refresh_remote_project(self.workspace.project.clone(), cx);
+    }
+    /// Fetch one remote project's session index. The active project refreshes
+    /// on a clock; another one does when its host started agents this desktop
+    /// has not seen.
+    pub(super) fn refresh_remote_project(&mut self, project_key: String, cx: &mut Context<Self>) {
+        if !project_key.starts_with("remote://") {
+            return;
+        }
+        let active = project_key == self.workspace.project;
+        if active {
+            if self.remote_refreshing {
+                return;
+            }
+            self.remote_refreshing = true;
+        } else if !self.remote_background_refreshes.insert(project_key.clone()) {
+            return;
+        }
+        let refreshed_key = project_key.clone();
         let store = self.store.clone();
         let client = self.remote.clone();
         let checked_envs = self.remote_checked_envs.clone();
@@ -79,8 +96,13 @@ impl Shell {
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.remote_refreshing = false;
+            let reveal = this.update(cx, |this, cx| {
+                if active {
+                    this.remote_refreshing = false;
+                } else {
+                    this.remote_background_refreshes.remove(&refreshed_key);
+                }
+                let mut reveal = Vec::new();
                 match result {
                     Ok((project, env_id, host_orchestration, summaries, retained)) => {
                         if let Some(enabled) = host_orchestration {
@@ -181,11 +203,13 @@ impl Shell {
                             this.refresh_sidebar_structure(cx);
                             this.invalidate_chrome(cx);
                         }
+                        reveal = this.take_ready_agent_reveals(&env_id);
                     }
                     Err(error) => {
                         // A transient disconnect retains the last host index.
                         // The active conversation exposes the error and Retry.
-                        if let Some(id) = this.workspace.active
+                        if active
+                            && let Some(id) = this.workspace.active
                             && let Some(view) =
                                 this.sessions.get(&this.workspace.session_for_pane(id))
                         {
@@ -194,9 +218,57 @@ impl Shell {
                     }
                 }
                 cx.notify();
+                reveal
             });
+            if let Ok(reveal) = reveal
+                && !reveal.is_empty()
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    for id in reveal {
+                        this.open(id, window, cx);
+                    }
+                });
+            }
         })
         .detach();
+    }
+    /// The chats of revealed host agents this desktop now knows.
+    pub(super) fn take_ready_agent_reveals(&mut self, env_id: &str) -> Vec<i64> {
+        let ready: Vec<_> = self
+            .pending_agent_reveals
+            .iter()
+            .filter(|(env, _)| env == env_id)
+            .filter_map(|key| Some((key.clone(), *self.remote_host_ids.get(key)?)))
+            .collect();
+        ready
+            .into_iter()
+            .map(|(key, id)| {
+                self.pending_agent_reveals.remove(&key);
+                id
+            })
+            .collect()
+    }
+    /// Fetch the lead's project when its host roster names agents this desktop
+    /// has no chat for yet, at most every few seconds per project.
+    pub(super) fn look_up_remote_agents(&mut self, lead: i64, cx: &mut Context<Self>) {
+        let Some(project) = self
+            .session_summaries
+            .get(&lead)
+            .map(|s| s.cwd.clone())
+            .filter(|cwd| cwd.starts_with("remote://"))
+        else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self
+            .remote_agent_lookups
+            .get(&project)
+            .is_some_and(|at| now.duration_since(*at) < std::time::Duration::from_secs(3))
+        {
+            return;
+        }
+        self.remote_agent_lookups.insert(project.clone(), now);
+        self.refresh_remote_project(project, cx);
     }
 }
 

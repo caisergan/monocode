@@ -207,6 +207,8 @@ impl Shell {
             .collect();
         let mut tasks = Vec::new();
         let mut newly_opened = Vec::new();
+        let mut unknown = false;
+        let mut blocked = Vec::new();
         for entry in agents.into_iter().flatten() {
             let host_session_id = entry["sessionId"].as_str();
             let desktop_id = host_session_id.and_then(|hid| {
@@ -240,6 +242,11 @@ impl Shell {
                 if status != "closed" && !prev_open.contains(&agent_id) {
                     newly_opened.push(agent_id);
                 }
+                if status != "closed" && waiting {
+                    blocked.push(agent_id);
+                }
+            } else if status != "closed" && host_session_id.is_some() {
+                unknown = true;
             }
             tasks.push(SummaryTask {
                 session: desktop_id,
@@ -262,6 +269,20 @@ impl Shell {
             && let Some(view) = self.sessions.get(&lead)
         {
             view.update(cx, |v, _| v.settings.orchestrator_enabled = true);
+        }
+        // An agent the host started since this desktop last listed the
+        // project gets its chat now, not when the user next visits it.
+        if unknown {
+            self.look_up_remote_agents(lead, cx);
+        }
+        // A waiting agent's chat is loaded, as a local agent's always is, so
+        // its request raises the approval toast and Dock badge.
+        for agent_id in blocked {
+            if !self.sessions.contains_key(&agent_id)
+                && let Some(view) = self.ensure_session(agent_id, cx)
+            {
+                view.update(cx, |v, cx| v.load(cx));
+            }
         }
         self.save_summary(lead, summary, cx);
         self.sync_remote_blocked_agent_notifications(lead, cx);
@@ -1217,23 +1238,40 @@ impl Shell {
                 Ok(json!({"name":name,"sessionId":id,"delivered":delivery.id()}))
             }),
             "agents.open" => {
-                let target = self.agent_named(lead, &name).map(|(_, id)| id).or_else(|err| {
-                    let host_id = input["sessionId"].as_str().ok_or(err.clone())?;
+                let remote = input["sessionId"].as_str().and_then(|host_id| {
                     let env = self
                         .session_summaries
                         .get(&lead)
                         .and_then(|s| s.cwd.strip_prefix("remote://"))
-                        .and_then(|rest| rest.split('/').next())
-                        .ok_or(err.clone())?;
-                    self.remote_host_ids
-                        .get(&(env.to_owned(), host_id.to_owned()))
-                        .copied()
+                        .and_then(|rest| rest.split('/').next())?;
+                    Some((env.to_owned(), host_id.to_owned()))
+                });
+                let target = self.agent_named(lead, &name).map(|(_, id)| id).or_else(|err| {
+                    remote
+                        .as_ref()
+                        .and_then(|key| self.remote_host_ids.get(key).copied())
                         .ok_or(err)
                 });
-                target.map(|id| {
-                    self.open(id, window, cx);
-                    json!({"name":name,"sessionId":id,"opened":true})
-                })
+                match (target, remote) {
+                    (Ok(id), _) => {
+                        self.open(id, window, cx);
+                        Ok(json!({"name":name,"sessionId":id,"opened":true}))
+                    }
+                    // A host agent this desktop has not listed yet opens as
+                    // soon as its project's index arrives.
+                    (Err(_), Some(key)) => {
+                        let host_id = key.1.clone();
+                        self.pending_agent_reveals.insert(key);
+                        if let Some(project) =
+                            self.session_summaries.get(&lead).map(|s| s.cwd.clone())
+                        {
+                            self.refresh_remote_project(project, cx);
+                        }
+                        Ok(json!({"name":name,"sessionId":host_id,"opened":false,
+                            "note":"Opens on the desktop as soon as it has loaded this agent"}))
+                    }
+                    (Err(err), None) => Err(err),
+                }
             }
             "agents.stop" | "agents.close" => match self.agent_named(lead, &name) {
                 Err(e) => Err(e),

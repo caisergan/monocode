@@ -121,6 +121,18 @@ type Live = {
   /** Reason the turn failed, held until we know it is not being retried. */
   turnError: string | null;
   turnUsage: PiTurnUsage;
+  /** Pi's steering queue as its last `queue_update` reported it, and how many
+   *  updates have arrived. Pi 1.7+ reports one for every steer it queues. */
+  steering?: string[];
+  queueUpdates: number;
+  /** Steers Pi queued but has not read yet. */
+  steerWaits: SteerWait[];
+};
+
+type SteerWait = {
+  text: string;
+  resolve: () => void;
+  reject: (error: Error) => void;
 };
 
 type Resume = {
@@ -327,6 +339,7 @@ export async function steerTurn(
 ): Promise<void> {
   const live = stateFor(flavor).liveByThread.get(input.sessionId);
   if (!live?.activeTurn) throw new TurnNotReadyError("No active turn to steer");
+  const reported = live.queueUpdates;
   const message = input.text.trim();
   const buildCommand =
     flavor.id === "omp" && message.startsWith("/")
@@ -339,6 +352,53 @@ export async function steerTurn(
   });
   if (!command.message && !Array.isArray(command.images)) return;
   await live.rpc.request(command);
+  // Pi takes a steer even as its turn is ending; one queued then is never
+  // read. Where Pi reports its queue, the steer counts as delivered once Pi
+  // reads it, and goes out as the next turn if the turn ends first.
+  const text = typeof command.message === "string" ? command.message : "";
+  if (
+    live.queueUpdates === reported ||
+    !text ||
+    !live.steering?.includes(text) ||
+    !live.activeTurn
+  )
+    return;
+  await new Promise<void>((resolve, reject) => {
+    live.steerWaits.push({ text, resolve, reject });
+  });
+}
+
+/** Settles steers Pi has read. When the turn ended, the rest were never
+ *  read: they fail as not ready, so they run as the next turn. Returns how
+ *  many failed. */
+function settleSteerWaits(live: Live, ended: boolean): number {
+  if (live.steerWaits.length === 0) return 0;
+  let unread = 0;
+  const queued = new Map<string, number>();
+  for (const text of live.steering ?? [])
+    queued.set(text, (queued.get(text) ?? 0) + 1);
+  // Pi reads its queue oldest first, so the newest waits are still queued.
+  const pending = new Map<string, number>();
+  for (const wait of live.steerWaits)
+    pending.set(wait.text, (pending.get(wait.text) ?? 0) + 1);
+  const read = new Map<string, number>();
+  for (const [text, count] of pending)
+    read.set(text, Math.max(0, count - (queued.get(text) ?? 0)));
+  const kept: SteerWait[] = [];
+  for (const wait of live.steerWaits) {
+    const left = read.get(wait.text) ?? 0;
+    if (left > 0) {
+      read.set(wait.text, left - 1);
+      wait.resolve();
+    } else if (ended) {
+      unread += 1;
+      wait.reject(new TurnNotReadyError("Pi ended its turn before reading the message"));
+    } else {
+      kept.push(wait);
+    }
+  }
+  live.steerWaits = kept;
+  return unread;
 }
 
 export function respondApproval(
@@ -407,6 +467,7 @@ export async function stopSession(
       question.resolve({ kind: "skipped" });
     live.questions.clear();
     live.activeTurn = false;
+    settleSteerWaits(live, true);
     live.turnDone?.();
     live.turnDone = null;
     live.turnFailed = null;
@@ -529,6 +590,8 @@ async function startLive(
     emittedReasoning: "",
     turnError: null,
     turnUsage: { done: {}, open: {} },
+    queueUpdates: 0,
+    steerWaits: [],
   };
   liveRef.current = live;
 
@@ -662,6 +725,10 @@ async function runTurn(
     live.rpc.cancelRequest(promptId);
     live.turnDone = null;
     live.turnFailed = null;
+    // Unread steers run as the next turn; a Pi kept alive must not read
+    // them again from its queue.
+    if (settleSteerWaits(live, true) > 0)
+      void live.rpc.request({ type: "clear_queue" }).catch(() => undefined);
   }
 }
 
@@ -749,6 +816,14 @@ function handleFrame(
     for (const question of live.questions.values()) {
       if (question.id === rec.id) question.resolve({ kind: "skipped" });
     }
+    return;
+  }
+  if (rec.type === "queue_update") {
+    live.steering = Array.isArray(rec.steering)
+      ? rec.steering.filter((text): text is string => typeof text === "string")
+      : [];
+    live.queueUpdates += 1;
+    settleSteerWaits(live, false);
     return;
   }
   const ui = parseExtensionUiRequest(rec);

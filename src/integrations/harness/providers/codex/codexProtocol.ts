@@ -332,12 +332,13 @@ export type CodexApprovalDecisionWire =
   "accept" | "acceptForSession" | "decline" | "cancel";
 
 export function toCodexApprovalDecision(
-  decision: "allow" | "deny",
+  decision: "allow" | "deny" | "session",
   kind: CodexApprovalKind,
 ): CodexApprovalDecisionWire {
   if (decision === "deny") return "decline";
-  // Prefer one-shot accept; session-scoped grants can be added later.
-  void kind;
+  // "Allow for this session" lets Codex skip asking again for the same
+  // command or file changes until the session ends.
+  if (decision === "session" && kind !== "permissions") return "acceptForSession";
   return "accept";
 }
 
@@ -1388,6 +1389,7 @@ export function mapApprovalRequest(
         kind: "execute",
         callId,
         preview: presentation.preview,
+        canRemember: true,
       },
     };
   }
@@ -1404,6 +1406,7 @@ export function mapApprovalRequest(
         title,
         kind: "edit",
         callId,
+        canRemember: true,
       },
     };
   }
@@ -1419,6 +1422,7 @@ export function mapApprovalRequest(
         title: reason,
         kind: "other",
         callId,
+        canRemember: true,
       },
     };
   }

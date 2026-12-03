@@ -21,13 +21,14 @@ export type AppResponse =
   | { ok: false; error: string };
 
 /** Native host handler for `monocode-host app` calls. Returning `null` falls
- * through to the desktop relay queue (`app.pending` / `app.reply`). */
+ * through to the desktop relay queue (`app.pending` / `app.reply`);
+ * `{ forward }` does too, with the input the desktop should get instead. */
 export type AppCallHandler = (call: {
   sessionId: string;
   requestId: string;
   action: string;
   input: Record<string, unknown>;
-}) => Promise<AppResponse | null>;
+}) => Promise<AppResponse | null | { forward: Record<string, unknown> }>;
 
 type Pending = AppRequest & {
   sessionId: string;
@@ -46,7 +47,8 @@ const MAX_PENDING_PER_SESSION = 32;
 const UNCLAIMED_MS = 20_000;
 /** As long as the desktop's own app bridge waits for an answer. */
 const ANSWER_MS = 60_000;
-/** How recently a desktop must have polled `app.pending` to count as attached. */
+/** How recently a desktop must have synced the session or polled
+ *  `app.pending` to count as following it. */
 const ACTIVE_POLLER_MS = 10_000;
 
 const validRequestId = (value: unknown): value is string =>
@@ -139,7 +141,13 @@ export class AppRelay {
     return count;
   }
 
-  /** Whether a desktop has polled `app.pending` for this session recently. */
+  /** A desktop read this session (`sessions.sync`): it follows the session,
+   *  and collects calls once a sync reports them waiting. */
+  noteFollower(sessionId: string): void {
+    this.pollers.set(sessionId, Date.now());
+  }
+
+  /** Whether a desktop has followed this session recently. */
   hasActivePoller(sessionId: string, windowMs = ACTIVE_POLLER_MS): boolean {
     const last = this.pollers.get(sessionId);
     return last !== undefined && Date.now() - last <= windowMs;
@@ -254,18 +262,20 @@ export class AppRelay {
       });
       return;
     }
+    let input = wire.input as Record<string, unknown>;
     if (this.handler) {
       try {
         const handled = await this.handler({
           sessionId: session,
           requestId,
           action: wire.action as string,
-          input: wire.input as Record<string, unknown>,
+          input,
         });
-        if (handled !== null) {
+        if (handled !== null && !("forward" in handled)) {
           write(handled);
           return;
         }
+        if (handled) input = handled.forward;
       } catch (error) {
         write({
           ok: false,
@@ -274,18 +284,39 @@ export class AppRelay {
         return;
       }
     }
+    write(await this.enqueue(session, requestId, wire.action as string, input, socket));
+  }
+
+  /** Hands the following desktop a call no agent waits for (a tab to reveal);
+   *  it is dropped if no desktop collects it. */
+  forward(
+    sessionId: string,
+    requestId: string,
+    action: string,
+    input: Record<string, unknown>,
+  ): void {
+    if (!validRequestId(requestId) || !validAction(action)) return;
+    void this.enqueue(sessionId, requestId, action, input);
+  }
+
+  private async enqueue(
+    session: string,
+    requestId: string,
+    action: string,
+    input: Record<string, unknown>,
+    socket?: Socket,
+  ): Promise<AppResponse> {
     if (
       [...this.pending.values()].filter((call) => call.sessionId === session)
         .length >= MAX_PENDING_PER_SESSION
     ) {
-      write({
+      return {
         ok: false,
         error: "Too many app requests are waiting; retry with the same request ID",
-      });
-      return;
+      };
     }
     const id = randomUUID();
-    const response = await new Promise<AppResponse>((resolve) => {
+    return new Promise<AppResponse>((resolve) => {
       let settled = false;
       let answerTimer: ReturnType<typeof setTimeout> | undefined;
       const settle = (value: AppResponse) => {
@@ -309,8 +340,8 @@ export class AppRelay {
         id,
         sessionId: session,
         requestId,
-        action: wire.action as string,
-        input: wire.input as Record<string, unknown>,
+        action,
+        input,
         claimed: false,
         claim: (deviceId?: string) => {
           call.claimed = true;
@@ -327,13 +358,12 @@ export class AppRelay {
         },
         settle,
       };
-      socket.once("close", () => {
+      socket?.once("close", () => {
         // An agent that gave up leaves nothing for the desktop to collect.
         if (!call.claimed)
           settle({ ok: false, error: "The agent closed the request" });
       });
       this.pending.set(id, call);
     });
-    write(response);
   }
 }

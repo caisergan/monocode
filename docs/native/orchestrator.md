@@ -86,9 +86,36 @@ When a remote host advertises capability `sessions.orchestration` in
   `orchestration.enable`, stopping an agent calls `orchestration.stopAgent`,
   closing an agent calls `orchestration.closeAgent`, and stopping a lead and its
   agents calls `orchestration.stopAll`.
-- Desktop still polls `app.pending` when `sessions.sync` reports
-  `pendingAppRequests > 0` so desktop-local UI actions such as `agents.open`
-  continue to work.
+- "Allow for this session" works on the host for Claude (its own permission
+  suggestions, scoped to the session), Codex (`acceptForSession`),
+  Antigravity and Hermes (their "always allow" option). Those requests carry
+  `approval.canRemember` (and Claude's `remembers`), so `agents.list`
+  offers `session` with `sessionAllows`, and the desktop and phone cards offer
+  it too; elsewhere `session` is a plain allow.
+- A `read-only` agent runs Supervised (hosts have no read-only mode), and the
+  host denies every approval it asks for without waking the lead, as a local
+  read-only agent's are; `agents.list` shows its `runtimeMode` as `read-only`.
+  Pi and OMP ask for no approvals, so their read-only agents also run every
+  turn with plan intent, which starts them with read-only tools
+  (`read,grep,find,ls`; OMP `read,grep,glob,lsp`), as on the desktop.
+- A steered update counts as delivered only once the agent has it: Pi
+  reports its steering queue (`queue_update`), and a steer still queued when
+  Pi's turn ends runs as the next turn; Hermes's turn stays open until Hermes
+  answers every prompt sent into it, so a prompt it queued is not lost when
+  its process stops.
+- A lead's turns run with `controlsAgents`, so a Codex lead's sandbox allows
+  the loopback connection `monocode-host app` makes to the host's relay, as a
+  local lead's does. Ordinary threads and agents keep the default sandbox.
+- A desktop that synced the lead in the last 10 s counts as following it.
+  `agents.open`, and `agents.start` with `reveal: true`, are queued for that
+  desktop with the agent's host session ID; the next `sessions.sync` reports
+  `pendingAppRequests`, the desktop collects them from `app.pending` and
+  selects the tab, first listing the project if it has not seen the agent
+  yet. Without a following desktop `agents.open` answers `opened: false`.
+- The desktop lists a remote project as soon as its host roster names an
+  agent it has no chat for, even when another project is in view, and loads
+  a waiting agent's chat so its request raises the approval toast and Dock
+  badge, as a local agent's does.
 
 ### Legacy host relay (`sessions.appAccess`)
 
@@ -201,9 +228,10 @@ needs input`; the lead's chat draws it as a one-line "Update from agents"
 marker that expands to the full text. A stop the lead asked for is not
 reported, and neither is a request that was decided before the lead heard about it. Reading a settled agent with `agents.read` (view `last`) counts as
 hearing about its turn, so that update is not sent again. A lead gets at most
-60 automatic wake-ups between two messages from the user; the last one tells
-it to say that updates are paused, and later updates wait until the user
-writes to it.
+60 automatic wake-ups in a row without answering one (a message from the user,
+or a lead turn that answers with text, starts the count over, on the desktop
+and on a host alike); the last one tells it to say that updates are paused,
+and later updates wait until the user writes to it.
 
 ## Restart recovery & limits
 
@@ -217,7 +245,12 @@ writes to it.
   persisted `SummaryTask` status so turns that finished while the desktop was
   closed still emit `Finished` on legacy hosts. On `sessions.orchestration`
   hosts, the host drives wake-ups autonomously while the desktop is offline and
-  re-syncs the roster on reconnect. Transient `load_session` failures retry with
+  re-syncs the roster on reconnect. The host keeps each lead's undelivered
+  updates, its wake-up hold and each agent's queued follow-ups in `host.db`,
+  so a host restart (Update Host) loses none of them. Agents whose turn the
+  restart stopped are reported to their lead as `stopped (MonoCode Host
+  restarted)` shortly after start-up, with their queued follow-ups held, so
+  the lead can resume them. Transient `load_session` failures retry with
   backoff and mark the session detached rather than dropping straight to `Idle`
   and emitting false `Finished` wake-ups. If the remote host itself restarts,
   interrupted notice blocks project as error rows so they classify as

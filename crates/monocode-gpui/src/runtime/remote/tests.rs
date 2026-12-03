@@ -322,6 +322,12 @@ fn question_labels_map_to_host_ids_and_resolved_approvals_disappear() {
     assert_eq!(approvals.len(), 1);
     assert_eq!(approvals[0].id, "2");
     assert_eq!(approvals[0].detail, "/repo/file");
+    assert!(!approvals[0].can_remember);
+    let remembered = json!({"session":{"blocks":[{"text":"npm test","approval":{
+        "requestId":6,"canRemember":true,"remembers":["Bash(npm test:*)"]}}]}});
+    let remembered = super::approvals(&remembered);
+    assert!(remembered[0].can_remember);
+    assert_eq!(remembered[0].remembers, vec!["Bash(npm test:*)".to_owned()]);
 }
 
 #[test]
