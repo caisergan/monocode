@@ -144,6 +144,7 @@ describe("Codex terminal launch", () => {
   });
 
   it.each<[RuntimeMode, string[]]>([
+    ["read-only", ["-a", "never", "-s", "read-only"]],
     ["supervised", ["-a", "on-request", "-s", "read-only"]],
     ["auto-accept-edits", ["-a", "on-request", "-s", "workspace-write"]],
     ["auto", ["--approve-for-me"]],
@@ -155,6 +156,7 @@ describe("Codex terminal launch", () => {
 
   it("never asks the CLI for an approval policy it rejects", () => {
     for (const mode of [
+      "read-only",
       "supervised",
       "auto-accept-edits",
       "auto",

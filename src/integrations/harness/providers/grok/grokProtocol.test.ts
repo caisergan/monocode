@@ -13,6 +13,7 @@ import {
   modelsFromGrokModelsOutput,
   modelsFromInitialize,
   modelsFromSessionNew,
+  permissionCanRemember,
   permissionOptionId,
   permissionRequestFromAcp,
   pickAutoOption,
@@ -79,7 +80,11 @@ describe("grok protocol", () => {
     ]);
   });
 
-  it("sets yoloMode only for full access", () => {
+  it("sets yoloMode only for full access and converts appMcp to mcpServers", () => {
+    expect(grokSessionNewParams("/repo", "read-only")).toEqual({
+      cwd: "/repo",
+      mcpServers: [],
+    });
     expect(grokSessionNewParams("/repo", "supervised")).toEqual({
       cwd: "/repo",
       mcpServers: [],
@@ -93,6 +98,24 @@ describe("grok protocol", () => {
       cwd: "/repo",
       mcpServers: [],
       _meta: { autoMode: true },
+    });
+    expect(
+      grokSessionNewParams("/repo", "supervised", {
+        name: "monocode_app",
+        command: "/bin/monocode-host",
+        args: ["app-mcp", "thread"],
+        env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:1234" },
+      }),
+    ).toEqual({
+      cwd: "/repo",
+      mcpServers: [
+        {
+          name: "monocode_app",
+          command: "/bin/monocode-host",
+          args: ["app-mcp", "thread"],
+          env: [{ name: "MONOCODE_APP_ENDPOINT", value: "127.0.0.1:1234" }],
+        },
+      ],
     });
   });
 
@@ -116,8 +139,10 @@ describe("grok protocol", () => {
     expect(grokAuthMethodId({ authMethods: [{ id: "grok.com" }] })).toBeNull();
   });
 
-  it("parks supervised permissions and auto-allows full access", () => {
+  it("parks supervised/read-only permissions and auto-allows full access", () => {
     const options = ["allow-once", "reject-once"];
+    expect(pickAutoOption("read-only", "read", options)).toBeNull();
+    expect(pickAutoOption("read-only", "execute", options)).toBeNull();
     expect(pickAutoOption("supervised", "execute", options)).toBeNull();
     expect(pickAutoOption("auto-accept-edits", "edit", options)).toBe(
       "allow-once",
@@ -128,16 +153,33 @@ describe("grok protocol", () => {
     );
   });
 
-  it("picks allow/reject option ids from ACP permission options", () => {
+  it("picks allow/reject/session option ids respecting semantic option.kind", () => {
     expect(permissionOptionId("allow", ["allow_once", "reject_once"])).toBe(
       "allow_once",
     );
     expect(permissionOptionId("deny", ["allow-once", "reject-once"])).toBe(
       "reject-once",
     );
+    expect(
+      permissionOptionId("session", ["allow_once", "allow_always", "reject_once"]),
+    ).toBe("allow_always");
+    const kinds = {
+      "opaque-once": "allow_once",
+      "opaque-always": "allow_always",
+      "opaque-no": "reject_once",
+    };
+    const ids = Object.keys(kinds);
+    expect(permissionCanRemember(ids, kinds)).toBe(true);
+    expect(permissionCanRemember(["opaque-once", "opaque-no"], {
+      "opaque-once": "allow_once",
+      "opaque-no": "reject_once",
+    })).toBe(false);
+    expect(permissionOptionId("session", ids, kinds)).toBe("opaque-always");
+    expect(permissionOptionId("allow", ids, kinds)).toBe("opaque-once");
+    expect(permissionOptionId("deny", ids, kinds)).toBe("opaque-no");
   });
 
-  it("reads grok tool metadata from permission payloads", () => {
+  it("reads grok tool metadata, optionKinds, and canRemember from permission payloads", () => {
     const request = permissionRequestFromAcp({
       toolCall: {
         toolCallId: "call-1",
@@ -145,11 +187,25 @@ describe("grok protocol", () => {
         title: "Execute `git status`",
         rawInput: { variant: "Bash", command: "git status" },
       },
-      options: [{ optionId: "allow-once" }, { optionId: "reject-once" }],
+      options: [
+        { optionId: "allow-once", kind: "allow_once" },
+        { optionId: "yes-session", kind: "allow_always" },
+        { optionId: "reject-once", kind: "reject_once" },
+      ],
     });
     expect(request.callId).toBe("call-1");
     expect(request.title).toContain("git status");
-    expect(request.optionIds).toEqual(["allow-once", "reject-once"]);
+    expect(request.optionIds).toEqual([
+      "allow-once",
+      "yes-session",
+      "reject-once",
+    ]);
+    expect(request.optionKinds).toEqual({
+      "allow-once": "allow_once",
+      "yes-session": "allow_always",
+      "reject-once": "reject_once",
+    });
+    expect(request.canRemember).toBe(true);
   });
 
   it("maps agent message, thought, and grok tool updates", () => {

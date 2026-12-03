@@ -1,6 +1,10 @@
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import type { RuntimeMode } from "../../../../features/sessions/model/session";
 import { AcpSubagents } from "../../core/acpSubagents";
+import {
+  isReadOnlyAcpAppPermission,
+  oneTimeAcpAllowOptionId,
+} from "../../core/appMcpPolicy";
 import { DevinSubagents } from "./devinSubagents";
 import {
   killChild,
@@ -20,6 +24,8 @@ import type {
   SteerTurnInput,
 } from "../../core/types";
 import {
+  acpMcpServers,
+  appMcpKey,
   asRecord,
   permissionOptionId,
   permissionRequestFromAcp,
@@ -61,6 +67,8 @@ type Live = {
   rpc: JsonRpcClient;
   acpSessionId: string;
   cwd: string;
+  appMcpKey: string;
+  appMcpName?: string;
   /** Spawned with the Supervised edit-approval rule. */
   asksBeforeEdits: boolean;
   /** A saved model Devin no longer lists, reported once. */
@@ -143,7 +151,7 @@ async function runTurn(
 
   live.onEvent = input.onEvent;
   live.runtimeMode = input.runtimeMode;
-  live.planning = input.intent === "plan";
+  live.planning = input.intent === "plan" || input.runtimeMode === "read-only";
   live.turns = live.turns
     .catch(() => undefined)
     .then(async () => {
@@ -330,14 +338,17 @@ export async function startDevinAcp(
 async function ensureLive(input: HarnessSessionInput): Promise<Live | null> {
   const existing = liveByThread.get(input.sessionId);
   const sameCwd = existing?.cwd === input.cwd;
+  const mcpKey = appMcpKey(input.appMcp);
   if (
     existing &&
     sameCwd &&
-    existing.asksBeforeEdits === devinAsksBeforeEdits(input.runtimeMode)
+    existing.asksBeforeEdits === devinAsksBeforeEdits(input.runtimeMode) &&
+    existing.appMcpKey === mcpKey
   ) {
     existing.onEvent = input.onEvent;
     existing.runtimeMode = input.runtimeMode;
-    existing.planning = input.intent === "plan";
+    existing.planning =
+      input.intent === "plan" || input.runtimeMode === "read-only";
     return existing;
   }
   if (existing) {
@@ -416,6 +427,7 @@ async function startLive(input: HarnessSessionInput, startup: Startup): Promise<
     let setup: unknown;
     let acpSessionId: string | undefined;
     let didLoad = false;
+    const mcpServers = acpMcpServers(input.appMcp);
     if (canLoad && resume) {
       // session/load replays the whole conversation as updates; the
       // transcript already holds it.
@@ -423,7 +435,7 @@ async function startLive(input: HarnessSessionInput, startup: Startup): Promise<
       try {
         setup = await rpc.request(
           "session/load",
-          { sessionId: resume.acpSessionId, cwd: input.cwd, mcpServers: [] },
+          { sessionId: resume.acpSessionId, cwd: input.cwd, mcpServers },
           SESSION_TIMEOUT_MS,
         );
         acpSessionId = sessionIdFromResult(setup) ?? resume.acpSessionId;
@@ -444,7 +456,7 @@ async function startLive(input: HarnessSessionInput, startup: Startup): Promise<
       try {
         setup = await rpc.request(
           "session/new",
-          { cwd: input.cwd, mcpServers: [] },
+          { cwd: input.cwd, mcpServers },
           SESSION_TIMEOUT_MS,
         );
       } catch (error) {
@@ -469,6 +481,8 @@ async function startLive(input: HarnessSessionInput, startup: Startup): Promise<
       rpc,
       acpSessionId,
       cwd: input.cwd,
+      appMcpKey: appMcpKey(input.appMcp),
+      appMcpName: input.appMcp?.name.trim() || undefined,
       asksBeforeEdits,
       configOptions: readConfigOptions(asRecord(setup)?.configOptions),
       modelFamilies: devinModelFamilies(devinModelChoices(setup)),
@@ -477,7 +491,7 @@ async function startLive(input: HarnessSessionInput, startup: Startup): Promise<
       cancelled: false,
       promptInFlight: false,
       runtimeMode: input.runtimeMode,
-      planning: input.intent === "plan",
+      planning: input.intent === "plan" || input.runtimeMode === "read-only",
       onEvent: input.onEvent,
       approvals: new Map(),
       tools: new Map(),
@@ -670,6 +684,8 @@ function handleUpdate(
       title: tool.info.title ?? previous.title,
       kind: tool.info.kind ?? previous.kind,
       preview: tool.info.preview ?? previous.preview,
+      rawName: tool.info.rawName ?? previous.rawName,
+      rawInput: tool.info.rawInput ?? previous.rawInput,
     });
   }
   if (muted || live.muteUpdates) return;
@@ -695,6 +711,15 @@ async function handlePermission(
       : known?.title ?? (command ? `Run ${command}` : "Permission");
   const preview = request.preview ?? known?.preview;
 
+  const readOnlyApp = isReadOnlyAcpAppPermission(params, live.appMcpName, {
+    toolName: known?.rawName,
+    title: known?.title,
+    rawInput: known?.rawInput,
+  });
+  const oneTimeAppAllow = readOnlyApp
+    ? oneTimeAcpAllowOptionId(request.optionIds, request.optionKinds)
+    : null;
+
   let optionId: string | null;
   if (
     !live.promptInFlight ||
@@ -703,12 +728,18 @@ async function handlePermission(
     request.optionIds.length === 0
   ) {
     optionId = null;
-  } else if (live.planning) {
-    optionId = oneTimeOptionId(
-      kind === "read" || kind === "search" ? "allow" : "deny",
-      request.optionIds,
-      request.optionKinds,
-    );
+  } else if (live.planning || live.runtimeMode === "read-only") {
+    const normalized = (kind ?? "").toLowerCase();
+    optionId = readOnlyApp
+      ? (oneTimeAppAllow ??
+          oneTimeOptionId("deny", request.optionIds, request.optionKinds))
+      : oneTimeOptionId(
+          normalized === "read" || normalized === "search" ? "allow" : "deny",
+          request.optionIds,
+          request.optionKinds,
+        );
+  } else if (oneTimeAppAllow) {
+    optionId = oneTimeAppAllow;
   } else if (live.runtimeMode === "full-access") {
     optionId = permissionOptionId("allow", request.optionIds, request.optionKinds);
   } else {

@@ -973,3 +973,27 @@ fn retry_redials_and_shows_progress_until_the_refresh_lands(cx: &mut TestAppCont
         assert!(view.remote_state.error.is_some());
     });
 }
+
+#[gpui::test]
+fn outdated_orchestration_host_surfaces_upgrade_notice_until_v2_capability_present(
+    cx: &mut TestAppContext,
+) {
+    let view = conversation(cx);
+    view.update(cx, |view, _| {
+        view.remote_state
+            .capabilities
+            .insert(monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY.into());
+        assert!(!view.remote_orchestration_needs_upgrade());
+        assert!(!view.remote_notice_shown());
+
+        view.settings.orchestrator_enabled = true;
+        assert!(view.remote_orchestration_needs_upgrade());
+        assert!(view.remote_notice_shown());
+
+        view.remote_state
+            .capabilities
+            .insert(monocode_core::remote::protocol::HOST_ORCHESTRATION_V2_CAPABILITY.into());
+        assert!(!view.remote_orchestration_needs_upgrade());
+        assert!(!view.remote_notice_shown());
+    });
+}

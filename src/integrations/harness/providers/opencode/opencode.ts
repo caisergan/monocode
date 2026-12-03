@@ -34,6 +34,7 @@ import {
   eventSessionId,
   isOpenCodeNotFound,
   openCodeChildSessionId,
+  openCodeReadOnlyDecision,
   mergeOpenCodeAssistantText,
   KNOWN_HIDDEN_AGENTS,
   parseOpenCodeModelSlug,
@@ -167,7 +168,7 @@ export async function sendOpenCodeTurn(input: SendTurnInput): Promise<void> {
 
   live.onEvent = input.onEvent;
   live.runtimeMode = input.runtimeMode;
-  live.planning = input.intent === "plan";
+  live.planning = input.intent === "plan" || input.runtimeMode === "read-only";
   live.turns = live.turns
     .catch(() => undefined)
     .then(async () => {
@@ -291,7 +292,10 @@ export async function steerOpenCodeTurn(input: SteerTurnInput): Promise<void> {
   await live.client.promptAsync({
     sessionID: live.openCodeSessionId,
     model: parsed,
-    agent: input.modelSettings?.agent,
+    agent:
+      live.planning || live.runtimeMode === "read-only"
+        ? "plan"
+        : input.modelSettings?.agent,
     variant: input.modelSettings?.variant,
     parts,
     delivery: "steer",
@@ -391,6 +395,8 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       });
     }
     existing.runtimeMode = input.runtimeMode;
+    existing.planning =
+      input.intent === "plan" || input.runtimeMode === "read-only";
     return existing;
   }
   if (existing) {
@@ -485,7 +491,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       openCodeSessionId: openCodeSession.id,
       cwd: input.cwd,
       runtimeMode: input.runtimeMode,
-      planning: input.intent === "plan",
+      planning: input.intent === "plan" || input.runtimeMode === "read-only",
       onEvent: input.onEvent,
       approvals: new Map(),
       questions: new Map(),
@@ -911,7 +917,10 @@ async function handleEvent(
       if (!id) break;
       if ([...live.approvals.values()].some((pending) => pending.id === id))
         break;
-      const permission = stringField(properties, "permission") ?? "tool";
+      const permission =
+        stringField(properties, "permission") ??
+        stringField(properties, "action") ??
+        "tool";
       const patterns = Array.isArray(properties.patterns)
         ? properties.patterns.filter(
             (item): item is string => typeof item === "string",
@@ -957,9 +966,8 @@ async function handleEvent(
           query: preview?.query,
           previewKind: preview?.kind,
         }) || permissionTitle(permission, patterns);
-      if (live.planning) {
-        const decision =
-          kind === "read" || kind === "search" ? "allow" : "deny";
+      if (live.planning || live.runtimeMode === "read-only") {
+        const decision = openCodeReadOnlyDecision(permission);
         await live.client.replyPermission(
           id,
           toOpenCodePermissionReply(decision),
@@ -1068,9 +1076,10 @@ async function isDescendantSession(
 
 export function openCodeAgentForTurn(input: {
   intent?: SendTurnInput["intent"];
+  runtimeMode?: RuntimeMode;
   modelSettings?: Record<string, string>;
 }): string | undefined {
-  if (input.intent === "plan") return "plan";
+  if (input.intent === "plan" || input.runtimeMode === "read-only") return "plan";
   if (input.intent === "build") return "build";
   const configured = input.modelSettings?.agent?.trim();
   return configured && configured !== "plan" ? configured : "build";

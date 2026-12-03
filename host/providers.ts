@@ -29,11 +29,6 @@ import {
   generatePiSessionTitle,
   generateOmpSessionTitle,
 } from "../src/integrations/harness/providers/pi/piTitle";
-import {
-  PI_FLAVOR,
-  OMP_FLAVOR,
-} from "../src/integrations/harness/providers/pi/piFlavor";
-import { respondQuestion as respondPiQuestion } from "../src/integrations/harness/providers/pi/piFamily";
 
 export interface HostProvider {
   send(input: SendTurnInput): Promise<void>;
@@ -118,8 +113,7 @@ export const hostProviders: Record<RemoteProvider, HostProvider> = {
     stop: pi.forgetPiSession,
     bind: pi.bindPiSession,
     approve: pi.respondPiApproval,
-    answer: (id, request, reply) =>
-      respondPiQuestion(PI_FLAVOR, id, request, reply),
+    answer: pi.respondPiQuestion,
     generateTitle: generatePiSessionTitle,
   },
   omp: {
@@ -130,8 +124,7 @@ export const hostProviders: Record<RemoteProvider, HostProvider> = {
     stop: omp.forgetOmpSession,
     bind: omp.bindOmpSession,
     approve: omp.respondOmpApproval,
-    answer: (id, request, reply) =>
-      respondPiQuestion(OMP_FLAVOR, id, request, reply),
+    answer: omp.respondOmpQuestion,
     generateTitle: generateOmpSessionTitle,
   },
   fx: {
@@ -149,7 +142,7 @@ export const hostProviders: Record<RemoteProvider, HostProvider> = {
     stop: hermes.forgetHermesSession,
     bind: hermes.bindHermesSession,
     approve: hermes.respondHermesApproval,
-    answer: unsupportedQuestion,
+    answer: hermes.respondHermesQuestion,
   },
   antigravity: {
     send: antigravity.sendAntigravityTurn,

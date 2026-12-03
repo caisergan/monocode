@@ -1616,3 +1616,62 @@ it("still kills the child when closing an ended stream fails", async () => {
   expect(closeHarnessSse).toHaveBeenCalledExactlyOnceWith("opencode-live");
   expect(killChild).toHaveBeenCalledExactlyOnceWith("opencode-live");
 });
+
+it("auto-allows read/search and denies mutating permissions in read-only mode without surfacing approvals", async () => {
+  const events: HarnessEvent[] = [];
+  const done = turn(events, { runtimeMode: "read-only" });
+  await waitFor(
+    () =>
+      harnessHttp.mock.calls.some(([input]) =>
+        input.url.includes("/prompt_async"),
+      ),
+    "read-only prompt",
+  );
+
+  const promptCall = harnessHttp.mock.calls.find(([input]) =>
+    input.url.includes("/prompt_async"),
+  )!;
+  expect(JSON.parse(promptCall[0].body ?? "{}").agent).toBe("plan");
+
+  onSseEvent?.({
+    type: "permission.asked",
+    properties: { id: "perm_read", sessionID: "session_1", permission: "read", patterns: ["src/a.ts"] },
+  });
+  onSseEvent?.({
+    type: "permission.asked",
+    properties: { id: "perm_grep", sessionID: "session_1", permission: "grep", patterns: ["foo"] },
+  });
+  onSseEvent?.({
+    type: "permission.asked",
+    properties: { id: "perm_edit", sessionID: "session_1", permission: "edit", patterns: ["src/a.ts"] },
+  });
+  onSseEvent?.({
+    type: "permission.asked",
+    properties: { id: "perm_bash", sessionID: "session_1", permission: "bash", patterns: ["rm -rf /tmp/x"] },
+  });
+
+  await waitFor(
+    () =>
+      ["perm_read", "perm_grep", "perm_edit", "perm_bash"].every((id) =>
+        harnessHttp.mock.calls.some(([input]) =>
+          input.url.includes(`/permission/${id}/reply`),
+        ),
+      ),
+    "read-only permission replies",
+  );
+
+  const replyFor = (id: string) =>
+    JSON.parse(
+      harnessHttp.mock.calls.find(([input]) =>
+        input.url.includes(`/permission/${id}/reply`),
+      )![0].body ?? "{}",
+    );
+  expect(replyFor("perm_read")).toEqual({ reply: "once" });
+  expect(replyFor("perm_grep")).toEqual({ reply: "once" });
+  expect(replyFor("perm_edit")).toEqual({ reply: "reject" });
+  expect(replyFor("perm_bash")).toEqual({ reply: "reject" });
+  expect(events.some((event) => event.type === "approval.requested")).toBe(false);
+
+  idle();
+  await done;
+});

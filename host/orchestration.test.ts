@@ -15,6 +15,12 @@ import {
   type SendTurnInput,
   type SteerTurnInput,
 } from "../src/integrations/harness/core/types";
+import {
+  CUSTOM_OPTION_ID,
+  selectedAnswerLabels,
+  type UserQuestion,
+  type UserQuestionReply,
+} from "../src/features/sessions/model/userQuestion";
 import type {
   HostBlock,
   HostModelCatalog,
@@ -26,7 +32,9 @@ import { HostEngine } from "./engine";
 import { AppRelay } from "./app-relay";
 import { appClient } from "./app-client";
 import {
+  answeredTurns,
   BECAME_LEAD,
+  HOST_RESTARTED,
   HostOrchestration,
   MAX_AGENTS,
   MAX_WAKEUPS,
@@ -328,7 +336,8 @@ describe("autonomous host orchestration", () => {
     expect(s.turns[1].input.text).not.toContain("How to run the work:");
     expect(s.engine.appAccess(leadId)).toBe(true);
 
-    // Plan turns never get appAccess or orchestration context.
+    // Plan turns get read-only appAccess without orchestration instructions,
+    // allowing read-only actions while rejecting mutations.
     s.turns[1].finish();
     await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
     s.engine.command({
@@ -341,7 +350,20 @@ describe("autonomous host orchestration", () => {
     await vi.waitFor(() => expect(s.turns).toHaveLength(3));
     expect(s.turns[2].input.text).toBe("Plan this");
     expect(s.turns[2].input.intent).toBe("plan");
-    expect(s.engine.appAccess(leadId)).toBe(false);
+    expect(s.engine.appAccess(leadId)).toBe(true);
+    await expect(s.callApp(leadId, "agents.list", {})).resolves.toMatchObject({
+      ok: true,
+    });
+    await expect(
+      s.callApp(leadId, "agents.start", {
+        name: "blocked-in-plan",
+        prompt: "Should fail",
+        workspace: "shared",
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: expect.stringContaining("read-only"),
+    });
     s.turns[2].finish();
     await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
 
@@ -1289,7 +1311,7 @@ describe("allow for this session", () => {
 });
 
 describe("read-only agents", () => {
-  it("runs a read-only Pi agent with read-only tools on every turn", async () => {
+  it("runs a read-only Pi agent with first-class runtimeMode read-only on every turn and locks configure", async () => {
     const s = await setup({ withRelay: false, withPi: true });
     const leadId = s.createLead("claude", true);
     await s.callApp(
@@ -1313,20 +1335,33 @@ describe("read-only agents", () => {
     await vi.waitFor(() => expect(s.turns).toHaveLength(2));
     const reader = s.turns.find((t) => t.input.text.includes("Read the code"))!;
     const writer = s.turns.find((t) => t.input.text.includes("Write the code"))!;
-    expect(reader.input.intent).toBe("plan");
+    expect(reader.input.runtimeMode).toBe("read-only");
+    expect(reader.input.intent).toBeUndefined();
+    expect(writer.input.runtimeMode).toBe("supervised");
     expect(writer.input.intent).toBeUndefined();
     reader.finish();
     writer.finish();
     await vi.waitFor(() =>
       expect(s.store.session(reader.sessionId).status).toBe("idle"),
     );
+    // HostEngine locks read-only agents against permission-mode upgrades.
+    expect(() =>
+      s.engine.command({
+        type: "configure",
+        commandId: "unlock-reader",
+        sessionId: reader.sessionId,
+        model: "pi:deepseek/deepseek-v4",
+        modelSettings: {},
+        runtimeMode: "full-access",
+      }),
+    ).toThrow(/read-only/);
     await s.callApp(leadId, "agents.prompt", { name: "reader", prompt: "And the tests" });
     await vi.waitFor(() =>
       expect(s.turns.some((t) => t.input.text === "And the tests")).toBe(true),
     );
-    expect(s.turns.find((t) => t.input.text === "And the tests")!.input.intent).toBe(
-      "plan",
-    );
+    const followUp = s.turns.find((t) => t.input.text === "And the tests")!;
+    expect(followUp.input.runtimeMode).toBe("read-only");
+    expect(followUp.input.intent).toBeUndefined();
     s.turns.forEach((turn) => turn.finish());
   });
 
@@ -1514,5 +1549,1073 @@ describe("host restarts", () => {
     })) as { ok: true; result: { agents: Array<Record<string, unknown>> } };
     const web = listed.result.agents.find((a) => a.name === "web")!;
     expect(web).toMatchObject({ state: "stopped", heldMessages: 1 });
+  });
+
+  it("persists reconciled restart events immediately across a double-restart within 2s, validates corrupt mailbox items, and attaches HOST_RESTARTED only to stopped state", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("grok", true);
+    const api = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-double-restart",
+    )) as { ok: true; result: { sessionId: string } };
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+
+    // Inject a corrupt entry into persisted mailbox alongside valid state.
+    s.orchestration.close();
+    await s.engine.close();
+    s.store.saveOrchestrationRuntime(
+      leadId,
+      JSON.stringify([
+        null,
+        { bad: true },
+        { sessionId: "x", name: "x", kind: { type: "bogus" }, at: 1, report: "" },
+      ]),
+      false,
+    );
+    s.store.close();
+
+    // Restart #1 with a very long wake delay (simulating a second crash/restart within 2s).
+    const store2 = new HostStore(s.dbPath);
+    const provider2: HostProvider = {
+      send: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      bind: vi.fn(),
+      approve: vi.fn(),
+      answer: vi.fn(),
+    };
+    const engine2 = new HostEngine(store2, { grok: provider2 });
+    const orch2 = new HostOrchestration({
+      engine: engine2,
+      providers: ["grok"],
+      catalogs: async () => ({ models: {}, errors: {} }),
+      appCli: () => "monocode-host",
+      restartWakeDelayMs: 60_000,
+    });
+    // Without waiting for restartTimer, verify mailbox was already persisted and corrupt items pruned!
+    const persistedAfterFirstRestart = store2.orchestrationRuntime(leadId);
+    const parsedMailbox = JSON.parse(persistedAfterFirstRestart!.mailbox!) as Array<{
+      name: string;
+      kind: { type: string };
+      note?: string;
+    }>;
+    expect(parsedMailbox).toHaveLength(1);
+    expect(parsedMailbox[0]).toMatchObject({
+      name: "api",
+      kind: { type: "stopped" },
+      note: HOST_RESTARTED,
+    });
+    orch2.close();
+    await engine2.close();
+    store2.close();
+
+    // Restart #2 still delivers the persisted HOST_RESTARTED wake-up!
+    const store3 = new HostStore(s.dbPath);
+    const turns3: SendTurnInput[] = [];
+    const provider3: HostProvider = {
+      send: vi.fn(async (input) => {
+        turns3.push(input);
+      }),
+      cancel: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      bind: vi.fn(),
+      approve: vi.fn(),
+      answer: vi.fn(),
+    };
+    const engine3 = new HostEngine(store3, { grok: provider3 });
+    const orch3 = new HostOrchestration({
+      engine: engine3,
+      providers: ["grok"],
+      catalogs: async () => ({ models: {}, errors: {} }),
+      appCli: () => "monocode-host",
+      restartWakeDelayMs: 10,
+    });
+    cleanups.push(async () => {
+      orch3.close();
+      await engine3.close();
+      store3.close();
+    });
+
+    await vi.waitFor(() =>
+      expect(turns3.some((t) => t.sessionId === leadId)).toBe(true),
+    );
+    expect(turns3.find((t) => t.sessionId === leadId)!.text).toContain(
+      "api was stopped (MonoCode Host restarted).",
+    );
+
+    // Also verify failed/usageLimited interrupted records do NOT attach note: HOST_RESTARTED.
+    const failedChild = store3.session(api.result.sessionId);
+    store3.save(
+      {
+        ...failedChild,
+        revision: failedChild.revision + 1,
+        status: "idle",
+        session: {
+          ...failedChild.session,
+          usageLimit: { resetsAt: Date.now() + 60_000 },
+        },
+      },
+      { type: "test.usageLimit" },
+    );
+    const agentRow = store3.orchestrationAgentBySession(api.result.sessionId)!;
+    store3.upsertOrchestrationAgent({ ...agentRow, status: "running" });
+    orch3.close();
+    await engine3.close();
+    store3.close();
+
+    const store4 = new HostStore(s.dbPath);
+    const engine4 = new HostEngine(store4, { grok: provider3 });
+    const orch4 = new HostOrchestration({
+      engine: engine4,
+      providers: ["grok"],
+      catalogs: async () => ({ models: {}, errors: {} }),
+      appCli: () => "monocode-host",
+      restartWakeDelayMs: 60_000,
+    });
+    cleanups.push(async () => {
+      orch4.close();
+      await engine4.close();
+      store4.close();
+    });
+    const rt4 = store4.orchestrationRuntime(leadId);
+    const events4 = JSON.parse(rt4!.mailbox!) as Array<{
+      kind: { type: string };
+      note?: string;
+    }>;
+    const ulEvent = events4.find((e) => e.kind.type === "usageLimited");
+    expect(ulEvent).toBeDefined();
+    expect(ulEvent?.note).toBeUndefined();
+  });
+
+  it("persists same-length queue rotations without dirty-check cache collision", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("grok", true);
+    const started = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "worker", prompt: "Turn 1", workspace: "shared" },
+      "req-q-rotate",
+    )) as { ok: true; result: { sessionId: string } };
+    const childId = started.result.sessionId;
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+
+    // Queue two 4-char messages: ["aaaa", "bbbb"].
+    await s.callApp(leadId, "agents.prompt", {
+      name: "worker",
+      prompt: "aaaa",
+      mode: "queue",
+    });
+    await s.callApp(leadId, "agents.prompt", {
+      name: "worker",
+      prompt: "bbbb",
+      mode: "queue",
+    });
+
+    // Finish turn 1 -> "aaaa" drains and starts turn 2, leaving ["bbbb"].
+    s.turns[0].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    expect(s.turns[1].input.text).toBe("aaaa");
+
+    // Queue another 4-char message "cccc" -> queue is now ["bbbb", "cccc"],
+    // same length (2) and same first/last lengths (4, 4) as ["aaaa", "bbbb"]!
+    await s.callApp(leadId, "agents.prompt", {
+      name: "worker",
+      prompt: "cccc",
+      mode: "queue",
+    });
+
+    const saved = s.store.orchestrationAgentBySession(childId)?.queue;
+    expect(saved).toBeDefined();
+    expect(JSON.parse(saved!)).toEqual({
+      messages: ["bbbb", "cccc"],
+      held: false,
+    });
+    s.turns[1].finish();
+  });
+
+  it("preserves capped wake-up budget across host restart and counts steered/tool-only turns", async () => {
+    // Unit test answeredTurns for steered turns, tool-only turns, and drafts.
+    expect(
+      answeredTurns({
+        id: "s1",
+        harness: "claude",
+        model: "claude:sonnet-5",
+        modelSettings: {},
+        runtimeMode: "supervised",
+        title: "Lead",
+        cwd: "/tmp",
+        blocks: [
+          { id: "u1", role: "user", text: "Start" },
+          { id: "t1", role: "tool", text: "Edit a.ts", tool: { callId: "c1", title: "Edit a.ts" } },
+          { id: "u2", role: "user", text: "Steer wake", sentAt: 12345 },
+          { id: "a2", role: "assistant", text: "Got it" },
+          { id: "u3", role: "user", text: "Draft only", draft: true },
+          { id: "a3", role: "assistant", text: "Ignored after draft" },
+        ],
+      }),
+    ).toBe(2);
+
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("grok", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Task 1", workspace: "shared" },
+      "req-cap-restart",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    s.turns[0].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    // Lead answers turn 1.
+    s.turns[1].input.onEvent({ type: "message.delta", text: "Handled" });
+    s.turns[1].finish();
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+
+    // Advance seenTurns=1 via one normal wake-up after turn 1 answered, then leave that wake-up unanswered.
+    await s.callApp(leadId, "agents.prompt", { name: "api", prompt: "Task 2" });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    s.turns[2].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(4));
+    expect(s.store.orchestrationLead(leadId)?.seenTurns).toBe(1);
+    // Lead ends turn 4 without answering; cap its wakeups at MAX_WAKEUPS.
+    s.turns[3].finish();
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+    s.store.upsertOrchestrationLead(leadId, { wakeups: MAX_WAKEUPS });
+
+    // Start one more agent turn that gets interrupted by restart while lead is capped.
+    await s.callApp(leadId, "agents.prompt", { name: "api", prompt: "Task 3" });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(5));
+    s.orchestration.close();
+    await s.engine.close();
+    s.store.close();
+
+    // Reopen after restart: capped lead MUST stay capped (wakeups = 60, no wake-up turn).
+    const store2 = new HostStore(s.dbPath);
+    const turns2: SendTurnInput[] = [];
+    const provider2: HostProvider = {
+      send: vi.fn(async (input) => {
+        turns2.push(input);
+      }),
+      cancel: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      bind: vi.fn(),
+      approve: vi.fn(),
+      answer: vi.fn(),
+    };
+    const engine2 = new HostEngine(store2, { grok: provider2 });
+    const orch2 = new HostOrchestration({
+      engine: engine2,
+      providers: ["grok"],
+      catalogs: async () => ({ models: {}, errors: {} }),
+      appCli: () => "monocode-host",
+      restartWakeDelayMs: 10,
+    });
+    cleanups.push(async () => {
+      orch2.close();
+      await engine2.close();
+      store2.close();
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(turns2).toHaveLength(0);
+    expect(store2.orchestrationLead(leadId)?.wakeups).toBe(MAX_WAKEUPS);
+  });
+});
+
+describe("Wave 3B orchestration parity & reliability fixes", () => {
+  it("preserves chronological order on multi-steer failure, rolls back wakeup count, and prunes stale inFlight on read/close/delete", async () => {
+    const s = await setup({ withRelay: false, steerable: true });
+    const steer = s.claudeProvider.steer as ReturnType<typeof vi.fn>;
+    steer.mockImplementation(async () => {
+      throw new TurnNotReadyError("not ready yet");
+    });
+
+    const leadId = s.createLead("claude", true);
+    const a1 = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "alpha", prompt: "A", workspace: "shared" },
+      "req-a1",
+    )) as { ok: true; result: { sessionId: string } };
+    const a2 = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "beta", prompt: "B", workspace: "shared" },
+      "req-a2",
+    )) as { ok: true; result: { sessionId: string } };
+    const a3 = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "gamma", prompt: "C", workspace: "shared" },
+      "req-a3",
+    )) as { ok: true; result: { sessionId: string } };
+    const a4 = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "delta", prompt: "D", workspace: "shared" },
+      "req-a4",
+    )) as { ok: true; result: { sessionId: string } };
+    await vi.waitFor(() => expect(s.turns).toHaveLength(4));
+
+    // Lead is running a turn that will fail on error.
+    s.engine.command({
+      type: "send",
+      commandId: "lead-multi-steer",
+      sessionId: leadId,
+      text: "Monitor",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(5));
+    const leadTurn = s.turns[4];
+
+    // Finish alpha first (t1), then beta (t2), then gamma (t3), then delta (t4).
+    const findTurn = (id: string) => s.turns.find((t) => t.sessionId === id)!;
+    findTurn(a1.result.sessionId).input.onEvent({ type: "message.delta", text: "Alpha done" });
+    findTurn(a1.result.sessionId).finish();
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+
+    await new Promise((r) => setTimeout(r, 15));
+    findTurn(a2.result.sessionId).input.onEvent({ type: "message.delta", text: "Beta done" });
+    findTurn(a2.result.sessionId).finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(a2.result.sessionId).status).toBe("idle"),
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    findTurn(a3.result.sessionId).input.onEvent({ type: "message.delta", text: "Gamma done" });
+    findTurn(a3.result.sessionId).finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(a3.result.sessionId).status).toBe("idle"),
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    findTurn(a4.result.sessionId).input.onEvent({ type: "message.delta", text: "Delta done" });
+    findTurn(a4.result.sessionId).finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(a4.result.sessionId).status).toBe("idle"),
+    );
+
+    // Wait for all 4 steers to be queued in-flight on the lead turn.
+    await vi.waitFor(() =>
+      expect(s.store.orchestrationLead(leadId)?.wakeups).toBeGreaterThanOrEqual(2),
+    );
+
+    // Prune gamma via read(last), delta via close, and also verify onSessionDeleted prunes inFlight.
+    const a5 = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "epsilon", prompt: "E", workspace: "shared" },
+      "req-a5",
+    )) as { ok: true; result: { sessionId: string } };
+    await vi.waitFor(() =>
+      expect(s.turns.some((t) => t.sessionId === a5.result.sessionId)).toBe(true),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    findTurn(a5.result.sessionId).input.onEvent({ type: "message.delta", text: "Epsilon done" });
+    findTurn(a5.result.sessionId).finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(a5.result.sessionId).status).toBe("idle"),
+    );
+
+    // Prune gamma via read(last):
+    await s.callApp(leadId, "agents.read", { name: "gamma", view: "last" });
+    // Prune delta via close:
+    await s.callApp(leadId, "agents.close", { name: "delta" });
+    // Prune epsilon via delete:
+    s.store.deleteSession(a5.result.sessionId);
+    s.orchestration.onSessionDeleted(a5.result.sessionId);
+
+    // Now fail the lead turn so all held steers roll back (newest-first from engine).
+    leadTurn.finish(new Error("lead turn failed"));
+
+    // Next wake-up send should deliver alpha BEFORE beta, omit gamma, delta & epsilon,
+    // and roll back failed steer wakeups so wakeups === 1 (not 5!).
+    await vi.waitFor(() =>
+      expect(s.turns.some((t) => t.sessionId === leadId && t !== leadTurn)).toBe(true),
+    );
+    const retryTurn = s.turns.find((t) => t.sessionId === leadId && t !== leadTurn)!;
+    expect(retryTurn.sessionId).toBe(leadId);
+    const alphaPos = retryTurn.input.text.indexOf("alpha finished");
+    const betaPos = retryTurn.input.text.indexOf("beta finished");
+    expect(alphaPos).toBeGreaterThan(-1);
+    expect(betaPos).toBeGreaterThan(alphaPos);
+    expect(retryTurn.input.text).not.toContain("gamma finished");
+    expect(retryTurn.input.text).not.toContain("Gamma done");
+    expect(retryTurn.input.text).not.toContain("delta");
+    expect(retryTurn.input.text).not.toContain("epsilon");
+    expect(s.store.orchestrationLead(leadId)?.wakeups).toBe(1);
+    retryTurn.finish();
+  });
+
+  it("never deletes a user's saved draft on automatic wake-up and wakes once cleared", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("grok", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Work", workspace: "shared" },
+      "req-draft",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+
+    // User saves a draft on the idle lead.
+    s.engine.command({
+      type: "draft",
+      commandId: "draft-1",
+      sessionId: leadId,
+      text: "Half-written user message",
+    });
+
+    // Agent finishes while lead holds the draft.
+    s.turns[0].input.onEvent({ type: "message.delta", text: "Done" });
+    s.turns[0].finish();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Draft must remain intact and NO wake-up turn started yet.
+    expect(s.turns).toHaveLength(1);
+    expect(
+      s.store.session(leadId).session.blocks.some((b) => b.draft && b.text === "Half-written user message"),
+    ).toBe(true);
+
+    // Clearing the draft triggers onSessionChange -> immediate wake-up delivery!
+    s.engine.command({
+      type: "removeDraft",
+      commandId: "rm-draft-1",
+      sessionId: leadId,
+      draftBlockId: "draft-1",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    expect(s.turns[1].sessionId).toBe(leadId);
+    expect(s.turns[1].input.text).toContain("[Orchestration update] api finished");
+    s.turns[1].finish();
+  });
+
+  it("defers wake-ups during /plan turns, guards read-only leads, and wires appMcp with autoApprove policy", async () => {
+    const s = await setup({ withRelay: true, steerable: true });
+    const leadId = s.createLead("claude", true);
+
+    // Supervised turn gets appMcp with autoApprove: false and MCP-aware lead context.
+    s.engine.command({
+      type: "send",
+      commandId: "lead-sup",
+      sessionId: leadId,
+      text: "Check status",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    expect(s.turns[0].input.appMcp).toMatchObject({
+      name: "monocode_app",
+      command: process.execPath,
+      args: [expect.stringMatching(/cli\.ts$/), "app-mcp", "thread"],
+      autoApprove: false,
+      env: expect.objectContaining({ MONOCODE_APP_SESSION: leadId }),
+    });
+    expect(s.turns[0].input.text).toContain("MCP server `monocode_app`");
+    s.turns[0].finish();
+    await vi.waitFor(() => expect(s.store.session(leadId).status).toBe("idle"));
+
+    // Start child agent (child gets NO appMcp).
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "worker", prompt: "Build", workspace: "shared" },
+      "req-plan-defer",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    expect(s.turns[1].input.appMcp).toBeUndefined();
+
+    // Start a /plan turn on the lead: gets appMcp with autoApprove: true.
+    s.engine.command({
+      type: "send",
+      commandId: "lead-plan-turn",
+      sessionId: leadId,
+      text: "Design architecture",
+      mode: "plan",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    expect(s.turns[2].input.appMcp?.autoApprove).toBe(true);
+
+    // Worker finishes while lead is in /plan: must NOT steer into the running /plan turn!
+    s.turns[1].input.onEvent({ type: "message.delta", text: "Built!" });
+    s.turns[1].finish();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(s.steers).toHaveLength(0);
+
+    // Once /plan finishes, lead wakes normally as a full-access turn.
+    s.turns[2].finish();
+    await vi.waitFor(() => expect(s.turns).toHaveLength(4));
+    expect(s.turns[3].sessionId).toBe(leadId);
+    expect(s.turns[3].input.text).toContain("worker finished");
+    s.turns[3].finish();
+
+    // Read-only session with mode: "orchestrator" must NOT enable orchestration_leads!
+    const roId = s.engine.command({
+      type: "create",
+      commandId: "create-ro-session",
+      projectId: s.project.id,
+      harness: "claude",
+      model: "claude:sonnet-5",
+      runtimeMode: "read-only",
+    }).sessionId;
+    s.engine.command({
+      type: "send",
+      commandId: "ro-orch-attempt",
+      sessionId: roId,
+      text: "Inspect",
+      mode: "orchestrator",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(5));
+    expect(s.store.orchestrationLead(roId)).toBeUndefined();
+    expect(s.turns[4].input.appMcp?.autoApprove).toBe(true);
+    await expect(
+      s.callApp(roId, "worktrees.create", { branch: "nope" }),
+    ).resolves.toMatchObject({ ok: false, error: expect.stringContaining("read-only") });
+    await expect(
+      s.callApp(roId, "notes.write", { title: "nope" }),
+    ).resolves.toMatchObject({ ok: false, error: expect.stringContaining("read-only") });
+    await expect(s.callApp(roId, "projects.list", {})).resolves.toMatchObject({ ok: true });
+    // Desktop-relayed read-only actions (`folders.list`, `notes.list`, `notes.read`)
+    // pass the read-only guard (returning null to fall through to desktop relay).
+    await expect(s.callApp(roId, "folders.list", {})).resolves.toBeNull();
+    await expect(s.callApp(roId, "notes.list", {})).resolves.toBeNull();
+    await expect(s.callApp(roId, "notes.read", { id: "n1" })).resolves.toBeNull();
+    s.turns[4].finish();
+  });
+
+  it("enforces canonical sorted-key --request-id idempotency across all mutating actions", async () => {
+    const s = await setup({ withRelay: false, steerable: true });
+    const leadId = s.createLead("claude", true);
+
+    // 1. worktrees.create idempotency with reordered JSON keys.
+    const wt1 = await s.callApp(
+      leadId,
+      "worktrees.create",
+      { branch: "idem-branch", base: "HEAD" },
+      "req-wt-1",
+    );
+    const wt2 = await s.callApp(
+      leadId,
+      "worktrees.create",
+      { base: "HEAD", branch: "idem-branch" },
+      "req-wt-1",
+    );
+    expect(wt1).toEqual(wt2);
+    await expect(
+      s.callApp(leadId, "worktrees.create", { branch: "other-branch" }, "req-wt-1"),
+    ).rejects.toThrow(/different input/);
+
+    // 2. agents.start + agents.prompt + agents.approve + agents.answer + agents.stop + agents.close.
+    const started = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "Go", workspace: "shared" },
+      "req-s1",
+    )) as { ok: true; result: { sessionId: string } };
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+
+    // Approval idempotency
+    s.turns[0].input.onEvent({
+      type: "approval.requested",
+      requestId: 5,
+      title: "Run tests",
+      callId: "c-app",
+    });
+    await vi.waitFor(() =>
+      expect(s.orchestration.agentRequests(leadId)).toHaveLength(1),
+    );
+    const app1 = await s.callApp(
+      leadId,
+      "agents.approve",
+      { name: "api", decision: "allow" },
+      "req-app-1",
+    );
+    const app2 = await s.callApp(
+      leadId,
+      "agents.approve",
+      { decision: "allow", name: "api" },
+      "req-app-1",
+    );
+    expect(app1).toEqual(app2);
+    expect(s.claudeProvider.approve).toHaveBeenCalledTimes(1);
+
+    // Question answer idempotency
+    s.turns[0].input.onEvent({
+      type: "question.asked",
+      requestId: 6,
+      questions: [
+        {
+          id: "q1",
+          prompt: "Pick?",
+          multiSelect: false,
+          allowCustom: false,
+          options: [{ id: "yes", label: "Yes" }],
+        },
+      ],
+    });
+    await vi.waitFor(() =>
+      expect(s.store.session(started.result.sessionId).session.pendingQuestion?.requestId).toBe(6),
+    );
+    const ans1 = await s.callApp(
+      leadId,
+      "agents.answer",
+      { name: "api", answers: [["Yes"]] },
+      "req-ans-1",
+    );
+    const ans2 = await s.callApp(
+      leadId,
+      "agents.answer",
+      { answers: [["Yes"]], name: "api" },
+      "req-ans-1",
+    );
+    expect(ans1).toEqual(ans2);
+    expect(s.claudeProvider.answer).toHaveBeenCalledTimes(1);
+
+    // Prompt idempotency
+    const p1 = await s.callApp(
+      leadId,
+      "agents.prompt",
+      { name: "api", prompt: "Steer note", mode: "steer" },
+      "req-p-1",
+    );
+    const p2 = await s.callApp(
+      leadId,
+      "agents.prompt",
+      { mode: "steer", prompt: "Steer note", name: "api" },
+      "req-p-1",
+    );
+    expect(p1).toEqual(p2);
+
+    // Stop idempotency
+    const st1 = await s.callApp(leadId, "agents.stop", { name: "api" }, "req-st-1");
+    const st2 = await s.callApp(leadId, "agents.stop", { name: "api" }, "req-st-1");
+    expect(st1).toEqual(st2);
+
+    // Close idempotency (replays cached receipt even though agent is now closed!)
+    const cl1 = await s.callApp(leadId, "agents.close", { name: "api" }, "req-cl-1");
+    const cl2 = await s.callApp(leadId, "agents.close", { name: "api" }, "req-cl-1");
+    expect(cl1).toEqual(cl2);
+  });
+
+  it("cleans up agents.wait on AbortSignal and immediately resumes wake-ups without losing events", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("grok", true);
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "api", prompt: "A", workspace: "shared" },
+      "req-w-a",
+    );
+    await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "web", prompt: "B", workspace: "shared" },
+      "req-w-b",
+    );
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+
+    const controller = new AbortController();
+    const waitPromise = s.orchestration.handleAppCall({
+      sessionId: leadId,
+      requestId: "wait-abort",
+      action: "agents.wait",
+      input: { names: ["api"], timeoutSeconds: 30 },
+      signal: controller.signal,
+    });
+
+    // While waiting on api, web finishes (blocked from wake-up because a waiter is active).
+    s.turns[1].input.onEvent({ type: "message.delta", text: "Web done" });
+    s.turns[1].finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(s.turns[1].sessionId).status).toBe("idle"),
+    );
+    expect(s.turns).toHaveLength(2);
+
+    // Aborting the waiter resolves cleanly without touching mailbox and immediately delivers web's wake-up!
+    controller.abort();
+    const waitResult = await waitPromise;
+    expect(waitResult).toMatchObject({ ok: false });
+
+    await vi.waitFor(() => expect(s.turns).toHaveLength(3));
+    expect(s.turns[2].sessionId).toBe(leadId);
+    expect(s.turns[2].input.text).toContain("web finished");
+    s.turns[0].finish();
+    s.turns[2].finish();
+  });
+
+  it("validates agents.prompt (usageLimited, missing checkout, held queue preserved), agents.answer, and agents.start (default model, inheritance, rollback)", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    // Create an ordinary (non-lead) thread with custom effort.
+    const ordinaryId = s.engine.command({
+      type: "create",
+      commandId: "create-ord",
+      projectId: s.project.id,
+      harness: "claude",
+      model: "claude:sonnet-5",
+      modelSettings: { effort: "xhigh" },
+      runtimeMode: "supervised",
+    }).sessionId;
+
+    // Rollback orchestration_leads if initial send fails after becameLead!
+    const origCommand = s.engine.command.bind(s.engine);
+    let callCount = 0;
+    vi.spyOn(s.engine, "command").mockImplementation((raw, opts) => {
+      callCount += 1;
+      if (callCount === 2) throw new Error("send failed after create");
+      return origCommand(raw, opts);
+    });
+    await expect(
+      s.callApp(
+        ordinaryId,
+        "agents.start",
+        { name: "failstart", prompt: "Boom", workspace: "shared" },
+        "req-fail-become",
+      ),
+    ).rejects.toThrow("send failed after create");
+    vi.spyOn(s.engine, "command").mockImplementation(origCommand);
+    expect(s.store.orchestrationLead(ordinaryId)).toBeUndefined();
+
+    // Explicitly passing lead's own model inherits lead's modelSettings/effort.
+    const inherited = (await s.callApp(
+      ordinaryId,
+      "agents.start",
+      { name: "same", prompt: "Check", model: "claude:sonnet-5", workspace: "shared" },
+      "req-inherit",
+    )) as { ok: true; result: { sessionId: string; model: string; effort?: string } };
+    expect(inherited.result.model).toBe("claude:sonnet-5");
+    expect(inherited.result.effort).toBe("xhigh");
+
+    // Passing model: "default" picks harness default, NOT literal "claude:default".
+    const defAgent = (await s.callApp(
+      ordinaryId,
+      "agents.start",
+      { name: "def", prompt: "Default", model: "default", workspace: "shared" },
+      "req-def",
+    )) as { ok: true; result: { sessionId: string; model: string } };
+    expect(defAgent.result.model).toBe("claude:sonnet-5");
+
+    // Invalid modelSettings.context and non-Claude [1m] are rejected.
+    await expect(
+      s.callApp(ordinaryId, "agents.start", {
+        name: "badctx",
+        prompt: "X",
+        model: "claude-haiku-4-5",
+        modelSettings: { context: "999z" },
+        workspace: "shared",
+      }),
+    ).rejects.toThrow(/Invalid model setting context/);
+    await expect(
+      s.callApp(ordinaryId, "agents.start", {
+        name: "badwide",
+        prompt: "X",
+        harness: "codex",
+        model: "gpt-5[1m]",
+        workspace: "shared",
+      }),
+    ).rejects.toThrow(/model takes/);
+
+    await vi.waitFor(() => expect(s.turns).toHaveLength(2));
+    const sameTurn = s.turns.find((t) => t.sessionId === inherited.result.sessionId)!;
+    const defTurn = s.turns.find((t) => t.sessionId === defAgent.result.sessionId)!;
+
+    // agents.answer validation: count mismatch, multiple on single-select, invalid custom label.
+    sameTurn.input.onEvent({
+      type: "question.asked",
+      requestId: 77,
+      questions: [
+        {
+          id: "q1",
+          prompt: "Target?",
+          multiSelect: false,
+          allowCustom: false,
+          options: [
+            { id: "a", label: "Alpha" },
+            { id: "b", label: "Beta" },
+          ],
+        },
+      ],
+    });
+    await vi.waitFor(() =>
+      expect(s.store.session(inherited.result.sessionId).session.pendingQuestion?.requestId).toBe(77),
+    );
+    await expect(
+      s.callApp(ordinaryId, "agents.answer", { name: "same", answers: [["Alpha"], ["Extra"]] }),
+    ).rejects.toThrow(/one answer list per question item/);
+    await expect(
+      s.callApp(ordinaryId, "agents.answer", { name: "same", answers: [["Alpha", "Beta"]] }),
+    ).rejects.toThrow(/takes one answer/);
+    await expect(
+      s.callApp(ordinaryId, "agents.answer", { name: "same", answers: [["CustomNope"]] }),
+    ).rejects.toThrow(/option labels/);
+    await s.callApp(ordinaryId, "agents.answer", { name: "same", skip: true });
+
+    // Multi-select + allowCustom preserves BOTH preset options AND custom free-text.
+    const multiQuestion: UserQuestion = {
+      id: "q_multi",
+      prompt: "Which checks?",
+      multiSelect: true,
+      allowCustom: true,
+      options: [
+        { id: "lint", label: "Lint" },
+        { id: "unit", label: "Unit" },
+      ],
+    };
+    sameTurn.input.onEvent({
+      type: "question.asked",
+      requestId: 78,
+      questions: [multiQuestion],
+    });
+    await vi.waitFor(() =>
+      expect(s.store.session(inherited.result.sessionId).session.pendingQuestion?.requestId).toBe(78),
+    );
+    s.claudeProvider.answer.mockClear();
+    await s.callApp(ordinaryId, "agents.answer", {
+      name: "same",
+      answers: [["Lint", "Custom smoke", "Extra check"]],
+    });
+    expect(s.claudeProvider.answer).toHaveBeenCalledTimes(1);
+    const multiReply = s.claudeProvider.answer.mock.calls[0][2] as Extract<
+      UserQuestionReply,
+      { kind: "answered" }
+    >;
+    expect(multiReply).toEqual({
+      kind: "answered",
+      answers: { q_multi: ["lint", CUSTOM_OPTION_ID] },
+      custom: { q_multi: "Custom smoke, Extra check" },
+    });
+    expect(selectedAnswerLabels(multiQuestion, multiReply)).toEqual([
+      "Lint",
+      "Custom smoke, Extra check",
+    ]);
+
+    // Queue follow-up on running agent, then stop directly via cancel -> observeAgent holds queue!
+    await s.callApp(ordinaryId, "agents.prompt", { name: "same", prompt: "Later", mode: "queue" });
+    expect(s.orchestration.roster(ordinaryId).agents.find((a) => a.name === "same")).toMatchObject({
+      queuedMessages: 1,
+    });
+    const runId = s.store.session(inherited.result.sessionId).runId!;
+    s.engine.command({
+      type: "cancel",
+      commandId: "direct-stop",
+      sessionId: inherited.result.sessionId,
+      runId,
+    });
+    await vi.waitFor(() =>
+      expect(s.store.session(inherited.result.sessionId).status).toBe("idle"),
+    );
+    expect(s.orchestration.roster(ordinaryId).agents.find((a) => a.name === "same")).toMatchObject({
+      heldMessages: 1,
+    });
+    // Idle agents.prompt does NOT clear queue.held!
+    await s.callApp(ordinaryId, "agents.prompt", { name: "same", prompt: "Fresh turn" });
+    await vi.waitFor(() =>
+      expect(s.turns.some((t) => t.input.text === "Fresh turn")).toBe(true),
+    );
+    expect(s.orchestration.roster(ordinaryId).agents.find((a) => a.name === "same")).toMatchObject({
+      heldMessages: 1,
+    });
+    s.turns.find((t) => t.input.text === "Fresh turn")!.finish();
+
+    // agents.prompt rejects usageLimited agents.
+    defTurn.input.onEvent({ type: "usage.limited", resetsAt: Date.now() + 60_000 });
+    defTurn.finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(defAgent.result.sessionId).status).toBe("idle"),
+    );
+    await expect(
+      s.callApp(ordinaryId, "agents.prompt", { name: "def", prompt: "Try again" }),
+    ).rejects.toThrow(/usage limit/);
+
+    // agents.prompt rejects missing checkout directory on disk.
+    const wtAgent = (await s.callApp(
+      ordinaryId,
+      "agents.start",
+      { name: "gone", prompt: "Work in wt" },
+      "req-gone",
+    )) as { ok: true; result: { sessionId: string; checkout: string } };
+    await vi.waitFor(() =>
+      expect(s.turns.some((t) => t.sessionId === wtAgent.result.sessionId)).toBe(true),
+    );
+    s.turns.find((t) => t.sessionId === wtAgent.result.sessionId)!.finish();
+    await vi.waitFor(() =>
+      expect(s.store.session(wtAgent.result.sessionId).status).toBe("idle"),
+    );
+    rmSync(wtAgent.result.checkout, { recursive: true, force: true });
+    await expect(
+      s.callApp(ordinaryId, "agents.prompt", { name: "gone", prompt: "Still there?" }),
+    ).rejects.toThrow(/checkout was removed/);
+  });
+
+  it("filters editedFiles to edit tools only, preserves multi-line shell commands, exposes resolvedModel, propagates worker PRs, and serves projects/sessions/worktrees natively", async () => {
+    const s = await setup({ withRelay: false, steerable: false });
+    const leadId = s.createLead("claude", true);
+
+    // Create a second regular session with providerSessionId so we can test sessions.list/search/read.
+    const otherId = s.engine.command({
+      type: "create",
+      commandId: "create-other",
+      projectId: s.project.id,
+      harness: "claude",
+      model: "claude:sonnet-5",
+      runtimeMode: "supervised",
+      title: "Design Discussion",
+    }).sessionId;
+    s.engine.command({
+      type: "send",
+      commandId: "other-send",
+      sessionId: otherId,
+      text: "Let us discuss the quantum flux architecture",
+    });
+    await vi.waitFor(() => expect(s.turns).toHaveLength(1));
+    s.turns[0].input.onEvent({ type: "session.providerBound", providerSessionId: "prov-other-123" });
+    s.turns[0].input.onEvent({ type: "message.delta", text: "Quantum flux looks solid." });
+    s.turns[0].finish();
+    await vi.waitFor(() => expect(s.store.session(otherId).status).toBe("idle"));
+
+    // Start child worker.
+    const started = (await s.callApp(
+      leadId,
+      "agents.start",
+      { name: "dev", prompt: "Implement", workspace: "shared" },
+      "req-dev",
+    )) as { ok: true; result: { sessionId: string } };
+    const childId = started.result.sessionId;
+    await vi.waitFor(() =>
+      expect(s.turns.some((t) => t.sessionId === childId)).toBe(true),
+    );
+    const childTurn = s.turns.find((t) => t.sessionId === childId)!;
+
+    // Emit configChanged (resolvedModel), read tool with paths (must NOT enter editedFiles),
+    // edit tool with paths (MUST enter editedFiles), and multi-line shell command!
+    childTurn.input.onEvent({
+      type: "session.configChanged",
+      model: "claude-sonnet-5-20260601",
+    });
+    childTurn.input.onEvent({
+      type: "tool.started",
+      callId: "r1",
+      title: "Read src/secret.ts",
+      kind: "read",
+      paths: ["src/secret.ts", "src/other.ts"],
+      preview: { kind: "read", path: "src/secret.ts" },
+    });
+    childTurn.input.onEvent({
+      type: "tool.started",
+      callId: "e1",
+      title: "Edit src/feature.ts",
+      kind: "edit",
+      paths: ["src/feature.ts"],
+      preview: { kind: "write", path: "src/feature.ts" },
+    });
+    childTurn.input.onEvent({
+      type: "tool.started",
+      callId: "sh1",
+      title: "npm test\necho line-two",
+      kind: "execute",
+      preview: { kind: "shell", title: "npm test\necho line-two" },
+    });
+
+    await vi.waitFor(async () => {
+      const list = (await s.callApp(leadId, "agents.list", {})) as {
+        ok: true;
+        result: { agents: Array<Record<string, unknown>> };
+      };
+      expect(list.result.agents[0].resolvedModel).toBe("claude-sonnet-5-20260601");
+    });
+
+    const act = (await s.callApp(leadId, "agents.read", {
+      name: "dev",
+      view: "activity",
+    })) as {
+      ok: true;
+      result: {
+        activity: {
+          editedFiles: string[];
+          steps: Array<{ action: string; target: string }>;
+        };
+      };
+    };
+    expect(act.result.activity.editedFiles).toEqual(["src/feature.ts"]);
+    expect(act.result.activity.editedFiles).not.toContain("src/secret.ts");
+    const shellStep = act.result.activity.steps.find((st) => st.action === "Run");
+    expect(shellStep?.target).toBe("npm test\necho line-two");
+
+    // Propagate child PR link onto lead session's linkedWorkItems!
+    const pr = {
+      kind: "pr" as const,
+      repo: "example/repo",
+      number: 99,
+      url: "https://github.com/example/repo/pull/99",
+    };
+    s.engine.updateSession(childId, { linkedWorkItems: [pr] });
+    await vi.waitFor(() =>
+      expect(s.store.session(leadId).session.linkedWorkItem).toEqual(pr),
+    );
+    childTurn.finish();
+
+    // worktrees.list includes project, branches, and main alongside isMain;
+    // worktrees.create rejects unknown keys and existing:true + base.
+    const wtList = (await s.callApp(leadId, "worktrees.list", {})) as {
+      ok: true;
+      result: {
+        project: string;
+        worktrees: Array<{ main: boolean; isMain: boolean }>;
+        branches: Array<{ name: string; remote: boolean }>;
+      };
+    };
+    expect(wtList.result.project).toBe(s.project.cwd);
+    expect(wtList.result.worktrees[0]).toMatchObject({ main: true, isMain: true });
+    expect(wtList.result.branches).toContainEqual({ name: "main", remote: false });
+    await expect(
+      s.callApp(leadId, "worktrees.create", { branch: "b1", bogus: 1 }),
+    ).rejects.toThrow(/does not take bogus/);
+    await expect(
+      s.callApp(leadId, "worktrees.create", { branch: "main", existing: true, base: "HEAD" }),
+    ).rejects.toThrow(/base cannot be set for an existing branch/);
+
+    // Host-native projects.list, sessions.list, sessions.search, sessions.read.
+    const projRes = (await s.callApp(leadId, "projects.list", {})) as {
+      ok: true;
+      result: { cwd: string; projects: Array<{ project: string; current: boolean; sessions: number }> };
+    };
+    expect(projRes.result.cwd).toBe(s.project.cwd);
+    expect(projRes.result.projects[0]).toMatchObject({
+      project: s.project.cwd,
+      current: true,
+      sessions: 2, // lead + other (child worker excluded!)
+    });
+
+    const sessList = (await s.callApp(leadId, "sessions.list", {})) as {
+      ok: true;
+      result: { sessions: Array<{ sessionId: string }> };
+    };
+    const listedIds = sessList.result.sessions.map((item) => item.sessionId);
+    expect(listedIds).toContain(leadId);
+    expect(listedIds).toContain(otherId);
+    expect(listedIds).not.toContain(childId);
+
+    const searchRes = (await s.callApp(leadId, "sessions.search", {
+      query: "quantum flux",
+    })) as {
+      ok: true;
+      result: { results: Array<{ sessionId: string; match: string }> };
+    };
+    expect(searchRes.result.results).toEqual([
+      expect.objectContaining({
+        sessionId: otherId,
+        match: expect.stringContaining("quantum flux"),
+      }),
+    ]);
+
+    const readByProviderId = (await s.callApp(leadId, "sessions.read", {
+      sessionId: "prov-other-123",
+      view: "last",
+    })) as {
+      ok: true;
+      result: { sessionId: string; finalMessage: string };
+    };
+    expect(readByProviderId.result).toMatchObject({
+      sessionId: otherId,
+      finalMessage: "Quantum flux looks solid.",
+    });
   });
 });

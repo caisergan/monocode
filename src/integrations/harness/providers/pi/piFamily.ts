@@ -93,7 +93,7 @@ type Live = {
   thinking: string;
   fastModeEnabled?: boolean;
   fastModeRequested?: boolean;
-  planning: boolean;
+  readOnly: boolean;
   onEvent: (event: HarnessEvent) => void;
   approvals: Map<number, PendingApproval>;
   questions: Map<
@@ -125,6 +125,10 @@ type Live = {
    *  updates have arrived. Pi 1.7+ reports one for every steer it queues. */
   steering?: string[];
   queueUpdates: number;
+  /** True once a steer completed without any `queue_update` on this process (Pi <1.7). */
+  queueUpdatesUnsupported: boolean;
+  /** Waiters woken when `queue_update` arrives or the turn starts settling/ends. */
+  queueWaiters: Array<() => void>;
   /** Steers Pi queued but has not read yet. */
   steerWaits: SteerWait[];
 };
@@ -143,6 +147,8 @@ type Resume = {
 const INIT_TIMEOUT_MS = 45_000;
 const STATS_TIMEOUT_MS = 4_000;
 const COMPACT_TIMEOUT_MS = 30 * 60_000;
+/** Brief grace window when Pi replies to `steer` before its `queue_update` frame arrives. */
+const STEER_QUEUE_GRACE_MS = 80;
 
 type FlavorState = {
   liveByThread: Map<string, Live>;
@@ -338,7 +344,9 @@ export async function steerTurn(
   input: SteerTurnInput,
 ): Promise<void> {
   const live = stateFor(flavor).liveByThread.get(input.sessionId);
-  if (!live?.activeTurn) throw new TurnNotReadyError("No active turn to steer");
+  if (!live?.activeTurn || live.settling || live.cancelled) {
+    throw new TurnNotReadyError("No active turn to steer");
+  }
   const reported = live.queueUpdates;
   const message = input.text.trim();
   const buildCommand =
@@ -352,19 +360,68 @@ export async function steerTurn(
   });
   if (!command.message && !Array.isArray(command.images)) return;
   await live.rpc.request(command);
+  if (!live.activeTurn || live.settling || live.cancelled) {
+    clearSteeringQueue(live);
+    throw new TurnNotReadyError("Pi ended its turn before reading the message");
+  }
   // Pi takes a steer even as its turn is ending; one queued then is never
   // read. Where Pi reports its queue, the steer counts as delivered once Pi
   // reads it, and goes out as the next turn if the turn ends first.
   const text = typeof command.message === "string" ? command.message : "";
-  if (
-    live.queueUpdates === reported ||
-    !text ||
-    !live.steering?.includes(text) ||
-    !live.activeTurn
-  )
-    return;
+  if (!text || command.type !== "steer") return;
+  if (live.queueUpdates === reported) {
+    if (live.queueUpdatesUnsupported && live.queueUpdates === 0) return;
+    await waitForQueueUpdateOrSettle(live, reported, STEER_QUEUE_GRACE_MS);
+    if (!live.activeTurn || live.settling || live.cancelled) {
+      clearSteeringQueue(live);
+      throw new TurnNotReadyError("Pi ended its turn before reading the message");
+    }
+    if (live.queueUpdates === reported) {
+      if (live.queueUpdates === 0) live.queueUpdatesUnsupported = true;
+      return;
+    }
+  }
+  if (!live.steering?.includes(text)) return;
   await new Promise<void>((resolve, reject) => {
     live.steerWaits.push({ text, resolve, reject });
+  });
+}
+
+function clearSteeringQueue(live: Live): void {
+  live.steering = undefined;
+  void live.rpc.request({ type: "clear_queue" }).catch(() => undefined);
+}
+
+function wakeQueueWaiters(live: Live): void {
+  const waiters = live.queueWaiters.splice(0);
+  for (const wake of waiters) wake();
+}
+
+function waitForQueueUpdateOrSettle(
+  live: Live,
+  reported: number,
+  timeoutMs: number,
+): Promise<void> {
+  if (
+    live.queueUpdates !== reported ||
+    !live.activeTurn ||
+    live.settling ||
+    live.cancelled
+  ) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const index = live.queueWaiters.indexOf(finish);
+      if (index >= 0) live.queueWaiters.splice(index, 1);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    live.queueWaiters.push(finish);
   });
 }
 
@@ -438,6 +495,7 @@ export async function cancelTurn(
   live.cancelled = true;
   live.muteUpdates = true;
   live.settleToken += 1;
+  wakeQueueWaiters(live);
   for (const [, pending] of live.approvals) pending.resolve("deny");
   live.approvals.clear();
   for (const question of live.questions.values())
@@ -459,6 +517,7 @@ export async function stopSession(
   const live = liveByThread.get(sessionId);
   liveByThread.delete(sessionId);
   if (live) {
+    live.cancelled = true;
     live.muteUpdates = true;
     live.settleToken += 1;
     for (const [, pending] of live.approvals) pending.resolve("deny");
@@ -467,7 +526,9 @@ export async function stopSession(
       question.resolve({ kind: "skipped" });
     live.questions.clear();
     live.activeTurn = false;
+    wakeQueueWaiters(live);
     settleSteerWaits(live, true);
+    live.steering = undefined;
     live.turnDone?.();
     live.turnDone = null;
     live.turnFailed = null;
@@ -502,11 +563,12 @@ async function ensureLive(
 ): Promise<Live> {
   const { liveByThread, resumeByThread } = stateFor(flavor);
   const existing = liveByThread.get(input.sessionId);
-  const wantPlanning = input.intent === "plan";
+  const wantReadOnly =
+    input.intent === "plan" || input.runtimeMode === "read-only";
   if (
     existing &&
     existing.cwd === input.cwd &&
-    existing.planning === wantPlanning
+    existing.readOnly === wantReadOnly
   ) {
     existing.onEvent = input.onEvent;
     await applyModel(flavor, existing, input);
@@ -559,15 +621,19 @@ async function startLive(
     flavor.label,
   );
 
+  const requestedThinking =
+    input.modelSettings?.thinking ?? input.modelSettings?.effort;
+  const readOnly = input.intent === "plan" || input.runtimeMode === "read-only";
+
   const live: Live = {
     rpc,
     cwd: input.cwd,
     providerSessionId: resume ?? "",
     nativeModel: native,
-    thinking: input.modelSettings?.thinking ?? "",
+    thinking: "",
     fastModeEnabled: undefined,
     fastModeRequested: undefined,
-    planning: input.intent === "plan",
+    readOnly,
     onEvent: input.onEvent,
     approvals: new Map(),
     questions: new Map(),
@@ -591,6 +657,8 @@ async function startLive(
     turnError: null,
     turnUsage: { done: {}, open: {} },
     queueUpdates: 0,
+    queueUpdatesUnsupported: false,
+    queueWaiters: [],
     steerWaits: [],
   };
   liveRef.current = live;
@@ -606,6 +674,10 @@ async function startLive(
         (current?.onEvent ?? input.onEvent)({ type: "session.ended", code });
       }
       if (current) {
+        current.activeTurn = false;
+        wakeQueueWaiters(current);
+        settleSteerWaits(current, true);
+        current.steering = undefined;
         for (const question of current.questions.values())
           question.resolve({ kind: "skipped" });
         for (const approval of current.approvals.values())
@@ -629,6 +701,10 @@ async function startLive(
       resume,
       model: modelRef ? native : undefined,
       plan: input.intent === "plan",
+      readOnly: input.runtimeMode === "read-only",
+      thinking: isPiThinkingLevel(requestedThinking)
+        ? requestedThinking
+        : undefined,
     }),
     input.cwd,
     undefined,
@@ -725,10 +801,12 @@ async function runTurn(
     live.rpc.cancelRequest(promptId);
     live.turnDone = null;
     live.turnFailed = null;
+    wakeQueueWaiters(live);
     // Unread steers run as the next turn; a Pi kept alive must not read
     // them again from its queue.
-    if (settleSteerWaits(live, true) > 0)
-      void live.rpc.request({ type: "clear_queue" }).catch(() => undefined);
+    if (settleSteerWaits(live, true) > 0) {
+      clearSteeringQueue(live);
+    }
   }
 }
 
@@ -808,11 +886,7 @@ function handleFrame(
     }
     return;
   }
-  if (
-    flavor.id === "omp" &&
-    rec.type === "extension_ui_request" &&
-    rec.method === "cancel"
-  ) {
+  if (rec.type === "extension_ui_request" && rec.method === "cancel") {
     for (const question of live.questions.values()) {
       if (question.id === rec.id) question.resolve({ kind: "skipped" });
     }
@@ -823,12 +897,14 @@ function handleFrame(
       ? rec.steering.filter((text): text is string => typeof text === "string")
       : [];
     live.queueUpdates += 1;
+    live.queueUpdatesUnsupported = false;
+    wakeQueueWaiters(live);
     settleSteerWaits(live, false);
     return;
   }
   const ui = parseExtensionUiRequest(rec);
   if (ui) {
-    void handleExtensionUi(flavor, sessionId, live, ui);
+    void handleExtensionUi(sessionId, live, ui);
     return;
   }
   if (live.muteUpdates) return;
@@ -1082,6 +1158,10 @@ async function settleTurn(live: Live): Promise<void> {
   if (live.settling || live.cancelled || live.muteUpdates) return;
   if (!live.activeTurn && !live.turnDone) return;
   live.settling = true;
+  wakeQueueWaiters(live);
+  if (settleSteerWaits(live, true) > 0) {
+    clearSteeringQueue(live);
+  }
   const token = live.settleToken;
   try {
     const stats = await live.rpc.request(
@@ -1105,7 +1185,6 @@ async function settleTurn(live: Live): Promise<void> {
 }
 
 async function handleExtensionUi(
-  flavor: PiFlavor,
   sessionId: string,
   live: Live,
   request: PiExtensionUiRequest,
@@ -1127,10 +1206,9 @@ async function handleExtensionUi(
   }
 
   if (
-    flavor.id === "omp" &&
-    (request.method === "select" ||
-      request.method === "input" ||
-      request.method === "editor")
+    request.method === "select" ||
+    request.method === "input" ||
+    request.method === "editor"
   ) {
     const uiId = live.nextApprovalUiId++;
     const replyPromise = new Promise<UserQuestionReply>((resolve) => {
@@ -1213,6 +1291,7 @@ async function applyModel(
 ): Promise<void> {
   const native = nativeModelId(input.model);
   const ref = parsePiModelRef(native);
+  let modelChanged = false;
   if (ref && native !== live.nativeModel) {
     const result = await live.rpc.request({
       type: "set_model",
@@ -1220,6 +1299,7 @@ async function applyModel(
       modelId: ref.modelId,
     });
     live.nativeModel = native;
+    modelChanged = true;
     const model = asRecord(result.data);
     const window =
       model && typeof model.contextWindow === "number"
@@ -1230,8 +1310,8 @@ async function applyModel(
     live.nativeModel = native;
   }
 
-  const thinking = input.modelSettings?.thinking;
-  if (isPiThinkingLevel(thinking) && thinking !== live.thinking) {
+  const thinking = input.modelSettings?.thinking ?? input.modelSettings?.effort;
+  if (isPiThinkingLevel(thinking) && (modelChanged || thinking !== live.thinking)) {
     await live.rpc
       .request({ type: "set_thinking_level", level: thinking })
       .catch(() => undefined);
@@ -1302,13 +1382,18 @@ function bindState(
       cwd: live.cwd,
     });
   }
-  const model = asRecord(asRecord(data)?.model);
+  const stateRecord = asRecord(data);
+  const model = asRecord(stateRecord?.model);
   const provider = stringField(model, "provider");
   const modelId = stringField(model, "id");
   if (provider && modelId && (flavor.id === "pi" || !live.nativeModel)) {
     live.nativeModel = piNativeId(provider, modelId);
   }
-  const fastModeEnabled = asRecord(data)?.fastModeEnabled;
+  const thinkingLevel = stringField(stateRecord, "thinkingLevel");
+  if (isPiThinkingLevel(thinkingLevel)) {
+    live.thinking = thinkingLevel;
+  }
+  const fastModeEnabled = stateRecord?.fastModeEnabled;
   if (flavor.id === "omp" && typeof fastModeEnabled === "boolean") {
     live.fastModeEnabled = fastModeEnabled;
     live.fastModeRequested = fastModeEnabled;

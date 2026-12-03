@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
   Check,
+  Eye,
   Lock,
   Pencil,
   Shield,
@@ -13,7 +14,8 @@ import {
   type RuntimeMode,
 } from "../../sessions/model/session";
 
-const ICONS = {
+const ICONS: Record<RuntimeMode, typeof Lock> = {
+  "read-only": Eye,
   supervised: Lock,
   "auto-accept-edits": Pencil,
   auto: Sparkles,

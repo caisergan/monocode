@@ -23,6 +23,7 @@ import {
   isOpenCodeDefaultTitle,
   isOpenCodeNotFound,
   mergeOpenCodeAssistantText,
+  openCodeReadOnlyDecision,
   openCodeVariantLabel,
   parseOpenCodeModelSlug,
   parseOpenCodeVersion,
@@ -181,6 +182,30 @@ describe("buildOpenCodePermissionRules", () => {
   it("maps allow/deny onto OpenCode reply values", () => {
     expect(toOpenCodePermissionReply("allow")).toBe("once");
     expect(toOpenCodePermissionReply("deny")).toBe("reject");
+  });
+
+  it("asks by default in read-only mode and allows read/search while denying writes", () => {
+    expect(buildOpenCodePermissionRules("read-only")).toEqual([
+      { permission: "*", pattern: "*", action: "ask" },
+      { permission: "question", pattern: "*", action: "allow" },
+    ]);
+    for (const perm of ["read", "read_file", "grep", "glob", "search", "find"]) {
+      expect(openCodeReadOnlyDecision(perm)).toBe("allow");
+    }
+    for (const perm of [
+      "edit",
+      "write",
+      "patch",
+      "bash",
+      "shell",
+      "command",
+      "delete",
+      "read_write",
+      "external_directory",
+      "tool",
+    ]) {
+      expect(openCodeReadOnlyDecision(perm)).toBe("deny");
+    }
   });
 });
 

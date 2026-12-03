@@ -1424,16 +1424,9 @@ impl Conversation {
                                 || update.delivered.is_some()
                                 || !update.follow_up_delivered.is_empty()
                                 || !update.follow_up_errors.is_empty());
-                        let orchestration_changed = if let Some(orch) = update.orchestration {
-                            let changed = this.remote_state.orchestration.as_ref() != Some(&orch);
-                            if orch["enabled"] == true && !this.settings.orchestrator_enabled {
-                                this.settings.orchestrator_enabled = true;
-                            }
-                            this.remote_state.orchestration = Some(orch);
-                            changed
-                        } else {
-                            false
-                        };
+                        let orchestration_changed = update
+                            .orchestration
+                            .is_some_and(|orch| this.apply_remote_orchestration_update(orch));
                         this.transcript.update(cx, |v, cx| {
                             v.patch(update.start, update.rows, cx);
                             if let Some(error_text) = update.error_row {
@@ -1749,6 +1742,15 @@ impl Conversation {
         cx.emit(SessionChanged);
         cx.notify();
     }
+    fn apply_remote_orchestration_update(&mut self, orch: serde_json::Value) -> bool {
+        let changed = self.remote_state.orchestration.as_ref() != Some(&orch);
+        if let Some(enabled) = orch["enabled"].as_bool() {
+            self.settings.orchestrator_enabled = enabled;
+        }
+        self.remote_state.orchestration = Some(orch);
+        changed
+    }
+
     fn begin_turn(&mut self, cx: &mut Context<Self>) {
         self.submission_generation = self.submission_generation.wrapping_add(1);
         if !self.summary.has_messages {
@@ -5695,6 +5697,70 @@ mod menu_tests {
             .update(cx, |c, _, _| assert!(c.menu.is_none()))
             .unwrap();
         assert!(input_focused(window, cx));
+    }
+
+    #[gpui::test]
+    fn remote_orchestration_update_syncs_enabled_bidirectionally_and_persists(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store
+            .remember_remote_project(
+                "env-orch",
+                &serde_json::json!({"id": "proj-orch", "cwd": "/work", "name": "Work"}),
+            )
+            .unwrap();
+        let summary = store.create("codex", &project.key).unwrap();
+        let id = summary.id;
+        let store = Arc::new(Mutex::new(store));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Conversation::new(summary, store.clone(), cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |c, _, cx| {
+                c.settings.orchestrator_enabled = true;
+                c.save_settings(cx);
+                let disabled = serde_json::json!({
+                    "enabled": false,
+                    "live": false,
+                    "driver": "host"
+                });
+                assert!(c.apply_remote_orchestration_update(disabled.clone()));
+                assert!(
+                    !c.settings.orchestrator_enabled,
+                    "disabling orchestration on the host must clear local orchestrator_enabled"
+                );
+                assert!(!c.apply_remote_orchestration_update(disabled));
+                c.save_settings(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let persisted = locked(&store).unwrap().agent_settings(id).unwrap().unwrap();
+        assert!(
+            !persisted.orchestrator_enabled,
+            "SQLite must persist orchestrator_enabled = false when turn finishes"
+        );
+        window
+            .update(cx, |c, _, cx| {
+                let enabled = serde_json::json!({
+                    "enabled": true,
+                    "live": true,
+                    "driver": "host"
+                });
+                assert!(c.apply_remote_orchestration_update(enabled));
+                assert!(c.settings.orchestrator_enabled);
+                // Missing/non-boolean `enabled` leaves the current setting untouched.
+                assert!(c.apply_remote_orchestration_update(serde_json::json!({ "live": false })));
+                assert!(c.settings.orchestrator_enabled);
+                c.save_settings(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let persisted = locked(&store).unwrap().agent_settings(id).unwrap().unwrap();
+        assert!(persisted.orchestrator_enabled);
     }
 }
 

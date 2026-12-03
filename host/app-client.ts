@@ -10,6 +10,108 @@ const RESPONSE_MS = 90_000;
 
 type Environment = Record<string, string | undefined>;
 
+export type AppCallResult = { ok: boolean; [key: string]: unknown };
+
+export type AppCliEnv = {
+  endpoint: string;
+  port: number;
+  token: string;
+  session: string;
+};
+
+/** Reads and validates the session-scoped `MONOCODE_APP_*` environment variables. */
+export function readAppCliEnv(
+  env: Environment = process.env,
+): { ok: true; value: AppCliEnv } | { ok: false; error: string } {
+  const endpoint = env.MONOCODE_APP_ENDPOINT;
+  const token = env.MONOCODE_APP_TOKEN;
+  const session = env.MONOCODE_APP_SESSION;
+  if (!endpoint || !token || !session)
+    return {
+      ok: false,
+      error: "MonoCode app access is not available in this session",
+    };
+  const match = /^127\.0\.0\.1:(\d{1,5})$/.exec(endpoint);
+  if (!match) return { ok: false, error: "App access requires a local endpoint" };
+  const port = Number(match[1]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    return { ok: false, error: "App access requires a local endpoint" };
+  return { ok: true, value: { endpoint, port, token, session } };
+}
+
+/** Sends one authenticated app action over the host's loopback app relay. */
+export async function callHostApp(
+  action: string,
+  input: unknown = {},
+  requestId?: string,
+  env: Environment = process.env,
+): Promise<AppCallResult> {
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    return { ok: false, error: "Input must be a JSON object" };
+  const resolvedRequestId =
+    typeof requestId === "string" && requestId.trim().length > 0
+      ? requestId.trim()
+      : randomUUID();
+  if (resolvedRequestId.length > 128)
+    return { ok: false, error: "requestId must be at most 128 characters" };
+  const config = readAppCliEnv(env);
+  if (!config.ok) return config;
+  const { port, token, session } = config.value;
+  return new Promise((resolve) => {
+    let buffer = "";
+    let done = false;
+    const finish = (value: AppCallResult) => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve(value);
+    };
+    const socket = connect({ host: "127.0.0.1", port });
+    socket.setEncoding("utf8");
+    socket.setTimeout(RESPONSE_MS, () =>
+      finish({
+        ok: false,
+        error: "App request timed out; retry using the same request ID",
+        requestId: resolvedRequestId,
+      }),
+    );
+    socket.on("error", (error) =>
+      finish({ ok: false, error: error.message, requestId: resolvedRequestId }),
+    );
+    socket.on("connect", () => {
+      socket.write(
+        `${JSON.stringify({
+          session,
+          token,
+          requestId: resolvedRequestId,
+          action,
+          input,
+        })}\n`,
+      );
+    });
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      if (buffer.length > MAX_RESPONSE)
+        return finish({ ok: false, error: "App response is too large" });
+      const end = buffer.indexOf("\n");
+      if (end < 0) return;
+      try {
+        finish(JSON.parse(buffer.slice(0, end)));
+      } catch {
+        finish({ ok: false, error: "App response unavailable" });
+      }
+    });
+    socket.on("end", () => {
+      if (!done)
+        finish({
+          ok: false,
+          error: "App response unavailable",
+          requestId: resolvedRequestId,
+        });
+    });
+  });
+}
+
 function parseArgs(
   args: string[],
   readInput: (path: string) => string,
@@ -50,71 +152,12 @@ export async function appClient(
   env: Environment = process.env,
   readInput: (path: string) => string = (path) =>
     readFileSync(path === "-" ? 0 : path, "utf8"),
-): Promise<{ ok: boolean; [key: string]: unknown }> {
+): Promise<AppCallResult> {
   let call: ReturnType<typeof parseArgs>;
   try {
     call = parseArgs(args, readInput);
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
-  if (!call.input || typeof call.input !== "object" || Array.isArray(call.input))
-    return { ok: false, error: "Input must be a JSON object" };
-  const endpoint = env.MONOCODE_APP_ENDPOINT;
-  const token = env.MONOCODE_APP_TOKEN;
-  const session = env.MONOCODE_APP_SESSION;
-  if (!endpoint || !token || !session)
-    return {
-      ok: false,
-      error: "MonoCode app access is not available in this session",
-    };
-  const match = /^127\.0\.0\.1:(\d{1,5})$/.exec(endpoint);
-  if (!match) return { ok: false, error: "App access requires a local endpoint" };
-  return new Promise((resolve) => {
-    let buffer = "";
-    let done = false;
-    const finish = (value: { ok: boolean; [key: string]: unknown }) => {
-      if (done) return;
-      done = true;
-      socket.destroy();
-      resolve(value);
-    };
-    const socket = connect({ host: "127.0.0.1", port: Number(match[1]) });
-    socket.setEncoding("utf8");
-    socket.setTimeout(RESPONSE_MS, () =>
-      finish({
-        ok: false,
-        error: "App request timed out; retry using the same request ID",
-        requestId: call.requestId,
-      }),
-    );
-    socket.on("error", (error) =>
-      finish({ ok: false, error: error.message, requestId: call.requestId }),
-    );
-    socket.on("connect", () => {
-      socket.write(
-        `${JSON.stringify({
-          session,
-          token,
-          requestId: call.requestId,
-          action: call.action,
-          input: call.input,
-        })}\n`,
-      );
-    });
-    socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      if (buffer.length > MAX_RESPONSE)
-        return finish({ ok: false, error: "App response is too large" });
-      const end = buffer.indexOf("\n");
-      if (end < 0) return;
-      try {
-        finish(JSON.parse(buffer.slice(0, end)));
-      } catch {
-        finish({ ok: false, error: "App response unavailable" });
-      }
-    });
-    socket.on("end", () => {
-      if (!done) finish({ ok: false, error: "App response unavailable", requestId: call.requestId });
-    });
-  });
+  return callHostApp(call.action, call.input, call.requestId, env);
 }

@@ -83,21 +83,50 @@ describe("withUsageLimitReset", () => {
 describe("provider error fallback", () => {
   it.each([
     "You've hit your usage limit.",
+    "You've hit your session limit · resets 5:30pm",
     "Quota exceeded for this account",
     "insufficient_quota",
     "Credit balance is too low",
     "Monthly limit exceeded",
-  ])("recognizes an exhausted account: %s", (message) => {
+    "usage_limit_reached",
+    "rate_limit",
+    "rate_limit_error",
+    "Error: rate_limit_exceeded for model",
+    "RESOURCE_EXHAUSTED",
+    "gRPC error 8 RESOURCE_EXHAUSTED: Quota exceeded",
+    "Resource has been exhausted (e.g. check quota).",
+    "429: rate limit exceeded, retry in 3 seconds",
+    "HTTP 429 Too Many Requests",
+    "HTTP/2 429",
+    "Request failed with status 429",
+    "API error: status code 429",
+    "API error (429): slow down",
+    '{"error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}',
+    '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}',
+    "Too many requests, please try again later",
+    "Rate limit reached for requests",
+    "You are being rate limited",
+    "Request was rate-limited by upstream",
+    "Provider error: rate limit",
+  ])("recognizes exhausted account and rate-limit errors: %s", (message) => {
     expect(usageLimitFromError(message)).toEqual({});
   });
 
   it.each([
-    "429: rate limit exceeded, retry in 3 seconds",
     "Server overloaded",
     "Context window exceeded",
     "Invalid API key",
     "Network timeout",
-  ])("keeps other failures out of usage recovery: %s", (message) => {
+    "TypeError: Cannot read properties of undefined (reading 'rateLimit')",
+    "SyntaxError in src/rate_limit.ts:429",
+    "Line 429: unexpected token",
+    "Test failed: expected 429 to equal 200",
+    "Updated rate limit documentation in README.md",
+    "const rateLimit = 429;",
+    "Port 4290 already in use",
+    "Exit code 429",
+    "File not found: rate_limit_config.json",
+  ])("keeps other failures and ordinary text out of usage recovery: %s", (message) => {
     expect(usageLimitFromError(message)).toBeUndefined();
   });
 });

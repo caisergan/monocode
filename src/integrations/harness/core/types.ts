@@ -184,6 +184,19 @@ export type ApprovalReply = ApprovalDecision | "session";
 /** The turn is connecting or has just ended; retain the follow-up for later. */
 export class TurnNotReadyError extends Error {}
 
+export type AppMcpServerSpec = {
+  /** MCP server name (default "monocode_app"). */
+  name: string;
+  /** Executable to launch (e.g. node or monocode-host shim). */
+  command: string;
+  /** Arguments (e.g. [script, "app-mcp", "thread"] or ["app-mcp", "thread"]). */
+  args: string[];
+  /** Scoped MONOCODE_APP_* environment variables required by the bridge. */
+  env: Record<string, string>;
+  /** When true, Codex/Claude auto-approve calls to this MCP server. */
+  autoApprove?: boolean;
+};
+
 export type HarnessSessionInput = {
   sessionId: string;
   cwd: string;
@@ -204,6 +217,8 @@ export type HarnessSessionInput = {
   controlsAgents?: boolean;
   /** Grants this normal turn access to MonoCode's scoped app CLI. */
   appAccess?: boolean;
+  /** Stdio MCP server spec exposing MonoCode's `monocode_app` tool to the provider. */
+  appMcp?: AppMcpServerSpec;
   onEvent: (event: HarnessEvent) => void;
 };
 

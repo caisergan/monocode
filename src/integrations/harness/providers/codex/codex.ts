@@ -21,9 +21,11 @@ import {
 import {
   addCodexTurnUsage,
   asRecord,
+  buildCodexSpawnArgs,
   buildThreadStartParams,
   buildTurnStartParams,
   buildTurnSteerParams,
+  codexAppMcpKey,
   isRecoverableThreadResumeError,
   mapApprovalRequest,
   codexSubagentStates,
@@ -95,6 +97,8 @@ type Live = {
   providerAccountId?: string;
   /** Thread-level network policy used when this app-server opened the thread. */
   controlsAgents: boolean;
+  /** Launch-time fingerprint of the configured `appMcp` server. */
+  appMcpKey: string;
   ephemeral: boolean;
   codexStore?: "mono";
   runtimeMode: RuntimeMode;
@@ -502,6 +506,7 @@ export function hasLiveCodexSession(
 async function ensureLive(input: HarnessSessionInput): Promise<Live> {
   const existing = liveByThread.get(input.sessionId);
   const controlsAgents = input.controlsAgents === true;
+  const appMcpKey = codexAppMcpKey(input.appMcp);
   const ephemeral =
     input.ephemeral ??
     existing?.ephemeral ??
@@ -519,6 +524,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       input.providerAccountId,
     ) &&
     existing.controlsAgents === controlsAgents &&
+    existing.appMcpKey === appMcpKey &&
     existing.ephemeral === ephemeral &&
     existing.codexStore === codexStore
   ) {
@@ -653,7 +659,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
   await spawnChild(
     input.sessionId,
     path,
-    ["app-server"],
+    buildCodexSpawnArgs(input.appMcp),
     input.cwd,
     {
       provider: "codex",
@@ -764,6 +770,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       cwd: input.cwd,
       providerAccountId: input.providerAccountId,
       controlsAgents,
+      appMcpKey,
       ephemeral,
       codexStore,
       runtimeMode: input.runtimeMode,
@@ -1511,9 +1518,14 @@ async function handleServerRequest(
     return;
   }
 
-  if (live.planning || live.cancelled || live.muteUpdates) {
-    // Plan turns run in a non-escalating read-only sandbox. If an older
-    // app-server still asks for broader access, deny it silently instead of
+  if (
+    live.planning ||
+    live.runtimeMode === "read-only" ||
+    live.cancelled ||
+    live.muteUpdates
+  ) {
+    // Plan and read-only turns run in a non-escalating read-only sandbox. If an
+    // older app-server still asks for broader access, deny it silently instead of
     // leaking a Supervised approval prompt into the user's selected mode.
     if (method === "item/permissions/requestApproval") {
       await live.rpc.respond(id, { permissions: {} }).catch(() => undefined);
@@ -1551,7 +1563,10 @@ async function handleServerRequest(
       if (decision !== "deny") {
         const rec = asRecord(params);
         await live.rpc.respond(id, {
-          scope: decision === "session" ? "session" : "turn",
+          scope:
+            decision === "session" && mapped.event.canRemember
+              ? "session"
+              : "turn",
           permissions: rec?.permissions ?? {},
         });
       } else {
@@ -1585,8 +1600,10 @@ async function handleServerRequest(
     decision: resolvedAs(decision),
   });
   if (decision === "cancelled") return;
+  const effectiveDecision =
+    decision === "session" && !mapped.event.canRemember ? "allow" : decision;
   await live.rpc.respond(id, {
-    decision: toCodexApprovalDecision(decision, mapped.kind),
+    decision: toCodexApprovalDecision(effectiveDecision, mapped.kind),
   });
 }
 
@@ -1608,6 +1625,7 @@ function autoApproval(
   runtimeMode: RuntimeMode,
   kind: CodexApprovalKind,
 ): ApprovalDecision | null {
+  if (runtimeMode === "read-only") return "deny";
   if (runtimeMode === "supervised") return null;
   if (runtimeMode === "full-access") return "allow";
   if (runtimeMode === "auto") {

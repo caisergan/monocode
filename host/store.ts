@@ -32,6 +32,7 @@ export type OrchestrationLeadRecord = {
   enabled: boolean;
   wakeups: number;
   fullContextSent: boolean;
+  seenTurns?: number;
   updatedAt: number;
 };
 
@@ -84,7 +85,7 @@ export class HostStore {
       CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL DEFAULT 'desktop');
       CREATE TABLE IF NOT EXISTS phone_push (device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, token TEXT NOT NULL, disabled TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS phone_invites (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, paired TEXT);
-      CREATE TABLE IF NOT EXISTS orchestration_leads (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 1, wakeups INTEGER NOT NULL DEFAULT 0, full_context_sent INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS orchestration_leads (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 1, wakeups INTEGER NOT NULL DEFAULT 0, full_context_sent INTEGER NOT NULL DEFAULT 0, seen_turns INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS orchestration_agents (lead_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, agent_session_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL, model TEXT, status TEXT NOT NULL, outcome TEXT, checkout TEXT, branch TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(lead_session_id, name));
       CREATE TABLE IF NOT EXISTS orchestration_closed_agents (id INTEGER PRIMARY KEY AUTOINCREMENT, lead_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, agent_session_id TEXT NOT NULL, title TEXT NOT NULL, harness TEXT NOT NULL, model TEXT, outcome TEXT, checkout TEXT, branch TEXT, created_at INTEGER NOT NULL, closed_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS orchestration_receipts (lead_session_id TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, response TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(lead_session_id, request_id));
@@ -122,6 +123,10 @@ export class HostStore {
     if (!leadColumns.some((column) => column.name === "held_wakeups"))
       this.db.exec(
         "ALTER TABLE orchestration_leads ADD COLUMN held_wakeups INTEGER NOT NULL DEFAULT 0",
+      );
+    if (!leadColumns.some((column) => column.name === "seen_turns"))
+      this.db.exec(
+        "ALTER TABLE orchestration_leads ADD COLUMN seen_turns INTEGER NOT NULL DEFAULT 0",
       );
     this.db
       .prepare("INSERT OR IGNORE INTO metadata VALUES ('environmentId', ?)")
@@ -518,7 +523,7 @@ export class HostStore {
   orchestrationLead(sessionId: string): OrchestrationLeadRecord | undefined {
     const row = this.db
       .prepare(
-        "SELECT session_id, enabled, wakeups, full_context_sent, updated_at FROM orchestration_leads WHERE session_id=?",
+        "SELECT session_id, enabled, wakeups, full_context_sent, seen_turns, updated_at FROM orchestration_leads WHERE session_id=?",
       )
       .get(sessionId);
     if (!row) return undefined;
@@ -527,6 +532,7 @@ export class HostStore {
       enabled: Number(row.enabled) !== 0,
       wakeups: Number(row.wakeups) || 0,
       fullContextSent: Number(row.full_context_sent) !== 0,
+      seenTurns: Number(row.seen_turns) || 0,
       updatedAt: Number(row.updated_at) || 0,
     };
   }
@@ -534,7 +540,7 @@ export class HostStore {
   orchestrationLeads(): OrchestrationLeadRecord[] {
     return this.db
       .prepare(
-        "SELECT session_id, enabled, wakeups, full_context_sent, updated_at FROM orchestration_leads",
+        "SELECT session_id, enabled, wakeups, full_context_sent, seen_turns, updated_at FROM orchestration_leads",
       )
       .all()
       .map((row) => ({
@@ -542,6 +548,7 @@ export class HostStore {
         enabled: Number(row.enabled) !== 0,
         wakeups: Number(row.wakeups) || 0,
         fullContextSent: Number(row.full_context_sent) !== 0,
+        seenTurns: Number(row.seen_turns) || 0,
         updatedAt: Number(row.updated_at) || 0,
       }));
   }
@@ -589,6 +596,7 @@ export class HostStore {
       enabled?: boolean;
       wakeups?: number;
       fullContextSent?: boolean;
+      seenTurns?: number;
     },
   ): OrchestrationLeadRecord {
     const current = this.orchestrationLead(sessionId);
@@ -598,17 +606,19 @@ export class HostStore {
       wakeups: patch.wakeups ?? current?.wakeups ?? 0,
       fullContextSent:
         patch.fullContextSent ?? current?.fullContextSent ?? false,
+      seenTurns: patch.seenTurns ?? current?.seenTurns ?? 0,
       updatedAt: Date.now(),
     };
     this.db
       .prepare(
-        "INSERT INTO orchestration_leads (session_id, enabled, wakeups, full_context_sent, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET enabled=excluded.enabled, wakeups=excluded.wakeups, full_context_sent=excluded.full_context_sent, updated_at=excluded.updated_at",
+        "INSERT INTO orchestration_leads (session_id, enabled, wakeups, full_context_sent, seen_turns, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET enabled=excluded.enabled, wakeups=excluded.wakeups, full_context_sent=excluded.full_context_sent, seen_turns=excluded.seen_turns, updated_at=excluded.updated_at",
       )
       .run(
         next.sessionId,
         next.enabled ? 1 : 0,
         next.wakeups,
         next.fullContextSent ? 1 : 0,
+        next.seenTurns ?? 0,
         next.updatedAt,
       );
     return next;

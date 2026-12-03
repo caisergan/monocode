@@ -186,6 +186,8 @@ describe("devin auth helpers", () => {
 
 describe("devin modes", () => {
   it("maps MonoCode access levels onto Devin session modes", () => {
+    expect(devinModeId("read-only")).toBe("plan");
+    expect(devinAsksBeforeEdits("read-only")).toBe(false);
     expect(devinModeId("supervised")).toBe("accept-edits");
     expect(devinModeId("auto-accept-edits")).toBe("accept-edits");
     expect(devinModeId("auto")).toBe("smart");

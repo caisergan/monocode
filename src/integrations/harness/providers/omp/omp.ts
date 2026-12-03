@@ -4,6 +4,7 @@ import {
   compactContext,
   forgetSession,
   respondApproval,
+  respondQuestion,
   rewindLastTurn,
   sendTurn,
   setPiBinaryResolver as setFlavorBinaryResolver,
@@ -19,6 +20,7 @@ import type {
   SendTurnInput,
   SteerTurnInput,
 } from "../../core/types";
+import type { UserQuestionReply } from "../../../../features/sessions/model/userQuestion";
 
 /**
  * Live omp (oh-my-pi) adapter. Spawns `omp --mode rpc` with the user's config
@@ -50,6 +52,14 @@ export function respondOmpApproval(
   decision: ApprovalDecision,
 ): void {
   respondApproval(OMP_FLAVOR, sessionId, requestId, decision);
+}
+
+export function respondOmpQuestion(
+  sessionId: string,
+  requestId: number,
+  reply: UserQuestionReply,
+): void {
+  respondQuestion(OMP_FLAVOR, sessionId, requestId, reply);
 }
 
 export function cancelOmpTurn(sessionId: string): Promise<void> {

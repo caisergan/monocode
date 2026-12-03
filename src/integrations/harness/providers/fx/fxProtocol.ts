@@ -4,6 +4,11 @@ import type { RuntimeMode, ToolPreview } from "../../../../features/sessions/mod
 import { normalizeTaskListStatus } from "../../../../features/sessions/model/taskList";
 import type { ApprovalDecision, HarnessEvent } from "../../core/types";
 import {
+  acpMcpServers,
+  appMcpKey,
+  type AcpMcpServer,
+} from "../antigravity/antigravityProtocol";
+import {
   composeToolTitle,
   extractSearchQuery,
   extractShellCommand,
@@ -13,6 +18,8 @@ import {
 import { fxToolInfo, fxToolVerb } from "./fxTool";
 import { acpAgentInfo } from "../../core/acpSubagents";
 
+export { acpMcpServers, appMcpKey, type AcpMcpServer };
+
 export type FxModeId = "ask" | "code";
 
 export type FxPermissionRequest = {
@@ -21,6 +28,7 @@ export type FxPermissionRequest = {
   callId?: string;
   preview?: ToolPreview;
   optionIds: string[];
+  optionKinds: Record<string, string>;
 };
 
 export type SessionConfigOption = {
@@ -47,27 +55,32 @@ export function fxPromptBlocks(text: string): PromptContentBlock[] {
 }
 
 /**
- * fx always runs in its own `code` (auto) mode.
+ * fx runs in `code` (auto) mode normally, and `ask` mode for read-only turns
+ * so every mutating permission reaches `handlePermission` and is denied.
  *
  * fx defaults to `ask`, which makes it stop and request permission for every
- * read, list and command. We do not surface those prompts, so a turn that
- * touched a single file would park forever with nothing on screen. fx has a
- * working auto mode; use it and let fx police itself.
+ * read, list and command. Outside read-only/plan turns we do not surface those
+ * prompts, so use `code` and let fx police itself.
  */
-export function fxModeId(_runtimeMode: RuntimeMode): FxModeId {
-  return "code";
+export function fxModeId(runtimeMode: RuntimeMode): FxModeId {
+  return runtimeMode === "read-only" ? "ask" : "code";
 }
 
 /**
- * Approve anything fx still asks about. `set_mode` can fail, and fx keeps a few
- * prompts even in code mode, so this is the backstop that guarantees a turn is
- * never blocked on an approval nobody can see.
+ * Approve anything fx still asks about outside read-only mode. `set_mode` can
+ * fail, and fx keeps a few prompts even in code mode, so this is the backstop
+ * that guarantees a turn is never blocked on an approval nobody can see.
  */
 export function autoPermissionOption(
-  _runtimeMode: RuntimeMode,
+  runtimeMode: RuntimeMode,
   optionIds: string[],
+  optionKinds: Record<string, string> = {},
 ): string | null {
-  if (optionIds.length === 0) return null;
+  if (runtimeMode === "read-only" || optionIds.length === 0) return null;
+  for (const kind of ["allow_always", "allow_once"]) {
+    const matched = optionIds.find((id) => optionKinds[id] === kind);
+    if (matched) return matched;
+  }
   return pickOption(optionIds, [
     "allow-always",
     "allow_always",
@@ -80,7 +93,16 @@ export function autoPermissionOption(
 export function permissionOptionId(
   decision: ApprovalDecision,
   optionIds: string[],
+  optionKinds: Record<string, string> = {},
 ): string {
+  const kinds =
+    decision === "allow"
+      ? ["allow_once", "allow_always"]
+      : ["reject_once", "reject_always"];
+  for (const kind of kinds) {
+    const matched = optionIds.find((id) => optionKinds[id] === kind);
+    if (matched) return matched;
+  }
   if (decision === "allow") {
     return (
       pickOption(optionIds, [
@@ -139,9 +161,17 @@ export function permissionRequestFromAcp(
       previewKind: preview?.kind,
     }) || "Permission";
   const options = Array.isArray(rec?.options) ? rec.options : [];
-  const optionIds = options
-    .map((item) => asRecord(item)?.optionId ?? asRecord(item)?.option_id)
-    .filter((value): value is string => typeof value === "string");
+  const optionIds: string[] = [];
+  const optionKinds: Record<string, string> = {};
+  for (const item of options) {
+    const option = asRecord(item);
+    const id = option?.optionId ?? option?.option_id;
+    if (typeof id !== "string") continue;
+    optionIds.push(id);
+    if (typeof option?.kind === "string") {
+      optionKinds[id] = option.kind;
+    }
+  }
 
   return {
     title,
@@ -153,6 +183,7 @@ export function permissionRequestFromAcp(
       stringField(subject ?? {}, "toolCallId"),
     preview,
     optionIds,
+    optionKinds,
   };
 }
 

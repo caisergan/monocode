@@ -20,11 +20,12 @@ import {
 import { ensureAppCliLauncher, HostChildBackend } from "./child-backend";
 import { AppRelay } from "./app-relay";
 import { appClient } from "./app-client";
+import { runAppMcp } from "./app-mcp";
 import { HostStore } from "./store";
 import { acquireHostOwner } from "./owner";
 import { HostEngine } from "./engine";
 import { hostProviders } from "./providers";
-import { createHostServer } from "./server";
+import { closeHostServerResources, createHostServer } from "./server";
 import { createPhoneInvite, phoneUrl } from "./mobile";
 import { phoneReach } from "./tailscale";
 import {
@@ -81,6 +82,15 @@ async function main() {
     if (!result.ok) process.exitCode = 1;
     return;
   }
+  if (command === "app-mcp") {
+    // Long-lived stdio MCP server exposing the `app` tool; never opens host data.
+    const mode = args[1];
+    if (mode !== undefined && mode !== "thread") {
+      throw new Error(`Unsupported app-mcp mode: ${mode}`);
+    }
+    await runAppMcp();
+    return;
+  }
   if (command === "--version") {
     console.log(version);
     return;
@@ -96,6 +106,7 @@ async function main() {
   stop                  Stop the host and interrupt its running turns
   pair --name <device>  Issue a device credential (shown once)
   app ACTION --json {}  From an agent's session: call the desktop app (app help)
+  app-mcp [thread]      From an agent's session: stdio MCP server for app actions
   phone [--url <url>]   Make a one-use link to pair a phone over Tailscale
   devices               List paired devices
   revoke <device-id>    Revoke a device credential
@@ -331,6 +342,7 @@ Connect another computer using an SSH forward to the loopback port.`);
     }, {
       port,
       relay,
+      hostScriptPath: fileURLToPath(import.meta.url),
       ...(appLauncherDir ? { appCli: "monocode-host" } : {}),
     });
     stop = async () => {
@@ -338,8 +350,11 @@ Connect another computer using an SSH forward to the loopback port.`);
       stopping = true;
       server.close();
       server.closeAllConnections();
-      // Close relay before engine so in-flight CLI calls unblock immediately.
+      // Close relay and orchestration/phone resources synchronously before
+      // engine.close() interrupts running turns, so persisted agent status
+      // stays "running" for restart recovery (`MonoCode Host restarted`).
       relay.close();
+      closeHostServerResources(server);
       await engine.close();
       await backend.close();
       release();

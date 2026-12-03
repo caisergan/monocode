@@ -16,10 +16,10 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { SendTurnInput } from "../src/integrations/harness/core/types";
 import type { HostProvider } from "./providers";
-import { HostEngine } from "./engine";
+import { HostEngine, type HostEngineOptions } from "./engine";
 import { CHATS_PROJECT_ID, HostStore } from "./store";
 import { createHostServer } from "./server";
-import { phoneUrl, tailnetHost } from "./mobile";
+import { PhoneLink, pendingApproval, phoneUrl, tailnetHost } from "./mobile";
 import { serveRoute } from "./tailscale";
 import { AppRelay } from "./app-relay";
 import { appClient } from "./app-client";
@@ -57,7 +57,7 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function setup(options: { withRelay?: boolean; steerable?: boolean; existingDir?: string; skipDefaultProject?: boolean; usageFetcher?: Parameters<typeof createHostServer>[3] extends infer O ? O extends { usageFetcher?: infer U } ? U : never : never } = {}) {
+async function setup(options: { withRelay?: boolean; steerable?: boolean; existingDir?: string; skipDefaultProject?: boolean; engineOptions?: HostEngineOptions; usageFetcher?: Parameters<typeof createHostServer>[3] extends infer O ? O extends { usageFetcher?: infer U } ? U : never : never } = {}) {
   const directory = options.existingDir ?? mkdtempSync(join(tmpdir(), "monocode-phone-test-"));
   const store = new HostStore(join(directory, "host.db"));
   const turns: Array<{ input: SendTurnInput; finish: () => void }> = [];
@@ -79,7 +79,7 @@ async function setup(options: { withRelay?: boolean; steerable?: boolean; existi
     answer: vi.fn(),
     ...(options.steerable ? { steer: vi.fn(async () => {}) } : {}),
   };
-  const engine = new HostEngine(store, { codex: provider });
+  const engine = new HostEngine(store, { codex: provider }, options.engineOptions);
   const project = (
     options.skipDefaultProject ? undefined : await engine.openProject(directory)
   )!;
@@ -414,7 +414,10 @@ describe("a phone working with the host's sessions", () => {
   });
 
   it("sends a message that arrives as the agent finishes as the next turn", async () => {
-    const { pair, turns, project, provider, store } = await setup({ steerable: true });
+    const { pair, turns, project, provider, store } = await setup({
+      steerable: true,
+      engineOptions: { idleProviderTtlMs: 0 },
+    });
     const { call } = await pair();
     const { sessionId } = await call("session.start", { projectId: project.id, text: "Hi" });
     await vi.waitFor(() => expect(turns).toHaveLength(1));
@@ -1046,5 +1049,176 @@ describe("built-in Chats space (~)", () => {
     });
     expect(fallbackFile.path).toBe("sub/nested-note.txt");
     expect(fallbackFile.text).toBe("nested content\n");
+  });
+});
+
+describe("read-only approval push suppression and approval remembers (CL-07d, M2.4)", () => {
+  it("includes remembers on PhoneApproval alongside canRemember", async () => {
+    const { pair, turns, project, store } = await setup();
+    const { call } = await pair();
+    const { sessionId } = await call("session.start", {
+      projectId: project.id,
+      text: "Run tests",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+
+    turns[0].input.onEvent({
+      type: "approval.requested",
+      requestId: 19,
+      title: "Run npm test",
+      canRemember: true,
+      remembers: ["Bash(npm test:*)"],
+    });
+    await vi.waitFor(() => expect(pendingApproval(store.session(sessionId).session)).toBeDefined());
+
+    expect(pendingApproval(store.session(sessionId).session)).toMatchObject({
+      requestId: 19,
+      title: "Run npm test",
+      canRemember: true,
+      remembers: ["Bash(npm test:*)"],
+    });
+    const read = await call("conversation.read", { conversationId: sessionId });
+    expect(read.approval).toMatchObject({
+      requestId: 19,
+      canRemember: true,
+      remembers: ["Bash(npm test:*)"],
+    });
+    turns[0].finish();
+  });
+
+  it("suppresses approval push alerts for read-only sessions and read-only child agents", async () => {
+    const { pair, turns, project, relay, pushes, store } = await setup({ withRelay: true });
+    const { call } = await pair();
+    await call("device.push", { token: "ExponentPushToken[ro]", disabled: [] });
+
+    // 1. Direct phone-owned session in read-only mode does NOT get "Needs your approval" push.
+    const { sessionId: roSession } = await call("session.start", {
+      projectId: project.id,
+      text: "Inspect code",
+      runtimeMode: "read-only",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    turns[0].input.onEvent({
+      type: "approval.requested",
+      requestId: 1,
+      title: "Edit file",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(pushes).toHaveLength(0);
+
+    // But finishing the turn still sends the agentFinished push.
+    turns[0].input.onEvent({ type: "message.delta", text: "Done inspecting." });
+    turns[0].finish();
+    await vi.waitFor(() => expect(store.session(roSession).status).toBe("idle"));
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+    expect(pushes[0][0]).toMatchObject({ body: "Done inspecting." });
+
+    // 2. Read-only child agent under a phone-owned lead does NOT trigger approval pushes.
+    const { sessionId: leadId } = await call("session.start", {
+      projectId: project.id,
+      text: "Audit repository",
+      mode: "orchestrator",
+      runtimeMode: "supervised",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    const spawned = await appClient(
+      [
+        "agents.start",
+        "--json",
+        JSON.stringify({
+          name: "reviewer",
+          prompt: "Review files",
+          runtimeMode: "read-only",
+          workspace: "shared",
+        }),
+      ],
+      relay!.environment(leadId),
+    );
+    expect(spawned).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(turns).toHaveLength(3));
+    turns[2].input.onEvent({
+      type: "approval.requested",
+      requestId: 2,
+      title: "Write file",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    // Still only the earlier agentFinished push from roSession.
+    expect(pushes).toHaveLength(1);
+    turns[2].finish();
+    turns[1].finish();
+  });
+
+  it("honors the optional isReadOnlySession callback on PhoneLink", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "monocode-phone-ro-hook-"));
+    const store = new HostStore(join(directory, "host.db"));
+    const turns: Array<{ input: SendTurnInput; finish: () => void }> = [];
+    const provider: HostProvider = {
+      send: vi.fn((input) => new Promise<void>((resolve) => { turns.push({ input, finish: resolve }); })),
+      cancel: vi.fn(async () => turns.at(-1)?.finish()),
+      stop: vi.fn(async () => turns.at(-1)?.finish()),
+      bind: vi.fn(),
+      approve: vi.fn(),
+      answer: vi.fn(),
+    };
+    const engine = new HostEngine(store, { codex: provider });
+    const project = store.addProject(directory, "Test");
+    const pushes: unknown[][] = [];
+    const pushServer = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        pushes.push(JSON.parse(body));
+        res.end(JSON.stringify({ data: [{ status: "ok" }] }));
+      });
+    });
+    const pushUrl = await listen(pushServer);
+    const readOnlyIds = new Set<string>();
+    const phoneLink = new PhoneLink(
+      engine,
+      ["codex"],
+      async () => ({ models: {}, errors: {} }),
+      3774,
+      pushUrl,
+      undefined,
+      undefined,
+      (id) => readOnlyIds.has(id),
+    );
+    cleanups.push(async () => {
+      phoneLink.close();
+      await engine.close();
+      store.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+
+    const dev = store.issueDevice("Phone", "mobile");
+    store.setPhonePush(dev.id, "ExponentPushToken[hook]", []);
+    const { sessionId } = engine.command({
+      type: "create",
+      commandId: "ro-hook-create",
+      projectId: project.id,
+      harness: "codex",
+      model: "codex:test",
+      runtimeMode: "supervised",
+    });
+    readOnlyIds.add(sessionId);
+    store.markPhoneOwned(sessionId, dev.id);
+    engine.command({
+      type: "send",
+      commandId: "ro-hook-send",
+      sessionId,
+      text: "Check",
+    });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    turns[0].input.onEvent({
+      type: "approval.requested",
+      requestId: 3,
+      title: "Run rm",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(pushes).toHaveLength(0);
+    turns[0].finish();
+    await vi.waitFor(() => expect(store.session(sessionId).status).toBe("idle"));
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+    expect(pushes[0][0]).toMatchObject({ body: "Finished" });
   });
 });

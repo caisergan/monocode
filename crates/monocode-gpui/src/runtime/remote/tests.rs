@@ -1510,3 +1510,271 @@ fn a_turn_observed_after_a_refresh_asks_only_for_what_changed() {
         .unwrap();
     assert_eq!(kept["revision"], 5);
 }
+
+#[test]
+fn pending_app_calls_on_finished_snapshot_are_drained_before_observer_exits() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut bound = binding(&store);
+    bound.session_id = Some("host-session".into());
+    journal(&store, &bound).unwrap();
+    let desktop = bound.summary.id;
+    let (bridge, calls) = monocode_core::mono::bridge::Server::start().unwrap();
+    monocode_core::mono::bridge::set_remote_relay(&bridge);
+    let (replied_tx, replied_rx) = std::sync::mpsc::channel();
+    let app = thread::spawn(move || {
+        let call = calls.recv_blocking().unwrap();
+        assert_eq!(call.session, desktop);
+        assert_eq!(call.action, "agents.open");
+        assert_eq!(call.input["name"], "docs");
+        assert_eq!(call.input["sessionId"], "host-docs");
+        call.reply
+            .send(Ok(
+                json!({"name": "docs", "sessionId": "host-docs", "opened": true}),
+            ))
+            .unwrap();
+    });
+    let pending_polled = Arc::new(AtomicUsize::new(0));
+    let polled_counter = pending_polled.clone();
+    let replied_signal = Arc::new(Mutex::new(Some(replied_tx)));
+    let mut handed_out = false;
+    let host = Host::described(app_host_descriptor(), move |request| {
+        match request["method"].as_str().unwrap() {
+            "app.pending" => {
+                polled_counter.fetch_add(1, Ordering::Relaxed);
+                let requests = if handed_out {
+                    json!([])
+                } else {
+                    handed_out = true;
+                    json!([{
+                        "id": "reveal-call-1",
+                        "requestId": "req-reveal-1",
+                        "action": "agents.open",
+                        "input": { "name": "docs", "sessionId": "host-docs" }
+                    }])
+                };
+                Some(json!({ "requests": requests }))
+            }
+            "app.reply" => {
+                if let Some(tx) = replied_signal.lock().unwrap().take() {
+                    let _ = tx.send(request["params"].clone());
+                }
+                Some(json!({ "accepted": true }))
+            }
+            // The very first sync already reports the turn finished (`status: "idle"`),
+            // with `pendingAppRequests: 1` (e.g., `agents.start { reveal: true }` right
+            // before the turn ended).
+            "sessions.sync" => Some(json!({
+                "kind": "snapshot",
+                "pendingAppRequests": 1,
+                "value": snapshot("idle", 2)
+            })),
+            _ => Some(json!({})),
+        }
+    });
+    let mut settings = app_settings();
+    settings.remote_action = Some(json!({"type": "attach"}));
+    settings.app_bridge_id = Some(bridge.id());
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let updates = observe(&host, &store, &bound, controls, "", settings, |_| {});
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].finished);
+    assert_eq!(
+        pending_polled.load(Ordering::Relaxed),
+        1,
+        "app.pending must be drained before breaking on !running"
+    );
+    app.join().unwrap();
+    let reply = replied_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(reply["id"], "reveal-call-1");
+    assert_eq!(reply["ok"], true);
+}
+
+#[test]
+fn control_delivered_mid_wait_wakes_observer_immediately_without_750ms_sleep() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut bound = binding(&store);
+    bound.session_id = Some("host-session".into());
+    journal(&store, &bound).unwrap();
+    let dispatch_at = Arc::new(Mutex::new(None::<Instant>));
+    let recorded_dispatch = dispatch_at.clone();
+    let approved = Arc::new(AtomicBool::new(false));
+    let approved_flag = approved.clone();
+    let mut polls = 0u64;
+    let host = Host::new(move |request| {
+        if request["method"] == "commands.dispatch" {
+            let cmd = &request["params"];
+            assert_eq!(cmd["type"], "approve");
+            assert_eq!(cmd["requestId"], 9);
+            *recorded_dispatch.lock().unwrap() = Some(Instant::now());
+            approved_flag.store(true, Ordering::Relaxed);
+            return Some(receipt(cmd));
+        }
+        polls += 1;
+        let status = if approved_flag.load(Ordering::Relaxed) {
+            "idle"
+        } else {
+            "running"
+        };
+        Some(json!({"kind": "snapshot", "value": snapshot(status, polls)}))
+    });
+    let (controls_tx, controls) = std::sync::mpsc::channel();
+    let sent_at = Arc::new(Mutex::new(None::<Instant>));
+    let sent_at_cb = sent_at.clone();
+    let mut sent = false;
+    observe(&host, &store, &bound, controls, "", attached(), |update| {
+        if update.turn_ready && !sent {
+            sent = true;
+            // Send the approval mid-wait (30 ms after poll 1).
+            let tx = controls_tx.clone();
+            let sent_slot = sent_at_cb.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                *sent_slot.lock().unwrap() = Some(Instant::now());
+                tx.send(Control {
+                    id: "9".into(),
+                    decision: Decision::Allow,
+                })
+                .unwrap();
+            });
+        }
+    });
+    let sent = sent_at.lock().unwrap().expect("control was sent");
+    let dispatched = dispatch_at
+        .lock()
+        .unwrap()
+        .expect("approval command was dispatched");
+    let latency = dispatched.saturating_duration_since(sent);
+    assert!(
+        latency < Duration::from_millis(150),
+        "control wakeup latency was {latency:?}, expected <150ms instead of sleeping 750ms"
+    );
+}
+
+#[test]
+fn sse_wake_notification_unblocks_observer_wait_immediately() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut bound = binding(&store);
+    bound.session_id = Some("host-session".into());
+    journal(&store, &bound).unwrap();
+    let second_poll_at = Arc::new(Mutex::new(None::<Instant>));
+    let recorded_poll = second_poll_at.clone();
+    let mut polls = 0u64;
+    let host = Host::new(move |_| {
+        polls += 1;
+        if polls == 2 {
+            *recorded_poll.lock().unwrap() = Some(Instant::now());
+        }
+        let status = if polls < 2 { "running" } else { "idle" };
+        Some(json!({"kind": "snapshot", "value": snapshot(status, polls)}))
+    });
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let woke_at = Arc::new(Mutex::new(None::<Instant>));
+    let woke_slot = woke_at.clone();
+    let wake_client = host.client.clone();
+    let wake_machine = host.machine.id.clone();
+    let mut scheduled = false;
+    observe(&host, &store, &bound, controls, "", attached(), |update| {
+        if update.turn_ready && !scheduled {
+            scheduled = true;
+            let client = wake_client.clone();
+            let machine = wake_machine.clone();
+            let slot = woke_slot.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                *slot.lock().unwrap() = Some(Instant::now());
+                client.notify_session_wake(&machine, "host-session");
+            });
+        }
+    });
+    let woke = woke_at.lock().unwrap().expect("wake was triggered");
+    let polled = second_poll_at
+        .lock()
+        .unwrap()
+        .expect("second poll ran after wake");
+    let latency = polled.saturating_duration_since(woke);
+    assert!(
+        latency < Duration::from_millis(150),
+        "SSE wake latency was {latency:?}, expected <150ms instead of sleeping 750ms"
+    );
+}
+
+#[test]
+fn retrying_queued_plan_send_preserves_plan_mode_on_orchestrator_enabled_host() {
+    let dir = Directory::new();
+    let store = dir.store();
+    let mut bound = binding(&store);
+    bound.session_id = Some("host-session".into());
+    // Queued while host was unreachable so `mode` was not yet populated, while
+    // `intent: "plan"` was recorded when the user ran `/plan`.
+    bound.outbox = vec![
+        json!({
+            "type": "send",
+            "commandId": "plan-send-1",
+            "sessionId": "host-session",
+            "text": "Draft a migration plan",
+            "intent": "plan"
+        }),
+        json!({
+            "type": "send",
+            "commandId": "orch-send-2",
+            "sessionId": "host-session",
+            "text": "Follow up in orchestrator mode"
+        }),
+    ];
+    journal(&store, &bound).unwrap();
+
+    let dispatched = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let recorded = dispatched.clone();
+    let descriptor = json!({
+        "protocolVersion": 1,
+        "environmentId": "env",
+        "name": "Fixture",
+        "providers": ["codex"],
+        "capabilities": [
+            "sessions",
+            monocode_core::remote::protocol::HOST_APP_ACCESS_CAPABILITY,
+            monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY,
+        ],
+    });
+    let host = Host::described(descriptor, move |request| {
+        match request["method"].as_str() {
+            Some("commands.dispatch") => {
+                let cmd = request["params"].clone();
+                recorded.lock().unwrap().push(cmd.clone());
+                Some(receipt(&cmd))
+            }
+            Some("sessions.sync") => {
+                Some(json!({"kind": "snapshot", "value": snapshot("idle", 2)}))
+            }
+            _ => Some(json!({})),
+        }
+    });
+
+    let (_controls_tx, controls) = std::sync::mpsc::channel();
+    let settings = Settings {
+        model: Some("codex:fixture".into()),
+        orchestrator_enabled: true,
+        plan: false,
+        remote_action: Some(json!({"type": "retry"})),
+        ..Default::default()
+    };
+    let updates = observe(&host, &store, &bound, controls, "", settings, |_| {});
+    assert!(updates.last().is_some_and(|u| u.finished));
+
+    let sent = dispatched.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["commandId"], "plan-send-1");
+    assert_eq!(sent[0]["intent"], "plan");
+    assert_eq!(
+        sent[0]["mode"], "plan",
+        "/plan send must preserve mode=\"plan\" on retry even when orchestrator_enabled is true"
+    );
+    assert_eq!(sent[1]["commandId"], "orch-send-2");
+    assert_eq!(
+        sent[1]["mode"], "orchestrator",
+        "non-plan send without mode gets mode=\"orchestrator\" on retry"
+    );
+}

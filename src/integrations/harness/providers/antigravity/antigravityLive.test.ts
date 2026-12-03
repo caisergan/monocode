@@ -27,8 +27,12 @@ const mock = vi.hoisted(() => {
     setupModes: null as unknown,
     failModeIds: new Map<string, string>(),
     setConfigResult: null as unknown,
+    fetchSwarm: vi.fn(async () => null as unknown),
   };
 });
+vi.mock("../../../../features/sessions/model/antigravitySwarm", () => ({
+  fetchAntigravitySwarm: (...args: unknown[]) => mock.fetchSwarm(...args),
+}));
 vi.mock("../../../../platform/tauri/fs", () => ({ homeDir: async () => "/home/test" }));
 vi.mock("../../core/child", () => ({
   resolveAntigravityBinary: async () => {
@@ -208,6 +212,7 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
     mock.setConfigResult = null;
     mock.spawn.mockClear();
     mock.kill.mockClear();
+    mock.fetchSwarm.mockReset().mockResolvedValue(null);
     events = [];
     input = { sessionId: "thread", cwd: "/repo", model: `${provider.id}:gemini-m1`, text: "hi",
       runtimeMode: "supervised", onEvent: (event) => events.push(event) };
@@ -2048,5 +2053,228 @@ describe.each(providers)("$id offline ACP transport", (provider) => {
 
     finishPrompt();
     await turn;
+  });
+
+  it("enforces read-only mode natively with plan mode and synchronous read/deny permission decisions", async () => {
+    const turn = provider.send({ ...input, runtimeMode: "read-only" });
+    await waitPrompt();
+    expect(mock.sent.find((m) => m.method === "session/set_mode")?.params?.modeId).toBe("plan");
+
+    permission("read", 201);
+    await vi.waitFor(() =>
+      expect(response(201)).toEqual({ outcome: { outcome: "selected", optionId: "yes" } }),
+    );
+    permission("search", 202);
+    await vi.waitFor(() =>
+      expect(response(202)).toEqual({ outcome: { outcome: "selected", optionId: "yes" } }),
+    );
+    permission("fetch", 203);
+    await vi.waitFor(() =>
+      expect(response(203)).toEqual({ outcome: { outcome: "selected", optionId: "yes" } }),
+    );
+    permission("edit", 204);
+    await vi.waitFor(() =>
+      expect(response(204)).toEqual({ outcome: { outcome: "selected", optionId: "no" } }),
+    );
+    permission("execute", 205);
+    await vi.waitFor(() =>
+      expect(response(205)).toEqual({ outcome: { outcome: "selected", optionId: "no" } }),
+    );
+    expect(events.some((e) => e.type === "approval.requested")).toBe(false);
+
+    finishPrompt();
+    await turn;
+  });
+
+  it("wires appMcp into ACP mcpServers on session/new, session/resume, and session/load", async () => {
+    const appMcp = {
+      name: "monocode_app",
+      command: "/usr/local/bin/monocode-host",
+      args: ["app-mcp", "thread"],
+      env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:4321", MONOCODE_APP_TOKEN: "tok" },
+    };
+    const expectedMcp = [
+      {
+        name: "monocode_app",
+        command: "/usr/local/bin/monocode-host",
+        args: ["app-mcp", "thread"],
+        env: [
+          { name: "MONOCODE_APP_ENDPOINT", value: "127.0.0.1:4321" },
+          { name: "MONOCODE_APP_TOKEN", value: "tok" },
+        ],
+      },
+    ];
+
+    // 1) session/new
+    const turn1 = provider.send({ ...input, appMcp });
+    await waitPrompt();
+    expect(mock.sent.find((m) => m.method === "session/new")?.params?.mcpServers).toEqual(expectedMcp);
+    finishPrompt();
+    await turn1;
+
+    // 2) session/resume after stop
+    await provider.stop("thread");
+    mock.sent.length = 0;
+    const turn2 = provider.send({ ...input, appMcp });
+    await waitPrompt();
+    expect(mock.sent.find((m) => m.method === "session/resume")?.params?.mcpServers).toEqual(expectedMcp);
+    finishPrompt();
+    await turn2;
+
+    // 3) session/load fallback when session/resume is unsupported
+    await provider.stop("thread");
+    mock.sent.length = 0;
+    mock.fail.add("session/resume");
+    const turn3 = provider.send({ ...input, appMcp });
+    await waitPrompt();
+    expect(mock.sent.find((m) => m.method === "session/load")?.params?.mcpServers).toEqual(expectedMcp);
+    finishPrompt();
+    await turn3;
+  });
+
+  it("skips Tauri fetchAntigravitySwarm polling in headless Node and polls only in Tauri webviews", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const hadWindow = "window" in globalThis;
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    try {
+      // Headless Node: no window / no __TAURI_INTERNALS__
+      delete (globalThis as { window?: unknown }).window;
+      const headlessTurn = provider.send(input);
+      await waitPrompt();
+      await vi.advanceTimersByTimeAsync(2_500);
+      finishPrompt();
+      await headlessTurn;
+      expect(mock.fetchSwarm).not.toHaveBeenCalled();
+
+      // Tauri webview: window.__TAURI_INTERNALS__ present
+      (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+      mock.sent.length = 0;
+      const tauriTurn = provider.send(input);
+      await waitPrompt();
+      await vi.advanceTimersByTimeAsync(1_000);
+      finishPrompt();
+      await tauriTurn;
+      expect(mock.fetchSwarm).toHaveBeenCalledWith("provider-session", true);
+      expect(mock.fetchSwarm).toHaveBeenCalledWith("provider-session", false);
+    } finally {
+      if (hadWindow) {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  it("auto-allows read-only monocode_app calls with allow_once in read-only and supervised while denying/prompting mutating calls", async () => {
+    const appMcp = {
+      name: "monocode_app",
+      command: process.execPath,
+      args: ["cli.js", "app-mcp", "thread"],
+      env: { MONOCODE_APP_ENDPOINT: "127.0.0.1:4321", MONOCODE_APP_TOKEN: "tok" },
+    };
+
+    // 1) read-only mode: read-only app action -> allow_once (never allow_always); mutating -> reject_once
+    const roEvents: HarnessEvent[] = [];
+    const roTurn = provider.send({
+      ...input,
+      runtimeMode: "read-only",
+      appMcp,
+      onEvent: (event) => roEvents.push(event),
+    });
+    await waitPrompt();
+    childListener()(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 701,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "app-ro",
+            kind: "other",
+            title: "monocode_app/app",
+            rawInput: { action: "folders.list", input: {} },
+          },
+          options: [
+            { optionId: "always", kind: "allow_always" },
+            { optionId: "once", kind: "allow_once" },
+            { optionId: "deny", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    childListener()(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 702,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "app-mut",
+            kind: "other",
+            title: "monocode_app/app",
+            rawInput: { action: "agents.start", input: { name: "w1" } },
+          },
+          options: [
+            { optionId: "always", kind: "allow_always" },
+            { optionId: "once", kind: "allow_once" },
+            { optionId: "deny", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(mock.sent.some((m) => m.id === 701 && m.result)).toBe(true);
+      expect(mock.sent.some((m) => m.id === 702 && m.result)).toBe(true);
+    });
+    expect(mock.sent.find((m) => m.id === 701)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "once" },
+    });
+    expect(mock.sent.find((m) => m.id === 702)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "deny" },
+    });
+    expect(roEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    finishPrompt();
+    await roTurn;
+
+    // 2) supervised mode: read-only app action -> auto-allowed with allow_once without prompting
+    const supEvents: HarnessEvent[] = [];
+    mock.sent.length = 0;
+    const supTurn = provider.send({
+      ...input,
+      runtimeMode: "supervised",
+      appMcp,
+      onEvent: (event) => supEvents.push(event),
+    });
+    await waitPrompt();
+    childListener()(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 703,
+        method: "session/request_permission",
+        params: {
+          toolCall: {
+            toolCallId: "app-sup-ro",
+            kind: "other",
+            name: "mcp__monocode_app__app",
+            rawInput: { action: "projects.list", input: {} },
+          },
+          options: [
+            { optionId: "always", kind: "allow_always" },
+            { optionId: "once", kind: "allow_once" },
+            { optionId: "deny", kind: "reject_once" },
+          ],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(mock.sent.some((m) => m.id === 703 && m.result)).toBe(true);
+    });
+    expect(mock.sent.find((m) => m.id === 703)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "once" },
+    });
+    expect(supEvents.some((e) => e.type === "approval.requested")).toBe(false);
+    finishPrompt();
+    await supTurn;
   });
 });

@@ -9,25 +9,25 @@ const LIVE_AGENT_CAP: usize = 4;
 const AMBER: u32 = 0xfbbf24;
 const EMERALD: u32 = 0x34d399;
 
-struct LiveAgent {
-    id: i64,
-    cwd: String,
-    provider: String,
-    title: String,
-    activity: String,
-    started_at: Option<u64>,
-    needs_approval: bool,
+pub(super) struct LiveAgent {
+    pub(super) id: i64,
+    pub(super) cwd: String,
+    pub(super) provider: String,
+    pub(super) title: String,
+    pub(super) activity: String,
+    pub(super) started_at: Option<u64>,
+    pub(super) needs_approval: bool,
 }
 
 /// A recently finished turn in the card's Done section.
-struct DoneAgent {
-    id: i64,
-    cwd: String,
-    provider: String,
-    title: String,
-    finished_at: u64,
-    duration_ms: Option<u64>,
-    unseen: bool,
+pub(super) struct DoneAgent {
+    pub(super) id: i64,
+    pub(super) cwd: String,
+    pub(super) provider: String,
+    pub(super) title: String,
+    pub(super) finished_at: u64,
+    pub(super) duration_ms: Option<u64>,
+    pub(super) unseen: bool,
 }
 
 /// liveAgents.ts's formatLiveElapsed.
@@ -80,29 +80,70 @@ impl Shell {
                     }
             })
     }
-    fn live_agents(&self, cx: &App) -> Vec<LiveAgent> {
+    pub(super) fn live_agents(&self, cx: &App) -> Vec<LiveAgent> {
+        let mut seen = HashSet::new();
         let mut agents: Vec<_> = self
             .order
             .iter()
+            .copied()
+            .chain(self.remote_marks.keys().copied())
+            .filter(|id| seen.insert(*id))
             .filter_map(|id| {
-                let view = self.sessions.get(id)?.read(cx);
-                if view.summary.archived || !view.responding() {
+                if self.deleting.contains(&id) {
                     return None;
                 }
-                let (tool, started_at, _) = view.transcript.read(cx).live_turn(&view.summary.cwd);
-                let needs_approval = view.needs_approval();
+                if let Some(view) = self.sessions.get(&id) {
+                    let view = view.read(cx);
+                    if view.summary.archived {
+                        return None;
+                    }
+                    if view.responding() {
+                        let (tool, started_at, _) =
+                            view.transcript.read(cx).live_turn(&view.summary.cwd);
+                        let needs_approval = view.needs_approval();
+                        return Some(LiveAgent {
+                            id,
+                            cwd: view.summary.cwd.clone(),
+                            provider: view.summary.provider.clone(),
+                            title: view.display_title(),
+                            activity: if needs_approval {
+                                "Need approval".into()
+                            } else {
+                                tool.unwrap_or_else(|| "Working".into())
+                            },
+                            started_at,
+                            needs_approval,
+                        });
+                    }
+                    // Loaded live sessions stay authoritative over stale remote_marks,
+                    // except when their history was evicted or never loaded yet.
+                    if view.history_loaded() {
+                        return None;
+                    }
+                }
+                let &(running, waiting) = self.remote_marks.get(&id)?;
+                if !running && !waiting {
+                    return None;
+                }
+                let summary = self.session_summaries.get(&id)?;
+                if summary.archived {
+                    return None;
+                }
+                let title =
+                    monocode_core::session_title::display_title(&summary.title, &summary.provider)
+                        .replace('\n', " ");
                 Some(LiveAgent {
-                    id: *id,
-                    cwd: view.summary.cwd.clone(),
-                    provider: view.summary.provider.clone(),
-                    title: view.display_title(),
-                    activity: if needs_approval {
+                    id,
+                    cwd: summary.cwd.clone(),
+                    provider: summary.provider.clone(),
+                    title,
+                    activity: if waiting {
                         "Need approval".into()
                     } else {
-                        tool.unwrap_or_else(|| "Working".into())
+                        "Working".into()
                     },
-                    started_at,
-                    needs_approval,
+                    started_at: self.remote_working_since.get(&id).copied(),
+                    needs_approval: waiting,
                 })
             })
             .collect();
@@ -113,7 +154,7 @@ impl Shell {
 
     /// Finished turns, newest first. A chat that started another turn is
     /// back under Working, and archived or deleted chats drop out.
-    fn done_agents(&self, cx: &App) -> Vec<DoneAgent> {
+    pub(super) fn done_agents(&self, cx: &App) -> Vec<DoneAgent> {
         self.workspace
             .recent_done
             .iter()
@@ -124,7 +165,17 @@ impl Shell {
             })
             .filter_map(|turn| {
                 let session = self.session_metadata(turn.id, cx);
-                if session.summary.archived || session.busy || session.responding() {
+                let unloaded_remote_active =
+                    !session.live.is_some_and(Conversation::history_loaded)
+                        && self
+                            .remote_marks
+                            .get(&turn.id)
+                            .is_some_and(|(running, waiting)| *running || *waiting);
+                if session.summary.archived
+                    || session.busy
+                    || session.responding()
+                    || unloaded_remote_active
+                {
                     return None;
                 }
                 Some(DoneAgent {

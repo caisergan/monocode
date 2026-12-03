@@ -28,6 +28,7 @@ export type AppCallHandler = (call: {
   requestId: string;
   action: string;
   input: Record<string, unknown>;
+  signal: AbortSignal;
 }) => Promise<AppResponse | null | { forward: Record<string, unknown> }>;
 
 type Pending = AppRequest & {
@@ -66,7 +67,9 @@ const validAction = (value: unknown): value is string =>
 export class AppRelay {
   private readonly secret = randomBytes(32);
   private readonly pending = new Map<string, Pending>();
-  private readonly pollers = new Map<string, number>();
+  private readonly pollers = new Map<string, Map<string, number>>();
+  private readonly pendingListeners = new Set<(sessionId: string) => void>();
+  private readonly activeHandlers = new Set<AbortController>();
   private handler?: AppCallHandler;
   private server?: Server;
   private endpoint = "";
@@ -85,6 +88,24 @@ export class AppRelay {
   /** Registers an in-host handler tried before queueing a call for desktop relay. */
   setHandler(handler?: AppCallHandler): void {
     this.handler = handler;
+  }
+
+  /** Registers a listener notified whenever a request enters the desktop relay queue. */
+  onPending(listener: (sessionId: string) => void): () => void {
+    this.pendingListeners.add(listener);
+    return () => {
+      this.pendingListeners.delete(listener);
+    };
+  }
+
+  private notifyPending(sessionId: string): void {
+    for (const listener of this.pendingListeners) {
+      try {
+        listener(sessionId);
+      } catch (error) {
+        console.error("App relay pending listener failed:", error);
+      }
+    }
   }
 
   get available(): boolean {
@@ -116,6 +137,8 @@ export class AppRelay {
     this.server = undefined;
     this.endpoint = "";
     this.pollers.clear();
+    for (const controller of this.activeHandlers) controller.abort();
+    this.activeHandlers.clear();
     for (const call of this.pending.values())
       call.settle({ ok: false, error: "MonoCode Host is stopping" });
     this.pending.clear();
@@ -143,19 +166,58 @@ export class AppRelay {
 
   /** A desktop read this session (`sessions.sync`): it follows the session,
    *  and collects calls once a sync reports them waiting. */
-  noteFollower(sessionId: string): void {
-    this.pollers.set(sessionId, Date.now());
+  noteFollower(sessionId: string, deviceId?: string): void {
+    let devices = this.pollers.get(sessionId);
+    if (!devices) {
+      devices = new Map<string, number>();
+      this.pollers.set(sessionId, devices);
+    }
+    devices.set(deviceId ?? "", Date.now());
   }
 
-  /** Whether a desktop has followed this session recently. */
-  hasActivePoller(sessionId: string, windowMs = ACTIVE_POLLER_MS): boolean {
-    const last = this.pollers.get(sessionId);
-    return last !== undefined && Date.now() - last <= windowMs;
+  /** Whether a desktop has followed this session recently. When `ownerDeviceId`
+   *  is provided, only that device (or legacy unattributed pollers) counts. */
+  hasActivePoller(sessionId: string, windowMs?: number): boolean;
+  hasActivePoller(
+    sessionId: string,
+    ownerDeviceId?: string,
+    windowMs?: number,
+  ): boolean;
+  hasActivePoller(
+    sessionId: string,
+    ownerOrWindow?: string | number,
+    windowMs = ACTIVE_POLLER_MS,
+  ): boolean {
+    const ownerDeviceId =
+      typeof ownerOrWindow === "string" ? ownerOrWindow : undefined;
+    const effectiveWindowMs =
+      typeof ownerOrWindow === "number" ? ownerOrWindow : windowMs;
+    const devices = this.pollers.get(sessionId);
+    if (!devices || devices.size === 0) return false;
+    const now = Date.now();
+    const pruneThreshold = Math.max(effectiveWindowMs, ACTIVE_POLLER_MS);
+    for (const [deviceKey, last] of devices) {
+      if (now - last > pruneThreshold) devices.delete(deviceKey);
+    }
+    if (devices.size === 0) {
+      this.pollers.delete(sessionId);
+      return false;
+    }
+    if (ownerDeviceId) {
+      const own = devices.get(ownerDeviceId);
+      if (own !== undefined && now - own <= effectiveWindowMs) return true;
+      const legacy = devices.get("");
+      return legacy !== undefined && now - legacy <= effectiveWindowMs;
+    }
+    for (const last of devices.values()) {
+      if (now - last <= effectiveWindowMs) return true;
+    }
+    return false;
   }
 
   /** Calls the desktop has not collected yet; each is handed out once. */
   take(sessionId: string, deviceId?: string): AppRequest[] {
-    this.pollers.set(sessionId, Date.now());
+    this.noteFollower(sessionId, deviceId);
     const taken: AppRequest[] = [];
     for (const call of this.pending.values()) {
       if (call.sessionId !== sessionId || call.claimed) continue;
@@ -264,26 +326,38 @@ export class AppRelay {
     }
     let input = wire.input as Record<string, unknown>;
     if (this.handler) {
+      const controller = new AbortController();
+      this.activeHandlers.add(controller);
+      const onClose = () => controller.abort();
+      if (socket.destroyed) controller.abort();
+      else socket.once("close", onClose);
       try {
         const handled = await this.handler({
           sessionId: session,
           requestId,
           action: wire.action as string,
           input,
+          signal: controller.signal,
         });
+        if (socket.destroyed) return;
         if (handled !== null && !("forward" in handled)) {
           write(handled);
           return;
         }
         if (handled) input = handled.forward;
       } catch (error) {
+        if (socket.destroyed) return;
         write({
           ok: false,
           error: error instanceof Error ? error.message : String(error),
         });
         return;
+      } finally {
+        socket.off("close", onClose);
+        this.activeHandlers.delete(controller);
       }
     }
+    if (socket.destroyed) return;
     write(await this.enqueue(session, requestId, wire.action as string, input, socket));
   }
 
@@ -306,6 +380,9 @@ export class AppRelay {
     input: Record<string, unknown>,
     socket?: Socket,
   ): Promise<AppResponse> {
+    if (socket?.destroyed) {
+      return { ok: false, error: "The agent closed the request" };
+    }
     if (
       [...this.pending.values()].filter((call) => call.sessionId === session)
         .length >= MAX_PENDING_PER_SESSION
@@ -319,11 +396,17 @@ export class AppRelay {
     return new Promise<AppResponse>((resolve) => {
       let settled = false;
       let answerTimer: ReturnType<typeof setTimeout> | undefined;
+      const onSocketClose = () => {
+        // An agent that gave up leaves nothing for the desktop to collect.
+        if (!call.claimed)
+          settle({ ok: false, error: "The agent closed the request" });
+      };
       const settle = (value: AppResponse) => {
         if (settled) return;
         settled = true;
         clearTimeout(unclaimedTimer);
         clearTimeout(answerTimer);
+        socket?.off("close", onSocketClose);
         this.pending.delete(id);
         resolve(value);
       };
@@ -358,12 +441,9 @@ export class AppRelay {
         },
         settle,
       };
-      socket?.once("close", () => {
-        // An agent that gave up leaves nothing for the desktop to collect.
-        if (!call.claimed)
-          settle({ ok: false, error: "The agent closed the request" });
-      });
+      socket?.once("close", onSocketClose);
       this.pending.set(id, call);
+      this.notifyPending(session);
     });
   }
 }

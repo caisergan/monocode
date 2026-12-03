@@ -29,3 +29,28 @@ it("exposes every local harness through the remote host contract", () => {
     }).providers,
   ).toHaveLength(REMOTE_PROVIDERS.length);
 });
+
+it("wires hermes, pi, and omp question handlers and cursor/grok session approvals", () => {
+  const skipped = { kind: "skipped" as const };
+  for (const provider of ["hermes", "pi", "omp"] as const) {
+    expect(() =>
+      hostProviders[provider].answer("nonexistent-session", 1, skipped),
+    ).not.toThrow();
+  }
+  for (const provider of ["fx", "devin"] as const) {
+    expect(() =>
+      hostProviders[provider].answer("nonexistent-session", 1, skipped),
+    ).toThrow("does not support questions");
+  }
+  for (const provider of ["cursor", "grok"] as const) {
+    expect(() =>
+      hostProviders[provider].approve("nonexistent-session", 1, "session"),
+    ).not.toThrow();
+    expect(() =>
+      hostProviders[provider].approve("nonexistent-session", 1, "allow"),
+    ).not.toThrow();
+    expect(() =>
+      hostProviders[provider].approve("nonexistent-session", 1, "deny"),
+    ).not.toThrow();
+  }
+});

@@ -1,6 +1,7 @@
 //! Remote host connections. The renderer receives machine metadata, never the
 //! saved bearer credential. Workspace requests never fall back to local calls.
 pub mod attachments;
+pub mod events;
 pub mod host_source;
 mod host_tools;
 pub mod protocol;
@@ -9,12 +10,16 @@ mod ssh;
 pub mod ssh_askpass;
 pub mod worktrees;
 
+pub use events::{parse_sse_frame, HostEvent, HostSessionEvent, SessionWake, SseDecoder};
 use ssh::{Job, Tunnel, Tunnels};
 pub use ssh::{JobView, Prompt, SshTarget};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock, RwLock,
+};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -79,6 +84,44 @@ struct ConnectionCache {
 /// same cached tunnel error within a short window.
 const OFFLINE_FAILURE_DEDUP_WINDOW: Duration = Duration::from_secs(1);
 
+/// Whether a host `environment.describe` payload advertises `capability`.
+pub fn descriptor_has_capability(descriptor: &Value, capability: &str) -> bool {
+    descriptor
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.as_str() == Some(capability))
+        })
+}
+
+/// Whether the host supports the authenticated `GET /events` SSE stream.
+pub fn supports_events(descriptor: &Value) -> bool {
+    descriptor_has_capability(descriptor, protocol::HOST_EVENTS_CAPABILITY)
+}
+
+/// Whether the host natively enforces `"read-only"` `runtimeMode`.
+pub fn supports_read_only(descriptor: &Value) -> bool {
+    descriptor_has_capability(descriptor, protocol::HOST_READ_ONLY_CAPABILITY)
+}
+
+/// Whether the host exposes the `monocode_app` MCP bridge.
+pub fn supports_mcp(descriptor: &Value) -> bool {
+    descriptor_has_capability(descriptor, protocol::HOST_MCP_CAPABILITY)
+}
+
+/// Whether the host supports full Wave 3 remote orchestration parity.
+pub fn supports_orchestration_v2(descriptor: &Value) -> bool {
+    descriptor_has_capability(descriptor, protocol::HOST_ORCHESTRATION_V2_CAPABILITY)
+}
+
+/// Whether the host lacks Wave 3 orchestration parity (`sessions.orchestration.v2`)
+/// and should be updated for full remote orchestration support.
+pub fn needs_orchestration_upgrade(descriptor: &Value) -> bool {
+    !supports_orchestration_v2(descriptor)
+}
+
 pub struct Connections {
     data_dir: PathBuf,
     store: Mutex<()>,
@@ -89,6 +132,8 @@ pub struct Connections {
     /// use a recent one instead of another round trip.
     descriptors: Mutex<HashMap<String, (Instant, Value)>>,
     snapshots: Mutex<snapshots::Snapshots>,
+    wakes: events::SessionWakeHub,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl Connections {
@@ -102,6 +147,8 @@ impl Connections {
             jobs: Mutex::new(HashMap::new()),
             descriptors: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(snapshots::Snapshots::default()),
+            wakes: events::SessionWakeHub::default(),
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -193,7 +240,11 @@ impl Connections {
         );
     }
 
-    fn record_offline(&self, machine_id: &str) {
+    pub(crate) fn record_offline(&self, machine_id: &str) {
+        self.descriptors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(machine_id);
         let mut cache = self.lock_cache();
         if cache
             .machines
@@ -221,6 +272,33 @@ impl Connections {
                 failures,
             },
         );
+    }
+
+    pub(crate) fn mark_events_unsupported(&self, machine_id: &str) {
+        let strip = |descriptor: &mut Value| {
+            if let Some(entries) = descriptor
+                .get_mut("capabilities")
+                .and_then(Value::as_array_mut)
+            {
+                entries.retain(|entry| entry.as_str() != Some(protocol::HOST_EVENTS_CAPABILITY));
+            }
+        };
+        if let Some((_, descriptor)) = self
+            .descriptors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(machine_id)
+        {
+            strip(descriptor);
+        }
+        let mut cache = self.lock_cache();
+        if let Some(MachineHealth {
+            status: CachedHealth::Online(descriptor),
+            ..
+        }) = cache.health.get_mut(machine_id)
+        {
+            strip(descriptor);
+        }
     }
 
     /// Returns the cached machine list and last-known health immediately.
@@ -255,6 +333,45 @@ impl Connections {
         self.lock_cache().health.clone()
     }
 
+    /// Returns the most recently cached `environment.describe` payload for
+    /// `machine_id`, without making any network calls. Returns `None` if the
+    /// machine is currently recorded offline.
+    pub fn cached_descriptor(&self, machine_id: &str) -> Option<Value> {
+        let health_entry = {
+            let cache = self.lock_cache();
+            match cache.health.get(machine_id) {
+                Some(MachineHealth {
+                    status: CachedHealth::Offline,
+                    ..
+                }) => return None,
+                Some(MachineHealth {
+                    status: CachedHealth::Online(descriptor),
+                    checked_at,
+                    ..
+                }) => Some((*checked_at, descriptor.clone())),
+                None => None,
+            }
+        };
+        let default_entry = self
+            .descriptors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(machine_id)
+            .cloned();
+        match (health_entry, default_entry) {
+            (Some((health_at, health_desc)), Some((desc_at, desc))) => {
+                if desc_at > health_at {
+                    Some(desc)
+                } else {
+                    Some(health_desc)
+                }
+            }
+            (Some((_, health_desc)), None) => Some(health_desc),
+            (None, Some((_, desc))) => Some(desc),
+            (None, None) => None,
+        }
+    }
+
     fn store_path(&self) -> PathBuf {
         self.data_dir.join("remote-machines.json")
     }
@@ -273,6 +390,7 @@ impl Connections {
     }
 
     pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
         if let Ok(jobs) = self.jobs.lock() {
             for job in jobs.values() {
                 job.cancel();
@@ -660,6 +778,10 @@ impl Connections {
             .and_then(Value::as_array)
             .is_some()
         {
+            self.descriptors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(machine.id.clone(), (Instant::now(), descriptor.clone()));
             self.record_online(&machine.id, descriptor);
         }
         Ok(machine)
@@ -804,10 +926,18 @@ fn supported_remote_method(method: &str) -> bool {
             | "sessions.delete"
             | "sessions.sync"
             | "sessions.syncChunk"
+            | "agentSessions.list"
+            | "agentSessions.import"
             | "commands.dispatch"
             // An agent's `monocode-host app` calls, relayed to this desktop.
             | "app.pending"
             | "app.reply"
+            // Host-owned orchestration roster and controls (`sessions.orchestration`).
+            | "orchestration.roster"
+            | "orchestration.enable"
+            | "orchestration.stopAgent"
+            | "orchestration.closeAgent"
+            | "orchestration.stopAll"
             | "attachments.upload"
             | "attachments.read"
             | "devices.revokeSelf"
@@ -1059,6 +1189,14 @@ impl Connections {
                     .and_then(Value::as_array)
                     .is_some()
                 {
+                    state
+                        .descriptors
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            public_machine.id.clone(),
+                            (Instant::now(), descriptor.clone()),
+                        );
                     state.record_online(&public_machine.id, descriptor);
                 }
                 Ok(public_machine)
@@ -1392,6 +1530,13 @@ mod tests {
             "phones.serve",
             "app.pending",
             "app.reply",
+            "orchestration.roster",
+            "orchestration.enable",
+            "orchestration.stopAgent",
+            "orchestration.closeAgent",
+            "orchestration.stopAll",
+            "agentSessions.list",
+            "agentSessions.import",
         ] {
             assert!(supported_remote_method(method), "{method}");
         }
@@ -1525,5 +1670,384 @@ mod tests {
         assert_eq!(repeated_offline.probe_interval(), Duration::from_secs(30));
         assert!(!repeated_offline.due_for_probe(now + Duration::from_secs(29)));
         assert!(repeated_offline.due_for_probe(now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn capability_helpers_detect_events_read_only_mcp_and_orchestration_v2() {
+        let legacy = json!({
+            "protocolVersion": 1,
+            "environmentId": "env-old",
+            "capabilities": ["sessions", "sessions.orchestration"]
+        });
+        assert!(!supports_events(&legacy));
+        assert!(!supports_read_only(&legacy));
+        assert!(!supports_mcp(&legacy));
+        assert!(!supports_orchestration_v2(&legacy));
+        assert!(needs_orchestration_upgrade(&legacy));
+
+        let modern = json!({
+            "protocolVersion": 1,
+            "environmentId": "env-new",
+            "capabilities": [
+                "sessions",
+                "sessions.orchestration",
+                "sessions.events",
+                "sessions.readOnly",
+                "sessions.mcp",
+                "sessions.orchestration.v2"
+            ]
+        });
+        assert!(supports_events(&modern));
+        assert!(supports_read_only(&modern));
+        assert!(supports_mcp(&modern));
+        assert!(supports_orchestration_v2(&modern));
+        assert!(!needs_orchestration_upgrade(&modern));
+
+        assert!(needs_orchestration_upgrade(&json!({})));
+    }
+
+    #[test]
+    fn sse_frame_parser_and_decoder_handle_comments_events_chunk_splits_and_malformed_lines() {
+        // Comments / heartbeats produce no events.
+        assert_eq!(parse_sse_frame(": connected"), None);
+        assert_eq!(parse_sse_frame(": ping"), None);
+        assert_eq!(parse_sse_frame("event: unknown\ndata: {\"a\":1}"), None);
+        assert_eq!(parse_sse_frame("event: session\ndata: not-json"), None);
+        assert_eq!(parse_sse_frame("malformed line without colon"), None);
+        assert_eq!(
+            parse_sse_frame("event: app_pending\ndata: {\"sessionId\":\"\"}"),
+            None
+        );
+
+        assert_eq!(
+            parse_sse_frame(
+                "event: session\ndata: {\"sessionId\":\"s1\",\"projectId\":\"p1\",\"status\":\"running\",\"version\":7,\"hasPendingApproval\":true,\"hasPendingQuestion\":false}"
+            ),
+            Some(HostEvent::Session(HostSessionEvent {
+                session_id: "s1".into(),
+                project_id: "p1".into(),
+                status: "running".into(),
+                version: 7,
+                has_pending_approval: true,
+                has_pending_question: false,
+            }))
+        );
+        assert_eq!(
+            parse_sse_frame("event: app_pending\ndata: {\"sessionId\":\"s1\"}"),
+            Some(HostEvent::AppPending {
+                session_id: "s1".into()
+            })
+        );
+        assert_eq!(
+            parse_sse_frame(
+                "event: orchestration\ndata: {\"leadSessionId\":\"lead-1\",\"projectId\":\"p1\"}"
+            ),
+            Some(HostEvent::Orchestration {
+                lead_session_id: "lead-1".into(),
+                project_id: "p1".into()
+            })
+        );
+
+        // Incremental decoder handles CRLF, arbitrary byte splits, comments, and malformed frames.
+        let mut decoder = SseDecoder::new();
+        let stream = concat!(
+            ": connected\r\n\r\n",
+            ": ping\n\n",
+            "event: session\r\n",
+            "data: {\"sessionId\":\"s2\",\"projectId\":\"p2\",\"status\":\"idle\",\"version\":3,\"hasPendingApproval\":false,\"hasPendingQuestion\":true}\r\n\r\n",
+            "event: session\ndata: {broken\n\n",
+            "event: app_pending\ndata: {\"sessionId\":\"s2\"}\n\n",
+            "event: orchestration\ndata: {\"leadSessionId\":\"l2\",\"projectId\":\"p2\"}\n\n",
+        );
+        let mut collected = Vec::new();
+        for chunk in stream.as_bytes().chunks(7) {
+            collected.extend(decoder.push_bytes(chunk));
+        }
+        assert_eq!(
+            collected,
+            vec![
+                HostEvent::Session(HostSessionEvent {
+                    session_id: "s2".into(),
+                    project_id: "p2".into(),
+                    status: "idle".into(),
+                    version: 3,
+                    has_pending_approval: false,
+                    has_pending_question: true,
+                }),
+                HostEvent::AppPending {
+                    session_id: "s2".into()
+                },
+                HostEvent::Orchestration {
+                    lead_session_id: "l2".into(),
+                    project_id: "p2".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_events_authenticates_reconnects_and_cancels_cleanly() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let token = "b".repeat(43);
+        let expected_auth = format!("Authorization: Bearer {token}");
+        let server_done = Arc::new(AtomicBool::new(false));
+        let server_done_flag = server_done.clone();
+        let server = std::thread::spawn(move || {
+            let mut request_count = 0usize;
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut headers = String::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap();
+                        }
+                    }
+                    headers.push_str(&line);
+                }
+                assert!(headers.contains(&expected_auth));
+                assert!(!headers.to_ascii_lowercase().contains("origin:"));
+                if request_line.starts_with("POST /rpc") {
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let resp = json!({
+                        "result": {
+                            "protocolVersion": 1,
+                            "environmentId": "env-sse",
+                            "name": "SSE Host",
+                            "providers": ["codex"],
+                            "capabilities": ["sessions", "sessions.events", "sessions.orchestration.v2"]
+                        }
+                    })
+                    .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .unwrap();
+                    continue;
+                }
+                assert!(request_line.starts_with("GET /events"));
+                request_count += 1;
+                if request_count == 1 {
+                    // First SSE connection sends chunked connected + session event, then drops to test reconnect.
+                    let frame1 = ": connected\n\n";
+                    let frame2 = "event: session\ndata: {\"sessionId\":\"s1\",\"projectId\":\"p1\",\"status\":\"running\",\"version\":1,\"hasPendingApproval\":false,\"hasPendingQuestion\":false}\n\n";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        frame1.len(),
+                        frame1,
+                        frame2.len(),
+                        frame2
+                    )
+                    .unwrap();
+                } else {
+                    // Second SSE connection sends orchestration event and stays open until client cancels.
+                    let frame = "event: orchestration\ndata: {\"leadSessionId\":\"lead-1\",\"projectId\":\"p1\"}\n\n";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                        frame.len(),
+                        frame
+                    )
+                    .unwrap();
+                    let _ = stream.flush();
+                    while !server_done_flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let connections = Connections::new(dir.path());
+        let machine = connections.connect("".into(), url, token).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_second = cancel.clone();
+        let mut received = Vec::new();
+        connections
+            .stream_events(&machine.id, cancel, |event| {
+                received.push(event);
+                if received.len() >= 2 {
+                    cancel_on_second.store(true, Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+        server_done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert_eq!(received.len(), 2);
+        assert!(matches!(received[0], HostEvent::Session(ref s) if s.session_id == "s1"));
+        assert_eq!(
+            received[1],
+            HostEvent::Orchestration {
+                lead_session_id: "lead-1".into(),
+                project_id: "p1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn stream_events_returns_error_immediately_for_older_hosts_without_events_endpoint() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let token = "c".repeat(43);
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap();
+                        }
+                    }
+                }
+                if idx == 0 {
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let resp = json!({
+                        "result": {
+                            "protocolVersion": 1,
+                            "environmentId": "env-old",
+                            "name": "Old Host",
+                            "providers": ["codex"],
+                            "capabilities": ["sessions"]
+                        }
+                    })
+                    .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .unwrap();
+                } else {
+                    let resp = r#"{"error":"Unsupported request origin or route"}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let connections = Connections::new(dir.path());
+        let machine = connections.connect("".into(), url, token).unwrap();
+        let err = connections
+            .stream_events(&machine.id, Arc::new(AtomicBool::new(false)), |_| {})
+            .unwrap_err();
+        assert!(err.contains("does not support event stream"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stream_events_401_clears_cached_descriptor_and_records_offline() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let token = "d".repeat(43);
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap();
+                        }
+                    }
+                }
+                if idx == 0 {
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let resp = json!({
+                        "result": {
+                            "protocolVersion": 1,
+                            "environmentId": "env-revoked",
+                            "name": "Revoked Host",
+                            "providers": ["codex"],
+                            "capabilities": ["sessions", "sessions.events"]
+                        }
+                    })
+                    .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .unwrap();
+                } else {
+                    let resp = r#"{"error":"Unauthorized"}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let connections = Connections::new(dir.path());
+        let machine = connections.connect("".into(), url, token).unwrap();
+        assert!(connections
+            .cached_descriptor(&machine.id)
+            .as_ref()
+            .is_some_and(supports_events));
+        let err = connections
+            .stream_events(&machine.id, Arc::new(AtomicBool::new(false)), |_| {})
+            .unwrap_err();
+        assert!(err.contains("invalid or revoked"), "{err}");
+        assert!(
+            connections.cached_descriptor(&machine.id).is_none(),
+            "stale descriptor must be cleared after 401"
+        );
+        assert_eq!(
+            connections
+                .cached_snapshot()
+                .health
+                .get(&machine.id)
+                .map(|h| &h.status),
+            Some(&CachedHealth::Offline),
+            "machine must be recorded offline after 401"
+        );
+        server.join().unwrap();
     }
 }

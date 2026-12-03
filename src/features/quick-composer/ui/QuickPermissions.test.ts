@@ -30,12 +30,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("shows all four modes and applies the selected permissions", () => {
+it("shows all five modes and applies the selected permissions", () => {
   const options =
     container.querySelectorAll<HTMLButtonElement>('[role="option"]');
-  expect(options).toHaveLength(4);
-  expect(options[0].getAttribute("aria-selected")).toBe("true");
-  act(() => options[3].click());
+  expect(options).toHaveLength(5);
+  expect(options[1].getAttribute("aria-selected")).toBe("true");
+  act(() => options[4].click());
   expect(onChange).toHaveBeenCalledWith("full-access");
   expect(onClose).toHaveBeenCalledOnce();
 });

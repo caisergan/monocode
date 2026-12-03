@@ -502,18 +502,22 @@ impl Store {
         let orchestration = value
             .get("orchestration")
             .or_else(|| host.get("orchestration"))
-            .map(|entry| if entry.is_null() { None } else { Some(entry.clone()) })
+            .map(|entry| {
+                if entry.is_null() {
+                    None
+                } else {
+                    Some(entry.clone())
+                }
+            })
             .unwrap_or_else(|| prior.as_ref().and_then(|r| r.orchestration.clone()));
-        let host_orch_enabled = orchestration
-            .as_ref()
-            .is_some_and(|o| o["enabled"] == true);
-        if host_orch_enabled {
+        if let Some(enabled) = orchestration.as_ref().and_then(|o| o["enabled"].as_bool()) {
             let mut settings = self.agent_settings(id)?.unwrap_or_default();
-            if !settings.orchestrator_enabled {
-                settings.orchestrator_enabled = true;
+            if settings.orchestrator_enabled != enabled {
+                settings.orchestrator_enabled = enabled;
                 self.save_agent_settings(id, &settings)?;
             }
         }
+        let is_waiting = |v: &Value| v == true || v.as_str().is_some_and(|s| !s.is_empty());
         let remote = RemoteSession {
             summary: summary.clone(),
             project: project.clone(),
@@ -528,8 +532,8 @@ impl Store {
             running: value["status"] == "running" || host["busy"] == true,
             needs_input: host["needsInput"] == true
                 || value["needsInput"] == true
-                || host["waiting"] == true
-                || value["waiting"] == true
+                || is_waiting(&host["waiting"])
+                || is_waiting(&value["waiting"])
                 || host["pendingQuestion"].is_object()
                 || host["blocks"].as_array().is_some_and(|blocks| {
                     blocks.iter().any(|b| {
@@ -951,6 +955,88 @@ mod configuration_tests {
                 .model
                 .as_deref(),
             Some("claude:next-external")
+        );
+    }
+
+    #[test]
+    fn remote_summary_handles_waiting_strings_and_bidirectional_orchestrator_enabled() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = project(&store);
+
+        // Waiting string ("approval" / "question") sets needs_input = true.
+        for (waiting, expected) in [
+            (json!("approval"), true),
+            (json!("question"), true),
+            (json!(true), true),
+            (json!(""), false),
+            (json!(false), false),
+            (Value::Null, false),
+        ] {
+            let summary = store
+                .register_remote_summary(
+                    &project,
+                    &json!({
+                        "id": "waiting-session",
+                        "harness": "codex",
+                        "title": "Waiting check",
+                        "status": "running",
+                        "waiting": waiting,
+                        "updatedAt": 100
+                    }),
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .remote_session(summary.id)
+                    .unwrap()
+                    .unwrap()
+                    .needs_input,
+                expected,
+                "waiting={waiting}"
+            );
+        }
+
+        // Orchestration enabled syncs bidirectionally (both true and false).
+        let enabled_summary = store
+            .register_remote_summary(
+                &project,
+                &json!({
+                    "id": "orch-lead",
+                    "harness": "claude",
+                    "title": "Lead",
+                    "status": "idle",
+                    "updatedAt": 100,
+                    "orchestration": { "enabled": true, "live": false, "agents": [] }
+                }),
+            )
+            .unwrap();
+        assert!(
+            store
+                .agent_settings(enabled_summary.id)
+                .unwrap()
+                .unwrap()
+                .orchestrator_enabled
+        );
+        store
+            .register_remote_summary(
+                &project,
+                &json!({
+                    "id": "orch-lead",
+                    "harness": "claude",
+                    "title": "Lead",
+                    "status": "idle",
+                    "updatedAt": 101,
+                    "orchestration": { "enabled": false, "live": false, "agents": [] }
+                }),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .agent_settings(enabled_summary.id)
+                .unwrap()
+                .unwrap()
+                .orchestrator_enabled,
+            "disabling orchestration on the host must clear orchestrator_enabled"
         );
     }
 }

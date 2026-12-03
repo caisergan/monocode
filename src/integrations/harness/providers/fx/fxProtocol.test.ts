@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  acpMcpServers,
   autoPermissionOption,
   eventsFromAcpUpdate,
   extractModelConfigId,
@@ -17,8 +18,9 @@ import { harnessSupportsAttachments } from "../../../../features/sessions/model/
 
 describe("fx protocol", () => {
   // fx's "ask" mode stops for every read and command, and we surface none of
-  // those prompts, so a turn would park forever. Always use fx's auto mode.
-  it("always runs fx in its own code (auto) mode", () => {
+  // those prompts, so a turn would park forever outside read-only mode.
+  it("runs fx in code mode normally and ask mode for read-only", () => {
+    expect(fxModeId("read-only")).toBe("ask");
     expect(fxModeId("supervised")).toBe("code");
     expect(fxModeId("auto-accept-edits")).toBe("code");
     expect(fxModeId("auto")).toBe("code");
@@ -38,8 +40,9 @@ describe("fx protocol", () => {
     expect(harnessSupportsAttachments("cursor")).toBe(true);
   });
 
-  it("auto-allows in every runtime mode so a turn never parks on approval", () => {
+  it("auto-allows outside read-only and never auto-allows in read-only mode", () => {
     const options = ["allow-once", "reject-once"];
+    expect(autoPermissionOption("read-only", options)).toBeNull();
     expect(autoPermissionOption("supervised", options)).toBe("allow-once");
     expect(autoPermissionOption("auto", options)).toBe("allow-once");
     expect(autoPermissionOption("full-access", options)).toBe("allow-once");
@@ -56,13 +59,40 @@ describe("fx protocol", () => {
     ).toBe("allow_always");
   });
 
-  it("picks allow/reject option ids from ACP permission options", () => {
+  it("picks allow/reject option ids from ACP permission options and kinds", () => {
     expect(
       permissionOptionId("allow", ["allow_once", "reject_once"]),
     ).toBe("allow_once");
     expect(
       permissionOptionId("deny", ["allow-once", "reject-once"]),
     ).toBe("reject-once");
+    expect(
+      permissionOptionId("allow", ["opt-a", "opt-b"], {
+        "opt-a": "reject_once",
+        "opt-b": "allow_once",
+      }),
+    ).toBe("opt-b");
+    expect(
+      permissionOptionId("deny", ["opt-a", "opt-b"], {
+        "opt-a": "reject_once",
+        "opt-b": "allow_once",
+      }),
+    ).toBe("opt-a");
+    expect(
+      acpMcpServers({
+        name: "monocode_app",
+        command: "/bin/monocode-host",
+        args: ["app-mcp", "thread"],
+        env: { MONOCODE_APP_TOKEN: "abc" },
+      }),
+    ).toEqual([
+      {
+        name: "monocode_app",
+        command: "/bin/monocode-host",
+        args: ["app-mcp", "thread"],
+        env: [{ name: "MONOCODE_APP_TOKEN", value: "abc" }],
+      },
+    ]);
   });
 
   it("reads a permission prompt from an ACP request", () => {

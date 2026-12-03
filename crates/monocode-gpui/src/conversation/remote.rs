@@ -137,6 +137,24 @@ impl Conversation {
                 .capabilities
                 .contains(monocode_core::remote::protocol::HOST_ORCHESTRATION_CAPABILITY)
     }
+    /// Whether this remote session's host advertises full Wave 3 orchestration
+    /// parity (`sessions.orchestration.v2`).
+    pub(crate) fn supports_remote_orchestration_v2(&self) -> bool {
+        self.is_remote()
+            && self
+                .remote_state
+                .capabilities
+                .contains(monocode_core::remote::protocol::HOST_ORCHESTRATION_V2_CAPABILITY)
+    }
+    /// Whether this remote orchestrator thread is connected to an older host
+    /// missing `sessions.orchestration.v2` and should recommend updating the host.
+    pub(crate) fn remote_orchestration_needs_upgrade(&self) -> bool {
+        self.is_remote()
+            && self.remote_state.online
+            && !self.remote_state.capabilities.is_empty()
+            && !self.supports_remote_orchestration_v2()
+            && (self.settings.orchestrator || self.settings.orchestrator_enabled)
+    }
     /// Whether the running turn takes a message now. A remote one does when its
     /// host lists the provider under `steerProviders`; otherwise the message
     /// waits in the queue until the turn ends.
@@ -230,6 +248,26 @@ impl Conversation {
             // background refresh instead of waiting up to three seconds.
             self.refresh_remote_snapshot(cx);
         }
+    }
+    /// Refreshes this idle remote conversation in response to a live host SSE
+    /// event. When `force_when_unloaded` is true (e.g. a running turn or a
+    /// pending approval/question), evicted `history_unloaded` views reload too.
+    pub(crate) fn refresh_remote_from_event(
+        &mut self,
+        force_when_unloaded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_remote() || self.busy || self.stopping {
+            return;
+        }
+        if !force_when_unloaded && self.history_unloaded {
+            return;
+        }
+        self.refresh_remote_snapshot(cx);
+    }
+    #[cfg(test)]
+    pub(crate) fn test_set_history_unloaded(&mut self, unloaded: bool) {
+        self.history_unloaded = unloaded;
     }
     pub(super) fn refresh_remote_snapshot(&mut self, cx: &mut Context<Self>) {
         let initial = !self.loaded || self.history_unloaded;
@@ -374,6 +412,13 @@ impl Conversation {
                             return;
                         }
                         this.remote_state.orchestration = remote.orchestration.clone();
+                        if let Some(enabled) = remote
+                            .orchestration
+                            .as_ref()
+                            .and_then(|o| o["enabled"].as_bool())
+                        {
+                            this.settings.orchestrator_enabled = enabled;
+                        }
                         this.remote_state.error = remote
                             .rejected
                             .as_ref()
@@ -674,7 +719,9 @@ impl Conversation {
     pub(super) fn remote_notice_shown(&self) -> bool {
         self.is_remote()
             && !self.busy
-            && (self.remote_state.error.is_some() || self.remote_state.pending)
+            && (self.remote_state.error.is_some()
+                || self.remote_state.pending
+                || self.remote_orchestration_needs_upgrade())
     }
     pub(super) fn remote_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.remote_notice_shown() {
@@ -682,10 +729,21 @@ impl Conversation {
         }
         let legacy = self.remote_state.legacy_recovery_error();
         let rejected = self.remote_state.rejected.is_some();
+        let outdated_orch = legacy.is_none()
+            && !self.remote_state.pending
+            && self.remote_state.error.is_none()
+            && self.remote_orchestration_needs_upgrade();
         let notice = if let Some(error) = legacy {
             RemoteNotice::from_error(error, false)
         } else if self.remote_state.pending {
             RemoteNotice::pending()
+        } else if outdated_orch {
+            RemoteNotice {
+                title: "Update MonoCode Host for full Orchestrator support".into(),
+                detail: "This host is running an older orchestration runtime. Update it in Settings → Connections for live events, MCP tools, and read-only worker support.".into(),
+                connections: true,
+                warning: true,
+            }
         } else {
             RemoteNotice::from_error(
                 self.remote_state.error.as_deref().unwrap_or_default(),
@@ -767,7 +825,7 @@ impl Conversation {
                                 }),
                             )
                         })
-                        .when(legacy.is_none(), |d| {
+                        .when(legacy.is_none() && !outdated_orch, |d| {
                             d.child(
                                 crate::settings::widgets::secondary_button(
                                     "remote-retry",

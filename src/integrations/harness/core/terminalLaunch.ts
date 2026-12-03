@@ -89,6 +89,8 @@ function claudeTerminalArgs(input: TerminalLaunchInput): string[] {
  */
 export function codexRuntimeModeArgs(mode: RuntimeMode): string[] {
   switch (mode) {
+    case "read-only":
+      return ["-a", "never", "-s", "read-only"];
     case "supervised":
       return ["-a", "on-request", "-s", "read-only"];
     case "auto-accept-edits":

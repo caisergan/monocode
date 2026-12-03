@@ -1,6 +1,10 @@
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import { fetchAntigravitySwarm } from "../../../../features/sessions/model/antigravitySwarm";
 import { AcpSubagents } from "../../core/acpSubagents";
+import {
+  isReadOnlyAcpAppPermission,
+  oneTimeAcpAllowOptionId,
+} from "../../core/appMcpPolicy";
 import type {
   RuntimeMode,
   TurnMetrics,
@@ -20,7 +24,9 @@ import {
 } from "../../core/child";
 import {
   accumulateTurnMetrics,
+  acpMcpServers,
   antigravityFullAccessFallbackMode,
+  appMcpKey,
   autoPermissionOption,
   asRecord,
   elicitationRequestFromAcp,
@@ -82,6 +88,8 @@ type Live = {
   acp: JsonRpcClient;
   acpSessionId: string;
   cwd: string;
+  appMcpKey: string;
+  appMcpName?: string;
   modelConfigId: string;
   configOptions: SessionConfigOption[];
   availableModes?: string[];
@@ -214,7 +222,7 @@ export async function sendAntigravityTurn(input: SendTurnInput): Promise<void> {
       // queued send cannot redirect or repolicy the turn still running.
       live.onEvent = input.onEvent;
       live.runtimeMode = input.runtimeMode;
-      live.planning = input.intent === "plan";
+      live.planning = input.intent === "plan" || input.runtimeMode === "read-only";
       live.cancelled = false;
       live.muteUpdates = false;
       // From here until the prompt settles, a cancel can interrupt an
@@ -227,7 +235,7 @@ export async function sendAntigravityTurn(input: SendTurnInput): Promise<void> {
         await applyRuntimeMode(
           live,
           input.runtimeMode,
-          input.intent === "plan",
+          live.planning,
         );
         if (live.cancelled || cancelled()) return;
         await prompt(live, input);
@@ -514,9 +522,16 @@ function noteActivity(live: Live): void {
 
 async function ensureLive(input: SendTurnInput, recycle: boolean): Promise<Live> {
   const existing = liveByThread.get(input.sessionId);
+  const mcpKey = appMcpKey(input.appMcp);
   if (existing) {
     if (!recycle) return existing;
-    if (!existing.stale && existing.cwd === input.cwd) return existing;
+    if (
+      !existing.stale &&
+      existing.cwd === input.cwd &&
+      existing.appMcpKey === mcpKey
+    ) {
+      return existing;
+    }
   }
   return queueLifecycle(input, recycle);
 }
@@ -531,6 +546,7 @@ async function ensureLive(input: SendTurnInput, recycle: boolean): Promise<Live>
  */
 function queueLifecycle(input: SendTurnInput, recycle: boolean): Promise<Live> {
   const life = sessionEpoch.get(input.sessionId) ?? 0;
+  const mcpKey = appMcpKey(input.appMcp);
   const prev = lifecycleByThread.get(input.sessionId) ?? Promise.resolve();
   const next = prev.then(async () => {
     if ((sessionEpoch.get(input.sessionId) ?? 0) !== life) {
@@ -539,7 +555,13 @@ function queueLifecycle(input: SendTurnInput, recycle: boolean): Promise<Live> {
     let live = liveByThread.get(input.sessionId);
     if (live) {
       if (!recycle) return live;
-      if (!live.stale && live.cwd === input.cwd) return live;
+      if (
+        !live.stale &&
+        live.cwd === input.cwd &&
+        live.appMcpKey === mcpKey
+      ) {
+        return live;
+      }
       if (live.cwd !== input.cwd) resumeByThread.delete(input.sessionId);
       await teardownLive(live);
       live = undefined;
@@ -672,12 +694,13 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
     let setup: SessionSetupResult | undefined;
     let acpSessionId: string | undefined;
     let didLoad = false;
+    const mcpServers = acpMcpServers(input.appMcp);
 
     if (canLoad && resume) {
       try {
         setup = await acp.request<SessionSetupResult>(
           "session/resume",
-          { sessionId: resume.acpSessionId, cwd: input.cwd, mcpServers: [] },
+          { sessionId: resume.acpSessionId, cwd: input.cwd, mcpServers },
           SESSION_TIMEOUT_MS,
         );
         acpSessionId = sessionIdFromResult(setup) ?? resume.acpSessionId;
@@ -696,7 +719,7 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
             {
               sessionId: resume.acpSessionId,
               cwd: input.cwd,
-              mcpServers: [],
+              mcpServers,
             },
             SESSION_TIMEOUT_MS,
           );
@@ -717,7 +740,7 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       const droppedBinding = canLoad && resume != null;
       setup = await acp.request<SessionSetupResult>(
         "session/new",
-        { cwd: input.cwd, mcpServers: [] },
+        { cwd: input.cwd, mcpServers },
         SESSION_TIMEOUT_MS,
       );
       acpSessionId = sessionIdFromResult(setup);
@@ -740,6 +763,8 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       acp,
       acpSessionId,
       cwd: input.cwd,
+      appMcpKey: appMcpKey(input.appMcp),
+      appMcpName: input.appMcp?.name.trim() || undefined,
       modelConfigId: extractModelConfigId(configOptions),
       configOptions,
       availableModes,
@@ -748,7 +773,7 @@ async function startLive(input: SendTurnInput, life: number): Promise<Live> {
       cancelled: false,
       stale: false,
       runtimeMode: input.runtimeMode,
-      planning: input.intent === "plan",
+      planning: input.intent === "plan" || input.runtimeMode === "read-only",
       onEvent: input.onEvent,
       approvals: new Map(),
       questions: new Map(),
@@ -938,11 +963,20 @@ async function setConfigOption(
   }
 }
 
+function canPollAntigravitySwarm(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in window &&
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ != null
+  );
+}
+
 async function prompt(live: Live, input: SendTurnInput): Promise<void> {
   let accumulatedMetrics: TurnMetrics | null = null;
   let lastSwarmFingerprint = "";
   let swarmPollInFlight = false;
   let swarmSettled = false;
+  const swarmEnabled = canPollAntigravitySwarm();
   const emitSwarm = (
     swarm: Awaited<ReturnType<typeof fetchAntigravitySwarm>>,
   ) => {
@@ -965,7 +999,7 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
         swarmPollInFlight = false;
       });
   };
-  const swarmTimer = setInterval(pollSwarm, 800);
+  const swarmTimer = swarmEnabled ? setInterval(pollSwarm, 800) : undefined;
   try {
     const blocks = antigravityPromptBlocks(input.text, input.attachments);
     if (blocks.length === 0) return;
@@ -1039,9 +1073,9 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
     });
     throw failure;
   } finally {
-    clearInterval(swarmTimer);
+    if (swarmTimer) clearInterval(swarmTimer);
     swarmSettled = true;
-    if (!live.cancelled && live.acpSessionId) {
+    if (swarmEnabled && !live.cancelled && live.acpSessionId) {
       const sessionId = live.acpSessionId;
       void fetchAntigravitySwarm(sessionId, false).then((swarm) => {
         if (!live.cancelled) emitSwarm(swarm);
@@ -1226,6 +1260,7 @@ async function handlePermission(
       preview: request.preview,
     });
   }
+  const readOnlyApp = isReadOnlyAcpAppPermission(params, live.appMcpName);
   let optionId: string | null;
   if (
     !live.promptInFlight ||
@@ -1234,16 +1269,34 @@ async function handlePermission(
     request.optionIds.length === 0
   ) {
     optionId = null;
-  } else if (live.planning) {
-    optionId = permissionOptionId(
-      request.kind === "read" || request.kind === "search" ? "allow" : "deny",
-      request.optionIds,
-      request.optionKinds,
-    );
+  } else if (live.planning || live.runtimeMode === "read-only") {
+    const kind = (request.kind ?? "").toLowerCase();
+    if (readOnlyApp) {
+      optionId =
+        oneTimeAcpAllowOptionId(request.optionIds, request.optionKinds) ??
+        permissionOptionId("deny", request.optionIds, request.optionKinds);
+    } else {
+      const allow =
+        kind === "read" ||
+        kind === "search" ||
+        (live.runtimeMode === "read-only" && kind === "fetch");
+      optionId = permissionOptionId(
+        allow ? "allow" : "deny",
+        request.optionIds,
+        request.optionKinds,
+      );
+    }
   } else {
-    optionId = autoPermissionOption(
-      live.runtimeMode, request.kind, request.optionIds, request.optionKinds,
-    );
+    optionId =
+      (readOnlyApp
+        ? oneTimeAcpAllowOptionId(request.optionIds, request.optionKinds)
+        : null) ??
+      autoPermissionOption(
+        live.runtimeMode,
+        request.kind,
+        request.optionIds,
+        request.optionKinds,
+      );
     if (!optionId) {
       const requestId = allocateRequestId(live, wireId);
       const pending = new Promise<ApprovalReply>((resolve) => {

@@ -95,31 +95,12 @@ impl Conversation {
                 self.settings.orchestrator = false;
             }
             "orchestrator" => {
+                // Defer enabling orchestration on host-orchestrated threads
+                // until Send (matching local behavior) so toggling /orchestrator
+                // off before sending never leaves the host permanently enabled.
                 self.settings.orchestrator = !self.settings.orchestrator;
                 self.settings.plan = false;
                 self.settings.operator = false;
-                if self.settings.orchestrator && self.has_host_orchestration() {
-                    self.settings.orchestrator_enabled = true;
-                    let store = self.store.clone();
-                    let id = self.summary.id;
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Ok(Some(remote)) =
-                                locked(&store).and_then(|s| s.remote_session(id))
-                                && let Some(session_id) = remote.session_id.clone()
-                            {
-                                let _ = remote.host_request(
-                                    "orchestration.enable",
-                                    serde_json::json!({
-                                        "sessionId": session_id,
-                                        "projectId": remote.project.project_id,
-                                        "enabled": true,
-                                    }),
-                                );
-                            }
-                        })
-                        .detach();
-                }
             }
             _ => return,
         }

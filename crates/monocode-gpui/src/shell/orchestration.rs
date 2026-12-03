@@ -186,6 +186,13 @@ impl Shell {
         orch: &Value,
         cx: &mut Context<Self>,
     ) {
+        if let Some(enabled) = orch["enabled"].as_bool()
+            && let Some(view) = self.sessions.get(&lead)
+        {
+            view.update(cx, |v, _| {
+                v.settings.orchestrator_enabled = enabled;
+            });
+        }
         let enabled = orch["enabled"] == true;
         let agents = orch["agents"].as_array();
         if !enabled && agents.is_none_or(|a| a.is_empty()) {
@@ -207,8 +214,9 @@ impl Shell {
             .collect();
         let mut tasks = Vec::new();
         let mut newly_opened = Vec::new();
-        let mut unknown = false;
+        let mut unknown_ids = std::collections::BTreeSet::new();
         let mut blocked = Vec::new();
+        let mut activity_changed = false;
         for entry in agents.into_iter().flatten() {
             let host_session_id = entry["sessionId"].as_str();
             let desktop_id = host_session_id.and_then(|hid| {
@@ -236,17 +244,24 @@ impl Shell {
             let status = entry["status"].as_str().unwrap_or("queued").to_owned();
             let outcome = entry["outcome"].as_str().map(str::to_owned);
             let running = matches!(status.as_str(), "running" | "queued");
-            let waiting = status == "blocked" || entry["waiting"] == true;
+            let waiting = status == "blocked"
+                || entry["waiting"] == true
+                || entry["waiting"].as_str().is_some_and(|w| !w.is_empty());
             if let Some(agent_id) = desktop_id {
-                self.remote_marks.insert(agent_id, (running, waiting));
+                let announce_finished = matches!(status.as_str(), "completed" | "failed");
+                if self.update_remote_mark(agent_id, running, waiting, announce_finished, cx) {
+                    activity_changed = true;
+                }
                 if status != "closed" && !prev_open.contains(&agent_id) {
                     newly_opened.push(agent_id);
                 }
                 if status != "closed" && waiting {
                     blocked.push(agent_id);
                 }
-            } else if status != "closed" && host_session_id.is_some() {
-                unknown = true;
+            } else if status != "closed"
+                && let Some(hid) = host_session_id
+            {
+                unknown_ids.insert(hid.to_owned());
             }
             tasks.push(SummaryTask {
                 session: desktop_id,
@@ -265,26 +280,37 @@ impl Shell {
                     .any(|t| t.open() && matches!(t.status.as_str(), "running" | "queued" | "blocked")),
             tasks,
         };
-        if enabled
-            && let Some(view) = self.sessions.get(&lead)
-        {
-            view.update(cx, |v, _| v.settings.orchestrator_enabled = true);
-        }
         // An agent the host started since this desktop last listed the
         // project gets its chat now, not when the user next visits it.
-        if unknown {
-            self.look_up_remote_agents(lead, cx);
+        if !unknown_ids.is_empty() {
+            self.look_up_remote_agents(lead, unknown_ids, cx);
+        } else if let Some(project) = self
+            .session_summaries
+            .get(&lead)
+            .map(|s| s.cwd.clone())
+            .filter(|cwd| cwd.starts_with("remote://"))
+        {
+            self.remote_agent_lookups.remove(&project);
         }
-        // A waiting agent's chat is loaded, as a local agent's always is, so
-        // its request raises the approval toast and Dock badge.
+        // A waiting agent's chat is loaded (or reloaded if its history was
+        // evicted), as a local agent's always is, so its request raises the
+        // approval toast and Dock badge.
         for agent_id in blocked {
-            if !self.sessions.contains_key(&agent_id)
-                && let Some(view) = self.ensure_session(agent_id, cx)
-            {
+            let needs_load = match self.sessions.get(&agent_id) {
+                None => true,
+                Some(view) => {
+                    let chat = view.read(cx);
+                    !chat.loading && !chat.history_loaded()
+                }
+            };
+            if needs_load && let Some(view) = self.ensure_session(agent_id, cx) {
                 view.update(cx, |v, cx| v.load(cx));
             }
         }
         self.save_summary(lead, summary, cx);
+        if activity_changed {
+            self.notify_sidebar(cx);
+        }
         self.sync_remote_blocked_agent_notifications(lead, cx);
         if self.workspace.tab_of(lead).is_some() {
             for agent_id in newly_opened {
@@ -373,10 +399,15 @@ impl Shell {
         worker: Option<i64>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(worker_id) = worker
-            && let Some(view) = self.sessions.get(&worker_id)
-        {
-            view.update(cx, |v, cx| v.stop_if_busy(cx));
+        if let Some(worker_id) = worker {
+            if let Some(watch) = self.orchestrations.watches.get_mut(&worker_id)
+                && !watch.state.settled()
+            {
+                watch.quiet_stop = true;
+            }
+            if let Some(view) = self.sessions.get(&worker_id) {
+                view.update(cx, |v, cx| v.stop_if_busy(cx));
+            }
         }
         if self.is_host_orchestrated_lead(lead, cx) && !name.is_empty() {
             let store = self.store.clone();
@@ -444,10 +475,15 @@ impl Shell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(worker_id) = worker
-            && let Some(view) = self.sessions.get(&worker_id)
-        {
-            view.update(cx, |v, cx| v.stop_if_busy(cx));
+        if let Some(worker_id) = worker {
+            if let Some(watch) = self.orchestrations.watches.get_mut(&worker_id)
+                && !watch.state.settled()
+            {
+                watch.quiet_stop = true;
+            }
+            if let Some(view) = self.sessions.get(&worker_id) {
+                view.update(cx, |v, cx| v.stop_if_busy(cx));
+            }
         }
         if self.is_host_orchestrated_lead(lead, cx) && !name.is_empty() {
             let store = self.store.clone();
@@ -507,7 +543,17 @@ impl Shell {
                 summary.tasks[ix].close();
                 self.save_summary(lead, summary, cx);
             }
-            self.toggle_archive(worker_id, cx);
+            self.orchestrations.watches.remove(&worker_id);
+            if let Some(entry) = self.orchestrations.leads.get_mut(&lead) {
+                entry.mailbox.retain(|event| event.session != worker_id);
+            }
+            if !self.session_metadata(worker_id, cx).summary.archived {
+                self.toggle_archive(worker_id, cx);
+            } else if let Some(window) = window
+                && self.workspace.tab_of(worker_id).is_some()
+            {
+                self.close_pane_for_app(worker_id, window, cx);
+            }
         }
     }
 
@@ -711,10 +757,10 @@ impl Shell {
     /// Whether `lead` is hosted on a machine advertising `sessions.orchestration`
     /// (where the host itself owns wake-ups and execution).
     pub(super) fn is_host_orchestrated_lead(&self, lead: i64, cx: &App) -> bool {
-        if let Some(view) = self.sessions.get(&lead) {
-            if view.read(cx).has_host_orchestration() {
-                return true;
-            }
+        if let Some(view) = self.sessions.get(&lead)
+            && view.read(cx).has_host_orchestration()
+        {
+            return true;
         }
         if let Some(summary) = self.session_summaries.get(&lead)
             && let Some(env) = summary
@@ -1258,13 +1304,23 @@ impl Shell {
                         Ok(json!({"name":name,"sessionId":id,"opened":true}))
                     }
                     // A host agent this desktop has not listed yet opens as
-                    // soon as its project's index arrives.
+                    // soon as its project's index arrives (within 20 s and
+                    // while the user is still viewing that project).
                     (Err(_), Some(key)) => {
                         let host_id = key.1.clone();
-                        self.pending_agent_reveals.insert(key);
-                        if let Some(project) =
-                            self.session_summaries.get(&lead).map(|s| s.cwd.clone())
-                        {
+                        let project = self
+                            .session_summaries
+                            .get(&lead)
+                            .map(|s| s.cwd.clone())
+                            .unwrap_or_else(|| self.workspace.project.clone());
+                        self.pending_agent_reveals.insert(
+                            key,
+                            super::remote_sessions::PendingAgentReveal {
+                                project: project.clone(),
+                                requested_at: std::time::Instant::now(),
+                            },
+                        );
+                        if project.starts_with("remote://") {
                             self.refresh_remote_project(project, cx);
                         }
                         Ok(json!({"name":name,"sessionId":host_id,"opened":false,
@@ -1732,6 +1788,7 @@ impl Shell {
         self.invalidate_chrome(cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn close_agent(
         &mut self,
         call: Call,

@@ -195,3 +195,67 @@ it("creates registered host worktrees and binds new sessions to the selected che
   const existing = await createHostWorktree(cwd, "existing", "HEAD", true);
   expect(existing.branch).toBe("existing");
 });
+
+it("accepts arbitrary git revspecs, rejects unsafe base refs, and reports non-git directories cleanly (M5)", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "monocode-host-revspecs-"));
+  const nonGitDir = mkdtempSync(join(tmpdir(), "monocode-host-nongit-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("checkout", "-q", "-b", "main");
+  writeFileSync(join(cwd, "file.txt"), "v1\n");
+  git("add", "file.txt");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "first");
+  const firstSha = git("rev-parse", "HEAD");
+  git("tag", "-a", "v1.0.0", "-m", "Release 1.0.0");
+
+  writeFileSync(join(cwd, "file.txt"), "v2\n");
+  git("add", "file.txt");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "second");
+  const secondSha = git("rev-parse", "HEAD");
+  git("update-ref", "refs/remotes/origin/main", secondSha);
+
+  const root = (await hostWorktrees(cwd)).defaultRoot;
+  cleanups.push(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(nonGitDir, { recursive: true, force: true });
+  });
+
+  // Arbitrary revspecs: HEAD~1, annotated tag v1.0.0, and remote relative ref origin/main~1.
+  const fromParent = await createHostWorktree(cwd, "feature/from-parent", "HEAD~1", false);
+  expect(fromParent.head).toBe(firstSha);
+
+  const fromTag = await createHostWorktree(cwd, "feature/from-tag", "v1.0.0", false);
+  expect(fromTag.head).toBe(firstSha);
+
+  const fromRemoteRel = await createHostWorktree(
+    cwd,
+    "feature/from-remote-rel",
+    "origin/main~1",
+    false,
+  );
+  expect(fromRemoteRel.head).toBe(firstSha);
+
+  // Reject option injection and control characters/newlines.
+  for (const unsafe of ["--orphan", "-b", "HEAD\n--evil", "HEAD\r", "HEAD\0", "   "]) {
+    await expect(
+      createHostWorktree(cwd, "feature/unsafe", unsafe, false),
+    ).rejects.toThrow("Invalid worktree base");
+  }
+
+  // Unknown revision fails cleanly.
+  await expect(
+    createHostWorktree(cwd, "feature/missing", "HEAD~99", false),
+  ).rejects.toThrow("Choose an available base branch");
+
+  // Non-git directories return a clean actionable error.
+  await expect(hostWorktrees(nonGitDir)).rejects.toThrow(
+    'Not a git repository — pass workspace: "shared" to run without a worktree',
+  );
+  await expect(
+    createHostWorktree(nonGitDir, "feature/nongit", "HEAD", false),
+  ).rejects.toThrow(
+    'Not a git repository — pass workspace: "shared" to run without a worktree',
+  );
+});

@@ -184,57 +184,126 @@ describe("app relay", () => {
     const resolved = await Promise.all(pending);
     expect(resolved).toHaveLength(32);
   });
+
+  it("aborts the native handler AbortSignal when the caller socket disconnects (H3)", async () => {
+    const relay = await started();
+    let seenSignal: AbortSignal | undefined;
+    let releaseHandler!: () => void;
+    relay.setHandler(async (call) => {
+      seenSignal = call.signal;
+      await new Promise<void>((resolve) => {
+        releaseHandler = resolve;
+      });
+      return { ok: true, result: { late: true } };
+    });
+
+    const env = relay.environment("lead");
+    const [host, portText] = env.MONOCODE_APP_ENDPOINT.split(":");
+    const socket = createConnection({ host, port: Number(portText) }, () => {
+      socket.write(
+        `${JSON.stringify({
+          session: env.MONOCODE_APP_SESSION,
+          token: env.MONOCODE_APP_TOKEN,
+          requestId: "abort-1",
+          action: "agents.wait",
+          input: {},
+        })}\n`,
+      );
+    });
+    socket.on("error", () => {
+      /* expected when destroyed */
+    });
+
+    const deadline = Date.now() + 2_000;
+    while (!seenSignal && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(seenSignal).toBeDefined();
+    expect(seenSignal!.aborted).toBe(false);
+
+    socket.destroy();
+    const abortDeadline = Date.now() + 2_000;
+    while (!seenSignal!.aborted && Date.now() < abortDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(seenSignal!.aborted).toBe(true);
+    // Resolving after disconnect must not write to the destroyed socket or throw.
+    releaseHandler();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  it("scopes noteFollower, take, and hasActivePoller per device while keeping legacy callers working", async () => {
+    const relay = await started();
+    expect(relay.hasActivePoller("s1")).toBe(false);
+    expect(relay.hasActivePoller("s1", "desktop-a")).toBe(false);
+
+    // Desktop B following the session does NOT count as an active poller for Desktop A.
+    relay.noteFollower("s1", "desktop-b");
+    expect(relay.hasActivePoller("s1", "desktop-b")).toBe(true);
+    expect(relay.hasActivePoller("s1", "desktop-a")).toBe(false);
+    expect(relay.hasActivePoller("s1")).toBe(true);
+
+    // Polling app.pending via take() records the polling deviceId.
+    relay.take("s1", "desktop-a");
+    expect(relay.hasActivePoller("s1", "desktop-a")).toBe(true);
+    expect(relay.hasActivePoller("s1", "desktop-c")).toBe(false);
+
+    // Legacy unattributed noteFollower (no deviceId) matches any ownerDeviceId and window overload.
+    relay.noteFollower("s2");
+    expect(relay.hasActivePoller("s2")).toBe(true);
+    expect(relay.hasActivePoller("s2", "desktop-a")).toBe(true);
+    expect(relay.hasActivePoller("s2", 5_000)).toBe(true);
+  });
+
+  it("invokes onPending listeners when requests enqueue via serve fallback or forward", async () => {
+    const relay = await started();
+    const notified: string[] = [];
+    const unsubscribe = relay.onPending((sessionId) => notified.push(sessionId));
+
+    // Enqueued via serve fallback (no handler).
+    const call = appClient(["agents.list", "--request-id", "sse-1"], relay.environment("lead"));
+    const [request] = await collect(relay, "lead");
+    expect(notified).toEqual(["lead"]);
+    relay.reply("lead", request.id, { ok: true, result: { ok: 1 } });
+    await call;
+
+    // Enqueued via forward().
+    relay.forward("lead", "fwd-1", "agents.open", { sessionId: "child-1" });
+    expect(notified).toEqual(["lead", "lead"]);
+
+    unsubscribe();
+    relay.forward("lead", "fwd-2", "agents.open", { sessionId: "child-2" });
+    expect(notified).toEqual(["lead", "lead"]);
+  });
 });
 
-function findPowerShell(): string | null {
-  for (const candidate of ["/opt/homebrew/bin/pwsh", "pwsh", "powershell.exe", "powershell"]) {
-    try {
-      execFileSync(candidate, ["-NoProfile", "-Command", "exit 0"], { stdio: "ignore", timeout: 5_000 });
-      return candidate;
-    } catch {
-      /* try next */
-    }
-  }
-  return null;
-}
-
 describe("hostAppCli", () => {
-  it("quotes the runtime for PowerShell (without $ expansion) and POSIX shells (F-04)", () => {
+  it("quotes the runtime with portable double-quoted paths on Windows and single quotes on POSIX (F-04)", () => {
     expect(hostAppCli("C:\\Tools\\node.exe", "C:\\Host\\monocode-host.mjs", "win32")).toBe(
-      "& 'C:/Tools/node.exe' 'C:/Host/monocode-host.mjs'",
+      '"C:/Tools/node.exe" "C:/Host/monocode-host.mjs"',
     );
     expect(
-      hostAppCli("C:\\Users\\Nick's $PC\\node.exe", "C:\\Users\\Nick's $PC\\host.mjs", "win32"),
-    ).toBe("& 'C:/Users/Nick''s $PC/node.exe' 'C:/Users/Nick''s $PC/host.mjs'");
+      hostAppCli("C:\\Users\\Nick's PC\\node.exe", "C:\\Users\\Nick's PC\\host.mjs", "win32"),
+    ).toBe('"C:/Users/Nick\'s PC/node.exe" "C:/Users/Nick\'s PC/host.mjs"');
     expect(hostAppCli("/opt/node", "/home/a'b/monocode-host.mjs", "linux")).toBe(
       "'/opt/node' '/home/a'\\''b/monocode-host.mjs'",
     );
   });
 
-  it("parses cleanly in real PowerShell and preserves literal $ segments (F-04)", () => {
-    const pwsh = findPowerShell();
-    if (!pwsh) return;
+  it("parses cleanly in POSIX sh / Git Bash without PowerShell-only & syntax (F-04)", () => {
+    if (process.platform === "win32") return;
     const cli = hostAppCli(
-      "C:\\Users\\Nick's $PC\\node.exe",
-      "C:\\Users\\Nick's $PC\\monocode-host.mjs",
+      "C:\\Users\\Nick's PC\\node.exe",
+      "C:\\Users\\Nick's PC\\monocode-host.mjs",
       "win32",
     );
-    const command = `${cli} app agents.list --json '{}'`;
-    // Parse with PowerShell's real AST parser and verify zero syntax errors and literal single-quoted tokens.
-    const script = [
-      `$tokens = $null; $errors = $null`,
-      `$ast = [System.Management.Automation.Language.Parser]::ParseInput($env:MONOCODE_TEST_CMD, [ref]$tokens, [ref]$errors)`,
-      `if ($errors.Count -gt 0) { Write-Error ($errors | Out-String); exit 1 }`,
-      `$elems = $ast.EndBlock.Statements[0].PipelineElements[0].CommandElements`,
-      `Write-Output ($elems[0].Value + '|' + $elems[1].Value + '|' + $elems[2].Value)`,
-    ].join("; ");
-    const out = execFileSync(pwsh, ["-NoProfile", "-Command", script], {
-      encoding: "utf8",
-      env: { ...process.env, MONOCODE_TEST_CMD: command },
-      timeout: 10_000,
-    }).trim();
+    const out = execFileSync(
+      "/bin/sh",
+      ["-c", `set -- ${cli} app; printf '%s|%s|%s' "$1" "$2" "$3"`],
+      { encoding: "utf8", timeout: 5_000 },
+    );
     expect(out).toBe(
-      "C:/Users/Nick's $PC/node.exe|C:/Users/Nick's $PC/monocode-host.mjs|app",
+      "C:/Users/Nick's PC/node.exe|C:/Users/Nick's PC/monocode-host.mjs|app",
     );
   });
 

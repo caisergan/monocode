@@ -248,6 +248,34 @@ export function toOpenCodePermissionReply(
   return decision === "allow" ? "once" : "reject";
 }
 
+const READ_ONLY_WRITING_WORDS = [
+  "bash",
+  "command",
+  "shell",
+  "edit",
+  "write",
+  "patch",
+  "delete",
+  "remove",
+];
+const READ_ONLY_READING_WORDS = ["read", "grep", "glob", "search", "find"];
+
+/**
+ * In read-only or plan mode, allow pure read/search permission requests and
+ * synchronously reject mutating or unknown ones without surfacing an approval.
+ */
+export function openCodeReadOnlyDecision(
+  permission: string,
+): "allow" | "deny" {
+  const action = permission.toLowerCase();
+  if (READ_ONLY_WRITING_WORDS.some((word) => action.includes(word))) {
+    return "deny";
+  }
+  return READ_ONLY_READING_WORDS.some((word) => action.includes(word))
+    ? "allow"
+    : "deny";
+}
+
 export function toFileUrl(path: string): string {
   const normalized = path.replace(/\\/g, "/");
   const abs = normalized.startsWith("/") ? normalized : `/${normalized}`;
