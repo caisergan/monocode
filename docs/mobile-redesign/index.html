@@ -92,6 +92,10 @@ html[data-surface="bento"] {
   --section-radius: 18px;
   --token-divider: rgba(255, 255, 255, 0.08);
 }
+html[data-surface="bento"][data-viewport="iphone"] {
+  --section-pad-x: 13px;
+  --section-pad-y: 10px;
+}
 
 /* Reference 1: Cobalt Heatmap Ramp */
 html[data-heatmap="cobalt"] {
@@ -1512,15 +1516,50 @@ html[data-viewport="ipad"] .seg-switch button {
   animation: wavePulse 0.7s ease-in-out infinite;
 }
 
-/* Detached Floating Bottom Quota Pill (Iconic Ref 1 & Ref 2 Motif) */
-.floating-quota-wrap {
+/* Whisper-quiet pre-focus Composer model/effort context cue on Home */
+.composer-cue-row {
   display: flex;
   justify-content: center;
-  padding: 2px 14px 2px;
+  margin-bottom: -2px;
+}
+.composer-context-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.composer-context-cue:hover {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(255, 255, 255, 0.13);
+  color: var(--text-secondary);
+}
+.composer-context-cue.full-access {
+  border-color: var(--amber-border);
+  background: rgba(245, 165, 36, 0.06);
+}
+
+/* Detached Floating Bottom Quota Pill (Iconic Ref 1 & Ref 2 Motif) */
+.floating-quota-wrap {
+  position: relative;
+  z-index: 14;
+  display: flex;
+  justify-content: center;
+  padding: 4px 14px 2px;
   flex-shrink: 0;
+  background: linear-gradient(180deg, rgba(6, 7, 10, 0) 0%, rgba(6, 7, 10, 0.88) 44%, var(--bg-canvas) 100%);
   transition: max-height 0.25s var(--ease-spring), opacity 0.2s ease, padding 0.2s ease;
-  max-height: 44px;
+  max-height: 46px;
   overflow: visible;
+}
+html[data-surface="bento"] .floating-quota-wrap {
+  background: linear-gradient(180deg, rgba(11, 12, 16, 0) 0%, rgba(11, 12, 16, 0.90) 44%, var(--bg-canvas) 100%);
 }
 .floating-quota-wrap.hidden-smooth {
   max-height: 0;
@@ -1575,9 +1614,16 @@ html[data-viewport="ipad"] .seg-switch button {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 14px 8px;
+  padding: 4px 22px 8px 14px;
   overflow-x: auto;
   flex-shrink: 0;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
+}
+html[data-viewport="ipad"] .filter-rail {
+  padding-right: 14px;
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 .filter-pill {
   height: 30px;
@@ -1706,10 +1752,21 @@ html[data-surface="bento"] .session-item {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  max-width: 155px;
+}
+.session-branch svg {
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
+}
+.session-branch > span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 150px;
 }
 .orch-badge {
   display: inline-flex;
@@ -2299,9 +2356,17 @@ html[data-surface="bento"] .session-item {
   min-width: 0;
   flex: 1;
   justify-content: flex-end;
+  padding-right: 22px;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
 }
 html[data-viewport="iphone"] .usage-provider-rail {
   justify-content: flex-start;
+}
+html[data-viewport="ipad"] .usage-provider-rail {
+  padding-right: 0;
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 html[data-surface="bento"] .usage-overview-slot {
   display: inline-flex;
@@ -2621,15 +2686,19 @@ html[data-viewport="ipad"] .cost-amount {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  gap: 3px;
+  gap: 2px;
   height: 44px;
   width: 100%;
-  padding: 0 2px;
+  padding: 0;
+  overflow: hidden;
+}
+html[data-viewport="ipad"] .sparkline-bars {
+  gap: 3px;
 }
 .spark-bar {
-  flex: 1;
-  max-width: 8px;
-  min-width: 3px;
+  flex: 1 1 0;
+  max-width: 7px;
+  min-width: 2px;
   border-radius: 999px;
   background: linear-gradient(180deg, rgba(242, 245, 250, 0.92) 0%, rgba(190, 198, 212, 0.45) 100%);
   transition: transform 0.16s var(--ease-spring), opacity 0.16s ease, background 0.16s ease;
@@ -2846,6 +2915,56 @@ html[data-surface="bento"] .spark-track {
   display: flex;
   align-items: center;
   gap: 7px;
+}
+
+/* Tighter Ref 1 Bento vertical cadence on 393px iPhone so .usage-footer sits cleanly above .floating-quota-pill */
+html[data-surface="bento"][data-viewport="iphone"] .usage-provider-title-row {
+  padding: 0 2px 4px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .usage-top-grid {
+  gap: 8px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .quota-top-labels {
+  margin-bottom: 4px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .quota-hero-row {
+  margin-bottom: 7px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .quota-track {
+  margin-bottom: 9px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .account-hardware-card {
+  padding: 10px 13px;
+  gap: 5px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .silver-hardware-card {
+  height: 34px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .cost-section,
+html[data-surface="bento"][data-viewport="iphone"] .heatmap-section {
+  margin-top: 7px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .sparkline-wrap {
+  gap: 4px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .sparkline-bars {
+  height: 36px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .heatmap-head {
+  margin-bottom: 6px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .heatmap-months {
+  padding-top: 4px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .heatmap-inspector {
+  margin-top: 4px;
+  min-height: 15px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .hm-scrubber-track {
+  margin-top: 4px;
+}
+html[data-surface="bento"][data-viewport="iphone"] .usage-footer {
+  padding: 7px 4px 2px;
 }
 
 /* ==========================================================================
@@ -4022,7 +4141,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
 
   const ICONS = {
     menu: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h11M2.5 8h8.5M2.5 11.5h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
-    settings: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+    settings: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M7.12 3.38 L7.31 1.79 L8.69 1.79 L8.88 3.38 L10.64 4.11 L11.91 3.12 L12.88 4.09 L11.89 5.36 L12.62 7.12 L14.21 7.31 L14.21 8.69 L12.62 8.88 L11.89 10.64 L12.88 11.91 L11.91 12.88 L10.64 11.89 L8.88 12.62 L8.69 14.21 L7.31 14.21 L7.12 12.62 L5.36 11.89 L4.09 12.88 L3.12 11.91 L4.11 10.64 L3.38 8.88 L1.79 8.69 L1.79 7.31 L3.38 7.12 L4.11 5.36 L3.12 4.09 L4.09 3.12 L5.36 4.11 Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="8" r="2.05" stroke="currentColor" stroke-width="1.25"/></svg>`,
     back: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     branch: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="4.5" cy="3.5" r="1.7" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="5.5" r="1.7" stroke="currentColor" stroke-width="1.4"/><circle cx="4.5" cy="12.5" r="1.7" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 5.2v5.6M11.5 7.2c0 2.5-7 1.3-7 3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
     plus: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>`,
@@ -5319,6 +5438,23 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           </div>
         ` : ""}
 
+        ${!composerIsOpen && !state.dictating ? (() => {
+          const mod = currentModel();
+          const eff = EFFORT_LABELS[state.effort] || { short: state.effort, warm: null };
+          const fullAccess = state.accessMode === "full-access";
+          return `
+            <div class="composer-cue-row">
+              <button class="composer-context-cue pressable ${fullAccess ? "full-access" : ""}" type="button" data-action="open-models" aria-label="Active model configuration">
+                ${providerBadgeHtml(mod.harness, 13)}
+                <span>${escapeHtml(mod.name)} <span class="${eff.warm ? "model-chip-effort warm-" + eff.warm : ""}">· ${escapeHtml(eff.short.toLowerCase())}</span></span>
+                ${state.fastMode ? `<span style="color:var(--amber);display:inline-flex">${ICONS.bolt}</span>` : ""}
+                ${fullAccess ? `<span class="dot-ind amber" style="width:5.5px;height:5.5px"></span>` : ""}
+                <span style="opacity:0.65;display:inline-flex">${ICONS.chevDown}</span>
+              </button>
+            </div>
+          `;
+        })() : ""}
+
         ${renderComposer({ showContext: true, orchestratorActive: false })}
 
         ${renderFloatingQuotaPill({ compact: composerIsOpen })}
@@ -6511,7 +6647,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             </div>
 
             <!-- Horizontal Provider Rail -->
-            <div class="filter-rail no-scroll" style="padding:0">
+            <div class="filter-rail no-scroll" style="padding:0 22px 0 0">
               ${tabs.map((t) => `
                 <button type="button" class="filter-pill pressable ${state.modelRailTab === t.id ? "active" : ""}" data-action="set-model-tab" data-tab="${t.id}">
                   ${t.isStar ? `<span style="color:var(--amber);display:inline-flex">${ICONS.starFill}</span>` : providerBadgeHtml(t.id, 16)}
