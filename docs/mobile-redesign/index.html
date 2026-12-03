@@ -935,9 +935,21 @@ html[data-viewport="ipad"] .seg-switch button {
 @keyframes spin {
   to { transform: rotate(360deg); }
 }
-@keyframes shimmerText {
-  0% { background-position: -120% 0; }
-  100% { background-position: 220% 0; }
+@keyframes mcShimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+@keyframes nwBreathe {
+  0%, 100% { opacity: 0.22; }
+  50% { opacity: 1; }
+}
+@keyframes miniPillRise {
+  0% { opacity: 0; transform: translateY(16px) scale(0.86); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes bulbGlow {
+  0%, 100% { filter: drop-shadow(0 0 2px rgba(255, 210, 74, 0.32)); }
+  50% { filter: drop-shadow(0 0 5px rgba(255, 210, 74, 0.78)); }
 }
 @keyframes fadeSlideUp {
   from { opacity: 0; transform: translateY(8px); }
@@ -951,9 +963,61 @@ html[data-viewport="ipad"] .seg-switch button {
 .spin-once {
   animation: spin 0.65s var(--ease-spring);
 }
-.shimmer-label {
-  color: var(--text-secondary);
-  animation: pulseOpacity 1.7s ease-in-out infinite;
+
+/* Exact MonoCode monochrome light-band shimmer sweep (src/styles/index.css + mobile/src/ui/Shimmer.tsx) */
+.mc-shimmer {
+  display: inline-block;
+  background-image:
+    linear-gradient(
+      90deg,
+      rgba(235, 235, 235, 0.42) 0%,
+      rgba(235, 235, 235, 0.42) 38%,
+      #FFFFFF 50%,
+      rgba(235, 235, 235, 0.42) 62%,
+      rgba(235, 235, 235, 0.42) 100%
+    );
+  background-size: 260% 100%;
+  background-repeat: no-repeat;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: mcShimmer 1.6s linear infinite;
+}
+
+/* Synchronized 300ms rest <-> talk 2-frame PixelMascot & ProjectMascot animation */
+.mascot-animated .mascot-frame-talk { display: none; }
+html[data-mascot-talk="true"] .mascot-animated .mascot-frame-rest { display: none; }
+html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: inline; }
+.mascot-bulb-glow {
+  animation: bulbGlow 1.8s ease-in-out infinite;
+}
+.mc-spinner {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1;
+  color: var(--mc-diff-add);
+  display: inline-block;
+  width: 11px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-shimmer {
+    animation: none;
+    background-image: none;
+    color: var(--text-secondary);
+    -webkit-background-clip: initial;
+    background-clip: initial;
+  }
+  .nw-ring,
+  .ap-breathing-ring,
+  .mascot-bulb-glow,
+  .mini-pill {
+    animation: none !important;
+  }
+  html[data-mascot-talk="true"] .mascot-animated .mascot-frame-rest { display: inline; }
+  html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: none; }
 }
 
 /* ==========================================================================
@@ -1169,142 +1233,205 @@ html[data-viewport="ipad"] .seg-switch button {
   background: linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,0.88) 28%, var(--bg-canvas) 100%);
 }
 
-/* Compact Amber Approval Capsule on Home */
-.urgent-capsule {
-  margin: 0 6px;
-  height: 36px;
-  padding: 0 12px;
-  border-radius: 999px;
-  background: rgba(34, 24, 12, 0.84);
-  border: 1px solid var(--amber-border);
-  box-shadow: inset 0 1px 0 rgba(255, 210, 130, 0.14), 0 6px 18px rgba(0, 0, 0, 0.35);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12.5px;
-}
-.urgent-capsule-left {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-.urgent-capsule-text {
-  color: #FDE1B2;
-  font-weight: 550;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.urgent-capsule-cta {
-  color: var(--amber);
-  font-weight: 650;
-  font-size: 12px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-}
-
-/* Now Working Pill + Mini Pills Fan-out */
+/* Now Working Liquid Glass Pill + Staggered MiniPills Fan-Out (LiveSessions.tsx) */
 .now-working-stack {
   margin: 0 6px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .mini-pills-list {
+  margin: 0 10px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  animation: fadeSlideUp 0.2s var(--ease-spring);
+  gap: 8px;
 }
 .mini-pill {
-  height: 46px;
-  padding: 0 10px 0 10px;
-  border-radius: 16px;
-  background: rgba(20, 22, 28, 0.90);
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  box-shadow: var(--glass-specular), 0 6px 18px rgba(0,0,0,0.35);
+  height: 52px;
+  padding: 0 8px 0 10px;
+  border-radius: 999px;
+  background: rgba(19, 21, 27, 0.92);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(235, 235, 235, 0.12);
+  box-shadow: var(--glass-specular), 0 10px 24px rgba(0, 0, 0, 0.48);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
+  animation: miniPillRise 0.32s var(--ease-spring) both;
 }
 .mini-pill:hover {
-  background: rgba(28, 31, 40, 0.92);
+  background: rgba(26, 29, 37, 0.94);
+  border-color: rgba(235, 235, 235, 0.18);
 }
-
-.now-working-pill {
-  height: 54px;
-  padding: 0 10px;
-  border-radius: 22px;
-  background: rgba(19, 21, 27, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  box-shadow: var(--glass-specular), 0 10px 26px rgba(0, 0, 0, 0.42);
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.nw-art {
-  width: 34px;
-  height: 34px;
+.mini-art {
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1.5px solid var(--emerald);
-  box-shadow: 0 0 12px rgba(24, 230, 66, 0.25);
+  background: var(--mc-ink-06);
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   position: relative;
 }
+.mini-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid #13151B;
+  background: var(--emerald);
+}
+.mini-dot.caution {
+  background: var(--amber);
+}
+.mini-agents-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--mc-ink-075);
+  border: 1px solid var(--mc-ink-10);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--mc-ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.mini-agents-chip.caution {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: #FBD38D;
+}
+.mini-agents-chip:hover {
+  background: rgba(235, 235, 235, 0.14);
+}
+
+.now-working-pill {
+  height: 58px;
+  padding: 0 8px 0 10px;
+  border-radius: 999px;
+  background: rgba(18, 20, 26, 0.90);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid rgba(235, 235, 235, 0.12);
+  box-shadow: var(--glass-specular), 0 12px 28px rgba(0, 0, 0, 0.48);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.now-working-pill.is-caution {
+  border-color: rgba(245, 165, 36, 0.28);
+}
+.nw-art {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--mc-ink-06);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+}
+.nw-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--emerald);
+  background: rgba(24, 230, 66, 0.10);
+  pointer-events: none;
+  animation: nwBreathe 2200ms ease-in-out infinite;
+}
+.nw-ring.caution {
+  border-color: var(--amber);
+  background: rgba(245, 165, 36, 0.12);
+  animation-duration: 1040ms;
+}
 .nw-copy {
   flex: 1;
   min-width: 0;
   text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .nw-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
+  font-size: 14.5px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+  color: var(--mc-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .nw-sub {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
   display: flex;
   align-items: center;
   gap: 5px;
-  margin-top: 1px;
+  min-width: 0;
+}
+.nw-sub-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.nw-sub-text.caution {
+  color: var(--amber);
+  font-weight: 550;
+}
+.nw-pos {
+  font-size: 11px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+  margin-left: 2px;
 }
 .nw-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 2px;
   flex-shrink: 0;
 }
-.nw-btn {
-  width: 30px;
-  height: 30px;
+.nw-control-hit {
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.07);
-  border: 1px solid rgba(255, 255, 255, 0.08);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--text-primary);
+  color: var(--mc-ink);
+  flex-shrink: 0;
 }
-.nw-btn:hover {
-  background: rgba(255, 255, 255, 0.14);
+.nw-control-hit:hover {
+  background: var(--mc-ink-075);
 }
-.stop-sq {
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-  background: currentColor;
+.nw-stop-sq {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  background: var(--mc-ink);
+}
+.nw-skip-hit {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.nw-skip-hit:hover {
+  background: var(--mc-ink-075);
+  color: var(--mc-ink);
 }
 
 /* ==========================================================================
@@ -1683,33 +1810,180 @@ html[data-viewport="ipad"] .composer-tools-left {
   animation: wavePulse 0.7s ease-in-out infinite;
 }
 
-/* Whisper-quiet pre-focus Composer model/effort context cue on Home */
-.composer-cue-row {
-  display: flex;
-  justify-content: center;
-  margin-bottom: -2px;
-}
-.composer-context-cue {
+/* Inline Model Selector Pill inside Resting Composer + QuickModelTray Popover */
+.composer-inline-model {
+  height: 30px;
+  padding: 0 9px 0 7px;
+  border-radius: 999px;
+  background: rgba(235, 235, 235, 0.065);
+  border: 1px solid rgba(235, 235, 235, 0.09);
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
-  padding: 0 9px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.065);
-  font-size: 11px;
-  font-weight: 500;
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--mc-ink);
+  flex-shrink: 0;
+  max-width: 126px;
+  white-space: nowrap;
+}
+.composer-inline-model:hover {
+  background: rgba(235, 235, 235, 0.11);
+  border-color: rgba(235, 235, 235, 0.16);
+}
+.composer-inline-model.full-access {
+  border-color: var(--amber-border);
+  background: rgba(245, 165, 36, 0.09);
+}
+.composer-inline-model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Origin-anchored QuickModelTray Popover above Composer (QuickModelTray.tsx) */
+.quick-model-tray {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 10px);
+  border-radius: 22px;
+  background: #101218;
+  border: 1px solid rgba(235, 235, 235, 0.14);
+  box-shadow: var(--glass-specular), 0 22px 54px rgba(0, 0, 0, 0.86);
+  padding: 12px;
+  z-index: 48;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  animation: fadeSlideUp 0.18s var(--ease-spring);
+}
+.qmt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 3px;
+}
+.qmt-eyebrow {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   color: var(--text-muted);
 }
-.composer-context-cue:hover {
-  background: rgba(255, 255, 255, 0.075);
-  border-color: rgba(255, 255, 255, 0.13);
-  color: var(--text-secondary);
+.qmt-all-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mc-ink);
 }
-.composer-context-cue.full-access {
+.qmt-all-btn:hover {
+  opacity: 0.8;
+}
+.qmt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.qmt-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  text-align: left;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.qmt-row:hover {
+  background: var(--mc-ink-06);
+}
+.qmt-row.selected {
+  background: rgba(235, 235, 235, 0.09);
+  border-color: rgba(235, 235, 235, 0.16);
+}
+.qmt-logo-box {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--mc-ink-06);
+  border: 1px solid var(--mc-ink-09);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.qmt-row-text {
+  flex: 1;
+  min-width: 0;
+}
+.qmt-row-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--mc-ink);
+}
+.qmt-row.selected .qmt-row-title {
+  font-weight: 650;
+}
+.qmt-row-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.qmt-effort-section {
+  border-top: 1px solid var(--hairline);
+  padding-top: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.qmt-effort-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+.qmt-effort-row {
+  display: flex;
+  gap: 4px;
+}
+.qmt-effort-chip {
+  flex: 1;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--mc-ink-045);
+  border: 1px solid var(--mc-ink-09);
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.qmt-effort-chip:hover {
+  background: var(--mc-ink-09);
+  color: var(--mc-ink);
+}
+.qmt-effort-chip.active {
+  background: rgba(235, 235, 235, 0.16);
+  border-color: rgba(235, 235, 235, 0.36);
+  color: #FFFFFF;
+  font-weight: 650;
+}
+.qmt-effort-chip.active.warm-max {
+  background: var(--amber-soft);
   border-color: var(--amber-border);
-  background: rgba(245, 165, 36, 0.06);
+  color: var(--amber);
+}
+.qmt-effort-chip.active.warm-ultra {
+  background: var(--ultra-soft);
+  border-color: var(--ultra-border);
+  color: var(--ultra);
 }
 
 /* Detached Floating Bottom Quota Pill (Iconic Ref 1 & Ref 2 Motif) */
@@ -2536,14 +2810,6 @@ html[data-surface="bento"] .session-item.is-selected {
 }
 .live-speed-badge.streaming {
   color: var(--mc-diff-add);
-}
-.braille-spinner {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--mc-diff-add);
-  display: inline-block;
-  width: 11px;
-  text-align: center;
 }
 .turn-metrics {
   font-size: 11px;
@@ -4068,8 +4334,8 @@ html[data-viewport="ipad"] .drawer-panel {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px 8px;
+  gap: 6px;
+  padding: 6px 10px 8px;
   flex-shrink: 0;
   position: relative;
 }
@@ -4077,15 +4343,16 @@ html[data-viewport="ipad"] .drawer-panel {
   flex: 1;
   min-width: 0;
   height: 32px;
-  padding: 0 10px;
+  padding: 0 9px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.055);
   border: 1px solid rgba(255, 255, 255, 0.09);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
+  gap: 5px;
+  font-size: 11.5px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
 }
 .drawer-host-pill span {
@@ -4099,118 +4366,6 @@ html[data-viewport="ipad"] .drawer-panel {
   gap: 5px;
   padding: 0 12px 8px;
   flex-shrink: 0;
-}
-
-/* MonoCode Native KeepAwake Host Strip & 5-Tile Mode Picker (keep_awake.rs) */
-.ka-strip {
-  padding: 0 12px 8px;
-  flex-shrink: 0;
-  position: relative;
-}
-.ka-chip {
-  width: 100%;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 10px;
-  background: var(--mc-ink-03);
-  border: 1px solid var(--mc-ink-09);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 11.5px;
-  font-weight: 550;
-  color: var(--text-secondary);
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-.ka-chip:hover {
-  background: var(--mc-ink-06);
-  color: var(--mc-ink);
-}
-.ka-chip.active {
-  background: rgba(16, 185, 129, 0.08);
-  border-color: rgba(16, 185, 129, 0.24);
-  color: #B4F5D8;
-}
-.ka-chip-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.ka-chip-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 10.5px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-.ka-picker-card {
-  margin-top: 6px;
-  padding: 10px;
-  border-radius: 13px;
-  background: rgba(16, 18, 23, 0.96);
-  border: 1px solid var(--mc-ink-10);
-  box-shadow: var(--glass-specular), 0 10px 26px rgba(0, 0, 0, 0.45);
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  animation: fadeSlideUp 0.16s var(--ease-spring);
-}
-.ka-hero {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.ka-hero-title {
-  font-size: 12.5px;
-  font-weight: 650;
-  color: var(--mc-ink);
-}
-.ka-hero-sub {
-  font-size: 11px;
-  color: var(--text-muted);
-  margin-top: 1px;
-}
-.ka-tiles-grid {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 4px;
-}
-.ka-tile {
-  height: 44px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: var(--mc-ink-03);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  font-size: 10px;
-  font-weight: 550;
-  color: var(--text-muted);
-  transition: all 0.14s ease;
-}
-.ka-tile:hover {
-  background: var(--mc-ink-06);
-  color: var(--mc-ink);
-}
-.ka-tile.active {
-  background: rgba(16, 185, 129, 0.12);
-  border-color: rgba(16, 185, 129, 0.34);
-  color: #6EE7B7;
-}
-.ka-foot-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 10.5px;
-  color: var(--text-faint);
-  padding-top: 6px;
-  border-top: 1px solid rgba(235, 235, 235, 0.06);
 }
 .drawer-list {
   flex: 1;
@@ -4490,20 +4645,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
   gap: 14px;
 }
 
-/* Agents Panel rows */
-.driver-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 999px;
-  background: var(--emerald-soft);
-  border: 1px solid var(--emerald-border);
-  font-size: 11px;
-  font-weight: 600;
-  color: #B4FBC2;
-}
+/* Floating Half-Screen All-Corners-Rounded Liquid Glass AgentsPanelModal (AgentsDock.tsx) */
 .agents-sec-lbl {
   font-size: 10.5px;
   font-weight: 700;
@@ -4512,41 +4654,409 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
   color: var(--text-muted);
   margin-bottom: 6px;
 }
-.agent-card {
-  border-radius: 16px;
-  background: rgba(22, 24, 31, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  padding: 12px;
+.agents-floating-panel {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 132px;
+  max-height: 55%;
+  min-height: 280px;
+  border-radius: 30px;
+  background: rgba(16, 18, 24, 0.94);
+  backdrop-filter: blur(32px) saturate(150%);
+  -webkit-backdrop-filter: blur(32px) saturate(150%);
+  border: 1px solid rgba(235, 235, 235, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 22px 54px rgba(0, 0, 0, 0.72);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  overflow: hidden;
+  transform: translateY(22px) scale(0.96);
+  opacity: 0;
+  transition: transform 0.3s var(--ease-spring), opacity 0.22s ease;
 }
-.agent-card-top {
+.agents-floating-panel.above-transcript-composer {
+  bottom: 84px;
+}
+html[data-viewport="ipad"] .agents-floating-panel {
+  left: 292px;
+  right: 24px;
+  bottom: 132px;
+  max-width: 560px;
+  margin: 0 auto;
+  max-height: 62%;
+}
+html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
+  bottom: 84px;
+}
+.sheet-backdrop.open .agents-floating-panel {
+  transform: translateY(0) scale(1);
+  opacity: 1;
+}
+.ap-top-highlight {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: rgba(235, 235, 235, 0.14);
+  pointer-events: none;
+  z-index: 2;
+}
+.ap-header-zone {
+  padding: 7px 14px 10px;
+  flex-shrink: 0;
+}
+.ap-grabber {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(235, 235, 235, 0.22);
+  margin: 0 auto 8px;
+}
+.ap-header-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
-.agent-card-id {
+.ap-header-left {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 11px;
+  min-width: 0;
+  flex: 1;
+}
+.ap-orch-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: rgba(24, 230, 66, 0.13);
+  border: 1px solid rgba(24, 230, 66, 0.24);
+  color: var(--emerald);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ap-title-stack {
+  flex: 1;
   min-width: 0;
 }
-.agent-card-name {
-  font-size: 13.5px;
-  font-weight: 650;
-  color: var(--text-primary);
+.ap-title {
+  font-size: 16.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--mc-ink);
+  line-height: 1.22;
 }
-.agent-card-sub {
-  font-size: 11.5px;
+.ap-summary {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-summary .caution {
+  color: var(--amber);
+  font-weight: 600;
+}
+.ap-collapse-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--mc-ink-075);
+  border: 1px solid var(--mc-ink-09);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ap-collapse-btn:hover {
+  background: rgba(235, 235, 235, 0.14);
+  color: var(--mc-ink);
+}
+
+/* Open-Glass Hairline-Divided Body (NO nested boxed cards!) */
+.ap-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 0 8px;
+}
+.ap-section {
+  padding: 2px 0 4px;
+}
+.ap-sec-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 16px 3px 14px;
+}
+.ap-sec-title {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   color: var(--text-muted);
 }
-.agent-card-actions {
+.ap-sec-title.caution {
+  color: var(--amber);
+}
+.ap-sec-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+.ap-row-divider {
+  height: 1px;
+  margin: 0 16px 0 60px;
+  background: rgba(235, 235, 235, 0.07);
+}
+.ap-row-wrap {
+  display: flex;
+  align-items: center;
+  padding-right: 8px;
+}
+.ap-row-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 50px;
+  padding: 7px 6px 7px 14px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  text-align: left;
+  border-radius: 14px;
+  transition: background-color 0.14s ease;
+}
+.ap-row-main:hover {
+  background: var(--mc-ink-045);
+}
+.ap-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--mc-ink-06);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+}
+.ap-avatar.past {
+  opacity: 0.62;
+}
+.ap-breathing-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--emerald);
+  background: rgba(24, 230, 66, 0.10);
+  pointer-events: none;
+  animation: nwBreathe 2200ms ease-in-out infinite;
+}
+.ap-caution-beacon {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: rgba(245, 165, 36, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ap-caution-beacon::after {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--amber);
+  border: 2px solid #101218;
+}
+.ap-outcome-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--mc-diff-add);
+  color: #06180B;
+  border: 2px solid #101218;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ap-outcome-badge.stopped {
+  background: var(--text-muted);
+  color: #0D0F14;
+}
+.ap-row-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ap-row-top {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+.ap-row-name {
+  font-size: 14.5px;
+  font-weight: 620;
+  color: var(--mc-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-row-model {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-row-time {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+.ap-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+.ap-row-sub-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ap-row-sub-text .caution {
+  color: var(--amber);
+  font-weight: 600;
+}
+.ap-stop-hit {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ap-stop-hit:hover {
+  background: var(--mc-ink-075);
+}
+.ap-stop-sq {
+  width: 14px;
+  height: 14px;
+  border-radius: 3.5px;
+  background: var(--mc-ink);
+}
+.ap-close-pill {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--mc-ink-075);
+  border: 1px solid var(--mc-ink-09);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  margin-right: 6px;
+}
+.ap-close-pill:hover {
+  background: rgba(235, 235, 235, 0.14);
+  color: var(--mc-ink);
+}
+
+/* Indented Resolution Cluster aligned strictly to 60px text spine */
+.ap-resolution {
+  padding: 2px 14px 8px 60px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.ap-cmd-pill {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--mc-ink-045);
+  border: 1px solid rgba(235, 235, 235, 0.08);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--mc-ink);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.ap-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
   flex-wrap: wrap;
+}
+.ap-past-toggle {
+  margin: 4px 14px 0;
+  width: calc(100% - 28px);
+  height: 38px;
+  border-top: 1px solid rgba(235, 235, 235, 0.07);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.ap-past-toggle:hover {
+  color: var(--mc-ink);
+}
+
+/* Quiet Driver Footer pinned to bottom inside floating AgentsPanelModal */
+.ap-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 16px;
+  border-top: 1px solid rgba(235, 235, 235, 0.07);
+  background: rgba(235, 235, 235, 0.02);
+  flex-shrink: 0;
+}
+.ap-driver-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+.ap-stop-all-btn {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--mc-ink-06);
+  flex-shrink: 0;
+}
+.ap-stop-all-btn:hover {
+  background: rgba(235, 235, 235, 0.13);
+  color: var(--mc-ink);
 }
 
 /* Model Command Deck */
@@ -5124,7 +5634,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     bolt: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M8.8 2L3.8 9h4l-.8 5 5.2-7.2h-4l.6-4.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`,
     star: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4-2.9-2.8 4-.6L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`,
     starFill: `<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M8 2.1l1.9 3.7 4.1.6-3 2.9.7 4.1L8 11.5l-3.7 1.9.7-4.1-3-2.9 4.1-.6L8 2.1Z"/></svg>`,
-    skip: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.5 4.2L8.8 8l-5.3 3.8V4.2ZM11.8 4.2v7.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    skip: `<svg width="20" height="13" viewBox="0 0 26 16" fill="none"><path d="M1 1.6v12.8c0 .9 1 1.4 1.7.9L12 8.9c.6-.4.6-1.3 0-1.8L2.7.7C2 .2 1 .7 1 1.6Zm12.5 0v12.8c0 .9 1 1.4 1.7.9l9.3-6.4c.6-.4.6-1.3 0-1.8L15.2.7c-.7-.5-1.7 0-1.7.9Z" fill="currentColor"/></svg>`,
     chat: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M3 4.2A2.2 2.2 0 0 1 5.2 2h5.6A2.2 2.2 0 0 1 13 4.2v4.6a2.2 2.2 0 0 1-2.2 2.2H7L4.1 13.4V11A2.1 2.1 0 0 1 3 8.8V4.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>`,
     filter: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 4h11M4.5 8h7M6.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
     plan: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3.5 4.5h9M3.5 8h6.5M3.5 11.5h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
@@ -5134,49 +5644,51 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     overview: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.2h11M2.5 8h7.5M2.5 11.8h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
     gauge: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M2.6 11.2a5.8 5.8 0 1 1 10.8 0" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><path d="M8 9.2L10.9 6.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="9.4" r="1.2" fill="currentColor"/></svg>`,
     lock: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><rect x="3.4" y="7.2" width="9.2" height="6.4" rx="1.7" stroke="currentColor" stroke-width="1.35"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
-    sparkles: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2.2l1.15 3.65L12.8 7l-3.65 1.15L8 11.8l-1.15-3.65L3.2 7l3.65-1.15L8 2.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.6 2.6v2M11.6 3.6h2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>`,
-    clock: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.35"/><path d="M8 4.8V8l2.2 1.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-    infinity: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M5.2 10.5a2.5 2.5 0 1 1 0-5c1.6 0 2.6 2.5 2.8 2.5s1.2-2.5 2.8-2.5a2.5 2.5 0 1 1 0 5c-1.6 0-2.6-2.5-2.8-2.5s-1.2 2.5-2.8 2.5Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
     alert: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.35"/><path d="M8 5v3.4M8 10.8v.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
   };
 
-  // Authentic 8x8 Pixel Mascots directly from mobile/src/features/mascots/projectMascots.ts
+  // Authentic 8x8 2-Frame (rest <-> talk) Pixel Mascots from projectMascots.ts & pixelMascots.ts
   const MASCOT_SPRITES = {
     ghost: {
       rest: ["..####..", ".######.", "##.##.##", "########", "########", "########", "########", "#.##.##."],
-      eyes: [[2, 2], [5, 2]],
+      talk: ["..####..", ".######.", "#.##.###", "########", "########", "########", "########", ".##.##.#"],
+      eyes: { rest: [[2, 2], [5, 2]], talk: [[1, 2], [4, 2]] },
     },
     cat: {
       rest: [".#....#.", ".##..##.", "########", "#.####.#", "########", "###..###", ".######.", "..#..#.."],
-      eyes: [[1, 3], [6, 3]],
+      talk: [".#....#.", ".##..##.", "########", "#.####.#", "########", "########", ".######.", ".#....#."],
+      eyes: { rest: [[1, 3], [6, 3]], talk: [[1, 3], [6, 3]] },
     },
     robot: {
       rest: ["...#....", ".######.", ".#.##.#.", ".######.", ".#....#.", ".######.", "..#..#..", "........"],
-      eyes: [[2, 2], [5, 2]],
+      talk: ["....#...", ".######.", ".#.##.#.", ".######.", ".##..##.", ".######.", ".#....#.", "........"],
+      eyes: { rest: [[2, 2], [5, 2]], talk: [[2, 2], [5, 2]] },
     },
     invader: {
       rest: ["..#..#..", ".######.", "##.##.##", "########", ".######.", ".#.##.#.", "#.#..#.#", "........"],
-      eyes: [[2, 2], [5, 2]],
+      talk: ["..#..#..", ".######.", "##.##.##", "########", ".######.", "#.####.#", ".#....#.", "#......#"],
+      eyes: { rest: [[2, 2], [5, 2]], talk: [[2, 2], [5, 2]] },
     },
     rocket: {
       rest: ["...##...", "..####..", "..#..#..", "..####..", ".######.", ".######.", "##....##", "..####.."],
-      eyes: [[3, 2], [4, 2]],
+      talk: ["...##...", "..####..", "..#..#..", "..####..", ".######.", ".######.", "##....##", "...##..."],
+      eyes: { rest: [[3, 2], [4, 2]], talk: [[3, 2], [4, 2]] },
     },
     mushroom: {
       rest: ["..####..", ".######.", "########", "##.##.##", "########", "...##...", "...##...", "..####.."],
-      eyes: [[2, 3], [5, 3]],
+      talk: ["........", "..####..", ".######.", "########", "##.##.##", "...##...", "...##...", "..####.."],
+      eyes: { rest: [[2, 3], [5, 3]], talk: [[2, 4], [5, 4]] },
     },
     frog: {
       rest: ["........", "##....##", "#.####.#", "########", "########", ".######.", "##....##", "........"],
-      eyes: [[1, 2], [6, 2]],
+      talk: ["##....##", "#.####.#", "########", "########", ".######.", "##....##", "#......#", "........"],
+      eyes: { rest: [[1, 2], [6, 2]], talk: [[1, 1], [6, 1]] },
     },
   };
 
-  function pixelMascotSvg(name, color, size = 30, status = "idle") {
-    const sprite = MASCOT_SPRITES[name] || MASCOT_SPRITES.ghost;
+  function buildMascotFrameRects(grid, eyes, color) {
     let rects = "";
-    // Subtle extruded shadow + crisp pixel body
-    sprite.rest.forEach((row, y) => {
+    grid.forEach((row, y) => {
       for (let x = 0; x < row.length; x++) {
         if (row[x] === "#") {
           const rx = 2 + x * 1.5;
@@ -5185,38 +5697,48 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         }
       }
     });
-    sprite.rest.forEach((row, y) => {
+    grid.forEach((row, y) => {
       for (let x = 0; x < row.length; x++) {
         if (row[x] === "#") {
           const rx = 2 + x * 1.5;
           const ry = 2.4 + y * 1.5;
           rects += `<rect x="${rx.toFixed(2)}" y="${ry.toFixed(2)}" width="1.52" height="1.52" fill="${color}"/>`;
-          if (y === 0 || sprite.rest[y - 1][x] !== "#") {
+          if (y === 0 || grid[y - 1][x] !== "#") {
             rects += `<rect x="${rx.toFixed(2)}" y="${ry.toFixed(2)}" width="1.5" height="0.22" fill="rgba(255,255,255,0.28)"/>`;
           }
         }
       }
     });
-    // Glossy eyes
-    sprite.eyes.forEach(([ex, ey]) => {
+    eyes.forEach(([ex, ey]) => {
       const rx = 2 + ex * 1.5;
       const ry = 2.4 + ey * 1.5;
       rects += `<rect x="${rx.toFixed(2)}" y="${ry.toFixed(2)}" width="1.5" height="1.5" fill="#172024"/>`;
       rects += `<rect x="${(rx + 0.22).toFixed(2)}" y="${(ry + 0.22).toFixed(2)}" width="0.45" height="0.45" fill="rgba(255,255,248,0.85)"/>`;
     });
-    // Pixel bulb when needs-you (authentic BULB motif from PixelMascot.tsx)
+    return rects;
+  }
+
+  function pixelMascotSvg(name, color, size = 30, status = "idle", animate = false) {
+    const sprite = MASCOT_SPRITES[name] || MASCOT_SPRITES.ghost;
+    const isAnimated = Boolean(animate || status === "working");
+    const restBody = buildMascotFrameRects(sprite.rest, sprite.eyes.rest, color);
+    const bodyHtml = isAnimated
+      ? `<g class="mascot-frame-rest">${restBody}</g><g class="mascot-frame-talk">${buildMascotFrameRects(sprite.talk, sprite.eyes.talk, color)}</g>`
+      : restBody;
+
+    // Pixel lightbulb when needs-you (authentic BULB motif from PixelMascot.tsx)
     let bulb = "";
     if (status === "needs-you") {
-      bulb = `<g transform="translate(11.6, 0.2) scale(0.88)">
+      bulb = `<g class="mascot-bulb-glow"><g transform="translate(11.6, 0.2) scale(0.88)">
         <rect x="1" y="0" width="2" height="1" fill="#FFF3B0"/>
         <rect x="0" y="1" width="1" height="1" fill="#FFF3B0"/>
         <rect x="1" y="1" width="3" height="1" fill="#FFD24A"/>
         <rect x="0" y="2" width="4" height="1" fill="#FFD24A"/>
         <rect x="1" y="3" width="2" height="1" fill="#F29A1F"/>
         <rect x="1" y="4" width="2" height="0.9" fill="#8C8680"/>
-      </g>`;
+      </g></g>`;
     }
-    return `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges">${rects}${bulb}</svg>`;
+    return `<svg${isAnimated ? ` class="mascot-animated"` : ""} width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges">${bodyHtml}${bulb}</svg>`;
   }
 
   function quotaRingSvg(pct, size = 15, isAmber = false) {
@@ -5458,7 +5980,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       drawerOpen: false,
       activeSheet: null, // null | agents | models | diff | commit | settings | monoProfile | monoDoc
       popover: null, // null | worktree | attach | siblings | txMore | drawerHost | newMono
-      transcriptLedge: null, // Rule of One: null | changes | context | btw | slash
+      transcriptLedge: null, // Rule of One: null | changes | context | btw | slash | quickModels
 
       // MonoCode Native telemetry & controls
       shelfStatus: "active", // active | kept | undone
@@ -5469,9 +5991,6 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       cacheHitSession: 68,
       cacheExpiresSec: 252, // 4m 12s live ticking countdown
       subagentElapsedSec: 74, // 1m 14s live ticking clock
-      keepAwakeMode: "agents", // off | agents | 1h | 2h | 4h | always
-      keepAwakePickerOpen: false,
-      settingsKeepAwakeOpen: false,
 
       // /btw isolated side-question threads (btw.rs)
       btwModel: "Haiku 5", // Haiku 5 | Gemini 4 Flash
@@ -5753,7 +6272,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         },
       ],
 
-      // Orchestrated child agents on sess-1
+      // Orchestrated child agents on sess-1 (matches AgentsDock.tsx: 1 needs you · 1 working · 1 done + 2 past)
       agents: [
         {
           id: "ag-api",
@@ -5761,6 +6280,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           harness: "codex",
           model: "Codex 5.4",
           status: "blocked", // blocked | working | done | stopped
+          archived: false,
           step: "Run scoped mobile verification tests",
           command: "npm run test:changed -- --fast",
           updated: "Now",
@@ -5775,6 +6295,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           harness: "antigravity",
           model: "Gemini 4 Neon",
           status: "working",
+          archived: false,
           step: "Refining UsageDeck platinum ramp",
           command: null,
           updated: "Now",
@@ -5787,11 +6308,12 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           id: "ag-audit",
           name: "audit-mobile",
           harness: "claude",
-          model: "Claude Sonnet 5.5",
+          model: "Sonnet 5.5",
           status: "done",
+          archived: false,
           step: "Verified safe area & iPad 740pt split",
           command: null,
-          updated: "4m ago",
+          updated: "4m",
           messages: [
             { role: "user", text: "Verify WorkspaceLayout 740pt breakpoint and bottom composer clearance." },
             { role: "assistant", toolSummary: "Audited 4 screens · 0 overlaps found", toolSteps: [{ verb: "read", detail: "mobile/src/features/workspace/WorkspaceLayout.tsx" }], bodyHtml: `Confirmed persistent 260pt sidebar engages cleanly at 740pt width and floating quota pill clears the composer pill with zero collision.`, metrics: "6.4k tok · 8.0s · 18:00" },
@@ -5803,12 +6325,28 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           harness: "deepseek",
           model: "DeepSeek V4.1",
           status: "stopped",
-          step: "Stopped by user after snapshot capture",
+          archived: true,
+          step: "Stopped after baseline snapshot capture",
           command: null,
-          updated: "11m ago",
+          updated: "11m",
           messages: [
             { role: "user", text: "Diff CSS border luminance between Bento and Frameless presets." },
             { role: "assistant", toolSummary: "Captured baseline · Stopped", toolSteps: [], bodyHtml: `Baseline specular border tokens logged before stop signal.`, metrics: "1.9k tok · 17:53" },
+          ],
+        },
+        {
+          id: "ag-sweep",
+          name: "token-sweep",
+          harness: "claude",
+          model: "Haiku 5",
+          status: "done",
+          archived: true,
+          step: "Verified tabular-nums across telemetry cards",
+          command: null,
+          updated: "18m",
+          messages: [
+            { role: "user", text: "Verify font-variant-numeric tabular-nums across UsageDeck and SessionCard." },
+            { role: "assistant", toolSummary: "Audited 18 numeric counters · 0 jitter", toolSteps: [], bodyHtml: `Confirmed all quota percentages, timestamps, and diffstat counters lock cleanly to tabular figures.`, metrics: "1.4k tok · 17:46" },
           ],
         },
       ],
@@ -6101,15 +6639,22 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     return { files, add, del };
   }
 
-  const BRAILLE_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+  function compactModelLabel(mod) {
+    const map = {
+      "claude-opus-5.5": "Opus 5.5",
+      "claude-sonnet-5.5": "Sonnet 5.5",
+      "claude-haiku-5": "Haiku 5",
+      "codex-5.4": "Codex 5.4",
+      "codex-5.4-mini": "Codex Mini",
+      "gemini-4-neon": "Gemini 4",
+      "gemini-4-flash": "Gemini Flash",
+      "deepseek-v4.1": "DeepSeek",
+      "deepseek-r2": "DeepSeek R2",
+    };
+    return map[mod.id] || mod.name;
+  }
 
-  const KEEP_AWAKE_MODES = [
-    { id: "agents", tile: "Agents", name: "While agents work", icon: "sparkles" },
-    { id: "1h", tile: "1 h", name: "For 1 hour", icon: "clock" },
-    { id: "2h", tile: "2 h", name: "For 2 hours", icon: "clock" },
-    { id: "4h", tile: "4 h", name: "For 4 hours", icon: "clock" },
-    { id: "always", tile: "Always", name: "Until turned off", icon: "infinity" },
-  ];
+  const BRAILLE_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
   const SLASH_COMMANDS = [
     { cmd: "/btw", title: "Side question", desc: "Isolated thread", hint: "isolated" },
@@ -6378,7 +6923,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         { verb: "read", detail: "mobile/src/ui/theme.ts" },
         { verb: "plan", detail: `Scoped response for "${promptText.slice(0, 34)}"` },
       ],
-      bodyHtml: `<span class="shimmer-label">Thinking…</span>`,
+      bodyHtml: `<span class="mc-shimmer">Thinking…</span>`,
       workDuration: null,
       cacheNote: "94% cached",
       metrics: "2.1k tok · $0.01 · Just now",
@@ -6395,14 +6940,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     const speedReadings = ["78.4 tok/s", "86.9 tok/s", "91.4 tok/s"];
     let step = 0;
 
-    // Fast braille spinner + smooth live tok/s & elapsed progression settling into "Worked for 4s · 91.4 tok/s"
-    const spinTimer = setInterval(() => {
-      replyMsg.spinnerIdx = (replyMsg.spinnerIdx + 1) % BRAILLE_FRAMES.length;
-      document.querySelectorAll("[data-live-spinner='stream']").forEach((el) => {
-        el.textContent = BRAILLE_FRAMES[replyMsg.spinnerIdx];
-      });
-    }, 90);
-
+    // Smooth live tok/s & elapsed progression settling into "Worked for 4s · 91.4 tok/s"
     const tick = setInterval(() => {
       step++;
       replyMsg.elapsedSec = Math.min(4, step + 1);
@@ -6413,7 +6951,6 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         scrollTranscriptBottom();
       } else {
         clearInterval(tick);
-        clearInterval(spinTimer);
         replyMsg.streaming = false;
         replyMsg.workDuration = "4s";
         replyMsg.liveSpeed = "91.4 tok/s";
@@ -6493,6 +7030,68 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     `;
   }
 
+  // Origin-anchored floating QuickModelTray popover (QuickModelTray.tsx) on long-press / right-click
+  function renderQuickModelTray() {
+    const activeMod = currentModel();
+    const quickIds = [...state.favorites];
+    if (!quickIds.includes(activeMod.id)) quickIds.unshift(activeMod.id);
+    if (quickIds.length < 4) {
+      for (const m of MODEL_CATALOG) {
+        if (!quickIds.includes(m.id)) quickIds.push(m.id);
+        if (quickIds.length >= 4) break;
+      }
+    }
+    const quickModels = quickIds
+      .slice(0, 4)
+      .map((id) => MODEL_CATALOG.find((m) => m.id === id))
+      .filter(Boolean);
+
+    return `
+      <div class="quick-model-tray" id="quickModelTray" role="dialog" aria-label="Quick model switch">
+        <div class="qmt-header">
+          <span class="qmt-eyebrow">Quick Switch</span>
+          <button class="qmt-all-btn pressable" type="button" data-action="open-models">
+            <span>All models</span>
+            ${ICONS.chevRight}
+          </button>
+        </div>
+        <div class="qmt-list">
+          ${quickModels.map((m) => {
+            const isSel = m.id === state.modelId;
+            const isStar = state.favorites.includes(m.id);
+            return `
+              <button class="qmt-row pressable ${isSel ? "selected" : ""}" type="button" data-action="quick-pick-model" data-id="${m.id}">
+                <span class="qmt-logo-box">${providerBadgeHtml(m.harness, 18)}</span>
+                <span class="qmt-row-text">
+                  <span class="qmt-row-title">
+                    <span>${escapeHtml(m.fullName)}</span>
+                    ${isStar ? `<span style="color:var(--amber);display:inline-flex">${ICONS.starFill}</span>` : ""}
+                  </span>
+                  <span class="qmt-row-sub tabular">${escapeHtml(m.provider)} · ${m.ctx} ctx${m.supportsFast ? " · Fast" : ""}</span>
+                </span>
+                ${isSel ? `<span style="color:var(--emerald);display:inline-flex;flex-shrink:0">${ICONS.check}</span>` : ""}
+              </button>
+            `;
+          }).join("")}
+        </div>
+        <div class="qmt-effort-section">
+          <span class="qmt-effort-label">Reasoning effort</span>
+          <div class="qmt-effort-row" role="radiogroup" aria-label="Reasoning effort">
+            ${activeMod.efforts.map((ev) => {
+              const meta = EFFORT_LABELS[ev] || { short: ev, full: ev, warm: null };
+              const active = state.effort === ev;
+              return `
+                <button type="button" class="qmt-effort-chip pressable ${active ? "active" : ""} ${meta.warm ? "warm-" + meta.warm : ""}" data-action="quick-set-effort" data-effort="${ev}">
+                  ${escapeHtml(meta.short)}
+                </button>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderComposer({ showContext = true, orchestratorActive = false } = {}) {
     const mod = currentModel();
     const eff = EFFORT_LABELS[state.effort] || { short: state.effort, full: state.effort, warm: null };
@@ -6502,6 +7101,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     const hasDraft = state.composerDraft.trim().length > 0 || state.composerAttachments.length > 0;
     const fullAccess = state.accessMode === "full-access";
     const slashOpen = state.transcriptLedge === "slash";
+    const quickModelsOpen = state.transcriptLedge === "quickModels";
     const ctxRatio = state.contextUsedK / state.contextWindowK;
     const ctxPct = Math.round(ctxRatio * 100);
     const accessShort = state.accessMode === "full-access"
@@ -6548,6 +7148,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     return `
       <div class="composer-shell ${expanded ? "expanded" : ""}" id="composerShell">
         ${state.screen !== "transcript" && state.transcriptLedge === "context" ? renderContextPopover() : ""}
+        ${quickModelsOpen ? renderQuickModelTray() : ""}
         ${slashOpen ? `
           <div class="slash-popover" role="listbox" aria-label="Slash commands and skills">
             <div class="pop-label">Slash Commands · Skills</div>
@@ -6621,11 +7222,16 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             id="composerInput"
             class="composer-input"
             rows="${expanded ? 2 : 1}"
-            placeholder="${!host.online ? `Reconnecting to ${host.noun}…` : "Ask, build, / for skills..."}"
+            placeholder="${!host.online ? `Reconnecting…` : "Ask, build..."}"
           >${escapeHtml(state.composerDraft)}</textarea>
 
-          <!-- Collapsed subtle / Skills trigger -->
-          <button class="composer-slash-btn composer-collapsed-btn pressable ${slashOpen ? "active" : ""}" type="button" data-action="toggle-slash-pop" title="Slash commands and skills" aria-label="Slash commands">/</button>
+          <!-- Collapsed Inline Model Selector Pill (tap: Model Deck, long-press/right-click: QuickModelTray) -->
+          <button id="composerInlineModel" class="composer-inline-model composer-collapsed-btn pressable ${fullAccess ? "full-access" : ""}" type="button" data-action="open-models" aria-label="Model: ${escapeHtml(mod.fullName)}" title="Tap for Model Deck · Hold or right-click for Quick Switch">
+            ${providerBadgeHtml(mod.harness, 14)}
+            <span class="composer-inline-model-name">${escapeHtml(compactModelLabel(mod))}</span>
+            ${state.fastMode && mod.supportsFast ? `<span style="color:var(--amber);display:inline-flex;margin-left:-1px">${ICONS.bolt}</span>` : ""}
+            ${fullAccess ? `<span class="dot-ind amber" style="width:5px;height:5px"></span>` : ""}
+          </button>
 
           <!-- Collapsed Trailing Mic / Send -->
           <button class="composer-round composer-collapsed-btn pressable ${hasDraft ? "primary" : ""} ${!host.online && hasDraft ? "disabled" : ""}" type="button"
@@ -6792,75 +7398,75 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         </div>
       </div>
 
-      <!-- Bottom Telemetry Stack + Morphing Composer + Floating Quota Pill -->
+      <!-- Calm 3-Layer Bottom Stack: NowWorking Pill -> Resting Composer -> Floating UsageStrip -->
       <div class="bottom-dock">
-        ${state.pendingApproval && !composerIsOpen ? `
-          <button class="urgent-capsule pressable" type="button" data-action="review-approval-from-home">
-            <span class="urgent-capsule-left">
-              <span class="dot-ind amber"></span>
-              <span class="urgent-capsule-text">1 needs approval · api-refactor</span>
-            </span>
-            <span class="urgent-capsule-cta">Review ${ICONS.chevRight}</span>
-          </button>
-        ` : ""}
-
-        ${nwCur && !composerIsOpen ? `
-          <div class="now-working-stack">
-            ${state.nowWorkingExpanded && working.length > 1 ? `
-              <div class="mini-pills-list">
-                ${working.map((s) => `
-                  <div class="mini-pill">
-                    <div class="nw-art" style="width:28px;height:28px">${providerBadgeHtml(s.harness, 18)}</div>
-                    <button class="nw-copy" type="button" data-action="open-session" data-id="${s.id}">
-                      <div class="nw-title">${escapeHtml(s.title)}</div>
-                      <div class="nw-sub">${escapeHtml(s.model)} · ${escapeHtml(s.branch)}</div>
-                    </button>
-                    <button class="nw-btn pressable" type="button" data-action="stop-working" data-id="${s.id}" aria-label="Stop session">
-                      <span class="stop-sq"></span>
-                    </button>
-                  </div>
-                `).join("")}
-              </div>
-            ` : ""}
-
-            <div class="now-working-pill">
-              <div class="nw-art">${providerBadgeHtml(nwCur.harness, 20)}</div>
-              <button class="nw-copy" type="button" data-action="toggle-now-working">
-                <div class="nw-title">${escapeHtml(nwCur.title)}</div>
-                <div class="nw-sub tabular">
-                  <span style="color:var(--emerald);font-weight:600">${nwIdx + 1} of ${working.length}</span>
-                  <span>·</span>
-                  <span>${nwCur.orchestration ? `${nwCur.orchestration.total} agents` : nwCur.model}</span>
-                  ${working.length > 1 ? `<span>· ${state.nowWorkingExpanded ? "Fold" : "Expand"}</span>` : ""}
-                </div>
-              </button>
-              <div class="nw-actions">
-                <button class="nw-btn pressable" type="button" data-action="stop-working" data-id="${nwCur.id}" title="Stop active session" aria-label="Stop">
-                  <span class="stop-sq"></span>
-                </button>
-                ${working.length > 1 ? `
-                  <button class="nw-btn pressable" type="button" data-action="skip-working" title="Next working session" aria-label="Next">
-                    ${ICONS.skip}
-                  </button>
-                ` : ""}
-              </div>
-            </div>
-          </div>
-        ` : ""}
-
-        ${!composerIsOpen && !state.dictating ? (() => {
-          const mod = currentModel();
-          const eff = EFFORT_LABELS[state.effort] || { short: state.effort, warm: null };
-          const fullAccess = state.accessMode === "full-access";
+        ${nwCur && !composerIsOpen ? (() => {
+          const frontNeeds = nwCur.id === "sess-1" ? state.pendingApproval : Boolean(nwCur.waiting);
+          const frontShortModel = nwCur.model.replace(/^Claude\s+/, "");
           return `
-            <div class="composer-cue-row">
-              <button class="composer-context-cue pressable ${fullAccess ? "full-access" : ""}" type="button" data-action="open-models" aria-label="Active model configuration">
-                ${providerBadgeHtml(mod.harness, 13)}
-                <span>${escapeHtml(mod.name)} <span class="${eff.warm ? "model-chip-effort warm-" + eff.warm : ""}">· ${escapeHtml(eff.short.toLowerCase())}</span></span>
-                ${state.fastMode ? `<span style="color:var(--amber);display:inline-flex">${ICONS.bolt}</span>` : ""}
-                ${fullAccess ? `<span class="dot-ind amber" style="width:5.5px;height:5.5px"></span>` : ""}
-                <span style="opacity:0.65;display:inline-flex">${ICONS.chevDown}</span>
-              </button>
+            <div class="now-working-stack">
+              ${state.nowWorkingExpanded && working.length > 1 ? `
+                <div class="mini-pills-list">
+                  ${working.map((s, idx) => {
+                    const sNeeds = s.id === "sess-1" ? state.pendingApproval : Boolean(s.waiting);
+                    const sModel = s.model.replace(/^Claude\s+/, "");
+                    const delayMs = (working.length - 1 - idx) * 45;
+                    return `
+                      <div class="mini-pill" style="animation-delay:${delayMs}ms">
+                        <div class="mini-art">
+                          ${providerBadgeHtml(s.harness, 18)}
+                          <span class="mini-dot ${sNeeds ? "caution" : ""}" aria-hidden="true"></span>
+                        </div>
+                        <button class="nw-copy" type="button" data-action="open-session" data-id="${s.id}">
+                          <div class="nw-title" style="font-size:13.5px">${escapeHtml(s.title)}</div>
+                          <div class="nw-sub">
+                            ${sNeeds
+                              ? `<span class="nw-sub-text caution">Needs approval · api-refactor</span>`
+                              : `<span class="mc-spinner">⠋</span><span class="nw-sub-text mc-shimmer">${s.orchestration ? `${s.orchestration.total} agents · ` : ""}${escapeHtml(sModel)}</span>`
+                            }
+                          </div>
+                        </button>
+                        ${s.orchestration ? `
+                          <button class="mini-agents-chip pressable ${sNeeds ? "caution" : ""}" type="button" data-action="open-home-agents" data-id="${s.id}" aria-label="Open Agents panel">
+                            ${ICONS.agents}
+                            <span class="tabular">${s.orchestration.total}</span>
+                          </button>
+                        ` : ""}
+                        <button class="nw-control-hit pressable" type="button" data-action="stop-working" data-id="${s.id}" aria-label="Stop session">
+                          <span class="nw-stop-sq"></span>
+                        </button>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+              ` : ""}
+
+              <div class="now-working-pill ${frontNeeds ? "is-caution" : ""}">
+                <div class="nw-art">
+                  <span class="nw-ring ${frontNeeds ? "caution" : ""}" aria-hidden="true"></span>
+                  ${providerBadgeHtml(nwCur.harness, 22)}
+                </div>
+                <button class="nw-copy" type="button" data-action="toggle-now-working">
+                  <div class="nw-title">${escapeHtml(nwCur.title)}</div>
+                  <div class="nw-sub">
+                    ${frontNeeds
+                      ? `<span class="nw-sub-text caution">Needs you · api-refactor</span>`
+                      : `<span class="mc-spinner">⠋</span><span class="nw-sub-text mc-shimmer">${nwCur.orchestration ? `${nwCur.orchestration.total} agents · ` : ""}${escapeHtml(frontShortModel)}</span>`
+                    }
+                    ${working.length > 1 ? `<span class="nw-pos tabular">${nwIdx + 1} of ${working.length}</span>` : ""}
+                  </div>
+                </button>
+                <div class="nw-actions">
+                  <button class="nw-control-hit pressable" type="button" data-action="stop-working" data-id="${nwCur.id}" title="Stop active session" aria-label="Stop">
+                    <span class="nw-stop-sq"></span>
+                  </button>
+                  ${working.length > 1 ? `
+                    <button class="nw-skip-hit pressable" type="button" data-action="skip-working" title="Next working session" aria-label="Next">
+                      ${ICONS.skip}
+                    </button>
+                  ` : ""}
+                </div>
+              </div>
             </div>
           `;
         })() : ""}
@@ -6943,7 +7549,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
                     const statusHtml = isNeeds
                       ? `<span class="session-status amber"><span class="dot-ind amber" style="width:6px;height:6px"></span>${s.waiting === "question" ? "Needs answer" : "Needs approval"}</span>`
                       : isWork
-                        ? `<span class="session-status emerald"><span class="braille-spinner" data-live-spinner="session">⠋</span>${s.orchestration ? `${s.orchestration.running} working` : "Working"}</span>`
+                        ? `<span class="session-status emerald"><span class="mc-spinner">⠋</span><span class="mc-shimmer">${s.orchestration ? `${s.orchestration.running} working` : "Working"}</span></span>`
                         : `<span class="session-status muted tabular">${escapeHtml(s.updatedLabel)}</span>`;
                     const actionsOpen = state.sessionActionsRowId === s.id;
                     const diffAdd = s.id === "sess-1" ? getTotalChangedSummary().add : (s.diff?.add || 0);
@@ -7025,7 +7631,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     const host = currentHostInfo();
     const messages = child ? child.messages : sess.messages;
     const liveAgents = sess.id === "sess-1" ? getLiveAgentsForLead() : [];
-    const totalAgents = sess.id === "sess-1" ? state.agents.length : (sess.orchestration?.total || 0);
+    const totalAgents = sess.id === "sess-1" ? state.agents.filter((a) => !a.archived).length : (sess.orchestration?.total || 0);
     const hasApprovalHere = state.pendingApproval && (sess.id === "sess-1" && (isLead || child?.id === "ag-api"));
     const needsCount = state.pendingApproval && sess.id === "sess-1" ? 1 : 0;
     const workingCount = liveAgents.filter((a) => a.status === "working").length;
@@ -7113,7 +7719,6 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             const toolOpen = Boolean(m.toolOpen);
             const updateOpen = Boolean(m.agentNoticeOpen);
             const metricsOpen = Boolean(m.metricsExpanded);
-            const spinnerChar = BRAILLE_FRAMES[(m.spinnerIdx || 0) % BRAILLE_FRAMES.length];
             return `
               <div class="assistant-block">
                 ${m.toolSummary ? `
@@ -7187,8 +7792,8 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
                 ${m.streaming ? `
                   <div class="work-receipt-row">
                     <span class="work-receipt-btn" style="cursor:default">
-                      <span class="braille-spinner" data-live-spinner="stream">${spinnerChar}</span>
-                      <span class="tabular" style="color:var(--text-secondary)">Working · ${m.elapsedSec || 1}s</span>
+                      <span class="mc-spinner">⠋</span>
+                      <span class="tabular mc-shimmer">Working · ${m.elapsedSec || 1}s</span>
                     </span>
                     <span class="live-speed-badge streaming tabular">${escapeHtml(m.liveSpeed || "82.4 tok/s")}</span>
                   </div>
@@ -7427,7 +8032,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
                   <div style="display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--text-muted)">
                     ${providerBadgeHtml(modelHarness, 13)}
                     <span>${escapeHtml(state.btwModel)}</span>
-                    ${msg.streaming ? `<span class="braille-spinner">${BRAILLE_FRAMES[(msg.spinnerIdx || 0) % BRAILLE_FRAMES.length]}</span>` : ""}
+                    ${msg.streaming ? `<span class="mc-spinner">⠋</span>` : ""}
                   </div>
                   <div>${escapeHtml(msg.text || "Thinking…")}</div>
                 </div>
@@ -7862,7 +8467,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           ${pixelMascotSvg(mono.mascot, mono.color, 32, mono.status)}
           <div style="min-width:0">
             <div class="tx-title" style="text-align:left">${escapeHtml(mono.name)}</div>
-            <div class="tx-sub" style="text-align:left;color:${mono.status === "needs-you" ? "var(--amber)" : "var(--text-muted)"}">${statusText}</div>
+            <div class="tx-sub" style="text-align:left;color:${mono.status === "needs-you" ? "var(--amber)" : "var(--text-muted)"}">${mono.status === "working" ? `<span class="mc-shimmer">${statusText}</span>` : statusText}</div>
           </div>
         </div>
 
@@ -7932,66 +8537,6 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     `;
   }
 
-  // Shared MonoCode Native KeepAwake Host Control (keep_awake.rs) for Drawer, iPad Sidebar & Settings
-  function renderKeepAwakeControl(scope) {
-    const isOff = state.keepAwakeMode === "off";
-    const meta = KEEP_AWAKE_MODES.find((m) => m.id === state.keepAwakeMode);
-    const open = scope === "settings" ? state.settingsKeepAwakeOpen : state.keepAwakePickerOpen;
-    const workingCount = getWorkingSessions().length;
-    const chipText = isOff ? "Keep Awake · Off" : `Awake · ${meta ? meta.tile : "Agents"}`;
-    const heroTitle = isOff ? "Sleeping normally" : "Awake";
-    const heroSub = isOff
-      ? "Host follows system sleep schedule"
-      : state.keepAwakeMode === "agents"
-        ? (workingCount > 0 ? `While agents work · ${workingCount} active` : "While agents work · Ready")
-        : meta ? meta.name : "While agents work";
-    const toggleAction = scope === "settings" ? "toggle-settings-keepawake" : "toggle-drawer-keepawake";
-
-    return `
-      <div class="${scope === "settings" ? "" : "ka-strip"}">
-        <button class="ka-chip pressable ${!isOff ? "active" : ""}" type="button" data-action="${toggleAction}" aria-expanded="${open}">
-          <span class="ka-chip-left">
-            <span style="display:inline-flex;color:${!isOff ? "var(--mc-diff-add)" : "var(--text-muted)"}">${ICONS.sparkles}</span>
-            <span>${escapeHtml(chipText)}</span>
-          </span>
-          <span class="ka-chip-right tabular">
-            ${!isOff && state.keepAwakeMode === "agents" && workingCount > 0 ? `<span>${workingCount} working</span>` : ""}
-            <span>${open ? ICONS.chevUp : ICONS.chevDown}</span>
-          </span>
-        </button>
-
-        ${open ? `
-          <div class="ka-picker-card" role="dialog" aria-label="Keep host awake mode">
-            <div class="ka-hero">
-              <div style="min-width:0">
-                <div class="ka-hero-title">${heroTitle}</div>
-                <div class="ka-hero-sub">${escapeHtml(heroSub)}</div>
-              </div>
-              <button class="ios-switch ${!isOff ? "on" : ""}" type="button" data-action="toggle-keepawake-power" role="switch" aria-checked="${!isOff}" aria-label="Toggle Keep Awake"></button>
-            </div>
-
-            <div class="ka-tiles-grid" role="radiogroup" aria-label="Keep awake duration">
-              ${KEEP_AWAKE_MODES.map((m) => {
-                const sel = state.keepAwakeMode === m.id;
-                return `
-                  <button type="button" class="ka-tile pressable ${sel ? "active" : ""}" data-action="set-keepawake-mode" data-mode="${m.id}" aria-label="${m.name}">
-                    <span style="display:inline-flex">${ICONS[m.icon]}</span>
-                    <span>${m.tile}</span>
-                  </button>
-                `;
-              }).join("")}
-            </div>
-
-            <div class="ka-foot-row">
-              <span>${escapeHtml(currentHostInfo().name)} · idle sleep guard</span>
-              ${!isOff ? `<button type="button" style="color:var(--text-muted);font-weight:600" data-action="set-keepawake-mode" data-mode="off">Turn off</button>` : `<span>Off</span>`}
-            </div>
-          </div>
-        ` : ""}
-      </div>
-    `;
-  }
-
   /* ========================================================================
      6. WORKSPACE DRAWER / IPAD PERSISTENT SIDEBAR
      ======================================================================== */
@@ -8046,8 +8591,6 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           ` : ""}
         </div>
 
-        ${renderKeepAwakeControl("drawer")}
-
         <div class="drawer-filters">
           ${["all", "unread", "working"].map((f) => `
             <button class="filter-pill pressable ${state.drawerFilter === f ? "active" : ""}" style="height:26px;font-size:11.5px;padding:0 10px" type="button" data-action="set-drawer-filter" data-filter="${f}">
@@ -8084,7 +8627,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
                       <span class="drawer-row-time tabular">${escapeHtml(m.lastTime)}</span>
                     </div>
                     <div class="drawer-row-top">
-                      <span class="drawer-row-sub ${m.status === "needs-you" ? "amber" : ""} ${m.status === "working" ? "shimmer-label" : ""}">${escapeHtml(m.lastLine)}</span>
+                      <span class="drawer-row-sub ${m.status === "needs-you" ? "amber" : ""} ${m.status === "working" ? "mc-shimmer" : ""}">${escapeHtml(m.lastLine)}</span>
                       ${m.unread ? `<span class="unread-dot"></span>` : ""}
                     </div>
                   </div>
@@ -8098,9 +8641,10 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
             ${filteredProjects.map((p) => {
               const isAct = state.activeProjectId === p.id && state.screen !== "mono";
               const needsCaution = p.id === "monocode" && state.pendingApproval;
+              const isProjWorking = Boolean(p.busy && state.agentsWorking);
               return `
                 <div class="drawer-row ${isAct ? "active" : ""}" data-action="select-project" data-id="${p.id}">
-                  <div class="drawer-mascot-slot">${pixelMascotSvg(p.mascot, p.color, 26, "idle")}</div>
+                  <div class="drawer-mascot-slot">${pixelMascotSvg(p.mascot, p.color, 26, "idle", isProjWorking)}</div>
                   <div class="drawer-row-body">
                     <div class="drawer-row-top">
                       <span class="drawer-row-name">${escapeHtml(p.name)}</span>
@@ -8153,7 +8697,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     }
 
     const prevScroll = lastRenderedSheet === state.activeSheet
-      ? (backdrop.querySelector(".sheet-scroll")?.scrollTop || 0)
+      ? (backdrop.querySelector(".sheet-scroll, .ap-scroll")?.scrollTop || 0)
       : 0;
 
     let innerHtml = "";
@@ -8166,53 +8710,106 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     else if (state.activeSheet === "monoDoc") innerHtml = renderMonoDocSheet();
 
     backdrop.innerHTML = innerHtml;
-    const sc = backdrop.querySelector(".sheet-scroll");
+
+    // Position floating AgentsPanelModal exactly 10px above Composer pill (AgentsDock.tsx FLOATING_GAP = 10)
+    if (state.activeSheet === "agents") {
+      const panel = document.getElementById("agentsFloatingPanel");
+      const composer = document.getElementById("composerShell");
+      const screenEl = document.getElementById("deviceScreen");
+      if (panel && composer && screenEl) {
+        const sRect = screenEl.getBoundingClientRect();
+        const cRect = composer.getBoundingClientRect();
+        const bottomPx = Math.round(sRect.bottom - cRect.top + 10);
+        if (bottomPx >= 64 && bottomPx <= 240) {
+          panel.style.bottom = `${bottomPx}px`;
+        }
+      }
+    }
+
+    const sc = backdrop.querySelector(".sheet-scroll, .ap-scroll");
     if (sc && prevScroll > 0) sc.scrollTop = prevScroll;
     lastRenderedSheet = state.activeSheet;
     requestAnimationFrame(() => backdrop.classList.add("open"));
   }
 
+  // Floating Half-Screen All-4-Corners 30px Liquid Glass AgentsPanelModal (exact AgentsDock.tsx architecture)
   function renderAgentsSheet() {
     const host = currentHostInfo();
-    const needsAgents = state.agents.filter((a) => a.id === "ag-api" && state.pendingApproval);
-    const workingAgents = state.agents.filter((a) => a.id === "ag-ui" && state.agentsWorking && a.status === "working");
-    const pastAgents = state.agents.filter((a) => !needsAgents.includes(a) && !workingAgents.includes(a));
+    const needsAgents = state.agents.filter((a) => !a.archived && a.id === "ag-api" && state.pendingApproval);
+    const workingAgents = state.agents.filter((a) => !a.archived && a.status === "working" && state.agentsWorking);
+    const doneAgents = state.agents.filter((a) => !a.archived && !needsAgents.includes(a) && !workingAgents.includes(a));
+    const pastAgents = state.agents.filter((a) => a.archived);
+
+    const summaryParts = [];
+    if (needsAgents.length > 0) summaryParts.push(`<span class="caution">${needsAgents.length} needs you</span>`);
+    if (workingAgents.length > 0) summaryParts.push(`<span>${workingAgents.length} working</span>`);
+    if (doneAgents.length > 0) summaryParts.push(`<span>${doneAgents.length} done</span>`);
+    const summaryHtml = summaryParts.length > 0
+      ? summaryParts.join(` <span style="opacity:0.45">·</span> `)
+      : `<span>All caught up</span>`;
 
     return `
-      <div class="sheet-panel half" data-sheet-body="true">
-        <div class="sheet-handle"></div>
-        <div class="sheet-header">
-          <div style="display:flex;align-items:center;gap:8px;min-width:0">
-            <span class="sheet-title">Agents</span>
-            <span class="driver-pill"><span class="dot-ind emerald" style="width:6px;height:6px"></span>Autonomous on host</span>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px">
-            ${workingAgents.length > 0 ? `<button class="btn-secondary pressable" style="height:28px;font-size:11.5px" type="button" data-action="stop-all-agents">Stop All</button>` : ""}
-            <button class="circle-btn sm pressable" type="button" data-action="close-sheet" aria-label="Close">${ICONS.close}</button>
+      <div class="agents-floating-panel ${state.screen === "transcript" ? "above-transcript-composer" : ""}" id="agentsFloatingPanel" data-sheet-body="true" role="dialog" aria-label="Agents panel">
+        <div class="ap-top-highlight" aria-hidden="true"></div>
+
+        <!-- Floating Panel Header: Grabber + Circular Orchestrator Mark + Title/Summary + Collapse Chevron -->
+        <div class="ap-header-zone">
+          <div class="ap-grabber" aria-hidden="true"></div>
+          <div class="ap-header-row">
+            <div class="ap-header-left">
+              <div class="ap-orch-mark">${ICONS.agents}</div>
+              <div class="ap-title-stack">
+                <div class="ap-title">Agents</div>
+                <div class="ap-summary tabular">${summaryHtml}</div>
+              </div>
+            </div>
+            <button class="ap-collapse-btn pressable" type="button" data-action="close-sheet" aria-label="Collapse agents panel">
+              ${ICONS.chevDown}
+            </button>
           </div>
         </div>
 
-        <div class="sheet-scroll no-scroll">
+        <!-- Open-Glass Hairline-Divided Body (NO nested boxed cards!) -->
+        <div class="ap-scroll no-scroll">
           ${needsAgents.length > 0 ? `
-            <div>
-              <div class="agents-sec-lbl" style="color:var(--amber)">Needs You</div>
-              ${needsAgents.map((a) => `
-                <div class="agent-card">
-                  <div class="agent-card-top">
-                    <div class="agent-card-id">
-                      ${providerBadgeHtml(a.harness, 22)}
-                      <div>
-                        <div class="agent-card-name">${escapeHtml(a.name)} <span style="color:var(--text-muted);font-weight:500;font-size:12px">· ${escapeHtml(a.model)}</span></div>
-                        <div class="agent-card-sub" style="color:var(--amber)">Needs approval · shell</div>
+            <div class="ap-section">
+              <div class="ap-sec-head">
+                <span class="ap-sec-title caution">Needs you</span>
+                <span class="ap-sec-count tabular">${needsAgents.length}</span>
+              </div>
+              ${needsAgents.map((a, idx) => `
+                ${idx > 0 ? `<div class="ap-row-divider"></div>` : ""}
+                <div class="ap-row-wrap">
+                  <button class="ap-row-main" type="button" data-action="open-child-agent" data-id="${a.id}">
+                    <div class="ap-avatar">
+                      ${providerBadgeHtml(a.harness, 20)}
+                      <span class="ap-caution-beacon" aria-hidden="true"></span>
+                    </div>
+                    <div class="ap-row-info">
+                      <div class="ap-row-top">
+                        <span class="ap-row-name">${escapeHtml(a.name)}</span>
+                        <span class="ap-row-model">${escapeHtml(a.model)}</span>
+                        <span class="ap-row-time tabular">${escapeHtml(a.updated)}</span>
+                      </div>
+                      <div class="ap-row-sub">
+                        <span class="ap-row-sub-text"><span class="caution">Needs approval</span> · shell</span>
                       </div>
                     </div>
+                    <span style="color:var(--text-faint);display:inline-flex;flex-shrink:0">${ICONS.chevRight}</span>
+                  </button>
+                  <button class="ap-stop-hit pressable" type="button" data-action="stop-single-agent" data-id="${a.id}" title="Stop ${escapeHtml(a.name)}" aria-label="Stop ${escapeHtml(a.name)}">
+                    <span class="ap-stop-sq"></span>
+                  </button>
+                </div>
+                <div class="ap-resolution">
+                  <div class="ap-cmd-pill no-scroll">
+                    <span style="color:var(--text-muted);display:inline-flex;flex-shrink:0">${ICONS.terminal}</span>
+                    <span>${escapeHtml(a.command)}</span>
                   </div>
-                  <div class="approval-cmd" style="padding:7px 10px">${escapeHtml(a.command)}</div>
-                  <div class="agent-card-actions">
-                    <button class="btn-platinum pressable" style="height:28px;font-size:12px" type="button" data-action="approve-decision" data-decision="allow" ${!host.online ? "disabled" : ""}>Allow</button>
-                    <button class="btn-secondary pressable" style="height:28px;font-size:12px" type="button" data-action="approve-decision" data-decision="session" ${!host.online ? "disabled" : ""}>Session</button>
-                    <button class="btn-ghost pressable" style="height:28px;font-size:12px" type="button" data-action="approve-decision" data-decision="deny" ${!host.online ? "disabled" : ""}>Deny</button>
-                    <button class="btn-ghost pressable" style="margin-left:auto;height:28px;font-size:12px;color:var(--text-primary)" type="button" data-action="open-child-agent" data-id="${a.id}">Open thread →</button>
+                  <div class="ap-action-row">
+                    <button class="btn-ghost pressable" style="height:28px;font-size:11.5px;padding:0 9px" type="button" data-action="approve-decision" data-decision="deny" ${!host.online ? "disabled" : ""}>Deny</button>
+                    <button class="btn-secondary pressable" style="height:28px;font-size:11.5px;padding:0 10px" type="button" data-action="approve-decision" data-decision="session" ${!host.online ? "disabled" : ""}>Allow for session</button>
+                    <button class="btn-platinum pressable" style="height:28px;font-size:11.5px;padding:0 12px" type="button" data-action="approve-decision" data-decision="allow" ${!host.online ? "disabled" : ""}>Allow</button>
                   </div>
                 </div>
               `).join("")}
@@ -8220,52 +8817,116 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           ` : ""}
 
           ${workingAgents.length > 0 ? `
-            <div>
-              <div class="agents-sec-lbl" style="color:var(--emerald)">Working</div>
-              ${workingAgents.map((a) => `
-                <div class="agent-card">
-                  <div class="agent-card-top">
-                    <div class="agent-card-id">
-                      ${providerBadgeHtml(a.harness, 22)}
-                      <div>
-                        <div class="agent-card-name">${escapeHtml(a.name)} <span style="color:var(--text-muted);font-weight:500;font-size:12px">· ${escapeHtml(a.model)}</span></div>
-                        <div class="agent-card-sub shimmer-label">${escapeHtml(a.step)}</div>
+            <div class="ap-section">
+              <div class="ap-sec-head">
+                <span class="ap-sec-title">Working</span>
+                <span class="ap-sec-count tabular">${workingAgents.length}</span>
+              </div>
+              ${workingAgents.map((a, idx) => `
+                ${idx > 0 ? `<div class="ap-row-divider"></div>` : ""}
+                <div class="ap-row-wrap">
+                  <button class="ap-row-main" type="button" data-action="open-child-agent" data-id="${a.id}">
+                    <div class="ap-avatar">
+                      <span class="ap-breathing-ring" aria-hidden="true"></span>
+                      ${providerBadgeHtml(a.harness, 20)}
+                    </div>
+                    <div class="ap-row-info">
+                      <div class="ap-row-top">
+                        <span class="ap-row-name">${escapeHtml(a.name)}</span>
+                        <span class="ap-row-model">${escapeHtml(a.model)}</span>
+                        <span class="ap-row-time tabular">${escapeHtml(a.updated)}</span>
+                      </div>
+                      <div class="ap-row-sub">
+                        <span class="mc-spinner">⠋</span>
+                        <span class="ap-row-sub-text mc-shimmer">${escapeHtml(a.step)}</span>
                       </div>
                     </div>
-                    <div style="display:flex;gap:6px">
-                      <button class="btn-secondary pressable" style="height:28px;font-size:11.5px" type="button" data-action="stop-single-agent" data-id="${a.id}">Stop</button>
-                      <button class="btn-secondary pressable" style="height:28px;font-size:11.5px" type="button" data-action="open-child-agent" data-id="${a.id}">Open</button>
-                    </div>
-                  </div>
+                    <span style="color:var(--text-faint);display:inline-flex;flex-shrink:0">${ICONS.chevRight}</span>
+                  </button>
+                  <button class="ap-stop-hit pressable" type="button" data-action="stop-single-agent" data-id="${a.id}" title="Stop ${escapeHtml(a.name)}" aria-label="Stop ${escapeHtml(a.name)}">
+                    <span class="ap-stop-sq"></span>
+                  </button>
                 </div>
               `).join("")}
             </div>
           ` : ""}
 
-          <div>
-            <button class="tool-rail-toggle pressable" type="button" data-action="toggle-done-agents" style="width:100%;justify-content:space-between;padding:4px 2px">
-              <span class="agents-sec-lbl" style="margin:0">Done &amp; Past (${pastAgents.length})</span>
-              <span>${state.doneAgentsExpanded ? ICONS.chevDown : ICONS.chevRight}</span>
-            </button>
-            ${state.doneAgentsExpanded ? `
-              <div style="display:flex;flex-direction:column;gap:7px;margin-top:6px">
-                ${pastAgents.map((a) => `
-                  <div class="agent-card" style="padding:10px 12px;cursor:pointer" data-action="open-child-agent" data-id="${a.id}">
-                    <div class="agent-card-top">
-                      <div class="agent-card-id">
-                        ${providerBadgeHtml(a.harness, 20)}
-                        <div>
-                          <div class="agent-card-name">${escapeHtml(a.name)}</div>
-                          <div class="agent-card-sub">${escapeHtml(a.step)}</div>
-                        </div>
-                      </div>
-                      <span class="agent-card-sub tabular">${a.status === "done" ? "Done" : "Stopped"} · ${escapeHtml(a.updated)}</span>
-                    </div>
-                  </div>
-                `).join("")}
+          ${doneAgents.length > 0 ? `
+            <div class="ap-section">
+              <div class="ap-sec-head">
+                <span class="ap-sec-title">Done</span>
+                <span class="ap-sec-count tabular">${doneAgents.length}</span>
               </div>
-            ` : ""}
+              ${doneAgents.map((a, idx) => `
+                ${idx > 0 ? `<div class="ap-row-divider"></div>` : ""}
+                <div class="ap-row-wrap">
+                  <button class="ap-row-main" type="button" data-action="open-child-agent" data-id="${a.id}">
+                    <div class="ap-avatar">
+                      ${providerBadgeHtml(a.harness, 20)}
+                      <span class="ap-outcome-badge ${a.status === "stopped" ? "stopped" : ""}" aria-hidden="true">${a.status === "stopped" ? ICONS.minus : ICONS.check}</span>
+                    </div>
+                    <div class="ap-row-info">
+                      <div class="ap-row-top">
+                        <span class="ap-row-name">${escapeHtml(a.name)}</span>
+                        <span class="ap-row-model">${escapeHtml(a.model)}</span>
+                        <span class="ap-row-time tabular">${escapeHtml(a.updated)}</span>
+                      </div>
+                      <div class="ap-row-sub">
+                        <span class="ap-row-sub-text">${a.status === "stopped" ? "Stopped" : "Done"} · ${escapeHtml(a.step)}</span>
+                      </div>
+                    </div>
+                  </button>
+                  <button class="ap-close-pill pressable" type="button" data-action="close-done-agent" data-id="${a.id}">Close</button>
+                </div>
+              `).join("")}
+            </div>
+          ` : ""}
+
+          ${pastAgents.length > 0 ? `
+            <div>
+              <button class="ap-past-toggle pressable" type="button" data-action="toggle-done-agents" aria-expanded="${state.doneAgentsExpanded}">
+                <span class="tabular">${pastAgents.length} past ${pastAgents.length === 1 ? "agent" : "agents"}</span>
+                <span>${state.doneAgentsExpanded ? ICONS.chevDown : ICONS.chevRight}</span>
+              </button>
+              ${state.doneAgentsExpanded ? `
+                <div>
+                  ${pastAgents.map((a, idx) => `
+                    ${idx > 0 ? `<div class="ap-row-divider"></div>` : ""}
+                    <div class="ap-row-wrap">
+                      <button class="ap-row-main" type="button" data-action="open-child-agent" data-id="${a.id}">
+                        <div class="ap-avatar past">
+                          ${providerBadgeHtml(a.harness, 20)}
+                          <span class="ap-outcome-badge ${a.status === "stopped" ? "stopped" : ""}" aria-hidden="true">${a.status === "stopped" ? ICONS.minus : ICONS.check}</span>
+                        </div>
+                        <div class="ap-row-info">
+                          <div class="ap-row-top">
+                            <span class="ap-row-name" style="color:var(--text-secondary)">${escapeHtml(a.name)}</span>
+                            <span class="ap-row-model">${escapeHtml(a.model)}</span>
+                            <span class="ap-row-time tabular">${escapeHtml(a.updated)}</span>
+                          </div>
+                          <div class="ap-row-sub">
+                            <span class="ap-row-sub-text">${a.status === "stopped" ? "Stopped" : "Done"} · ${escapeHtml(a.step)}</span>
+                          </div>
+                        </div>
+                        <span style="color:var(--text-faint);display:inline-flex;flex-shrink:0">${ICONS.chevRight}</span>
+                      </button>
+                    </div>
+                  `).join("")}
+                </div>
+              ` : ""}
+            </div>
+          ` : ""}
+        </div>
+
+        <!-- Quiet Driver Footer pinned inside floating panel -->
+        <div class="ap-footer">
+          <div class="ap-driver-group">
+            <span class="dot-ind ${host.online ? "emerald" : "amber"}" style="width:6px;height:6px"></span>
+            <span>${host.online ? "Autonomous on host" : "Offline · Reconnecting"}</span>
           </div>
+          ${workingAgents.length > 0 ? `
+            <button class="ap-stop-all-btn pressable" type="button" data-action="stop-all-agents">Stop All</button>
+          ` : ""}
         </div>
       </div>
     `;
@@ -8517,7 +9178,6 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
               <button class="btn-secondary pressable" style="flex:1" type="button" data-action="reconnect-host">Reconnect</button>
               <button class="btn-secondary pressable" style="flex:1;color:#FCA5B0" type="button" data-action="disconnect-host">Disconnect</button>
             </div>
-            ${renderKeepAwakeControl("settings")}
           </div>
 
           <div>
@@ -8799,7 +9459,39 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
   /* ========================================================================
      9. LIVE INPUTS & TACTILE SCRUBBER DRAG BINDING
      ======================================================================== */
+  let inlineModelHoldTimer = null;
+  let suppressNextInlineModelClick = false;
+
   function bindLiveInputs() {
+    const inlineModelBtn = document.getElementById("composerInlineModel");
+    if (inlineModelBtn) {
+      inlineModelBtn.addEventListener("pointerdown", (e) => {
+        if (e.button === 2) return;
+        if (inlineModelHoldTimer) clearTimeout(inlineModelHoldTimer);
+        inlineModelHoldTimer = setTimeout(() => {
+          inlineModelHoldTimer = null;
+          suppressNextInlineModelClick = true;
+          setTranscriptLedge("quickModels");
+          renderContentPane();
+        }, 420);
+      });
+      const cancelHold = () => {
+        if (inlineModelHoldTimer) {
+          clearTimeout(inlineModelHoldTimer);
+          inlineModelHoldTimer = null;
+        }
+      };
+      inlineModelBtn.addEventListener("pointerup", cancelHold);
+      inlineModelBtn.addEventListener("pointerleave", cancelHold);
+      inlineModelBtn.addEventListener("pointercancel", cancelHold);
+      inlineModelBtn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        cancelHold();
+        setTranscriptLedge("quickModels");
+        renderContentPane();
+      });
+    }
+
     const ci = document.getElementById("composerInput");
     if (ci) {
       ci.addEventListener("focus", () => {
@@ -8994,9 +9686,11 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         state.popover = null;
         changed = true;
       }
-      if ((state.transcriptLedge === "context" || state.transcriptLedge === "slash")
+      if ((state.transcriptLedge === "context" || state.transcriptLedge === "slash" || state.transcriptLedge === "quickModels")
           && !e.target.closest(".context-popover-card")
-          && !e.target.closest(".slash-popover")) {
+          && !e.target.closest(".slash-popover")
+          && !e.target.closest(".quick-model-tray")
+          && !e.target.closest("#composerInlineModel")) {
         state.transcriptLedge = null;
         changed = true;
       }
@@ -9007,13 +9701,18 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
       return;
     }
 
+    if (actEl.id === "composerInlineModel" && suppressNextInlineModelClick) {
+      suppressNextInlineModelClick = false;
+      return;
+    }
+
     const action = actEl.getAttribute("data-action");
 
     // Prevent parent row click for nested action buttons
     if ([
-      "open-session-agents", "toggle-row-actions", "rename-session", "delete-session",
+      "open-session-agents", "open-home-agents", "toggle-row-actions", "rename-session", "delete-session",
       "toggle-stage-file", "stage-all", "unstage-all", "toggle-star", "stop-working",
-      "skip-working", "open-child-agent", "stop-single-agent", "approve-decision",
+      "skip-working", "open-child-agent", "stop-single-agent", "close-done-agent", "approve-decision",
       "cycle-usage-strip",
     ].includes(action)) {
       e.stopPropagation();
@@ -9085,10 +9784,12 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
           if (ci) { ci.focus(); ci.setSelectionRange(ci.value.length, ci.value.length); }
         }, 20);
         break;
-      case "review-approval-from-home":
-        state.activeSessionId = "sess-1";
-        state.activeChildAgentId = null;
-        navigateTo("transcript", { openAgentsSheet: true });
+      case "open-home-agents":
+        state.activeSessionId = actEl.getAttribute("data-id") || state.activeSessionId;
+        state.popover = null;
+        state.transcriptLedge = null;
+        state.activeSheet = "agents";
+        renderAll();
         break;
       case "toggle-now-working": {
         const working = getWorkingSessions();
@@ -9302,6 +10003,16 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         showToast("Stopped working agents", "amber");
         renderAll();
         break;
+      case "close-done-agent": {
+        const aid = actEl.getAttribute("data-id");
+        const ag = state.agents.find((a) => a.id === aid);
+        if (ag) {
+          ag.archived = true;
+          showToast(`Archived ${ag.name}`);
+          renderAll();
+        }
+        break;
+      }
       case "toggle-done-agents":
         state.doneAgentsExpanded = !state.doneAgentsExpanded;
         renderActiveSheet();
@@ -9605,7 +10316,7 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         renderActiveSheet();
         break;
 
-      // MonoCode Native Slash Commands, Ledge Shelves, ContextMeter, /btw, KeepAwake & UsageStrip
+      // MonoCode Native Slash Commands, Ledge Shelves, ContextMeter, /btw & UsageStrip
       case "toggle-slash-pop":
         setTranscriptLedge("slash");
         renderContentPane();
@@ -9710,26 +10421,32 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
         renderAll();
         break;
       }
-      case "toggle-drawer-keepawake":
-        state.keepAwakePickerOpen = !state.keepAwakePickerOpen;
-        state.popover = null;
-        renderDrawerAndSidebar();
+      case "quick-pick-model": {
+        const nextId = actEl.getAttribute("data-id");
+        const nextMod = MODEL_CATALOG.find((m) => m.id === nextId);
+        if (nextMod) {
+          state.modelId = nextMod.id;
+          if (!nextMod.efforts.includes(state.effort)) {
+            state.effort = nextMod.efforts[nextMod.efforts.length - 1];
+            state.effortWhisper = `Adapted to ${EFFORT_LABELS[state.effort].full}`;
+          } else {
+            state.effortWhisper = null;
+          }
+          if (!nextMod.supportsFast) state.fastMode = false;
+          state.transcriptLedge = null;
+          showToast(`Switched to ${nextMod.name}`);
+          renderAll();
+        }
         break;
-      case "toggle-settings-keepawake":
-        state.settingsKeepAwakeOpen = !state.settingsKeepAwakeOpen;
-        renderActiveSheet();
-        break;
-      case "toggle-keepawake-power":
-        state.keepAwakeMode = state.keepAwakeMode === "off" ? "agents" : "off";
-        showToast(state.keepAwakeMode === "off" ? "Keep Awake off" : "Keep Awake · While agents work", state.keepAwakeMode === "off" ? "neutral" : "emerald");
-        renderAll();
-        break;
-      case "set-keepawake-mode": {
-        const mode = actEl.getAttribute("data-mode");
-        state.keepAwakeMode = mode;
-        const m = KEEP_AWAKE_MODES.find((x) => x.id === mode);
-        showToast(mode === "off" ? "Keep Awake off" : `Keep Awake · ${m ? m.name : mode}`, mode === "off" ? "neutral" : "emerald");
-        renderAll();
+      }
+      case "quick-set-effort": {
+        const eff = actEl.getAttribute("data-effort");
+        if (eff) {
+          state.effort = eff;
+          state.effortWhisper = null;
+          showToast(`Effort: ${EFFORT_LABELS[eff]?.full || eff}`);
+          renderAll();
+        }
         break;
       }
       case "cycle-usage-strip": {
@@ -9926,15 +10643,30 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
     }
   }, 1000);
 
-  // Subtle braille spinner ticker for live working sessions on Sessions screen
-  let sessionSpinnerTick = 0;
+  // Synchronized MonoCode working clocks (respecting prefers-reduced-motion: reduce)
+  const reducedMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  // 1) Exact TerminalSpinner.tsx 80ms synchronized 10-frame braille spinner across all .mc-spinner nodes
+  let brailleTick = 0;
   setInterval(() => {
-    if (!state.agentsWorking || state.screen !== "sessions") return;
-    sessionSpinnerTick = (sessionSpinnerTick + 1) % BRAILLE_FRAMES.length;
-    document.querySelectorAll('[data-live-spinner="session"]').forEach((el) => {
-      el.textContent = BRAILLE_FRAMES[sessionSpinnerTick];
-    });
-  }, 110);
+    if (reducedMotionMq.matches) return;
+    const spinners = document.querySelectorAll(".mc-spinner");
+    if (!spinners.length) return;
+    brailleTick = (brailleTick + 1) % BRAILLE_FRAMES.length;
+    const ch = BRAILLE_FRAMES[brailleTick];
+    spinners.forEach((el) => { el.textContent = ch; });
+  }, 80);
+
+  // 2) Exact useFrameToggle.ts 300ms per-frame (600ms cycle) pixel mascot rest <-> talk clock
+  let mascotTalk = false;
+  setInterval(() => {
+    if (reducedMotionMq.matches) {
+      document.documentElement.removeAttribute("data-mascot-talk");
+      return;
+    }
+    mascotTalk = !mascotTalk;
+    document.documentElement.toggleAttribute("data-mascot-talk", mascotTalk);
+  }, 300);
 
   // Boot directly on Home (or respect URL query params for fast A/B testing!)
   const params = new URLSearchParams(window.location.search);
@@ -9944,20 +10676,15 @@ html[data-viewport="ipad"] .sheet-panel.full-sheet {
   const pSheet = params.get("sheet");
   const pHost = params.get("host");
   const pLedge = params.get("ledge");
-  const pKeepAwake = params.get("keepawake");
   if (pSurface === "bento" || pSurface === "frameless") state.surface = pSurface;
   if (pHeatmap === "cobalt" || pHeatmap === "platinum") state.heatmapTone = pHeatmap;
   if (pViewport === "ipad" || pViewport === "iphone") state.viewport = pViewport;
   if (pHost === "offline" || pHost === "tailscale" || pHost === "quic") state.hostMode = pHost;
-  if (pKeepAwake === "open") {
-    state.keepAwakePickerOpen = true;
-    state.settingsKeepAwakeOpen = true;
-  }
 
   const startScreen = params.get("screen");
   if (startScreen && ["home", "sessions", "transcript", "usage", "changes", "mono", "drawer", "models", "settings"].includes(startScreen)) {
     navigateTo(startScreen, { openAgentsSheet: pSheet === "agents", keepLedge: Boolean(pLedge) });
-    if (pLedge && ["changes", "context", "btw", "slash"].includes(pLedge)) {
+    if (pLedge && ["changes", "context", "btw", "slash", "quickModels"].includes(pLedge)) {
       state.transcriptLedge = pLedge;
       renderAll();
     }
