@@ -10665,7 +10665,11 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       return;
     }
     mascotTalk = !mascotTalk;
-    document.documentElement.toggleAttribute("data-mascot-talk", mascotTalk);
+    if (mascotTalk) {
+      document.documentElement.setAttribute("data-mascot-talk", "true");
+    } else {
+      document.documentElement.removeAttribute("data-mascot-talk");
+    }
   }, 300);
 
   // Boot directly on Home (or respect URL query params for fast A/B testing!)
