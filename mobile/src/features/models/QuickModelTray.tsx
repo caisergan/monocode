@@ -1,6 +1,7 @@
 import * as Haptics from "expo-haptics";
 import { Fragment, useEffect, useMemo, useRef } from "react";
 import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import Animated, {
   ReduceMotion,
   useAnimatedStyle,
@@ -202,7 +203,7 @@ function QuickModelTraySheet({
       : "rgba(255, 255, 255, 0.94)";
 
   return (
-    <View style={styles.root}>
+    <GestureHandlerRootView style={styles.modalRoot}>
       <Animated.View style={[styles.scrim, scrimStyle]}>
         <Pressable
           accessibilityRole="button"
@@ -364,12 +365,12 @@ function QuickModelTraySheet({
           </LiquidView>
         </Animated.View>
       </View>
-    </View>
+    </GestureHandlerRootView>
   );
 }
 
 const useStyles = themedStyles((colors) => ({
-  root: {
+  modalRoot: {
     flex: 1,
   },
   fill: {

@@ -62,6 +62,7 @@ function shortEffortLabel(value: string, label: string, count: number): string {
 }
 
 const TRACK_INSET = 3;
+const STOP_HIT_SLOP = { top: 9, bottom: 9, left: 2, right: 2 } as const;
 const COOLDOWN_MS = 280;
 const IGNITION_MS = 620;
 const STOP_STAGGER_MS = 35;
@@ -495,7 +496,7 @@ export function EffortScrubber({
       Gesture.Pan()
         .activeOffsetX([-6, 6])
         .failOffsetY([-14, 14])
-        .onBegin((event) => {
+        .onStart((event) => {
           const width = trackWidthSV.get() - TRACK_INSET * 2;
           const total = Math.max(1, countSV.get());
           if (width <= 0) return;
@@ -513,6 +514,7 @@ export function EffortScrubber({
           const width = trackWidthSV.get() - TRACK_INSET * 2;
           const total = Math.max(1, countSV.get());
           if (width <= 0) return;
+          if (!dragging.get()) dragging.set(true);
           const sw = width / total;
           const rel = Math.max(0, Math.min(width - 0.01, event.x - TRACK_INSET));
           const idx = Math.max(0, Math.min(total - 1, Math.floor(rel / sw)));
@@ -538,7 +540,14 @@ export function EffortScrubber({
           );
         })
         .onFinalize(() => {
+          if (!dragging.get()) return;
           dragging.set(false);
+          const width = trackWidthSV.get() - TRACK_INSET * 2;
+          const total = Math.max(1, countSV.get());
+          if (width <= 0) return;
+          const sw = width / total;
+          const idx = Math.max(0, Math.min(total - 1, lastIndexSV.get()));
+          thumbX.set(withSpring(idx * sw, THUMB_SPRING));
         }),
     [commitIndex, countSV, dragging, lastIndexSV, thumbX, trackWidthSV],
   );
@@ -905,6 +914,7 @@ function ScrubberStop({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ selected: active }}
+      hitSlop={STOP_HIT_SLOP}
       onPressIn={(event) => {
         event?.stopPropagation?.();
       }}

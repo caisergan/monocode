@@ -168,15 +168,15 @@ function activeness(progress: number, index: number) {
 }
 
 /**
- * As the desktop and host rate usage when they send no status: running low
- * with a fifth left in any window, exhausted with none.
+ * Rates usage when a snapshot carries no explicit status tone, matching
+ * `resolveMeterDisplay` (`<=20%` left = low, `<=10%` left = exhausted).
  */
 function toneFromMeters(
   meters: readonly AccountUsageMeter[],
 ): UsageSummary["tone"] | null {
   if (meters.length === 0) return null;
   const used = Math.max(...meters.map((meter) => meter.usedPercent));
-  return used >= 100 ? "exhausted" : used >= 80 ? "low" : "ready";
+  return used >= 90 ? "exhausted" : used >= 80 ? "low" : "ready";
 }
 
 /** Resolves a meter's displayed percentage, label, and semantic health tone. */
@@ -383,6 +383,7 @@ export function UsageHeaderPill({
           : "Opens usage and accounts across providers"
       }
       accessibilityState={{ expanded: open }}
+      hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
       onPressIn={() => {
         pressScale.set(
           withTiming(0.97, {
@@ -829,6 +830,7 @@ export function UsageDeck({
             busy: isRefreshing,
           }}
           disabled={isRefreshing}
+          hitSlop={6}
           onPress={() => {
             if (!activeSlide) return;
             void Haptics.selectionAsync();
@@ -917,6 +919,7 @@ export function UsageDeck({
               accessibilityRole="button"
               accessibilityLabel="Previous provider usage"
               disabled={activeIndex <= 0}
+              hitSlop={10}
               onPress={() => goToIndex(activeIndex - 1)}
               style={({ pressed }) => [
                 styles.nudgeBtn,
@@ -934,6 +937,7 @@ export function UsageDeck({
               accessibilityRole="button"
               accessibilityLabel="Next provider usage"
               disabled={activeIndex >= count - 1}
+              hitSlop={10}
               onPress={() => goToIndex(activeIndex + 1)}
               style={({ pressed }) => [
                 styles.nudgeBtn,
@@ -977,7 +981,11 @@ function SilverTierBadge({
           },
         ]}
       >
-        <Text style={[styles.silverBadgeMutedText, TABULAR]} numberOfLines={1}>
+        <Text
+          style={[styles.silverBadgeMutedText, TABULAR]}
+          numberOfLines={1}
+          maxFontSizeMultiplier={1.35}
+        >
           {label}
         </Text>
       </View>
@@ -996,7 +1004,11 @@ function SilverTierBadge({
         scheme === "light" && styles.silverBadgeLightBorder,
       ]}
     >
-      <Text style={[styles.silverBadgeText, TABULAR]} numberOfLines={1}>
+      <Text
+        style={[styles.silverBadgeText, TABULAR]}
+        numberOfLines={1}
+        maxFontSizeMultiplier={1.35}
+      >
         {label}
       </Text>
     </LinearGradient>
@@ -1699,10 +1711,10 @@ const useStyles = themedStyles((colors) => ({
     flexShrink: 0,
   },
   metricKpi: {
-    fontSize: 22,
-    lineHeight: 26,
+    fontSize: 32,
+    lineHeight: 36,
     fontWeight: "700",
-    letterSpacing: -0.5,
+    letterSpacing: -0.8,
   },
   pageSubheadRight: {
     color: colors.muted,

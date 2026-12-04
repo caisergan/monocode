@@ -2,6 +2,7 @@ import { act, forwardRef, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { EffortScrubber } from "@/features/models/EffortScrubber";
 import { ModelList } from "@/features/models/ModelPicker";
 import { QuickModelTray } from "@/features/models/QuickModelTray";
 import {
@@ -28,8 +29,21 @@ const desktop = vi.hoisted(() => ({
   back: vi.fn(),
   listModels: vi.fn(),
   usage: vi.fn(),
+  withSpring: vi.fn((value: unknown, _config?: unknown) => value),
   windowWidth: 393,
   reducedMotion: true,
+  lastAdjustableOnLayout: undefined as
+    | ((event: { nativeEvent: { layout: { width: number } } }) => void)
+    | undefined,
+  lastPanHandlers: {} as {
+    activeOffsetX?: [number, number];
+    onTouchesDown?: () => void;
+    onBegin?: (event: { x: number }) => void;
+    onStart?: (event: { x: number }) => void;
+    onUpdate?: (event: { x: number }) => void;
+    onEnd?: (event: { velocityX: number }) => void;
+    onFinalize?: (event?: unknown, success?: boolean) => void;
+  },
 }));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
@@ -40,13 +54,20 @@ vi.mock("react-native", () => ({
   },
   View: ({
     children,
+    accessibilityRole,
     accessibilityElementsHidden,
+    onLayout,
     style,
   }: {
     children?: ReactNode;
+    accessibilityRole?: string;
     accessibilityElementsHidden?: boolean;
+    onLayout?: (event: { nativeEvent: { layout: { width: number } } }) => void;
     style?: unknown;
   }) => {
+    if (accessibilityRole === "adjustable" && onLayout) {
+      desktop.lastAdjustableOnLayout = onLayout;
+    }
     const flat = Array.isArray(style)
       ? Object.assign({}, ...style.flat(Infinity).filter(Boolean))
       : style;
@@ -187,7 +208,8 @@ vi.mock("expo-sqlite/kv-store", () => ({
     setItem: vi.fn(async () => {}),
   },
 }));
-vi.mock("react-native-reanimated", () => {
+vi.mock("react-native-reanimated", async () => {
+  const { useState } = await import("react");
   const anim = {
     duration: () => ({ reduceMotion: () => ({}) }),
   };
@@ -222,43 +244,68 @@ vi.mock("react-native-reanimated", () => {
     useAnimatedReaction: () => {},
     useAnimatedStyle: () => ({}),
     useReducedMotion: () => desktop.reducedMotion,
-    useSharedValue: <T,>(initial: T) => {
-      let current = initial;
-      return {
-        get: () => current,
-        set: (next: T) => {
-          current = next;
-        },
-      };
-    },
+    useSharedValue: <T,>(initial: T) =>
+      useState(() => {
+        let current = initial;
+        return {
+          get: () => current,
+          set: (next: T) => {
+            current = next;
+          },
+        };
+      })[0],
     withDelay: <T,>(_delay: number, value: T) => value,
     withRepeat: <T,>(value: T) => value,
     withSequence: <T,>(value: T) => value,
-    withSpring: <T,>(value: T) => value,
+    withSpring: <T,>(value: T, config?: unknown) =>
+      desktop.withSpring(value, config) as T,
     withTiming: <T,>(value: T) => value,
   };
 });
 vi.mock("react-native-gesture-handler", () => {
   const chain = () => {
+    const handlers: typeof desktop.lastPanHandlers = {};
+    desktop.lastPanHandlers = handlers;
     const self: Record<string, unknown> = {};
-    for (const method of [
-      "enabled",
-      "activeOffsetX",
-      "failOffsetY",
-      "onBegin",
-      "onStart",
-      "onUpdate",
-      "onEnd",
-      "onFinalize",
-    ]) {
-      self[method] = () => self;
-    }
+    self.enabled = () => self;
+    self.activeOffsetX = (range: [number, number]) => {
+      handlers.activeOffsetX = range;
+      return self;
+    };
+    self.failOffsetY = () => self;
+    self.onTouchesDown = (fn: () => void) => {
+      handlers.onTouchesDown = fn;
+      return self;
+    };
+    self.onBegin = (fn: (event: { x: number }) => void) => {
+      handlers.onBegin = fn;
+      return self;
+    };
+    self.onStart = (fn: (event: { x: number }) => void) => {
+      handlers.onStart = fn;
+      return self;
+    };
+    self.onUpdate = (fn: (event: { x: number }) => void) => {
+      handlers.onUpdate = fn;
+      return self;
+    };
+    self.onEnd = (fn: (event: { velocityX: number }) => void) => {
+      handlers.onEnd = fn;
+      return self;
+    };
+    self.onFinalize = (fn: (event?: unknown, success?: boolean) => void) => {
+      handlers.onFinalize = fn;
+      return self;
+    };
     return self;
   };
   return {
     Gesture: { Pan: chain },
     GestureDetector: ({ children }: { children?: ReactNode }) => (
       <>{children}</>
+    ),
+    GestureHandlerRootView: ({ children }: { children?: ReactNode }) => (
+      <div data-gh-root>{children}</div>
     ),
   };
 });
@@ -486,6 +533,8 @@ describe("model picker command deck and multi-provider usage", () => {
     vi.clearAllMocks();
     desktop.windowWidth = 393;
     desktop.reducedMotion = true;
+    desktop.lastAdjustableOnLayout = undefined;
+    desktop.lastPanHandlers = {};
     setShowUsageBar(true);
     setShowRemainingUsage(false);
     // Favorites are kept per desktop fingerprint: a fresh one per test.
@@ -812,6 +861,19 @@ describe("model picker command deck and multi-provider usage", () => {
         }),
       ).tone,
     ).toBe("low");
+    // When no explicit status tone is supplied, toneFromMeters aligns with resolveMeterDisplay (>=90% exhausted).
+    expect(
+      summarizeProviderUsage(
+        slide({
+          status: {
+            tone: undefined as unknown as AccountUsageSnapshot["status"]["tone"],
+            label: "",
+            detail: null,
+          },
+          meters: [meter(90)],
+        }),
+      ).tone,
+    ).toBe("exhausted");
   });
 
   it("switches models and effort directly from QuickModelTray", async () => {
@@ -1055,5 +1117,87 @@ describe("model picker command deck and multi-provider usage", () => {
     // Tapping outside on the guarded backdrop closes it.
     click("Close quick model switcher");
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("wraps QuickModelTray Modal content in GestureHandlerRootView for Android scrubbing", async () => {
+    await act(async () => {
+      root.render(
+        <QuickModelTray
+          visible
+          projectId={project.id}
+          onClose={vi.fn()}
+          onOpenAll={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const gestureRoot = container.querySelector("[data-modal] [data-gh-root]");
+    expect(gestureRoot).not.toBeNull();
+    expect(gestureRoot?.textContent).toContain("Quick switch");
+  });
+
+  it("does not mutate EffortScrubber on pan onBegin and snaps thumb cleanly on cancelled onFinalize", () => {
+    const onChange = vi.fn();
+    const options = [
+      { value: "low", label: "Low" },
+      { value: "medium", label: "Medium" },
+      { value: "high", label: "High" },
+      { value: "max", label: "Max" },
+    ];
+
+    act(() => {
+      root.render(
+        <EffortScrubber
+          label="Effort"
+          options={options}
+          value="medium"
+          onChange={onChange}
+        />,
+      );
+    });
+
+    // 246pt total track width -> 240pt inner width -> 60pt per stop.
+    act(() => {
+      desktop.lastAdjustableOnLayout?.({
+        nativeEvent: { layout: { width: 246 } },
+      });
+    });
+
+    // No onBegin handler is registered, so vertical scroll starts & taps never mutate effort prematurely.
+    expect(desktop.lastPanHandlers.onBegin).toBeUndefined();
+    expect(onChange).not.toHaveBeenCalled();
+
+    // Discrete stop tap commits cleanly via Pressable.
+    click("Effort: High");
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenLastCalledWith("high");
+
+    // Horizontal pan activation (onStart / onUpdate) scrubs stops.
+    onChange.mockClear();
+    act(() => {
+      desktop.lastPanHandlers.onStart?.({ x: 3 + 185 }); // stop 3 ("max")
+    });
+    expect(onChange).toHaveBeenLastCalledWith("max");
+
+    act(() => {
+      desktop.lastPanHandlers.onUpdate?.({ x: 3 + 125 }); // stop 2 ("high"), off-center
+    });
+    expect(onChange).toHaveBeenLastCalledWith("high");
+
+    // Cancelled/interrupted drag (onFinalize without onEnd) springs thumb back to detent 2 * 60 = 120.
+    desktop.withSpring.mockClear();
+    act(() => {
+      desktop.lastPanHandlers.onFinalize?.({}, false);
+    });
+    expect(desktop.withSpring).toHaveBeenCalledTimes(1);
+    expect(desktop.withSpring).toHaveBeenCalledWith(120, expect.any(Object));
+
+    // A non-dragging onFinalize is a no-op.
+    desktop.withSpring.mockClear();
+    act(() => {
+      desktop.lastPanHandlers.onFinalize?.({}, false);
+    });
+    expect(desktop.withSpring).not.toHaveBeenCalled();
   });
 });

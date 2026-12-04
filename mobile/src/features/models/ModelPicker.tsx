@@ -426,6 +426,7 @@ export function ModelList({
   const [searchingInline, setSearchingInline] = useState(false);
   const [inlineQuery, setInlineQuery] = useState("");
   const searchInputRef = useRef<TextInput>(null);
+  const searchFocusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeQuery = showHeader ? inlineQuery : externalQuery;
   const needle = activeQuery.trim().toLowerCase();
   const searching = searchingInline || needle.length > 0;
@@ -487,6 +488,7 @@ export function ModelList({
   useEffect(() => {
     return () => {
       if (whisperTimer.current) clearTimeout(whisperTimer.current);
+      if (searchFocusTimer.current) clearTimeout(searchFocusTimer.current);
     };
   }, []);
 
@@ -754,6 +756,7 @@ export function ModelList({
                 accessibilityRole="switch"
                 accessibilityLabel="Fast mode"
                 accessibilityState={{ checked: fastOn }}
+                hitSlop={{ top: 7, bottom: 7, left: 6, right: 6 }}
                 onPress={(event) => {
                   event?.stopPropagation?.();
                   void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -1176,6 +1179,10 @@ export function ModelList({
             <Pressable
               accessibilityRole="button"
               onPress={() => {
+                if (searchFocusTimer.current) {
+                  clearTimeout(searchFocusTimer.current);
+                  searchFocusTimer.current = null;
+                }
                 setSearchingInline(false);
                 setInlineQuery("");
                 void Haptics.selectionAsync();
@@ -1201,11 +1208,18 @@ export function ModelList({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Find a model"
+              hitSlop={6}
               onPress={() => {
                 void Haptics.selectionAsync();
                 setUsageOpen(false);
                 setSearchingInline(true);
-                setTimeout(() => searchInputRef.current?.focus(), 60);
+                if (searchFocusTimer.current) {
+                  clearTimeout(searchFocusTimer.current);
+                }
+                searchFocusTimer.current = setTimeout(() => {
+                  searchFocusTimer.current = null;
+                  searchInputRef.current?.focus();
+                }, 60);
               }}
               style={({ pressed }) => [
                 styles.hdrCircleBtn,
@@ -1222,6 +1236,7 @@ export function ModelList({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Done"
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
                 onPress={() => {
                   void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                   (onClose ?? (() => router.back()))();
@@ -1237,6 +1252,7 @@ export function ModelList({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Close"
+                hitSlop={6}
                 onPress={() => {
                   void Haptics.selectionAsync();
                   (onClose ?? (() => router.back()))();
@@ -1370,6 +1386,7 @@ function InlineAccessBar({
               accessibilityRole="button"
               accessibilityLabel={`Access: ${mode.label}`}
               accessibilityState={{ selected }}
+              hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
               onPress={(event) => {
                 event?.stopPropagation?.();
                 if (!selected) onChange(mode.id);

@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   StyleSheet,
@@ -19,6 +19,7 @@ import Animated, {
   useSharedValue,
   withSpring,
   withTiming,
+  type SharedValue,
 } from "react-native-reanimated";
 import Svg, { Circle } from "react-native-svg";
 import { scheduleOnRN } from "react-native-worklets";
@@ -29,6 +30,7 @@ import {
   useShowUsageBar,
 } from "@/features/settings/usageBar";
 import type { Harness } from "@/features/workspace/types";
+import { Icon } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
 import { OrbitalRing } from "@/ui/OrbitalRing";
 import {
@@ -82,6 +84,10 @@ export type FloatingTelemetryPillProps = {
   providers?: readonly Harness[];
   /** Selected model per provider (for Pi/Hermes billing scope). */
   providerModels?: Partial<Record<Harness, string>>;
+  /** Selected account ID per provider so multi-account usage resolves to the active account. */
+  selectedAccounts?: Partial<Record<Harness, string>>;
+  /** False on older hosts without mobile usage support (`catalog.accounts === undefined && catalog.usage !== true`). Defaults to true. */
+  usageSupported?: boolean;
   /** Pre-resolved usage slides (skips internal RPC probing when provided). */
   slides?: readonly TelemetryUsageSlide[];
   /** Optional override for Remaining % vs Used % display; defaults to settings store. */
@@ -104,6 +110,10 @@ export type FloatingTelemetryPillProps = {
   onPressOffline?: () => void;
   /** Additional tuck control (e.g. expanded composer). */
   hidden?: boolean;
+  /** Coordinated with `ScenePagerHost` so horizontal pill swipes block parent page/drawer pans. */
+  pagerBlocked?: SharedValue<boolean>;
+  /** Reports whether the pill is currently visible so host layouts avoid reserving empty clearance. */
+  onVisibleChange?: (visible: boolean) => void;
   style?: StyleProp<ViewStyle>;
 };
 
@@ -252,6 +262,8 @@ export function FloatingTelemetryPill({
   activeProvider,
   providers,
   providerModels,
+  selectedAccounts,
+  usageSupported = true,
   slides: externalSlides,
   showRemaining: showRemainingProp,
   showUsageBar: showUsageBarProp,
@@ -266,6 +278,8 @@ export function FloatingTelemetryPill({
   hostName,
   onPressOffline,
   hidden = false,
+  pagerBlocked,
+  onVisibleChange,
   style,
 }: FloatingTelemetryPillProps) {
   const colors = useColors();
@@ -284,18 +298,19 @@ export function FloatingTelemetryPill({
   const machine = !!connection?.pairing?.desktop?.machine;
 
   const probeProviders = useMemo<readonly Harness[]>(() => {
-    if (externalSlides !== undefined) return EMPTY_PROVIDERS;
+    if (externalSlides !== undefined || !usageSupported) return EMPTY_PROVIDERS;
     const base = providers?.length
       ? providers
       : activeProvider && reportsProviderUsage(activeProvider)
         ? [activeProvider]
         : EMPTY_PROVIDERS;
     return base.filter((id) => reportsProviderUsage(id));
-  }, [externalSlides, providers, activeProvider]);
+  }, [externalSlides, usageSupported, providers, activeProvider]);
 
   const multiUsage = useMultiProviderUsage(projectId, probeProviders, {
     enabled:
       externalSlides === undefined &&
+      usageSupported &&
       showUsageBar &&
       !offline &&
       probeProviders.length > 0,
@@ -325,8 +340,11 @@ export function FloatingTelemetryPill({
     for (const providerId of probeProviders) {
       const state = multiUsage.byProvider[providerId];
       if (!state) continue;
+      const preferredId = selectedAccounts?.[providerId];
       const snapshot =
-        state.accounts.default ?? Object.values(state.accounts)[0];
+        (preferredId ? state.accounts[preferredId] : undefined) ??
+        state.accounts.default ??
+        Object.values(state.accounts)[0];
       if (!snapshot) continue;
       const primaryMeters = snapshot.meters.length
         ? snapshot.meters
@@ -351,6 +369,7 @@ export function FloatingTelemetryPill({
     externalSlides,
     probeProviders,
     multiUsage.byProvider,
+    selectedAccounts,
     showRemaining,
   ]);
 
@@ -422,6 +441,27 @@ export function FloatingTelemetryPill({
   const activeSlide = carouselSlides[activeSlideIndex];
   const carouselCount = carouselSlides.length;
 
+  // Report dynamic pill visibility so host layouts (e.g. SessionScreen) never
+  // reserve empty bottom clearance when the pill is hidden or returns null.
+  const hasBlocked = Boolean(blockedItems?.length);
+  const isVisible =
+    !hidden && (offline || hasBlocked || carouselSlides.length > 0);
+  const onVisibleChangeRef = useRef(onVisibleChange);
+
+  useEffect(() => {
+    onVisibleChangeRef.current = onVisibleChange;
+  }, [onVisibleChange]);
+
+  useEffect(() => {
+    onVisibleChangeRef.current?.(isVisible);
+  }, [isVisible]);
+
+  useEffect(() => {
+    return () => {
+      onVisibleChangeRef.current?.(false);
+    };
+  }, []);
+
   // Keyboard & explicit hide tuck animation (UI thread).
   const isTucked = keyboardVisible || hidden;
   const tuckProgress = useSharedValue(isTucked ? 1 : 0);
@@ -459,6 +499,18 @@ export function FloatingTelemetryPill({
     carouselCountSV.set(carouselCount);
   }, [carouselCount, carouselCountSV]);
 
+  useEffect(() => {
+    if (carouselCount <= 1) {
+      pagerBlocked?.set(false);
+    }
+  }, [carouselCount, pagerBlocked]);
+
+  useEffect(() => {
+    return () => {
+      pagerBlocked?.set(false);
+    };
+  }, [pagerBlocked]);
+
   const stepSlide = useCallback(
     (delta: number) => {
       if (carouselSlides.length <= 1) return;
@@ -479,8 +531,13 @@ export function FloatingTelemetryPill({
     () =>
       Gesture.Pan()
         .enabled(carouselCount > 1)
-        .activeOffsetX([-8, 8])
+        .activeOffsetX([-4, 4])
         .failOffsetY([-12, 12])
+        .onTouchesDown(() => {
+          if (carouselCountSV.get() > 1 && pagerBlocked) {
+            pagerBlocked.set(true);
+          }
+        })
         .onStart(() => {
           dragOffsetX.set(0);
         })
@@ -504,16 +561,21 @@ export function FloatingTelemetryPill({
             }),
           );
         })
-        .onFinalize(() => {
-          dragOffsetX.set(
-            withSpring(0, {
-              duration: 220,
-              dampingRatio: 1.0,
-              ...REDUCE_MOTION_OPT,
-            }),
-          );
+        .onFinalize((_event, success) => {
+          if (pagerBlocked) {
+            pagerBlocked.set(false);
+          }
+          if (!success && dragOffsetX.get() !== 0) {
+            dragOffsetX.set(
+              withSpring(0, {
+                duration: 220,
+                dampingRatio: 1.0,
+                ...REDUCE_MOTION_OPT,
+              }),
+            );
+          }
         }),
-    [carouselCount, carouselCountSV, dragOffsetX, stepSlide],
+    [carouselCount, carouselCountSV, dragOffsetX, pagerBlocked, stepSlide],
   );
 
   const dragContentStyle = useAnimatedStyle(() => ({
@@ -568,6 +630,7 @@ export function FloatingTelemetryPill({
           <Text
             style={[styles.alertText, { color: sig.amber }]}
             numberOfLines={1}
+            maxFontSizeMultiplier={1.35}
           >
             {label}
           </Text>
@@ -608,6 +671,7 @@ export function FloatingTelemetryPill({
           <Text
             style={[styles.alertText, TABULAR, { color: sig.amber }]}
             numberOfLines={1}
+            maxFontSizeMultiplier={1.35}
           >
             {triageLabel}
           </Text>
@@ -684,6 +748,7 @@ export function FloatingTelemetryPill({
               onPress={primaryPress}
               style={({ pressed }) => [
                 styles.mainTrigger,
+                carouselCount === 1 && styles.mainTriggerSolo,
                 pressed && styles.pressed,
               ]}
             >
@@ -694,6 +759,7 @@ export function FloatingTelemetryPill({
                     <Text
                       style={[styles.primaryText, TABULAR]}
                       numberOfLines={1}
+                      maxFontSizeMultiplier={1.35}
                     >
                       {`${activeSlide.count} running · ${activeSlide.label} · Tap to inspect`}
                     </Text>
@@ -704,7 +770,11 @@ export function FloatingTelemetryPill({
                       percent={activeSlide.slide.percent}
                       tone={activeSlide.slide.tone}
                     />
-                    <Text style={styles.providerName} numberOfLines={1}>
+                    <Text
+                      style={styles.providerName}
+                      numberOfLines={1}
+                      maxFontSizeMultiplier={1.35}
+                    >
                       {activeSlide.slide.label}
                     </Text>
                     {activeSlide.slide.percent !== null ? (
@@ -716,6 +786,7 @@ export function FloatingTelemetryPill({
                           isExhaustedUsage && { color: sig.crimson },
                         ]}
                         numberOfLines={1}
+                        maxFontSizeMultiplier={1.35}
                       >
                         {activeSlide.slide.percent}%
                       </Text>
@@ -724,6 +795,7 @@ export function FloatingTelemetryPill({
                       <Text
                         style={[styles.resetText, TABULAR]}
                         numberOfLines={1}
+                        maxFontSizeMultiplier={1.35}
                       >
                         {`· ${resetFormatted}`}
                       </Text>
@@ -731,6 +803,13 @@ export function FloatingTelemetryPill({
                   </>
                 )}
               </Animated.View>
+              <Text
+                style={styles.portalArrow}
+                maxFontSizeMultiplier={1.35}
+                accessible={false}
+              >
+                ↗
+              </Text>
             </Pressable>
 
             {carouselCount > 1 ? (
@@ -744,7 +823,7 @@ export function FloatingTelemetryPill({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Next telemetry provider"
-                  hitSlop={{ top: 6, bottom: 6, left: 4, right: 8 }}
+                  hitSlop={{ top: 8, bottom: 8, left: 4, right: 8 }}
                   onPress={() => {
                     fireStepHaptic();
                     stepSlide(1);
@@ -781,12 +860,10 @@ export function FloatingTelemetryPill({
                       );
                     })}
                   </View>
-                  <Text style={styles.portalArrow}>↗</Text>
+                  <Icon name="chevronRight" size={12} color={colors.muted} />
                 </Pressable>
               </>
-            ) : (
-              <Text style={[styles.portalArrow, styles.portalArrowSolo]}>↗</Text>
-            )}
+            ) : null}
           </LiquidView>
         </View>
       </GestureDetector>
@@ -879,9 +956,14 @@ const useStyles = themedStyles((colors) => ({
   },
   mainTrigger: {
     height: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
     flexShrink: 1,
-    justifyContent: "center",
     paddingRight: 8,
+  },
+  mainTriggerSolo: {
+    paddingRight: 0,
   },
   slideContent: {
     flexDirection: "row",
@@ -946,9 +1028,6 @@ const useStyles = themedStyles((colors) => ({
     color: colors.muted,
     fontSize: 11.5,
     fontWeight: "600",
-  },
-  portalArrowSolo: {
-    marginLeft: 2,
   },
   pressed: {
     opacity: 0.72,

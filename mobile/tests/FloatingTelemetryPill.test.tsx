@@ -1,5 +1,6 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import type { SharedValue } from "react-native-reanimated";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -18,11 +19,14 @@ const mocks = vi.hoisted(() => ({
   selectionAsync: vi.fn(),
   impactAsync: vi.fn(),
   notificationAsync: vi.fn(),
+  withSpring: vi.fn((value: unknown, _config?: unknown) => value),
   lastPanHandlers: {} as {
+    activeOffsetX?: [number, number];
+    onTouchesDown?: () => void;
     onStart?: () => void;
     onUpdate?: (event: { translationX: number }) => void;
     onEnd?: (event: { translationX: number; velocityX: number }) => void;
-    onFinalize?: () => void;
+    onFinalize?: (event?: unknown, success?: boolean) => void;
   },
 }));
 
@@ -113,48 +117,53 @@ vi.mock("react-native-keyboard-controller", () => ({
     selector({ isVisible: mocks.keyboardVisible }),
 }));
 
-vi.mock("react-native-reanimated", () => ({
-  default: {
-    View: ({
-      children,
-      pointerEvents,
-      accessibilityElementsHidden,
-    }: {
-      children?: ReactNode;
-      pointerEvents?: string;
-      accessibilityElementsHidden?: boolean;
-    }) => (
-      <div
-        data-pointer-events={pointerEvents}
-        aria-hidden={accessibilityElementsHidden || undefined}
-      >
-        {children}
-      </div>
-    ),
-  },
-  cancelAnimation: () => {},
-  Easing: {
-    bezier: () => () => 0,
-    linear: () => 0,
-    in: () => () => 0,
-    cubic: () => 0,
-  },
-  ReduceMotion: { System: "system" },
-  useAnimatedStyle: () => ({}),
-  useReducedMotion: () => true,
-  useSharedValue: <T,>(initial: T) => {
-    let current = initial;
-    return {
-      get: () => current,
-      set: (next: T) => {
-        current = next;
-      },
-    };
-  },
-  withRepeat: <T,>(value: T) => value,
-  withSpring: <T,>(value: T) => value,
-  withTiming: <T,>(value: T) => value,
-}));
+vi.mock("react-native-reanimated", async () => {
+  const { useState } = await import("react");
+  return {
+    default: {
+      View: ({
+        children,
+        pointerEvents,
+        accessibilityElementsHidden,
+      }: {
+        children?: ReactNode;
+        pointerEvents?: string;
+        accessibilityElementsHidden?: boolean;
+      }) => (
+        <div
+          data-pointer-events={pointerEvents}
+          aria-hidden={accessibilityElementsHidden || undefined}
+        >
+          {children}
+        </div>
+      ),
+    },
+    cancelAnimation: () => {},
+    Easing: {
+      bezier: () => () => 0,
+      linear: () => 0,
+      in: () => () => 0,
+      cubic: () => 0,
+    },
+    ReduceMotion: { System: "system" },
+    useAnimatedStyle: () => ({}),
+    useReducedMotion: () => true,
+    useSharedValue: <T,>(initial: T) =>
+      useState(() => {
+        let current = initial;
+        return {
+          get: () => current,
+          set: (next: T) => {
+            current = next;
+          },
+        };
+      })[0],
+    withRepeat: <T,>(value: T) => value,
+    withSpring: <T,>(value: T, config?: unknown) =>
+      mocks.withSpring(value, config) as T,
+    withTiming: <T,>(value: T) => value,
+  };
+});
 
 vi.mock("react-native-gesture-handler", () => ({
   Gesture: {
@@ -163,8 +172,15 @@ vi.mock("react-native-gesture-handler", () => ({
       mocks.lastPanHandlers = handlers;
       const self: Record<string, unknown> = {};
       self.enabled = () => self;
-      self.activeOffsetX = () => self;
+      self.activeOffsetX = (range: [number, number]) => {
+        handlers.activeOffsetX = range;
+        return self;
+      };
       self.failOffsetY = () => self;
+      self.onTouchesDown = (fn: () => void) => {
+        handlers.onTouchesDown = fn;
+        return self;
+      };
       self.onStart = (fn: () => void) => {
         handlers.onStart = fn;
         return self;
@@ -179,7 +195,7 @@ vi.mock("react-native-gesture-handler", () => ({
         handlers.onEnd = fn;
         return self;
       };
-      self.onFinalize = (fn: () => void) => {
+      self.onFinalize = (fn: (event?: unknown, success?: boolean) => void) => {
         handlers.onFinalize = fn;
         return self;
       };
@@ -187,6 +203,9 @@ vi.mock("react-native-gesture-handler", () => ({
     },
   },
   GestureDetector: ({ children }: { children?: ReactNode }) => <>{children}</>,
+  GestureHandlerRootView: ({ children }: { children?: ReactNode }) => (
+    <div data-gh-root>{children}</div>
+  ),
 }));
 
 vi.mock("react-native-worklets", () => ({
@@ -299,6 +318,7 @@ describe("FloatingTelemetryPill (Layer 4)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.keyboardVisible = false;
+    mocks.lastPanHandlers = {};
     mocks.command.mockResolvedValue({ accounts: {} });
     setShowUsageBar(true);
     setShowRemainingUsage(false);
@@ -490,8 +510,8 @@ describe("FloatingTelemetryPill (Layer 4)", () => {
     expect(container.innerHTML).toBe("");
 
     // Also renders null when showUsageBar is enabled but zero slides are loaded.
-    setShowUsageBar(true);
     act(() => {
+      setShowUsageBar(true);
       root.render(<FloatingTelemetryPill slides={[]} />);
     });
     expect(container.innerHTML).toBe("");
@@ -546,5 +566,257 @@ describe("FloatingTelemetryPill (Layer 4)", () => {
     expect(container.textContent).toContain("Codex");
     expect(container.textContent).toContain("97%");
     expect(container.textContent).toContain("6d left");
+  });
+
+  it("resolves the selected non-default account snapshot via selectedAccounts", async () => {
+    mocks.command.mockResolvedValue({
+      accounts: {
+        default: {
+          status: { tone: "ready", label: "Ready", detail: null },
+          updatedAt: 1,
+          stale: false,
+          meters: [
+            {
+              title: "5h",
+              usedPercent: 10,
+              percent: 10,
+              label: "10% used",
+              reset: "Resets in 6d",
+            },
+          ],
+        },
+        "account-work": {
+          status: { tone: "low", label: "Running low", detail: null },
+          updatedAt: 1,
+          stale: false,
+          meters: [
+            {
+              title: "5h",
+              usedPercent: 85,
+              percent: 85,
+              label: "85% used",
+              reset: "Resets in 2h",
+            },
+          ],
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-1"
+          activeProvider="codex"
+          providers={["codex"]}
+          selectedAccounts={{ codex: "account-work" }}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain("Codex");
+    expect(container.textContent).toContain("85%");
+    expect(container.textContent).toContain("2h left");
+    expect(
+      container.querySelector('circle[data-stroke="#F5A524"]'),
+    ).not.toBeNull();
+  });
+
+  it("fires zero accounts.usage RPCs and hides cleanly when usageSupported is false", async () => {
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-1"
+          activeProvider="codex"
+          providers={["codex", "claude"]}
+          usageSupported={false}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(mocks.command).not.toHaveBeenCalled();
+    expect(container.innerHTML).toBe("");
+
+    // Also verifies it does not fall back to [activeProvider] when providers is omitted.
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-1"
+          activeProvider="codex"
+          usageSupported={false}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(mocks.command).not.toHaveBeenCalled();
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("reports dynamic visibility transitions via onVisibleChange and resets on unmount", () => {
+    const onVisibleChange = vi.fn();
+
+    act(() => {
+      root.render(
+        <FloatingTelemetryPill
+          activeProvider="codex"
+          slides={SAMPLE_SLIDES}
+          onVisibleChange={onVisibleChange}
+        />,
+      );
+    });
+    expect(onVisibleChange).toHaveBeenLastCalledWith(true);
+
+    act(() => {
+      root.render(
+        <FloatingTelemetryPill
+          activeProvider="codex"
+          slides={[]}
+          onVisibleChange={onVisibleChange}
+        />,
+      );
+    });
+    expect(onVisibleChange).toHaveBeenLastCalledWith(false);
+
+    act(() => {
+      root.render(
+        <FloatingTelemetryPill
+          activeProvider="codex"
+          slides={SAMPLE_SLIDES}
+          hidden
+          onVisibleChange={onVisibleChange}
+        />,
+      );
+    });
+    expect(onVisibleChange).toHaveBeenLastCalledWith(false);
+
+    act(() => {
+      root.render(
+        <FloatingTelemetryPill
+          activeProvider="codex"
+          slides={SAMPLE_SLIDES}
+          hidden={false}
+          onVisibleChange={onVisibleChange}
+        />,
+      );
+    });
+    expect(onVisibleChange).toHaveBeenLastCalledWith(true);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(onVisibleChange).toHaveBeenLastCalledWith(false);
+    // Recreate root so afterEach unmount stays clean.
+    root = createRoot(container);
+  });
+
+  it("coordinates pagerBlocked on onTouchesDown/onFinalize and avoids overwriting onEnd spring", () => {
+    let blocked = false;
+    const pagerBlocked = {
+      get: () => blocked,
+      set: (next: boolean) => {
+        blocked = next;
+      },
+    } as unknown as SharedValue<boolean>;
+
+    act(() => {
+      root.render(
+        <FloatingTelemetryPill
+          activeProvider="codex"
+          slides={SAMPLE_SLIDES}
+          pagerBlocked={pagerBlocked}
+        />,
+      );
+    });
+
+    // Horizontal activation threshold must stay strictly below ScenePager's 5px SWIPE_MIN_OFFSET.
+    expect(mocks.lastPanHandlers.activeOffsetX).toEqual([-4, 4]);
+
+    // Non-drag tap: blocks on touchesDown, unblocks on finalize without triggering spring.
+    mocks.withSpring.mockClear();
+    act(() => {
+      mocks.lastPanHandlers.onTouchesDown?.();
+    });
+    expect(blocked).toBe(true);
+
+    act(() => {
+      mocks.lastPanHandlers.onFinalize?.({}, false);
+    });
+    expect(blocked).toBe(false);
+    expect(mocks.withSpring).not.toHaveBeenCalled();
+
+    // Successful swipe: onEnd starts spring; onFinalize(_, true) unblocks without overwriting it.
+    mocks.withSpring.mockClear();
+    mocks.withSpring.mockImplementationOnce(() => -17.5);
+    act(() => {
+      mocks.lastPanHandlers.onTouchesDown?.();
+      mocks.lastPanHandlers.onStart?.();
+      mocks.lastPanHandlers.onUpdate?.({ translationX: -30 });
+      mocks.lastPanHandlers.onEnd?.({ translationX: -30, velocityX: -200 });
+    });
+    expect(mocks.withSpring).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      mocks.lastPanHandlers.onFinalize?.({}, true);
+    });
+    expect(blocked).toBe(false);
+    expect(mocks.withSpring).toHaveBeenCalledTimes(1);
+
+    // Cancelled mid-drag: onFinalize(_, false) springs dragOffsetX back to 0 and unblocks.
+    mocks.withSpring.mockClear();
+    act(() => {
+      mocks.lastPanHandlers.onTouchesDown?.();
+      mocks.lastPanHandlers.onStart?.();
+      mocks.lastPanHandlers.onUpdate?.({ translationX: -25 });
+      mocks.lastPanHandlers.onFinalize?.({}, false);
+    });
+    expect(blocked).toBe(false);
+    expect(mocks.withSpring).toHaveBeenCalledTimes(1);
+    expect(mocks.withSpring).toHaveBeenCalledWith(0, expect.any(Object));
+  });
+
+  it("places portal ↗ strictly inside the main portal button and uses chevronRight on the cycle control", () => {
+    act(() => {
+      root.render(
+        <FloatingTelemetryPill
+          activeProvider="codex"
+          slides={SAMPLE_SLIDES}
+        />,
+      );
+    });
+
+    const mainBtn = container.querySelector(
+      'button[aria-label="Codex · 97% · 6d left"]',
+    ) as HTMLButtonElement | null;
+    const cycleBtn = container.querySelector(
+      'button[aria-label="Next telemetry provider"]',
+    ) as HTMLButtonElement | null;
+
+    expect(mainBtn).not.toBeNull();
+    expect(cycleBtn).not.toBeNull();
+    expect(mainBtn?.textContent).toContain("↗");
+    expect(cycleBtn?.textContent).not.toContain("↗");
+    expect(
+      cycleBtn?.querySelector('[data-icon="chevronRight"]'),
+    ).not.toBeNull();
+
+    // Single-slide mode also keeps ↗ inside the main portal button.
+    act(() => {
+      root.render(
+        <FloatingTelemetryPill
+          activeProvider="codex"
+          slides={[SAMPLE_SLIDES[0]]}
+        />,
+      );
+    });
+
+    const soloMainBtn = container.querySelector(
+      'button[aria-label="Codex · 97% · 6d left"]',
+    ) as HTMLButtonElement | null;
+    expect(soloMainBtn?.textContent).toContain("↗");
+    expect(
+      container.querySelector('button[aria-label="Next telemetry provider"]'),
+    ).toBeNull();
   });
 });
