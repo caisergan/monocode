@@ -38,6 +38,21 @@ pub fn authenticate(
     action: AuthAction,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
+    if kind == Kind::Antigravity {
+        if profile.id != super::DEFAULT {
+            return Err(
+                "Isolated Antigravity profiles are configured with Google Cloud ADC or a Gemini API key."
+                    .into(),
+            );
+        }
+        let acp_action = match action {
+            AuthAction::SignIn => super::antigravity::AntigravityAcpAuthAction::SignIn(
+                super::antigravity::AntigravityOAuthKind::Personal,
+            ),
+            AuthAction::SignOut => super::antigravity::AntigravityAcpAuthAction::SignOut,
+        };
+        return super::antigravity::authenticate_default(acp_action, cancel);
+    }
     let args = arguments(kind, action)
         .ok_or("This provider does not offer a single browser sign-in flow")?;
     let binary =
@@ -112,7 +127,7 @@ pub fn authenticate(
     let _ = reader.join();
     result
 }
-fn safe_detail(value: &str) -> String {
+pub(super) fn safe_detail(value: &str) -> String {
     let last = value
         .lines()
         .rfind(|line| !line.trim().is_empty())

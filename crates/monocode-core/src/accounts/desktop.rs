@@ -196,4 +196,32 @@ mod tests {
         assert_eq!(reloaded.list(Kind::Codex)[1].label, "Native name");
         assert_eq!(reloaded.list(Kind::Claude)[1], added);
     }
+
+    #[test]
+    fn desktop_sync_preserves_antigravity_profiles_and_overrides() {
+        let source = Book::from_desktop(
+            &json!({
+                "antigravity": [
+                    {"id": "default", "label": "Personal Google"},
+                    {"id": "account-vertex", "label": "Vertex ADC"}
+                ]
+            }),
+            &json!({"/repo/": {"antigravity": "account-vertex"}}),
+        )
+        .unwrap();
+        assert_eq!(source.list(Kind::Antigravity).len(), 2);
+        assert_eq!(source.list(Kind::Antigravity)[0].label, "Personal Google");
+        assert_eq!(source.list(Kind::Antigravity)[1].label, "Vertex ADC");
+        assert_eq!(source.selected(Kind::Antigravity, "/repo"), "account-vertex");
+
+        let mut native = source.clone();
+        let added = native.add(Kind::Antigravity, "AI Studio Key").unwrap();
+        native
+            .select(Kind::Antigravity, "/repo", &added.id)
+            .unwrap();
+        let mut reloaded = source.clone();
+        reloaded.apply_desktop_overrides(native.desktop_overrides(&source));
+        assert_eq!(reloaded.list(Kind::Antigravity).len(), 3);
+        assert_eq!(reloaded.selected(Kind::Antigravity, "/repo"), added.id);
+    }
 }

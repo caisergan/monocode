@@ -265,3 +265,202 @@ fn claude_entrypoint_label_is_opt_in_for_every_profile() {
         assert_eq!(label(false, &profile), Some("sdk-cli".into()));
     }
 }
+
+#[test]
+fn antigravity_supports_profiles_default_auth_and_book_round_trip() {
+    let root = tempfile::tempdir().unwrap();
+    let default = Profile::default();
+    let isolated = Profile::new("adc-1", root.path());
+
+    assert!(PROVIDERS.contains(&Kind::Antigravity));
+    assert!(supports_accounts(Kind::Antigravity));
+    assert!(supports_profiles(Kind::Antigravity));
+    assert!(supports_auth(Kind::Antigravity, &default, AuthAction::SignIn));
+    assert!(supports_auth(Kind::Antigravity, &default, AuthAction::SignOut));
+    assert!(!supports_auth(Kind::Antigravity, &isolated, AuthAction::SignIn));
+    assert!(!supports_auth(Kind::Antigravity, &isolated, AuthAction::SignOut));
+    assert!(supports_auth(Kind::Claude, &isolated, AuthAction::SignIn));
+    assert!(!supports_auth(Kind::Pi, &default, AuthAction::SignIn));
+
+    let err = authenticate(
+        Kind::Antigravity,
+        &isolated,
+        AuthAction::SignIn,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .unwrap_err();
+    assert!(err.contains("Google Cloud ADC"));
+
+    let mut book = Book::default();
+    let added = book.add(Kind::Antigravity, "Vertex Work").unwrap();
+    assert_eq!(added.provider, "antigravity");
+    assert_eq!(added.label, "Vertex Work");
+    book.select(Kind::Antigravity, "/repo/", &added.id).unwrap();
+    assert_eq!(book.selected(Kind::Antigravity, "/repo"), added.id);
+    book.remove(Kind::Antigravity, &added.id).unwrap();
+    assert_eq!(book.selected(Kind::Antigravity, "/repo"), DEFAULT);
+}
+
+#[test]
+fn antigravity_profile_apply_configures_adc_and_api_key_env_and_remove_cleans_secret() {
+    let root = tempfile::tempdir().unwrap();
+
+    // Default preserves ambient env without touching variables.
+    let mut default_cmd = Command::new("agy");
+    default_cmd.env("GEMINI_API_KEY", "ambient");
+    Profile::default()
+        .apply(Kind::Antigravity, &mut default_cmd)
+        .unwrap();
+    let default_env: HashMap<_, _> = default_cmd.get_envs().collect();
+    assert_eq!(
+        default_env.get(std::ffi::OsStr::new("GEMINI_API_KEY")).copied().flatten(),
+        Some(std::ffi::OsStr::new("ambient"))
+    );
+
+    // Unconfigured isolated profile returns an error and does not create a stray directory.
+    let unconfigured = Profile::new("unconfigured-agy", root.path());
+    assert!(unconfigured
+        .apply(Kind::Antigravity, &mut Command::new("agy"))
+        .is_err());
+    assert!(!unconfigured
+        .directory(Kind::Antigravity)
+        .unwrap()
+        .unwrap()
+        .exists());
+
+    // ADC profile with fallback quota_project_id from file & default "global" location.
+    let adc_file = root.path().join("adc.json");
+    std::fs::write(
+        &adc_file,
+        r#"{"type":"authorized_user","quota_project_id":"file-project"}"#,
+    )
+    .unwrap();
+    let adc_profile = Profile::new("adc-fallback", root.path());
+    antigravity::save_profile(
+        &adc_profile,
+        &antigravity::AntigravityProfileInput::Adc {
+            credentials_path: adc_file.to_string_lossy().into_owned(),
+            quota_project: None,
+            location: None,
+        },
+    )
+    .unwrap();
+    let mut cmd = Command::new("agy");
+    cmd.env("GEMINI_API_KEY", "stale")
+        .env("GOOGLE_GEMINI_BASE_URL", "https://stale.test");
+    adc_profile.apply(Kind::Antigravity, &mut cmd).unwrap();
+    let env: HashMap<_, _> = cmd.get_envs().collect();
+    assert_eq!(
+        env[std::ffi::OsStr::new("AGY_ADC_AUTH")],
+        Some(std::ffi::OsStr::new("true"))
+    );
+    assert_eq!(
+        env[std::ffi::OsStr::new("GOOGLE_APPLICATION_CREDENTIALS")],
+        Some(adc_file.as_os_str())
+    );
+    assert_eq!(
+        env[std::ffi::OsStr::new("GOOGLE_CLOUD_LOCATION")],
+        Some(std::ffi::OsStr::new("global"))
+    );
+    assert_eq!(
+        env[std::ffi::OsStr::new("GOOGLE_CLOUD_QUOTA_PROJECT")],
+        Some(std::ffi::OsStr::new("file-project"))
+    );
+    assert_eq!(
+        env[std::ffi::OsStr::new("GOOGLE_CLOUD_PROJECT")],
+        Some(std::ffi::OsStr::new("file-project"))
+    );
+    assert_eq!(env[std::ffi::OsStr::new("GEMINI_API_KEY")], None);
+    assert_eq!(env[std::ffi::OsStr::new("GOOGLE_GEMINI_BASE_URL")], None);
+
+    // ADC profile without quota_project in config or file removes project vars.
+    let adc_no_proj_file = root.path().join("adc-noproj.json");
+    std::fs::write(&adc_no_proj_file, r#"{"type":"authorized_user"}"#).unwrap();
+    let adc_no_proj = Profile::new("adc-noproj", root.path());
+    antigravity::save_profile(
+        &adc_no_proj,
+        &antigravity::AntigravityProfileInput::Adc {
+            credentials_path: adc_no_proj_file.to_string_lossy().into_owned(),
+            quota_project: None,
+            location: Some("europe-west4".into()),
+        },
+    )
+    .unwrap();
+    let mut cmd = Command::new("agy");
+    cmd.env("GOOGLE_CLOUD_PROJECT", "ambient-proj")
+        .env("GOOGLE_CLOUD_QUOTA_PROJECT", "ambient-proj");
+    adc_no_proj.apply(Kind::Antigravity, &mut cmd).unwrap();
+    let env: HashMap<_, _> = cmd.get_envs().collect();
+    assert_eq!(
+        env[std::ffi::OsStr::new("GOOGLE_CLOUD_LOCATION")],
+        Some(std::ffi::OsStr::new("europe-west4"))
+    );
+    assert_eq!(env[std::ffi::OsStr::new("GOOGLE_CLOUD_PROJECT")], None);
+    assert_eq!(env[std::ffi::OsStr::new("GOOGLE_CLOUD_QUOTA_PROJECT")], None);
+
+    // GeminiApiKey profile strips ADC & GEMINI_API_KEY env vars and forwards base_url only.
+    let key_profile = Profile::new("key-1", root.path());
+    let key_sibling = Profile::new("key-2", root.path());
+    antigravity::save_profile(
+        &key_profile,
+        &antigravity::AntigravityProfileInput::GeminiApiKey {
+            api_key: "key-one".into(),
+            base_url: Some("https://gemini-proxy.example.com".into()),
+        },
+    )
+    .unwrap();
+    antigravity::save_profile(
+        &key_sibling,
+        &antigravity::AntigravityProfileInput::GeminiApiKey {
+            api_key: "key-two".into(),
+            base_url: None,
+        },
+    )
+    .unwrap();
+
+    let mut cmd = Command::new("agy");
+    cmd.env("AGY_ADC_AUTH", "true")
+        .env("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/x.json")
+        .env("GOOGLE_CLOUD_QUOTA_PROJECT", "p")
+        .env("GOOGLE_CLOUD_PROJECT", "p")
+        .env("GOOGLE_CLOUD_LOCATION", "us-central1")
+        .env("GEMINI_API_KEY", "ambient-secret");
+    key_profile.apply(Kind::Antigravity, &mut cmd).unwrap();
+    let env: HashMap<_, _> = cmd.get_envs().collect();
+    for removed in [
+        "AGY_ADC_AUTH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_QUOTA_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GEMINI_API_KEY",
+    ] {
+        assert_eq!(env[std::ffi::OsStr::new(removed)], None, "{removed} must be removed");
+    }
+    assert_eq!(
+        env[std::ffi::OsStr::new("GOOGLE_GEMINI_BASE_URL")],
+        Some(std::ffi::OsStr::new("https://gemini-proxy.example.com"))
+    );
+
+    let mut sibling_cmd = Command::new("agy");
+    sibling_cmd.env("GOOGLE_GEMINI_BASE_URL", "https://stale.example.com");
+    key_sibling.apply(Kind::Antigravity, &mut sibling_cmd).unwrap();
+    let sibling_env: HashMap<_, _> = sibling_cmd.get_envs().collect();
+    assert_eq!(
+        sibling_env[std::ffi::OsStr::new("GOOGLE_GEMINI_BASE_URL")],
+        None
+    );
+
+    // remove_credentials deletes both the directory and the keyring secret without touching siblings.
+    key_profile.remove_credentials(Kind::Antigravity).unwrap();
+    assert!(!key_profile
+        .directory(Kind::Antigravity)
+        .unwrap()
+        .unwrap()
+        .exists());
+    assert_eq!(antigravity::load_api_key(&key_profile).unwrap(), None);
+    assert_eq!(
+        antigravity::load_api_key(&key_sibling).unwrap().as_deref(),
+        Some("key-two")
+    );
+}

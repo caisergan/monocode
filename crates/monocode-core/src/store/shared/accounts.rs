@@ -34,7 +34,7 @@ impl Store {
             .transpose()?
             .unwrap_or_default();
         if let Some(directory) = self.data_dir() {
-            for provider in ["codex", "claude"] {
+            for provider in ["codex", "claude", "antigravity"] {
                 let root = directory.join("provider-accounts").join(provider);
                 if !root.is_dir() {
                     continue;
@@ -113,5 +113,27 @@ mod tests {
         let book = store.provider_accounts().unwrap();
         assert_eq!(book.list(Kind::Codex)[1].label, "My development account");
         assert_eq!(book.selected(Kind::Codex, "/project"), account.id);
+    }
+
+    #[test]
+    fn fallback_scan_discovers_antigravity_profile_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("monocode.db");
+        std::fs::create_dir_all(
+            directory
+                .path()
+                .join("provider-accounts")
+                .join("antigravity")
+                .join("account-vertex"),
+        )
+        .unwrap();
+        let store = Store::open_monocode(&path).unwrap();
+        let book = store.provider_accounts().unwrap();
+        let ids: Vec<_> = book
+            .list(Kind::Antigravity)
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(ids, vec![DEFAULT, "account-vertex"]);
     }
 }
