@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -126,7 +126,7 @@ export function summarizeProviderUsage(slide: UsageProviderSlide): UsageSummary 
 }
 
 /** Compact header radial-ring quota button that toggles the multi-provider Usage Deck. */
-export function UsageHeaderPill({
+export const UsageHeaderPill = memo(function UsageHeaderPill({
   summary,
   open,
   onPress,
@@ -272,7 +272,7 @@ export function UsageHeaderPill({
       </Animated.View>
     </Pressable>
   );
-}
+});
 
 /**
  * Slidable multi-provider Account & Usage Deck.
@@ -313,26 +313,70 @@ export function UsageDeck({
   const startProgress = useSharedValue(activeIndex);
   const viewportWidth = useSharedValue(0);
   const countSV = useSharedValue(count);
+  const measuredWidthRef = useRef(0);
   const [measuredWidth, setMeasuredWidth] = useState(0);
-  const [pageHeights, setPageHeights] = useState<number[]>([]);
+  const pageHeightsRef = useRef<number[]>([]);
   const heightsSV = useSharedValue<number[]>([]);
 
   // Tab measurements for MonoCode SegmentedSwitch-style expanding active label + sliding thumb.
-  const [labelWidths, setLabelWidths] = useState<number[]>([]);
-  const [tabLayouts, setTabLayouts] = useState<{ x: number; width: number }[]>([]);
-  const tabLayoutsSV = useSharedValue<{ x: number; width: number }[]>([]);
+  // Stored in refs + SharedValues directly so layout passes never trigger cascading React re-renders.
+  const tabLayoutsRef = useRef<({ x: number; width: number } | undefined)[]>([]);
+  const tabLayoutsSV = useSharedValue<({ x: number; width: number } | undefined)[]>(
+    [],
+  );
+
+  // Lazily mount full UsageSlidePage subtrees only for the active slide, its
+  // immediate neighbors (|idx - activeIndex| <= 1), and slides already visited.
+  const [visitedSlideIds, setVisitedSlideIds] = useState<ReadonlySet<Harness>>(
+    () => {
+      const initial = new Set<Harness>();
+      for (let idx = 0; idx < slides.length; idx += 1) {
+        if (Math.abs(idx - activeIndex) <= 1) {
+          initial.add(slides[idx].id);
+        }
+      }
+      return initial;
+    },
+  );
+
+  const slidesSignature = useMemo(
+    () => slides.map((slide) => slide.id).join(","),
+    [slides],
+  );
+
+  const slideIds = useMemo<Harness[]>(
+    () => (slidesSignature ? (slidesSignature.split(",") as Harness[]) : []),
+    [slidesSignature],
+  );
+
+  // Record newly active/adjacent slides during render so they stay mounted once visited.
+  let nextVisited: Set<Harness> | null = null;
+  for (let idx = 0; idx < slides.length; idx += 1) {
+    if (
+      Math.abs(idx - activeIndex) <= 1 &&
+      !visitedSlideIds.has(slides[idx].id)
+    ) {
+      if (!nextVisited) nextVisited = new Set(visitedSlideIds);
+      nextVisited.add(slides[idx].id);
+    }
+  }
+  if (nextVisited) {
+    setVisitedSlideIds(nextVisited);
+  }
+
+  const prevSlidesSignatureRef = useRef(slidesSignature);
+  useEffect(() => {
+    if (prevSlidesSignatureRef.current === slidesSignature) return;
+    prevSlidesSignatureRef.current = slidesSignature;
+    pageHeightsRef.current = [];
+    heightsSV.set([]);
+    tabLayoutsRef.current = [];
+    tabLayoutsSV.set([]);
+  }, [slidesSignature, heightsSV, tabLayoutsSV]);
 
   useEffect(() => {
     countSV.set(count);
   }, [count, countSV]);
-
-  useEffect(() => {
-    heightsSV.set(pageHeights);
-  }, [pageHeights, heightsSV]);
-
-  useEffect(() => {
-    tabLayoutsSV.set(tabLayouts);
-  }, [tabLayouts, tabLayoutsSV]);
 
   useEffect(() => {
     if (reducedMotion) {
@@ -374,11 +418,11 @@ export function UsageDeck({
 
   const commitSlideIndex = useCallback(
     (nextIdx: number) => {
-      const target = slides[nextIdx];
-      if (!target) return;
-      onChangeProvider(target.id);
+      const targetId = slideIds[nextIdx];
+      if (!targetId) return;
+      onChangeProvider(targetId);
     },
-    [slides, onChangeProvider],
+    [slideIds, onChangeProvider],
   );
 
   const fireDetentHaptic = () => {
@@ -482,8 +526,10 @@ export function UsageDeck({
     const lo = Math.floor(clamped);
     const hi = Math.min(total - 1, lo + 1);
     const frac = clamped - lo;
-    const hLo = heights[lo] ?? 0;
-    const hHi = heights[hi] ?? hLo;
+    const rawLo = heights[lo] ?? 0;
+    const rawHi = heights[hi] ?? 0;
+    const hLo = rawLo > 0 ? rawLo : rawHi;
+    const hHi = rawHi > 0 ? rawHi : rawLo;
     const h = hLo * (1 - frac) + hHi * frac;
     return h > 20 ? { height: h } : {};
   });
@@ -511,12 +557,58 @@ export function UsageDeck({
     [slides],
   );
 
-  const goToIndex = (nextIndex: number) => {
-    const clamped = Math.max(0, Math.min(count - 1, nextIndex));
-    if (clamped === activeIndex) return;
-    void Haptics.selectionAsync();
-    onChangeProvider(slides[clamped].id);
-  };
+  const goToIndex = useCallback(
+    (nextIndex: number) => {
+      const clamped = Math.max(0, Math.min(slideIds.length - 1, nextIndex));
+      if (clamped === activeIndex) return;
+      const targetId = slideIds[clamped];
+      if (!targetId) return;
+      void Haptics.selectionAsync();
+      onChangeProvider(targetId);
+    },
+    [slideIds, activeIndex, onChangeProvider],
+  );
+
+  const handleViewportLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const w = Math.round(event.nativeEvent.layout.width);
+      if (w <= 0 || Math.abs(w - measuredWidthRef.current) < 0.5) return;
+      measuredWidthRef.current = w;
+      viewportWidth.set(w);
+      setMeasuredWidth(w);
+    },
+    [viewportWidth],
+  );
+
+  const handleTabLayout = useCallback(
+    (idx: number, x: number, width: number) => {
+      const rx = Math.round(x * 2) / 2;
+      const rw = Math.round(width * 2) / 2;
+      const cur = tabLayoutsRef.current[idx];
+      if (cur && Math.abs(cur.x - rx) < 0.5 && Math.abs(cur.width - rw) < 0.5) {
+        return;
+      }
+      const next = [...tabLayoutsRef.current];
+      next[idx] = { x: rx, width: rw };
+      tabLayoutsRef.current = next;
+      tabLayoutsSV.set(next);
+    },
+    [tabLayoutsSV],
+  );
+
+  const handleMeasureHeight = useCallback(
+    (idx: number, height: number) => {
+      const h = Math.round(height);
+      if (h <= 20) return;
+      const prev = pageHeightsRef.current[idx];
+      if (prev !== undefined && Math.abs(prev - h) < 0.5) return;
+      const next = [...pageHeightsRef.current];
+      next[idx] = h;
+      pageHeightsRef.current = next;
+      heightsSV.set(next);
+    },
+    [heightsSV],
+  );
 
   return (
     <View style={styles.card}>
@@ -535,31 +627,8 @@ export function UsageDeck({
               index={idx}
               progress={progress}
               selected={idx === activeIndex}
-              labelWidth={labelWidths[idx] ?? 0}
-              onLabelLayout={(width) => {
-                setLabelWidths((prev) => {
-                  if (prev[idx] === width) return prev;
-                  const next = [...prev];
-                  next[idx] = width;
-                  return next;
-                });
-              }}
-              onTabLayout={(layout) => {
-                setTabLayouts((prev) => {
-                  const cur = prev[idx];
-                  if (
-                    cur &&
-                    Math.abs(cur.x - layout.x) < 0.5 &&
-                    Math.abs(cur.width - layout.width) < 0.5
-                  ) {
-                    return prev;
-                  }
-                  const next = [...prev];
-                  next[idx] = layout;
-                  return next;
-                });
-              }}
-              onPress={() => goToIndex(idx)}
+              onTabLayout={handleTabLayout}
+              onPressIndex={goToIndex}
             />
           ))}
         </View>
@@ -595,39 +664,45 @@ export function UsageDeck({
       {/* 1:1 Horizontal Swipe Pager */}
       <GestureDetector gesture={pan}>
         <Animated.View
-          onLayout={(event: LayoutChangeEvent) => {
-            const w = event.nativeEvent.layout.width;
-            if (w > 0 && Math.abs(w - measuredWidth) > 0.5) {
-              setMeasuredWidth(w);
-              viewportWidth.set(w);
-            }
-          }}
+          onLayout={handleViewportLayout}
           style={[styles.pagerViewport, viewportStyle]}
         >
           <Animated.View style={[styles.pagerTrack, trackStyle]}>
-            {slides.map((slide, idx) => (
-              <UsageSlidePage
-                key={slide.id}
-                slide={slide}
-                index={idx}
-                isCurrentSlide={idx === activeIndex}
-                progress={progress}
-                width={measuredWidth}
-                reducedMotion={reducedMotion}
-                isActiveModelProvider={slide.id === activeModelHarness}
-                existingSession={existingSession}
-                onMeasureHeight={(height) => {
-                  setPageHeights((prev) => {
-                    if (prev[idx] && Math.abs(prev[idx] - height) < 1) return prev;
-                    const next = [...prev];
-                    next[idx] = height;
-                    return next;
-                  });
-                }}
-                onPickAccount={(accountId) => onPickAccount(slide.id, accountId)}
-                onBrowseModels={() => onBrowseProviderModels(slide.id)}
-              />
-            ))}
+            {slides.map((slide, idx) => {
+              const shouldRender =
+                Math.abs(idx - activeIndex) <= 1 || visitedSlideIds.has(slide.id);
+              if (!shouldRender) {
+                return (
+                  <View
+                    key={slide.id}
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
+                    style={[
+                      styles.page,
+                      measuredWidth > 0
+                        ? { width: measuredWidth }
+                        : styles.pageFullWidth,
+                    ]}
+                  />
+                );
+              }
+              return (
+                <UsageSlidePage
+                  key={slide.id}
+                  slide={slide}
+                  index={idx}
+                  isCurrentSlide={idx === activeIndex}
+                  progress={progress}
+                  width={measuredWidth}
+                  reducedMotion={reducedMotion}
+                  isActiveModelProvider={slide.id === activeModelHarness}
+                  existingSession={existingSession}
+                  onMeasureHeight={handleMeasureHeight}
+                  onPickAccount={onPickAccount}
+                  onBrowseModels={onBrowseProviderModels}
+                />
+              );
+            })}
           </Animated.View>
         </Animated.View>
       </GestureDetector>
@@ -642,7 +717,7 @@ export function UsageDeck({
                 index={idx}
                 progress={progress}
                 label={`${slide.label} usage`}
-                onPress={() => goToIndex(idx)}
+                onPressIndex={goToIndex}
               />
             ))}
           </View>
@@ -681,29 +756,27 @@ export function UsageDeck({
   );
 }
 
-function UsageProviderTab({
+const UsageProviderTab = memo(function UsageProviderTab({
   slide,
   summary,
   index,
   progress,
   selected,
-  labelWidth,
-  onLabelLayout,
   onTabLayout,
-  onPress,
+  onPressIndex,
 }: {
   slide: UsageProviderSlide;
   summary: UsageSummary;
   index: number;
   progress: SharedValue<number>;
   selected: boolean;
-  labelWidth: number;
-  onLabelLayout: (width: number) => void;
-  onTabLayout: (layout: { x: number; width: number }) => void;
-  onPress: () => void;
+  onTabLayout: (index: number, x: number, width: number) => void;
+  onPressIndex: (index: number) => void;
 }) {
   const colors = useColors();
   const styles = useStyles();
+  const labelWidthRef = useRef(0);
+  const labelWidthSV = useSharedValue(0);
 
   const tabStyle = useAnimatedStyle(() => {
     const a = activeness(progress.get(), index);
@@ -720,7 +793,7 @@ function UsageProviderTab({
   const labelWindowStyle = useAnimatedStyle(() => {
     const a = activeness(progress.get(), index);
     return {
-      width: (labelWidth + TAB_LABEL_GAP) * a,
+      width: (labelWidthSV.get() + TAB_LABEL_GAP) * a,
       opacity: interpolate(a, [0.35, 1], [0, 1], "clamp"),
     };
   });
@@ -737,12 +810,13 @@ function UsageProviderTab({
       accessibilityRole="tab"
       accessibilityLabel={`${slide.label} usage`}
       accessibilityState={{ selected }}
-      onPress={onPress}
+      onPress={() => onPressIndex(index)}
       onLayout={(event) =>
-        onTabLayout({
-          x: event.nativeEvent.layout.x,
-          width: event.nativeEvent.layout.width,
-        })
+        onTabLayout(
+          index,
+          event.nativeEvent.layout.x,
+          event.nativeEvent.layout.width,
+        )
       }
     >
       <Animated.View style={[styles.tabBtn, tabStyle]}>
@@ -754,9 +828,13 @@ function UsageProviderTab({
           <View style={styles.tabLabelMeasure}>
             <Text
               numberOfLines={1}
-              onLayout={(event) =>
-                onLabelLayout(Math.ceil(event.nativeEvent.layout.width))
-              }
+              onLayout={(event) => {
+                const w = Math.ceil(event.nativeEvent.layout.width);
+                if (w > 0 && Math.abs(labelWidthRef.current - w) >= 0.5) {
+                  labelWidthRef.current = w;
+                  labelWidthSV.set(w);
+                }
+              }}
               style={styles.tabLabel}
             >
               {slide.shortLabel}
@@ -766,18 +844,18 @@ function UsageProviderTab({
       </Animated.View>
     </Pressable>
   );
-}
+});
 
-function UsageDot({
+const UsageDot = memo(function UsageDot({
   index,
   progress,
   label,
-  onPress,
+  onPressIndex,
 }: {
   index: number;
   progress: SharedValue<number>;
   label: string;
-  onPress: () => void;
+  onPressIndex: (index: number) => void;
 }) {
   const colors = useColors();
   const styles = useStyles();
@@ -794,14 +872,14 @@ function UsageDot({
       accessibilityRole="button"
       accessibilityLabel={label}
       hitSlop={6}
-      onPress={onPress}
+      onPress={() => onPressIndex(index)}
     >
       <Animated.View style={[styles.dot, dotStyle]} />
     </Pressable>
   );
-}
+});
 
-function UsageSlidePage({
+const UsageSlidePage = memo(function UsageSlidePage({
   slide,
   index,
   isCurrentSlide,
@@ -822,9 +900,9 @@ function UsageSlidePage({
   reducedMotion: boolean;
   isActiveModelProvider: boolean;
   existingSession: boolean;
-  onMeasureHeight: (height: number) => void;
-  onPickAccount: (accountId: string) => void;
-  onBrowseModels: () => void;
+  onMeasureHeight: (index: number, height: number) => void;
+  onPickAccount: (provider: Harness, accountId: string) => void;
+  onBrowseModels: (provider: Harness) => void;
 }) {
   const colors = useColors();
   const styles = useStyles();
@@ -857,8 +935,8 @@ function UsageSlidePage({
         pageAnim,
       ]}
       onLayout={(event) => {
-        const h = Math.ceil(event.nativeEvent.layout.height);
-        if (h > 20) onMeasureHeight(h);
+        const h = Math.round(event.nativeEvent.layout.height);
+        if (h > 20) onMeasureHeight(index, h);
       }}
     >
       <View style={styles.pageSubhead}>
@@ -896,7 +974,7 @@ function UsageSlidePage({
                 onPress={() => {
                   if (checked) return;
                   void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-                  onPickAccount(account.id);
+                  onPickAccount(slide.id, account.id);
                 }}
                 style={({ pressed }) => [
                   styles.accountRow,
@@ -995,7 +1073,7 @@ function UsageSlidePage({
           accessibilityLabel={`Browse ${slide.shortLabel} models`}
           onPress={() => {
             void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            onBrowseModels();
+            onBrowseModels(slide.id);
           }}
           style={({ pressed }) => [
             styles.browseBtn,
@@ -1014,7 +1092,7 @@ function UsageSlidePage({
       ) : null}
     </Animated.View>
   );
-}
+});
 
 function MeterGrid({
   snapshot,

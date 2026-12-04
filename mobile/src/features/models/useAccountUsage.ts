@@ -58,6 +58,82 @@ const UNSUPPORTED_PROVIDER_PREFIX =
   "Usage is only available for Claude Code and Codex";
 const MACHINE_HOST_UNSUPPORTED = "Account usage shows on your desktop";
 
+/** Cached usage snapshots remain fresh for 60s before quiet background revalidation. */
+const USAGE_CACHE_FRESH_MS = 60_000;
+const MAX_CACHE_ENTRIES = 200;
+/** Bounded background concurrency so opening Usage doesn't saturate the QUIC pool. */
+const MAX_CONCURRENT_USAGE_FETCHES = 2;
+/** Automatic re-poll interval and retry cap when backend returns `status.tone === "checking"`. */
+const CHECKING_POLL_DELAY_MS = 3_500;
+const MAX_CHECKING_POLLS = 3;
+
+type CachedProviderUsage = {
+  accounts: Record<string, AccountUsageSnapshot>;
+  error: string | null;
+  /** Timestamp (ms) when settled non-checking usage was cached; 0 if stale, error, or checking. */
+  cachedAt: number;
+};
+
+// Module-level cache keyed by `${desktop}\n${projectId}\n${provider}\n${model}\n${mode}`
+// so reopening /models shows the last known usage immediately at 0ms.
+const usageCache = new Map<string, CachedProviderUsage>();
+
+/** Clears the in-memory usage cache (for unit tests). */
+export function clearAccountUsageCacheForTests(): void {
+  usageCache.clear();
+}
+
+function setUsageCache(key: string, entry: CachedProviderUsage): void {
+  // Refresh insertion order so oldest entries are evicted first when over cap.
+  usageCache.delete(key);
+  usageCache.set(key, entry);
+  if (usageCache.size > MAX_CACHE_ENTRIES) {
+    const oldest = usageCache.keys().next().value;
+    if (oldest !== undefined) usageCache.delete(oldest);
+  }
+}
+
+function hasCheckingSnapshot(
+  accounts: Record<string, AccountUsageSnapshot>,
+): boolean {
+  return Object.values(accounts).some(
+    (snapshot) => snapshot?.status?.tone === "checking",
+  );
+}
+
+function hasAnyAccounts(
+  accounts: Record<string, AccountUsageSnapshot>,
+): boolean {
+  return Object.keys(accounts).length > 0;
+}
+
+function isCacheFresh(entry: CachedProviderUsage | undefined): boolean {
+  if (!entry) return false;
+  if (entry.error !== null) return false;
+  if (entry.cachedAt <= 0) return false;
+  if (hasCheckingSnapshot(entry.accounts)) return false;
+  return Date.now() - entry.cachedAt < USAGE_CACHE_FRESH_MS;
+}
+
+function orderProvidersByProximity(
+  providers: readonly Harness[],
+  activeProvider: Harness | undefined,
+): Harness[] {
+  if (providers.length <= 1) return [...providers];
+  const activeIdx = activeProvider ? providers.indexOf(activeProvider) : 0;
+  const center = activeIdx >= 0 ? activeIdx : 0;
+  const ordered: Harness[] = [providers[center]];
+  for (let offset = 1; ordered.length < providers.length; offset += 1) {
+    if (center + offset < providers.length) {
+      ordered.push(providers[center + offset]);
+    }
+    if (center - offset >= 0) {
+      ordered.push(providers[center - offset]);
+    }
+  }
+  return ordered;
+}
+
 function multiProviderError(reason: unknown): string {
   const message = reason instanceof Error ? reason.message : String(reason);
   if (message === MACHINE_HOST_UNSUPPORTED) {
@@ -177,6 +253,13 @@ export function useAccountUsage(
   };
 }
 
+type QueuedFetch = {
+  provider: Harness;
+  key: string;
+  refresh: boolean;
+  isPollRetry: boolean;
+};
+
 /** Loads and refreshes usage independently across every usage-capable provider. */
 export function useMultiProviderUsage(
   projectId: string | undefined,
@@ -188,6 +271,14 @@ export function useMultiProviderUsage(
     models?: Partial<Record<Harness, string>>;
     /** Ask for meters as what is left; only machine hosts read it. */
     showRemaining?: boolean;
+    /** Provider currently shown in the header pill or active deck slide. */
+    activeProvider?: Harness;
+    /**
+     * When `false`, fetches only `activeProvider` (or the first eligible provider)
+     * to avoid a multi-provider mount burst. When `true` or omitted, lazily fetches
+     * remaining providers with bounded concurrency ordered nearest to `activeProvider`.
+     */
+    deckOpen?: boolean;
   } = {},
 ): {
   byProvider: Partial<Record<Harness, ProviderUsageState>>;
@@ -200,12 +291,19 @@ export function useMultiProviderUsage(
   const showRemaining = options.showRemaining === true;
   const piModel = options.models?.pi;
   const hermesModel = options.models?.hermes;
+  const activeProvider = options.activeProvider;
+  const deckOpen = options.deckOpen;
+
   // Each provider's request and its place in the store: the model counts only
   // where it changes whose usage it is.
   const scopeFor = useCallback(
     (provider: Harness) => {
       const model =
-        provider === "pi" ? piModel : provider === "hermes" ? hermesModel : undefined;
+        provider === "pi"
+          ? piModel
+          : provider === "hermes"
+            ? hermesModel
+            : undefined;
       return {
         key: `${desktop}\n${projectId ?? ""}\n${provider}\n${model ?? ""}\n${showRemaining ? "left" : "used"}`,
         params: {
@@ -237,23 +335,59 @@ export function useMultiProviderUsage(
     [eligibleSignature],
   );
 
+  const primaryProvider: Harness | undefined =
+    activeProvider && eligibleProviders.includes(activeProvider)
+      ? activeProvider
+      : eligibleProviders[0];
+
   const [store, setStore] = useState<{
     desktop: string | undefined;
     entries: Record<string, ProviderUsageState>;
-  }>({ desktop, entries: {} });
+  }>(() => {
+    const entries: Record<string, ProviderUsageState> = {};
+    for (const provider of eligibleProviders) {
+      const { key } = scopeFor(provider);
+      const cached = usageCache.get(key);
+      if (cached) {
+        entries[key] = {
+          accounts: cached.accounts,
+          error: cached.error,
+          refreshing: false,
+        };
+      }
+    }
+    return { desktop, entries };
+  });
 
   const activeKeysRef = useRef<Set<string>>(new Set());
   const generationsRef = useRef<Map<string, number>>(new Map());
-  const pendingRef = useRef<
+  const inFlightRef = useRef<
     Map<string, { refresh: boolean; result: Promise<void> }>
   >(new Map());
+  const queueRef = useRef<QueuedFetch[]>([]);
+  const pollTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map(),
+  );
+  const checkingRetriesRef = useRef<Map<string, number>>(new Map());
+  const settledAtRef = useRef<Map<string, number>>(new Map());
   const lastDesktopRef = useRef<string | undefined>(desktop);
   const lastCommandRef = useRef(command);
 
-  const loadProvider = useCallback(
+  const clearPollTimer = useCallback((key: string) => {
+    const timer = pollTimersRef.current.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      pollTimersRef.current.delete(key);
+    }
+  }, []);
+
+  const drainQueueRef = useRef<() => void>(() => {});
+
+  const startFetch = useCallback(
     function fetchProvider(
       provider: Harness,
       refresh: boolean,
+      isPollRetry = false,
     ): Promise<void> {
       if (!enabled || !reportsProviderUsage(provider)) {
         return Promise.resolve();
@@ -262,94 +396,209 @@ export function useMultiProviderUsage(
       if (!activeKeysRef.current.has(key)) {
         return Promise.resolve();
       }
-      const running = pendingRef.current.get(key);
+
+      // Remove any queued duplicate for this key since we're running it now.
+      if (queueRef.current.length > 0) {
+        queueRef.current = queueRef.current.filter((item) => item.key !== key);
+      }
+
+      const running = inFlightRef.current.get(key);
       if (running) {
         if (refresh && !running.refresh) {
-          return running.result.then(() => fetchProvider(provider, true));
+          clearPollTimer(key);
+          checkingRetriesRef.current.delete(key);
+          // Show immediate refreshing feedback when upgrading a background load to manual refresh.
+          setStore((previous) => {
+            const base = previous.desktop === desktop ? previous.entries : {};
+            const existing = base[key] ?? usageCache.get(key);
+            return {
+              desktop,
+              entries: {
+                ...base,
+                [key]: {
+                  accounts: existing?.accounts ?? {},
+                  error: null,
+                  refreshing: true,
+                },
+              },
+            };
+          });
+          return running.result.then(() => fetchProvider(provider, true, false));
         }
         return running.result;
       }
+
+      clearPollTimer(key);
+      if (!isPollRetry) {
+        checkingRetriesRef.current.delete(key);
+      }
+
       const version = (generationsRef.current.get(key) ?? 0) + 1;
       generationsRef.current.set(key, version);
-      setStore((previous) => {
-        const base = previous.desktop === desktop ? previous.entries : {};
-        const existing = base[key];
-        return {
-          desktop,
-          entries: {
-            ...base,
-            [key]: {
-              accounts: existing?.accounts ?? {},
-              error: null,
-              refreshing: true,
+
+      const cached = usageCache.get(key);
+      const hasWarmSettledData =
+        !refresh &&
+        !isPollRetry &&
+        !!cached &&
+        hasAnyAccounts(cached.accounts) &&
+        !hasCheckingSnapshot(cached.accounts);
+
+      // Quietly revalidate stale cached data without flashing a blocking loading state.
+      if (!hasWarmSettledData) {
+        setStore((previous) => {
+          const base = previous.desktop === desktop ? previous.entries : {};
+          const existing = base[key] ?? cached;
+          return {
+            desktop,
+            entries: {
+              ...base,
+              [key]: {
+                accounts: existing?.accounts ?? {},
+                error: null,
+                refreshing: true,
+              },
             },
-          },
-        };
-      });
-      const result = command<UsageResponse>("accounts.usage", {
+          };
+        });
+      }
+
+      let settledPromise!: Promise<void>;
+      const releaseSlot = () => {
+        if (inFlightRef.current.get(key)?.result === settledPromise) {
+          inFlightRef.current.delete(key);
+        }
+        drainQueueRef.current();
+      };
+
+      settledPromise = command<UsageResponse>("accounts.usage", {
         ...params,
         ...(refresh ? { refresh: true } : {}),
-      })
-        .then(
-          (response) => {
-            if (
-              !activeKeysRef.current.has(key) ||
-              generationsRef.current.get(key) !== version
-            ) {
-              return;
-            }
-            setStore((previous) => {
-              const base =
-                previous.desktop === desktop ? previous.entries : {};
-              return {
-                desktop,
-                entries: {
-                  ...base,
-                  [key]: {
-                    accounts: response.accounts,
-                    error: null,
-                    refreshing: false,
-                  },
-                },
-              };
-            });
-          },
-          (reason) => {
-            if (
-              !activeKeysRef.current.has(key) ||
-              generationsRef.current.get(key) !== version
-            ) {
-              return;
-            }
-            const error = multiProviderError(reason);
-            setStore((previous) => {
-              const base =
-                previous.desktop === desktop ? previous.entries : {};
-              const existing = base[key];
-              return {
-                desktop,
-                entries: {
-                  ...base,
-                  [key]: {
-                    accounts: existing?.accounts ?? {},
-                    error,
-                    refreshing: false,
-                  },
-                },
-              };
-            });
-          },
-        )
-        .finally(() => {
-          if (pendingRef.current.get(key)?.result === result) {
-            pendingRef.current.delete(key);
+      }).then(
+        (response) => {
+          if (
+            !activeKeysRef.current.has(key) ||
+            generationsRef.current.get(key) !== version
+          ) {
+            releaseSlot();
+            return;
           }
-        });
-      pendingRef.current.set(key, { refresh, result });
-      return result;
+
+          const stillChecking = hasCheckingSnapshot(response.accounts);
+          const attempt = checkingRetriesRef.current.get(key) ?? 0;
+          const willRetry = stillChecking && attempt < MAX_CHECKING_POLLS;
+
+          if (stillChecking) {
+            // Do not mark checking snapshots as fresh so reopening re-checks immediately.
+            setUsageCache(key, {
+              accounts: response.accounts,
+              error: null,
+              cachedAt: 0,
+            });
+            if (!willRetry) {
+              settledAtRef.current.set(key, Date.now());
+            }
+          } else {
+            const now = Date.now();
+            checkingRetriesRef.current.delete(key);
+            settledAtRef.current.set(key, now);
+            setUsageCache(key, {
+              accounts: response.accounts,
+              error: null,
+              cachedAt: now,
+            });
+          }
+
+          setStore((previous) => {
+            const base = previous.desktop === desktop ? previous.entries : {};
+            return {
+              desktop,
+              entries: {
+                ...base,
+                [key]: {
+                  accounts: response.accounts,
+                  error: null,
+                  refreshing: willRetry,
+                },
+              },
+            };
+          });
+
+          if (willRetry) {
+            checkingRetriesRef.current.set(key, attempt + 1);
+            const timer = setTimeout(() => {
+              pollTimersRef.current.delete(key);
+              if (
+                !activeKeysRef.current.has(key) ||
+                generationsRef.current.get(key) !== version
+              ) {
+                return;
+              }
+              // Poll without `refresh: true` so we pick up the finished backend probe cache.
+              void fetchProvider(provider, false, true);
+            }, CHECKING_POLL_DELAY_MS);
+            pollTimersRef.current.set(key, timer);
+          }
+
+          releaseSlot();
+        },
+        (reason) => {
+          if (
+            !activeKeysRef.current.has(key) ||
+            generationsRef.current.get(key) !== version
+          ) {
+            releaseSlot();
+            return;
+          }
+          checkingRetriesRef.current.delete(key);
+          settledAtRef.current.set(key, Date.now());
+          const error = multiProviderError(reason);
+          setStore((previous) => {
+            const base = previous.desktop === desktop ? previous.entries : {};
+            const existing = base[key] ?? usageCache.get(key);
+            const accounts = existing?.accounts ?? {};
+            // Preserve previously known accounts in cache, but mark stale so next open retries.
+            if (hasAnyAccounts(accounts)) {
+              setUsageCache(key, { accounts, error: null, cachedAt: 0 });
+            }
+            return {
+              desktop,
+              entries: {
+                ...base,
+                [key]: {
+                  accounts,
+                  error,
+                  refreshing: false,
+                },
+              },
+            };
+          });
+          releaseSlot();
+        },
+      );
+
+      inFlightRef.current.set(key, { refresh, result: settledPromise });
+      return settledPromise;
     },
-    [command, desktop, enabled, scopeFor],
+    [clearPollTimer, command, desktop, enabled, scopeFor],
   );
+
+  const drainQueue = useCallback(() => {
+    while (
+      inFlightRef.current.size < MAX_CONCURRENT_USAGE_FETCHES &&
+      queueRef.current.length > 0
+    ) {
+      const next = queueRef.current.shift();
+      if (!next) break;
+      if (!activeKeysRef.current.has(next.key)) continue;
+      if (inFlightRef.current.has(next.key)) continue;
+      void startFetch(next.provider, next.refresh, next.isPollRetry);
+    }
+  }, [startFetch]);
+
+  useEffect(() => {
+    drainQueueRef.current = drainQueue;
+  }, [drainQueue]);
 
   useEffect(() => {
     const desktopChanged = lastDesktopRef.current !== desktop;
@@ -358,7 +607,19 @@ export function useMultiProviderUsage(
     lastCommandRef.current = command;
 
     if (desktopChanged) {
-      setStore({ desktop, entries: {} });
+      const hydrated: Record<string, ProviderUsageState> = {};
+      for (const provider of eligibleProviders) {
+        const { key } = scopeFor(provider);
+        const cached = usageCache.get(key);
+        if (cached) {
+          hydrated[key] = {
+            accounts: cached.accounts,
+            error: cached.error,
+            refreshing: false,
+          };
+        }
+      }
+      setStore({ desktop, entries: hydrated });
     }
 
     const desired = new Set<string>();
@@ -375,59 +636,189 @@ export function useMultiProviderUsage(
           (generationsRef.current.get(existingKey) ?? 0) + 1,
         );
         activeKeysRef.current.delete(existingKey);
-        pendingRef.current.delete(existingKey);
+        inFlightRef.current.delete(existingKey);
+        clearPollTimer(existingKey);
+        checkingRetriesRef.current.delete(existingKey);
+        settledAtRef.current.delete(existingKey);
       }
     }
 
-    if (!enabled) return;
+    // Drop any queued items whose scope is no longer active.
+    queueRef.current = queueRef.current.filter(
+      (item) => !desktopChanged && !commandChanged && desired.has(item.key),
+    );
+
+    if (!enabled || eligibleProviders.length === 0) return;
 
     for (const provider of eligibleProviders) {
-      const { key } = scopeFor(provider);
-      if (!activeKeysRef.current.has(key)) {
-        activeKeysRef.current.add(key);
-        void loadProvider(provider, false);
+      activeKeysRef.current.add(scopeFor(provider).key);
+    }
+
+    const loadAll = deckOpen !== false;
+    const orderedProviders = loadAll
+      ? orderProvidersByProximity(eligibleProviders, primaryProvider)
+      : primaryProvider
+        ? [primaryProvider]
+        : [];
+
+    if (!loadAll && primaryProvider) {
+      // Deck closed: cancel unstarted background queue items and non-active checking polls.
+      const primaryKey = scopeFor(primaryProvider).key;
+      queueRef.current = queueRef.current.filter(
+        (item) => item.key === primaryKey,
+      );
+      const cancelledPollKeys: string[] = [];
+      for (const key of Array.from(pollTimersRef.current.keys())) {
+        if (key !== primaryKey) {
+          clearPollTimer(key);
+          checkingRetriesRef.current.delete(key);
+          cancelledPollKeys.push(key);
+        }
+      }
+      if (cancelledPollKeys.length > 0) {
+        setStore((previous) => {
+          if (previous.desktop !== desktop) return previous;
+          let changed = false;
+          const nextEntries = { ...previous.entries };
+          for (const key of cancelledPollKeys) {
+            const existing = nextEntries[key];
+            if (existing?.refreshing) {
+              nextEntries[key] = { ...existing, refreshing: false };
+              changed = true;
+            }
+          }
+          return changed ? { desktop, entries: nextEntries } : previous;
+        });
       }
     }
-  }, [command, desktop, eligibleProviders, loadProvider, enabled, scopeFor]);
+
+    const needFetch = (provider: Harness, isPrimary: boolean): boolean => {
+      const { key } = scopeFor(provider);
+      if (inFlightRef.current.has(key)) return false;
+      if (pollTimersRef.current.has(key)) return false;
+      if (isCacheFresh(usageCache.get(key))) return false;
+      const settledAt = settledAtRef.current.get(key);
+      if (settledAt !== undefined) {
+        // Avoid re-triggering already-settled or errored background slides on
+        // unrelated tab switches until the freshness window elapses.
+        if (!isPrimary) return false;
+        if (Date.now() - settledAt < USAGE_CACHE_FRESH_MS) return false;
+      }
+      return true;
+    };
+
+    // Prioritize the active/primary provider immediately so tapping a tab never
+    // waits behind slow background probes.
+    if (primaryProvider && needFetch(primaryProvider, true)) {
+      void startFetch(primaryProvider, false, false);
+    }
+
+    if (loadAll) {
+      // Rebuild the pending background queue ordered nearest to the active provider.
+      const nextQueue: QueuedFetch[] = [];
+      for (const provider of orderedProviders) {
+        if (provider === primaryProvider) continue;
+        if (!needFetch(provider, false)) continue;
+        const { key } = scopeFor(provider);
+        nextQueue.push({
+          provider,
+          key,
+          refresh: false,
+          isPollRetry: false,
+        });
+      }
+      queueRef.current = nextQueue;
+      drainQueue();
+    }
+  }, [
+    clearPollTimer,
+    command,
+    deckOpen,
+    desktop,
+    drainQueue,
+    eligibleProviders,
+    enabled,
+    primaryProvider,
+    scopeFor,
+    startFetch,
+  ]);
 
   useEffect(() => {
     const activeKeys = activeKeysRef.current;
     const generations = generationsRef.current;
-    const pending = pendingRef.current;
+    const inFlight = inFlightRef.current;
+    const pollTimers = pollTimersRef.current;
+    const checkingRetries = checkingRetriesRef.current;
+    const settledAt = settledAtRef.current;
     return () => {
       for (const key of activeKeys) {
         generations.set(key, (generations.get(key) ?? 0) + 1);
       }
+      for (const timer of pollTimers.values()) {
+        clearTimeout(timer);
+      }
+      pollTimers.clear();
+      checkingRetries.clear();
+      settledAt.clear();
+      queueRef.current = [];
       activeKeys.clear();
-      pending.clear();
+      inFlight.clear();
     };
   }, []);
 
   const byProvider = useMemo(() => {
     const entries = store.desktop === desktop ? store.entries : {};
     const result: Partial<Record<Harness, ProviderUsageState>> = {};
+    const loadAll = deckOpen !== false;
+
     for (const provider of eligibleProviders) {
-      result[provider] = entries[scopeFor(provider).key] ?? {
+      const { key } = scopeFor(provider);
+      const live = entries[key];
+      if (live) {
+        result[provider] = live;
+        continue;
+      }
+      const cached = usageCache.get(key);
+      if (cached) {
+        result[provider] = {
+          accounts: cached.accounts,
+          error: cached.error,
+          refreshing:
+            enabled &&
+            (loadAll || provider === primaryProvider) &&
+            hasCheckingSnapshot(cached.accounts),
+        };
+        continue;
+      }
+      result[provider] = {
         accounts: {},
         error: null,
-        refreshing: enabled,
+        refreshing: enabled && (loadAll || provider === primaryProvider),
       };
     }
     return result;
-  }, [desktop, eligibleProviders, enabled, scopeFor, store]);
+  }, [
+    deckOpen,
+    desktop,
+    eligibleProviders,
+    enabled,
+    primaryProvider,
+    scopeFor,
+    store,
+  ]);
 
   const refresh = useCallback(
     (provider: Harness) => {
-      void loadProvider(provider, true);
+      void startFetch(provider, true, false);
     },
-    [loadProvider],
+    [startFetch],
   );
 
   const refreshAll = useCallback(() => {
     for (const provider of eligibleProviders) {
-      void loadProvider(provider, true);
+      void startFetch(provider, true, false);
     }
-  }, [eligibleProviders, loadProvider]);
+  }, [eligibleProviders, startFetch]);
 
   return { byProvider, refresh, refreshAll };
 }

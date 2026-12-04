@@ -1,8 +1,18 @@
 import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
+  FlatList,
   Platform,
   Pressable,
   RefreshControl,
@@ -13,12 +23,10 @@ import {
   TextInput,
   View,
   type LayoutChangeEvent,
+  type ListRenderItemInfo,
 } from "react-native";
 import Animated, {
   Easing,
-  FadeIn,
-  FadeInRight,
-  FadeInLeft,
   ReduceMotion,
   useAnimatedStyle,
   useReducedMotion,
@@ -52,7 +60,12 @@ import {
 } from "./modelChoice";
 import { useModelBookmarks } from "./modelFavorites";
 import { useSessionChoice } from "./sessionChoice";
-import type { CatalogModel, ModelPick, RuntimeMode } from "./types";
+import type {
+  CatalogModel,
+  ModelAccount,
+  ModelPick,
+  RuntimeMode,
+} from "./types";
 import {
   reportsProviderUsage,
   useMultiProviderUsage,
@@ -96,6 +109,24 @@ const EMPTY_USAGE_STATE: ProviderUsageState = {
   error: null,
   refreshing: false,
 };
+
+const EMPTY_ACCOUNTS: ModelAccount[] = [];
+const LIST_SEPARATOR_STYLE = { height: 4 } as const;
+
+function ListRowSeparator() {
+  return <View style={LIST_SEPARATOR_STYLE} />;
+}
+
+type ModelListItem =
+  | { kind: "heading"; key: string; title: string }
+  | {
+      kind: "model";
+      key: string;
+      entry: CatalogModel;
+      showLogo: boolean;
+      harnessLabel?: string;
+    }
+  | { kind: "searchMore"; key: string; shownCount: number };
 
 /** An option with its choices, each with an icon and a line under it if it has them. */
 type Option = {
@@ -150,15 +181,41 @@ function useModelPicker(
   // fx has no permissions, so the desktop shows no picker for it.
   const showAccess = choice?.harness !== "fx";
 
-  const accountsForProvider = (provider: Harness) =>
-    catalog?.accounts?.filter((account) => account.provider === provider) ?? [];
+  const catalogAccounts = catalog?.accounts;
+  const accountsByProvider = useMemo(() => {
+    const map: Partial<Record<Harness, ModelAccount[]>> = {};
+    if (!catalogAccounts) return map;
+    for (const account of catalogAccounts) {
+      const list = map[account.provider];
+      if (list) list.push(account);
+      else map[account.provider] = [account];
+    }
+    return map;
+  }, [catalogAccounts]);
 
-  const selectedAccountForProvider = (provider: Harness) =>
-    accounts[provider] ??
-    (sessionId && catalog?.current.harness === provider
-      ? catalog.current.providerAccountId
-      : catalog?.selectedAccounts?.[provider]) ??
-    "default";
+  const accountsForProvider = useCallback(
+    (provider: Harness) => accountsByProvider[provider] ?? EMPTY_ACCOUNTS,
+    [accountsByProvider],
+  );
+
+  const currentHarness = catalog?.current.harness;
+  const currentProviderAccountId = catalog?.current.providerAccountId;
+  const catalogSelectedAccounts = catalog?.selectedAccounts;
+  const selectedAccountForProvider = useCallback(
+    (provider: Harness) =>
+      accounts[provider] ??
+      (sessionId && currentHarness === provider
+        ? currentProviderAccountId
+        : catalogSelectedAccounts?.[provider]) ??
+      "default",
+    [
+      accounts,
+      sessionId,
+      currentHarness,
+      currentProviderAccountId,
+      catalogSelectedAccounts,
+    ],
+  );
 
   const selectAccountForProvider = (provider: Harness, id: string) => {
     if (!choice || (!project && !mono)) return;
@@ -355,7 +412,7 @@ export function ModelList({
   const reducedMotion = useReducedMotion();
   const defaultModel = useDefaultModel();
   const [showUsageBar] = useShowUsageBar();
-  const { favorites, recents, isFavorite, toggleFavorite, recordRecent } =
+  const { favorites, recents, toggleFavorite, recordRecent } =
     useModelBookmarks();
 
   const {
@@ -402,9 +459,6 @@ export function ModelList({
 
   // Horizontal Provider Rail tab selection
   const [selectedTab, setSelectedTab] = useState<RailTab | null>(null);
-  const [slideDirection, setSlideDirection] = useState<"left" | "right" | null>(
-    null,
-  );
   const activeTab: RailTab = selectedTab ?? choice?.harness ?? "saved";
 
   const choiceHarness = choice?.harness;
@@ -432,12 +486,21 @@ export function ModelList({
       .filter((id) => reportsProviderUsage(id));
   }, [catalog, showUsageBar]);
 
+  const activeUsageProvider: Harness | undefined =
+    usageProvider && usageProviders.includes(usageProvider)
+      ? usageProvider
+      : choiceHarness && usageProviders.includes(choiceHarness)
+        ? choiceHarness
+        : usageProviders[0];
+
   const multiUsage = useMultiProviderUsage(resolvedProjectId, usageProviders, {
     enabled: usageEnabled && usageProviders.length > 0,
     // Pi and Hermes bill through the chosen model's provider: this chat's.
     models: choice ? { [choice.harness]: choice.model } : undefined,
     // A desktop shows usage as its own setting says; a machine has none.
     showRemaining: machine && showRemaining,
+    activeProvider: activeUsageProvider,
+    deckOpen: usageOpen,
   });
 
   const usageSlides = useMemo<UsageProviderSlide[]>(() => {
@@ -462,13 +525,6 @@ export function ModelList({
     multiUsage.byProvider,
   ]);
 
-  const activeUsageProvider: Harness | undefined =
-    usageProvider && usageProviders.includes(usageProvider)
-      ? usageProvider
-      : choiceHarness && usageProviders.includes(choiceHarness)
-        ? choiceHarness
-        : usageProviders[0];
-
   const headerUsageSlide = useMemo(() => {
     if (!usageSlides.length) return null;
     if (usageOpen && activeUsageProvider) {
@@ -488,6 +544,17 @@ export function ModelList({
     [headerUsageSlide],
   );
 
+  const harnessLabels = useMemo(() => {
+    const map: Partial<Record<Harness, string>> = {};
+    if (!catalog) return map;
+    for (const h of catalog.harnesses) {
+      map[h.id] = h.label;
+    }
+    return map;
+  }, [catalog]);
+
+  const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
+
   const railTabs = useMemo<
     { id: RailTab; label: string; fullLabel: string; isSaved?: boolean }[]
   >(() => {
@@ -502,14 +569,35 @@ export function ModelList({
     ];
   }, [catalog]);
 
-  const handleSelectTab = (next: RailTab) => {
-    if (next === activeTab) return;
-    const oldIdx = railTabs.findIndex((t) => t.id === activeTab);
-    const newIdx = railTabs.findIndex((t) => t.id === next);
-    setSlideDirection(newIdx >= oldIdx ? "left" : "right");
+  const activeTabRef = useRef(activeTab);
+  useLayoutEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  const handleSelectTab = useCallback((next: RailTab) => {
+    if (next === activeTabRef.current) return;
     setSelectedTab(next);
     void Haptics.selectionAsync();
-  };
+  }, []);
+
+  const handleToggleUsage = useCallback(() => {
+    setUsageOpen((current) => !current);
+  }, []);
+
+  const handleChangeUsageProvider = useCallback(
+    (provider: Harness) => {
+      setUsageOverride({ forHarness: choiceHarness, provider });
+    },
+    [choiceHarness],
+  );
+
+  const handleBrowseProviderModels = useCallback(
+    (provider: Harness) => {
+      setUsageOpen(false);
+      handleSelectTab(provider);
+    },
+    [handleSelectTab],
+  );
 
   const handlePickModel = (entry: CatalogModel) => {
     const adapted = pick(entry);
@@ -524,13 +612,251 @@ export function ModelList({
     }
   };
 
-  const handlePickAccount = (provider: Harness, accountId: string) => {
+  const handlePickModelRef = useRef(handlePickModel);
+  useLayoutEffect(() => {
+    handlePickModelRef.current = handlePickModel;
+  });
+  const onSelectModel = useCallback((entry: CatalogModel) => {
+    handlePickModelRef.current(entry);
+  }, []);
+
+  const handlePickAccountImpl = (provider: Harness, accountId: string) => {
     const targetAccount = accountsForProvider(provider).find(
       (a) => a.id === accountId,
     );
     selectAccountForProvider(provider, accountId);
     if (targetAccount) setUsageOpen(false);
   };
+  const handlePickAccountRef = useRef(handlePickAccountImpl);
+  useLayoutEffect(() => {
+    handlePickAccountRef.current = handlePickAccountImpl;
+  });
+  const handlePickAccount = useCallback(
+    (provider: Harness, accountId: string) => {
+      handlePickAccountRef.current(provider, accountId);
+    },
+    [],
+  );
+
+  const pickAccessRef = useRef(pickAccess);
+  useLayoutEffect(() => {
+    pickAccessRef.current = pickAccess;
+  });
+  const handleAccessChange = useCallback((next: RuntimeMode) => {
+    if (next === "full-access") {
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Warning,
+      );
+    } else {
+      void Haptics.selectionAsync();
+    }
+    pickAccessRef.current(next);
+    setDirty(true);
+  }, []);
+
+  // Filtered models for search, Saved tab, or active provider tab. An empty
+  // search lists nothing: every provider's models at once (Pi and OpenCode
+  // bring hundreds) would stall the sheet as it opens.
+  const searchMatches = useMemo(() => {
+    if (!catalog || !needle) return [];
+    return catalog.models.filter((entry) => {
+      const harnessLabel = harnessLabels[entry.harness] ?? "";
+      return [entry.name, entry.id, entry.provider ?? "", harnessLabel].some(
+        (field) => field.toLowerCase().includes(needle),
+      );
+    });
+  }, [catalog, needle, harnessLabels]);
+
+  const shownMatches = useMemo(
+    () => searchMatches.slice(0, SEARCH_LIMIT),
+    [searchMatches],
+  );
+
+  const modelById = useMemo(() => {
+    const map = new Map<string, CatalogModel>();
+    if (!catalog) return map;
+    for (const entry of catalog.models) {
+      map.set(entry.id, entry);
+    }
+    return map;
+  }, [catalog]);
+
+  const savedPinned = useMemo(
+    () =>
+      favorites
+        .map((id) => modelById.get(id))
+        .filter((m): m is CatalogModel => !!m),
+    [favorites, modelById],
+  );
+
+  const savedRecents = useMemo(
+    () =>
+      recents
+        .filter((id) => !favoriteSet.has(id))
+        .map((id) => modelById.get(id))
+        .filter((m): m is CatalogModel => !!m),
+    [recents, favoriteSet, modelById],
+  );
+
+  const tabModels = useMemo(
+    () =>
+      catalog && activeTab !== "saved"
+        ? catalog.models.filter((m) => m.harness === activeTab)
+        : [],
+    [catalog, activeTab],
+  );
+
+  const groupedTabModels = useMemo(
+    () => groupModelsForDisplay(activeTab, tabModels),
+    [activeTab, tabModels],
+  );
+
+  const listItems = useMemo<ModelListItem[]>(() => {
+    if (!catalog) return [];
+    if (searching) {
+      if (!needle || searchMatches.length === 0) return [];
+      const items: ModelListItem[] = [
+        {
+          kind: "heading",
+          key: "search:heading",
+          title: `${searchMatches.length} ${searchMatches.length === 1 ? "match" : "matches"} across providers`,
+        },
+        ...shownMatches.map((entry) => ({
+          kind: "model" as const,
+          key: `search:${entry.id}`,
+          entry,
+          showLogo: true,
+          harnessLabel: harnessLabels[entry.harness],
+        })),
+      ];
+      if (searchMatches.length > shownMatches.length) {
+        items.push({
+          kind: "searchMore",
+          key: "search:more",
+          shownCount: shownMatches.length,
+        });
+      }
+      return items;
+    }
+
+    if (activeTab === "saved") {
+      const items: ModelListItem[] = [];
+      if (savedPinned.length > 0) {
+        items.push({
+          kind: "heading",
+          key: "saved:pinned",
+          title: "Pinned favorites",
+        });
+        for (const entry of savedPinned) {
+          items.push({
+            kind: "model",
+            key: `pinned:${entry.id}`,
+            entry,
+            showLogo: true,
+            harnessLabel: harnessLabels[entry.harness],
+          });
+        }
+      }
+      if (savedRecents.length > 0) {
+        items.push({
+          kind: "heading",
+          key: "saved:recents",
+          title: "Recently used",
+        });
+        for (const entry of savedRecents) {
+          items.push({
+            kind: "model",
+            key: `recent:${entry.id}`,
+            entry,
+            showLogo: true,
+            harnessLabel: harnessLabels[entry.harness],
+          });
+        }
+      }
+      return items;
+    }
+
+    if (tabModels.length === 0) return [];
+    const items: ModelListItem[] = [];
+    for (const group of groupedTabModels) {
+      if (group.name) {
+        items.push({
+          kind: "heading",
+          key: `group:${activeTab}:${group.name}`,
+          title: group.name,
+        });
+      }
+      for (const entry of group.models) {
+        items.push({
+          kind: "model",
+          key: `tab:${activeTab}:${entry.id}`,
+          entry,
+          showLogo: false,
+        });
+      }
+    }
+    return items;
+  }, [
+    catalog,
+    searching,
+    needle,
+    searchMatches.length,
+    shownMatches,
+    harnessLabels,
+    activeTab,
+    savedPinned,
+    savedRecents,
+    tabModels.length,
+    groupedTabModels,
+  ]);
+
+  const selectedModelId = choice?.model;
+  const defaultModelId = defaultModel?.pick.model;
+
+  // Keep FlatList cell rendering completely decoupled from usageOpen and usage snapshots.
+  const listExtraData = useMemo(
+    () => ({ selectedModelId, defaultModelId, favoriteSet, reducedMotion }),
+    [selectedModelId, defaultModelId, favoriteSet, reducedMotion],
+  );
+
+  const keyExtractor = useCallback((item: ModelListItem) => item.key, []);
+
+  const renderListItem = useCallback(
+    ({ item }: ListRenderItemInfo<ModelListItem>) => {
+      if (item.kind === "heading") {
+        return <Text style={styles.groupHeading}>{item.title}</Text>;
+      }
+      if (item.kind === "searchMore") {
+        return (
+          <Text style={[styles.muted, styles.searchMore]}>
+            {`Showing the first ${item.shownCount}. Keep typing to narrow it down.`}
+          </Text>
+        );
+      }
+      return (
+        <ModelRow
+          entry={item.entry}
+          selected={item.entry.id === selectedModelId}
+          isDefault={item.entry.id === defaultModelId}
+          starred={favoriteSet.has(item.entry.id)}
+          showLogo={item.showLogo}
+          harnessLabel={item.harnessLabel}
+          reducedMotion={reducedMotion}
+          onSelect={onSelectModel}
+          onToggleStar={toggleFavorite}
+        />
+      );
+    },
+    [
+      selectedModelId,
+      defaultModelId,
+      favoriteSet,
+      reducedMotion,
+      onSelectModel,
+      toggleFavorite,
+      styles,
+    ],
+  );
 
   // Loading / error state
   if (!catalog || !choice) {
@@ -557,35 +883,269 @@ export function ModelList({
     multiUsage.byProvider[activeUsageProvider]?.refreshing
   );
 
-  // Filtered models for search, Saved tab, or active provider tab. An empty
-  // search lists nothing: every provider's models at once (Pi and OpenCode
-  // bring hundreds) would stall the sheet as it opens.
-  const searchMatches = needle
-    ? catalog.models.filter((entry) => {
-        const harnessLabel =
-          catalog.harnesses.find((h) => h.id === entry.harness)?.label ?? "";
-        return [entry.name, entry.id, entry.provider ?? "", harnessLabel].some(
-          (field) => field.toLowerCase().includes(needle),
-        );
-      })
-    : [];
-  const shownMatches = searchMatches.slice(0, SEARCH_LIMIT);
+  // Passed as a React element (never an inline component function) so FlatList
+  // reconciles Collapsible and UsageDeck in place instead of remounting them.
+  const listHeader = !searching ? (
+    <View style={styles.listHeader}>
+      {/* Compact Quota Pill bar when rendered without the custom sheet header (e.g. Mono profile) */}
+      {!showHeader && headerUsageSummary ? (
+        <View style={styles.embeddedUsageHeader}>
+          <Text style={styles.sectionHeading}>Usage &amp; Accounts</Text>
+          <UsageHeaderPill
+            summary={headerUsageSummary}
+            open={usageOpen}
+            onPress={handleToggleUsage}
+          />
+        </View>
+      ) : null}
 
-  const savedPinned = favorites
-    .map((id) => catalog.models.find((m) => m.id === id))
-    .filter((m): m is CatalogModel => !!m);
-  const savedRecents = recents
-    .filter((id) => !favorites.includes(id))
-    .map((id) => catalog.models.find((m) => m.id === id))
-    .filter((m): m is CatalogModel => !!m);
+      {/* Expandable Slidable Multi-Provider Usage Deck */}
+      {usageSlides.length > 0 && activeUsageProvider ? (
+        <Collapsible open={usageOpen}>
+          <View style={styles.usageDeckSlot}>
+            <UsageDeck
+              slides={usageSlides}
+              activeProviderId={activeUsageProvider}
+              activeModelHarness={choice.harness}
+              existingSession={!!sessionId}
+              onChangeProvider={handleChangeUsageProvider}
+              onPickAccount={handlePickAccount}
+              onRefreshProvider={multiUsage.refresh}
+              onBrowseProviderModels={handleBrowseProviderModels}
+            />
+          </View>
+        </Collapsible>
+      ) : null}
 
-  const tabModels = catalog.models.filter((m) => m.harness === activeTab);
-  const groupedTabModels = groupModelsForDisplay(activeTab, tabModels);
+      {/* Pinned Active Model Command Deck (Inline Effort + Fast + Access + Other Settings) */}
+      <View style={styles.activeDeck}>
+        {/* Row 1: Identity + Fast Mode Tactile Pill */}
+        <View style={styles.deckIdentity}>
+          <View style={styles.deckLogoBox}>
+            <ProviderLogo harness={choice.harness} size={19} />
+          </View>
+          <View style={styles.deckNameCol}>
+            <Text style={styles.deckModelName} numberOfLines={1}>
+              {model?.name ?? choice.model}
+            </Text>
+            <Text style={styles.deckModelSub} numberOfLines={1}>
+              {model?.provider
+                ? `${model.provider} via ${shortHarnessLabel(choice.harness, activeHarnessInfo?.label ?? choice.harness)}`
+                : (activeHarnessInfo?.label ?? choice.harness)}
+            </Text>
+          </View>
+          {fast ? (
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityLabel="Fast mode"
+              accessibilityState={{ checked: fastOn }}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                setSetting(fast.setting.id, fastOn ? fast.off : fast.on);
+                setDirty(true);
+              }}
+              style={({ pressed }) => [
+                styles.fastPill,
+                fastOn && {
+                  backgroundColor: withAlpha(colors.caution, 0.16),
+                  borderColor: withAlpha(colors.caution, 0.4),
+                },
+                pressed && styles.pressedScale,
+              ]}
+            >
+              <Icon
+                name="automation"
+                size={13}
+                color={fastOn ? colors.caution : colors.muted}
+              />
+              <Text
+                style={[
+                  styles.fastPillLabel,
+                  fastOn && { color: colors.caution },
+                ]}
+              >
+                Fast
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        {/* Row 2: Tactile Thermal Effort Scrubber */}
+        {effort && currentEffortValue !== undefined ? (
+          <EffortScrubber
+            label={effort.label}
+            options={effort.options}
+            value={currentEffortValue}
+            whisper={whisper}
+            onChange={(next) => {
+              setSetting(effort.id, next);
+              setDirty(true);
+            }}
+          />
+        ) : null}
+
+        {/* Row 3: Compact Inline 4-Mode Access Control Strip */}
+        {showAccess ? (
+          <InlineAccessBar value={access} onChange={handleAccessChange} />
+        ) : null}
+
+        {/* Optional model-specific extra settings (compact inline chips) */}
+        {others.map((setting) => {
+          const currentVal = settingValue(choice, setting);
+          return (
+            <View key={setting.id} style={styles.otherSettingBlock}>
+              <Text style={styles.otherSettingLabel}>{setting.label}</Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.otherChipsRow}
+              >
+                {setting.options.map((opt) => {
+                  const selected = opt.value === currentVal;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      onPress={() => {
+                        if (selected) return;
+                        void Haptics.selectionAsync();
+                        setSetting(setting.id, opt.value);
+                        setDirty(true);
+                      }}
+                      style={({ pressed }) => [
+                        styles.otherChip,
+                        selected && styles.otherChipSelected,
+                        pressed && styles.pressedScale,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.otherChipLabel,
+                          selected && styles.otherChipLabelSelected,
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          );
+        })}
+      </View>
+
+      {/* Horizontal Provider Rail (★ Saved + Providers) */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.providerRail}
+      >
+        {railTabs.map((tab) => {
+          const active = activeTab === tab.id;
+          const hasSelected = !tab.isSaved && tab.id === choice.harness;
+          return (
+            <Pressable
+              key={tab.id}
+              accessibilityRole="tab"
+              accessibilityLabel={tab.fullLabel}
+              accessibilityState={{ selected: active }}
+              onPress={() => handleSelectTab(tab.id)}
+              style={({ pressed }) => [
+                styles.providerTab,
+                active && styles.providerTabActive,
+                pressed && styles.pressedScale,
+              ]}
+            >
+              {tab.isSaved ? (
+                <Icon
+                  name="star"
+                  size={14}
+                  color={active ? colors.inverse : colors.caution}
+                />
+              ) : (
+                <ProviderLogo
+                  harness={tab.id as Harness}
+                  size={15}
+                  color={active ? colors.inverse : colors.content}
+                />
+              )}
+              <Text
+                style={[
+                  styles.providerTabLabel,
+                  active && styles.providerTabLabelActive,
+                ]}
+                numberOfLines={1}
+              >
+                {tab.label}
+              </Text>
+              {hasSelected ? (
+                <View
+                  style={[
+                    styles.providerActiveDot,
+                    active && {
+                      backgroundColor: colors.inverse,
+                      opacity: 0.55,
+                    },
+                  ]}
+                />
+              ) : null}
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+    </View>
+  ) : null;
+
+  const listEmpty = searching ? (
+    !needle ? (
+      <View style={styles.emptyBox}>
+        <Text style={styles.muted}>
+          {`Search ${catalog.models.length} ${catalog.models.length === 1 ? "model" : "models"} across providers.`}
+        </Text>
+      </View>
+    ) : (
+      <View style={styles.emptyBox}>
+        <Text style={styles.muted}>No matching models.</Text>
+        {showHeader && inlineQuery ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setInlineQuery("")}
+            style={styles.clearSearchBtn}
+          >
+            <Text style={styles.clearSearchLabel}>Clear search</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    )
+  ) : activeTab === "saved" ? (
+    <View style={styles.emptyBox}>
+      <Text style={styles.muted}>
+        Star models to pin your go-to lineup here.
+      </Text>
+    </View>
+  ) : (
+    <View style={styles.emptyBox}>
+      <Text style={styles.muted}>No models from this provider yet.</Text>
+    </View>
+  );
 
   const scrollBody = (
-    <ScrollView
+    <FlatList
+      data={listItems}
+      keyExtractor={keyExtractor}
+      renderItem={renderListItem}
+      extraData={listExtraData}
+      ListHeaderComponent={listHeader}
+      ListEmptyComponent={listEmpty}
+      ItemSeparatorComponent={ListRowSeparator}
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}
+      initialNumToRender={16}
+      maxToRenderPerBatch={12}
+      windowSize={5}
+      updateCellsBatchingPeriod={30}
       refreshControl={
         usageProviders.length > 0 && activeUsageProvider ? (
           <RefreshControl
@@ -600,389 +1160,7 @@ export function ModelList({
         styles.scrollContent,
         { paddingBottom: insets.bottom + 36 },
       ]}
-    >
-      {/* Compact Quota Pill bar when rendered without the custom sheet header (e.g. Mono profile) */}
-      {!showHeader && !searching && headerUsageSummary ? (
-        <View style={styles.embeddedUsageHeader}>
-          <Text style={styles.sectionHeading}>Usage &amp; Accounts</Text>
-          <UsageHeaderPill
-            summary={headerUsageSummary}
-            open={usageOpen}
-            onPress={() => setUsageOpen((current) => !current)}
-          />
-        </View>
-      ) : null}
-
-      {/* Expandable Slidable Multi-Provider Usage Deck */}
-      {!searching && usageSlides.length > 0 && activeUsageProvider ? (
-        <Collapsible open={usageOpen}>
-          <View style={styles.usageDeckSlot}>
-            <UsageDeck
-              slides={usageSlides}
-              activeProviderId={activeUsageProvider}
-              activeModelHarness={choice.harness}
-              existingSession={!!sessionId}
-              onChangeProvider={(provider) =>
-                setUsageOverride({ forHarness: choiceHarness, provider })
-              }
-              onPickAccount={handlePickAccount}
-              onRefreshProvider={(provider) => multiUsage.refresh(provider)}
-              onBrowseProviderModels={(provider) => {
-                setUsageOpen(false);
-                handleSelectTab(provider);
-              }}
-            />
-          </View>
-        </Collapsible>
-      ) : null}
-
-      {/* Pinned Active Model Command Deck (Inline Effort + Fast + Access + Other Settings) */}
-      {!searching ? (
-        <View style={styles.activeDeck}>
-          {/* Row 1: Identity + Fast Mode Tactile Pill */}
-          <View style={styles.deckIdentity}>
-            <View style={styles.deckLogoBox}>
-              <ProviderLogo harness={choice.harness} size={19} />
-            </View>
-            <View style={styles.deckNameCol}>
-              <Text style={styles.deckModelName} numberOfLines={1}>
-                {model?.name ?? choice.model}
-              </Text>
-              <Text style={styles.deckModelSub} numberOfLines={1}>
-                {model?.provider
-                  ? `${model.provider} via ${shortHarnessLabel(choice.harness, activeHarnessInfo?.label ?? choice.harness)}`
-                  : (activeHarnessInfo?.label ?? choice.harness)}
-              </Text>
-            </View>
-            {fast ? (
-              <Pressable
-                accessibilityRole="switch"
-                accessibilityLabel="Fast mode"
-                accessibilityState={{ checked: fastOn }}
-                onPress={() => {
-                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                  setSetting(fast.setting.id, fastOn ? fast.off : fast.on);
-                  setDirty(true);
-                }}
-                style={({ pressed }) => [
-                  styles.fastPill,
-                  fastOn && {
-                    backgroundColor: withAlpha(colors.caution, 0.16),
-                    borderColor: withAlpha(colors.caution, 0.4),
-                  },
-                  pressed && styles.pressedScale,
-                ]}
-              >
-                <Icon
-                  name="automation"
-                  size={13}
-                  color={fastOn ? colors.caution : colors.muted}
-                />
-                <Text
-                  style={[
-                    styles.fastPillLabel,
-                    fastOn && { color: colors.caution },
-                  ]}
-                >
-                  Fast
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-
-          {/* Row 2: Tactile Thermal Effort Scrubber */}
-          {effort && currentEffortValue !== undefined ? (
-            <EffortScrubber
-              label={effort.label}
-              options={effort.options}
-              value={currentEffortValue}
-              whisper={whisper}
-              onChange={(next) => {
-                setSetting(effort.id, next);
-                setDirty(true);
-              }}
-            />
-          ) : null}
-
-          {/* Row 3: Compact Inline 4-Mode Access Control Strip */}
-          {showAccess ? (
-            <InlineAccessBar
-              value={access}
-              onChange={(next) => {
-                if (next === "full-access") {
-                  void Haptics.notificationAsync(
-                    Haptics.NotificationFeedbackType.Warning,
-                  );
-                } else {
-                  void Haptics.selectionAsync();
-                }
-                pickAccess(next);
-                setDirty(true);
-              }}
-            />
-          ) : null}
-
-          {/* Optional model-specific extra settings (compact inline chips) */}
-          {others.map((setting) => {
-            const currentVal = settingValue(choice, setting);
-            return (
-              <View key={setting.id} style={styles.otherSettingBlock}>
-                <Text style={styles.otherSettingLabel}>{setting.label}</Text>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={styles.otherChipsRow}
-                >
-                  {setting.options.map((opt) => {
-                    const selected = opt.value === currentVal;
-                    return (
-                      <Pressable
-                        key={opt.value}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected }}
-                        onPress={() => {
-                          if (selected) return;
-                          void Haptics.selectionAsync();
-                          setSetting(setting.id, opt.value);
-                          setDirty(true);
-                        }}
-                        style={({ pressed }) => [
-                          styles.otherChip,
-                          selected && styles.otherChipSelected,
-                          pressed && styles.pressedScale,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.otherChipLabel,
-                            selected && styles.otherChipLabelSelected,
-                          ]}
-                        >
-                          {opt.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
-              </View>
-            );
-          })}
-        </View>
-      ) : null}
-
-      {/* Horizontal Provider Rail (★ Saved + Providers) */}
-      {!searching ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.providerRail}
-        >
-          {railTabs.map((tab) => {
-            const active = activeTab === tab.id;
-            const hasSelected = !tab.isSaved && tab.id === choice.harness;
-            return (
-              <Pressable
-                key={tab.id}
-                accessibilityRole="tab"
-                accessibilityLabel={tab.fullLabel}
-                accessibilityState={{ selected: active }}
-                onPress={() => handleSelectTab(tab.id)}
-                style={({ pressed }) => [
-                  styles.providerTab,
-                  active && styles.providerTabActive,
-                  pressed && styles.pressedScale,
-                ]}
-              >
-                {tab.isSaved ? (
-                  <Icon
-                    name="star"
-                    size={14}
-                    color={active ? colors.inverse : colors.caution}
-                  />
-                ) : (
-                  <ProviderLogo
-                    harness={tab.id as Harness}
-                    size={15}
-                    color={active ? colors.inverse : colors.content}
-                  />
-                )}
-                <Text
-                  style={[
-                    styles.providerTabLabel,
-                    active && styles.providerTabLabelActive,
-                  ]}
-                  numberOfLines={1}
-                >
-                  {tab.label}
-                </Text>
-                {hasSelected ? (
-                  <View
-                    style={[
-                      styles.providerActiveDot,
-                      active && {
-                        backgroundColor: colors.inverse,
-                        opacity: 0.55,
-                      },
-                    ]}
-                  />
-                ) : null}
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      ) : null}
-
-      {/* Model List Pane (Search / ★ Saved / Active Provider) */}
-      {searching ? (
-        <View style={styles.listPane}>
-          {!needle ? (
-            <View style={styles.emptyBox}>
-              <Text style={styles.muted}>
-                {`Search ${catalog.models.length} ${catalog.models.length === 1 ? "model" : "models"} across providers.`}
-              </Text>
-            </View>
-          ) : searchMatches.length === 0 ? (
-            <View style={styles.emptyBox}>
-              <Text style={styles.muted}>No matching models.</Text>
-              {showHeader && inlineQuery ? (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => setInlineQuery("")}
-                  style={styles.clearSearchBtn}
-                >
-                  <Text style={styles.clearSearchLabel}>Clear search</Text>
-                </Pressable>
-              ) : null}
-            </View>
-          ) : (
-            <>
-              <Text style={styles.groupHeading}>
-                {`${searchMatches.length} ${searchMatches.length === 1 ? "match" : "matches"} across providers`}
-              </Text>
-              {shownMatches.map((entry) => (
-                <ModelRow
-                  key={entry.id}
-                  entry={entry}
-                  selected={entry.id === choice.model}
-                  isDefault={entry.id === defaultModel?.pick.model}
-                  starred={isFavorite(entry.id)}
-                  showLogo
-                  harnessLabel={
-                    catalog.harnesses.find((h) => h.id === entry.harness)?.label
-                  }
-                  onSelect={() => handlePickModel(entry)}
-                  onToggleStar={() => toggleFavorite(entry.id)}
-                />
-              ))}
-              {searchMatches.length > shownMatches.length ? (
-                <Text style={[styles.muted, styles.searchMore]}>
-                  {`Showing the first ${shownMatches.length}. Keep typing to narrow it down.`}
-                </Text>
-              ) : null}
-            </>
-          )}
-        </View>
-      ) : activeTab === "saved" ? (
-        <Animated.View
-          key="pane:saved"
-          entering={
-            reducedMotion
-              ? undefined
-              : slideDirection === "right"
-                ? FadeInLeft.duration(180).reduceMotion(ReduceMotion.System)
-                : FadeIn.duration(160).reduceMotion(ReduceMotion.System)
-          }
-          style={styles.listPane}
-        >
-          {savedPinned.length > 0 ? (
-            <>
-              <Text style={styles.groupHeading}>Pinned favorites</Text>
-              {savedPinned.map((entry) => (
-                <ModelRow
-                  key={entry.id}
-                  entry={entry}
-                  selected={entry.id === choice.model}
-                  isDefault={entry.id === defaultModel?.pick.model}
-                  starred
-                  showLogo
-                  harnessLabel={
-                    catalog.harnesses.find((h) => h.id === entry.harness)?.label
-                  }
-                  onSelect={() => handlePickModel(entry)}
-                  onToggleStar={() => toggleFavorite(entry.id)}
-                />
-              ))}
-            </>
-          ) : null}
-
-          {savedRecents.length > 0 ? (
-            <>
-              <Text style={styles.groupHeading}>Recently used</Text>
-              {savedRecents.map((entry) => (
-                <ModelRow
-                  key={entry.id}
-                  entry={entry}
-                  selected={entry.id === choice.model}
-                  isDefault={entry.id === defaultModel?.pick.model}
-                  starred={false}
-                  showLogo
-                  harnessLabel={
-                    catalog.harnesses.find((h) => h.id === entry.harness)?.label
-                  }
-                  onSelect={() => handlePickModel(entry)}
-                  onToggleStar={() => toggleFavorite(entry.id)}
-                />
-              ))}
-            </>
-          ) : null}
-
-          {savedPinned.length === 0 && savedRecents.length === 0 ? (
-            <View style={styles.emptyBox}>
-              <Text style={styles.muted}>
-                Star models to pin your go-to lineup here.
-              </Text>
-            </View>
-          ) : null}
-        </Animated.View>
-      ) : (
-        <Animated.View
-          key={`pane:${activeTab}`}
-          entering={
-            reducedMotion || !slideDirection
-              ? undefined
-              : slideDirection === "left"
-                ? FadeInRight.duration(180).reduceMotion(ReduceMotion.System)
-                : FadeInLeft.duration(180).reduceMotion(ReduceMotion.System)
-          }
-          style={styles.listPane}
-        >
-          {tabModels.length === 0 ? (
-            <View style={styles.emptyBox}>
-              <Text style={styles.muted}>No models from this provider yet.</Text>
-            </View>
-          ) : (
-            groupedTabModels.map((group) => (
-              <Fragment key={group.name || "all"}>
-                {group.name ? (
-                  <Text style={styles.groupHeading}>{group.name}</Text>
-                ) : null}
-                {group.models.map((entry) => (
-                  <ModelRow
-                    key={entry.id}
-                    entry={entry}
-                    selected={entry.id === choice.model}
-                    isDefault={entry.id === defaultModel?.pick.model}
-                    starred={isFavorite(entry.id)}
-                    onSelect={() => handlePickModel(entry)}
-                    onToggleStar={() => toggleFavorite(entry.id)}
-                  />
-                ))}
-              </Fragment>
-            ))
-          )}
-        </Animated.View>
-      )}
-    </ScrollView>
+    />
   );
 
   if (!showHeader) {
@@ -1042,7 +1220,7 @@ export function ModelList({
               <UsageHeaderPill
                 summary={headerUsageSummary}
                 open={usageOpen}
-                onPress={() => setUsageOpen((current) => !current)}
+                onPress={handleToggleUsage}
               />
             ) : null}
             <Pressable
@@ -1102,7 +1280,7 @@ export function ModelList({
 }
 
 /** Inline 4-mode Access Control Bar with sliding spring thumb and live description line. */
-function InlineAccessBar({
+const InlineAccessBar = memo(function InlineAccessBar({
   value,
   onChange,
 }: {
@@ -1220,16 +1398,17 @@ function InlineAccessBar({
       </Text>
     </View>
   );
-}
+});
 
 /** Crafted model list row with tactile press scale, capability meta, and spring star pin. */
-function ModelRow({
+const ModelRow = memo(function ModelRow({
   entry,
   selected,
   isDefault,
   starred,
   showLogo = false,
   harnessLabel,
+  reducedMotion,
   onSelect,
   onToggleStar,
 }: {
@@ -1239,12 +1418,12 @@ function ModelRow({
   starred: boolean;
   showLogo?: boolean;
   harnessLabel?: string;
-  onSelect: () => void;
-  onToggleStar: () => void;
+  reducedMotion: boolean;
+  onSelect: (entry: CatalogModel) => void;
+  onToggleStar: (modelId: string) => void;
 }) {
   const colors = useColors();
   const styles = useStyles();
-  const reducedMotion = useReducedMotion();
 
   const rowScale = useSharedValue(1);
   const starScale = useSharedValue(1);
@@ -1288,7 +1467,7 @@ function ModelRow({
               }),
             );
           }}
-          onPress={onSelect}
+          onPress={() => onSelect(entry)}
           style={styles.modelRowMainBtn}
         >
           {showLogo ? (
@@ -1351,7 +1530,7 @@ function ModelRow({
                 ),
               );
             }
-            onToggleStar();
+            onToggleStar(entry.id);
           }}
           style={styles.starBtn}
         >
@@ -1366,7 +1545,7 @@ function ModelRow({
       </View>
     </Animated.View>
   );
-}
+});
 
 /** Splits Antigravity Gemini vs third-party models cleanly, mirroring desktop ModelPicker. */
 function groupModelsForDisplay(
@@ -1616,7 +1795,10 @@ const useStyles = themedStyles((colors) => ({
   scrollContent: {
     paddingHorizontal: 16,
     paddingTop: 4,
+  },
+  listHeader: {
     gap: 12,
+    marginBottom: 12,
   },
   embeddedUsageHeader: {
     flexDirection: "row",
@@ -1805,9 +1987,6 @@ const useStyles = themedStyles((colors) => ({
     height: 5,
     borderRadius: 3,
     backgroundColor: colors.accent,
-  },
-  listPane: {
-    gap: 4,
   },
   groupHeading: {
     color: colors.muted,

@@ -9,7 +9,10 @@ import {
   useSessionChoice,
 } from "@/features/models/sessionChoice";
 import type { ModelCatalog } from "@/features/models/types";
-import type { AccountUsageSnapshot } from "@/features/models/useAccountUsage";
+import {
+  clearAccountUsageCacheForTests,
+  type AccountUsageSnapshot,
+} from "@/features/models/useAccountUsage";
 import {
   summarizeProviderUsage,
   type UsageProviderSlide,
@@ -38,6 +41,40 @@ vi.mock("react-native", () => ({
     <div aria-hidden={accessibilityElementsHidden || undefined}>{children}</div>
   ),
   ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  FlatList: <T,>({
+    data,
+    keyExtractor,
+    renderItem,
+    ListHeaderComponent,
+    ListEmptyComponent,
+  }: {
+    data: readonly T[];
+    keyExtractor?: (item: T, index: number) => string;
+    renderItem: (info: { item: T; index: number }) => ReactNode;
+    ListHeaderComponent?: ReactNode | (() => ReactNode);
+    ListEmptyComponent?: ReactNode | (() => ReactNode);
+  }) => {
+    const header =
+      typeof ListHeaderComponent === "function"
+        ? ListHeaderComponent()
+        : ListHeaderComponent;
+    const empty =
+      typeof ListEmptyComponent === "function"
+        ? ListEmptyComponent()
+        : ListEmptyComponent;
+    return (
+      <div data-flatlist>
+        {header}
+        {data.length > 0
+          ? data.map((item, index) => (
+              <div key={keyExtractor ? keyExtractor(item, index) : index}>
+                {renderItem({ item, index })}
+              </div>
+            ))
+          : empty}
+      </div>
+    );
+  },
   RefreshControl: () => null,
   Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
   TextInput: forwardRef<
@@ -383,6 +420,7 @@ describe("model picker command deck and multi-provider usage", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearAccountUsageCacheForTests();
     setShowUsageBar(true);
     // Favorites are kept per desktop fingerprint: a fresh one per test.
     desktop.fingerprint = `model-picker-desktop-${Math.random()}`;
@@ -439,6 +477,9 @@ describe("model picker command deck and multi-provider usage", () => {
   it("opens a fresh conversation when changing an existing chat's pinned account", async () => {
     await render("existing");
     click("Account: Work");
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(container.textContent).toContain(
       "Switching accounts opens a new chat.",
     );
@@ -529,9 +570,17 @@ describe("model picker command deck and multi-provider usage", () => {
       }),
     );
     await render(undefined, true);
+    // While the Usage Deck is closed, only the active provider (codex) is probed.
+    expect(desktop.usage).toHaveBeenCalledTimes(1);
     expect(desktop.usage).toHaveBeenCalledWith("accounts.usage", {
       projectId: "project",
       provider: "codex",
+    });
+
+    // Opening the Usage Deck lazily fetches the remaining usage-capable providers.
+    click("Account: Codex");
+    await act(async () => {
+      await Promise.resolve();
     });
     expect(desktop.usage).toHaveBeenCalledWith("accounts.usage", {
       projectId: "project",
@@ -541,7 +590,6 @@ describe("model picker command deck and multi-provider usage", () => {
       projectId: "project",
       provider: "antigravity",
     });
-    click("Account: Codex");
     click("Antigravity usage");
     expect(container.textContent).toContain("Gemini Models");
     expect(container.textContent).toContain("15% used");
@@ -734,5 +782,88 @@ describe("model picker command deck and multi-provider usage", () => {
     click("Quick switch to Sonnet");
     expect(draft.chosen?.pick.model).toBe("claude:sonnet");
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("lazily mounts distant UsageDeck slides on a 7-provider catalog and reuses cached usage on reopen", async () => {
+    desktop.fingerprint = "seven-provider-desktop";
+    desktop.listModels.mockResolvedValue({
+      ...catalog,
+      harnesses: [
+        { id: "codex", label: "Codex" },
+        { id: "claude", label: "Claude Code" },
+        { id: "antigravity", label: "Antigravity" },
+        { id: "pi", label: "Pi" },
+        { id: "opencode", label: "OpenCode" },
+        { id: "devin", label: "Devin" },
+        { id: "hermes", label: "Hermes" },
+      ],
+      models: [
+        ...catalog.models,
+        {
+          id: "antigravity:gemini-3",
+          harness: "antigravity",
+          name: "Gemini 3",
+          settings: [],
+        },
+        {
+          id: "antigravity:claude-3",
+          harness: "antigravity",
+          name: "Agy Claude",
+          settings: [],
+        },
+      ],
+    });
+
+    await render(undefined, true);
+    // Initial mount fetches only active provider (codex), not all 7.
+    expect(desktop.usage).toHaveBeenCalledTimes(1);
+    expect(desktop.usage).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "codex",
+    });
+    expect(container.textContent).toContain("30%");
+
+    // Open Usage Deck: active slide (codex @ 0) and neighbor (claude @ 1) mount;
+    // distant unvisited slide (hermes @ 6) stays a lightweight placeholder.
+    click("Account: Personal");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector('[aria-label="Browse Claude models"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[aria-label="Browse Hermes models"]'),
+    ).toBeNull();
+
+    // Tapping Hermes mounts its slide immediately and surfaces its browse CTA.
+    click("Hermes usage");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector('[aria-label="Browse Hermes models"]'),
+    ).not.toBeNull();
+
+    // Closing the deck via Browse CTA and switching to Antigravity rail tab
+    // renders virtualized Gemini & Third-party headings cleanly.
+    click("Browse Hermes models");
+    expect(container.querySelector("[data-collapsible]")).toBeNull();
+    expect(container.textContent).toContain("No models from this provider yet.");
+
+    click("Antigravity");
+    expect(container.textContent).toContain("Gemini");
+    expect(container.textContent).toContain("Third-party");
+    expect(container.textContent).toContain("Gemini 3");
+    expect(container.textContent).toContain("Agy Claude");
+
+    // Unmount and remount /models: cached usage displays immediately with 0 new RPCs.
+    act(() => root.unmount());
+    desktop.usage.mockClear();
+    container = document.createElement("div");
+    root = createRoot(container);
+    await render(undefined, true);
+    expect(container.textContent).toContain("30%");
+    expect(desktop.usage).not.toHaveBeenCalled();
   });
 });
