@@ -4,7 +4,6 @@ use super::*;
 
 /// LiveAgentsPreview shows for a single chat in flight, too.
 const LIVE_AGENT_MIN: usize = 1;
-const LIVE_AGENT_CAP: usize = 4;
 const ONE_HOUR_MS: u64 = 60 * 60 * 1_000;
 const SIX_HOURS_MS: u64 = 6 * ONE_HOUR_MS;
 // Tailwind amber-400, emerald-400, rose-400 and violet-400 (orchestrator lead tint).
@@ -17,10 +16,10 @@ const LEAD_TINT: u32 = 0xa78bfa;
 const TITLE_ICON_SIZE: f32 = 16.;
 const TITLE_ICON_GAP: f32 = 8.;
 const TITLE_CONTENT_INDENT: f32 = TITLE_ICON_SIZE + TITLE_ICON_GAP;
-const META_ICON_SIZE: f32 = 16.;
-const SECONDARY_LINE_HEIGHT: f32 = 16.;
+const COMPACT_META_ICON_SIZE: f32 = 12.;
+const SECONDARY_LINE_HEIGHT: f32 = 15.;
 const STATUS_ICON_SIZE: f32 = 14.;
-const DONE_CHECK_ICON_SIZE: f32 = 13.;
+const DONE_ROW_HEIGHT: f32 = 30.;
 const SUB_PROVIDER_ICON_SIZE: f32 = 14.;
 const SUB_STATUS_ICON_SIZE: f32 = 12.;
 const SUB_ROW_LINE_HEIGHT: f32 = 16.;
@@ -34,6 +33,13 @@ const TREE_RAIL_OFFSET_X: f32 = 10.;
 /// (`py(3.5)` rounded to 4px + `16px` line height), so `14 + (-2) = 12` centers
 /// the curve on the 14px provider mark (matching `rails.rs`: `2 + 28/2 = 16 = 14 + 2`).
 const TREE_RAIL_BRANCH_OFFSET_Y: f32 = -2.;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ActivityTab {
+    #[default]
+    Working,
+    Done,
+}
 
 pub(super) struct LiveAgent {
     pub(super) id: i64,
@@ -49,11 +55,11 @@ pub(super) struct LiveAgent {
 pub(super) struct DoneAgent {
     pub(super) id: i64,
     pub(super) cwd: String,
-    pub(super) provider: String,
     pub(super) title: String,
     pub(super) finished_at: u64,
     pub(super) duration_ms: Option<u64>,
     pub(super) unseen: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) backfilled: bool,
 }
 
@@ -198,16 +204,6 @@ impl DoneBucket {
             Self::Overnight => "Overnight · 24h",
         }
     }
-}
-
-fn format_local_clock(ts_ms: u64) -> Option<String> {
-    if ts_ms == 0 {
-        return None;
-    }
-    i64::try_from(ts_ms)
-        .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
 }
 
 fn task_handle(task: &monocode_core::orchestration::SummaryTask) -> String {
@@ -418,7 +414,6 @@ impl Shell {
             done.push(DoneAgent {
                 id: turn.id,
                 cwd: session.summary.cwd.clone(),
-                provider: session.summary.provider.clone(),
                 title: session.display_title(),
                 finished_at: turn.finished_at,
                 duration_ms: turn.duration_ms,
@@ -448,7 +443,6 @@ impl Shell {
             done.push(DoneAgent {
                 id,
                 cwd: session.summary.cwd.clone(),
-                provider: session.summary.provider.clone(),
                 title: session.display_title(),
                 finished_at: updated_at,
                 duration_ms: None,
@@ -726,7 +720,6 @@ impl Shell {
                 DoneAgent {
                     id: lead_id,
                     cwd: meta.summary.cwd.clone(),
-                    provider: meta.summary.provider.clone(),
                     title: meta.display_title(),
                     finished_at: meta.summary.updated_at.max(latest_sub_finished),
                     duration_ms: recent_durations.get(&lead_id).copied().flatten(),
@@ -780,8 +773,19 @@ impl Shell {
         let done_items = self.group_done_agents(done, &working_leads, cx);
 
         let working = working_items.len() >= LIVE_AGENT_MIN;
-        let shown = working || !done_items.is_empty();
-        let done_open = self.workspace.sidebar_done_open && !done_items.is_empty();
+        let finished = done_items.len();
+        let shown = working || finished > 0;
+        let both = working && finished > 0;
+        if !both {
+            self.activity_tab = ActivityTab::Working;
+        }
+        let showing_working = working && (!both || self.activity_tab == ActivityTab::Working);
+        let showing_done = finished > 0
+            && if both {
+                self.activity_tab == ActivityTab::Done
+            } else {
+                self.workspace.sidebar_done_open
+            };
 
         // Keep live_marks only for currently live top-level sessions.
         let mut live_ids = HashSet::new();
@@ -823,13 +827,14 @@ impl Shell {
                 starts
             })
             .collect();
-        let ticking = (working && !working_starts.is_empty()) || done_open;
+        let ticking = (showing_working && !working_starts.is_empty()) || showing_done;
         let done_ages = done_items
             .iter()
-            .filter(|_| done_open)
+            .filter(|_| showing_done)
             .map(|d| next_age_change(now.saturating_sub(d.finished_at())));
         self.live_next_change = working_starts
             .into_iter()
+            .filter(|_| showing_working)
             .map(|at| next_label_change(now.saturating_sub(at)))
             .chain(done_ages)
             .min()
@@ -857,27 +862,57 @@ impl Shell {
                 }
             }));
         }
-        if !working {
-            self.live_agents_expanded = false;
-        }
         if !shown {
             return None;
         }
-        let count = working_items.len();
-        let finished = done_items.len();
+
+        let nested_subs: usize = working_items
+            .iter()
+            .map(WorkingItem::nested_active_count)
+            .sum();
+        let working_total = working_items.len() + nested_subs;
+        let has_working_approval = working_items.iter().any(WorkingItem::needs_approval);
+        let unseen = done_items.iter().filter(|d| d.unseen()).count();
+        let dock_height = self.workspace.activity_dock_height.clamp(
+            crate::workspace::ACTIVITY_DOCK_HEIGHT_MIN,
+            crate::workspace::ACTIVITY_DOCK_HEIGHT_MAX,
+        );
+
         let mut label = vec![];
         if working {
             label.push(format!(
-                "{count} working agent{}",
-                if count == 1 { "" } else { "s" }
+                "{working_total} working agent{}",
+                if working_total == 1 { "" } else { "s" }
             ));
         }
         if finished > 0 {
             label.push(format!("{finished} done"));
         }
-        let working_section = working.then(|| self.live_agents_section(working_items, now, cx));
-        let done_section =
-            (finished > 0).then(|| self.done_section(done_items, done_open, now, cx));
+
+        let header = if both {
+            self.segmented_activity_header(
+                working_total,
+                has_working_approval,
+                finished,
+                unseen,
+                showing_done,
+                cx,
+            )
+        } else if working {
+            self.working_only_header(working_total, has_working_approval)
+        } else {
+            self.done_only_header(finished, unseen, showing_done, cx)
+        };
+
+        let body: Option<AnyElement> = if showing_working {
+            Some(self.working_scroll_body(working_items, dock_height, now, cx))
+        } else if showing_done {
+            Some(self.done_scroll_body(done_items, dock_height, now, cx))
+        } else {
+            None
+        };
+
+        let resizable = showing_working || showing_done;
         Some(
             div()
                 .id("live-agents")
@@ -891,130 +926,379 @@ impl Shell {
                     div()
                         .overflow_hidden()
                         .rounded_lg()
+                        .border_1()
+                        .border_color(content(0.07))
                         .bg(content(0.05))
-                        .children(working_section)
-                        .when(working && finished > 0, |d| {
-                            d.child(div().mx(px(14.)).h_px().bg(content(0.06)))
-                        })
-                        .children(done_section),
+                        .when(resizable, |d| d.child(self.activity_resize_handle(cx)))
+                        .child(header)
+                        .children(body),
                 )
                 .into_any(),
         )
     }
 
-    fn live_agents_section(
-        &mut self,
-        items: Vec<WorkingItem>,
-        now: u64,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let count = items.len();
-        let nested_subs: usize = items.iter().map(WorkingItem::nested_active_count).sum();
-        let extra = count.saturating_sub(LIVE_AGENT_CAP);
-        let expanded = self.live_agents_expanded;
-        let has_open_tree = items.iter().any(|item| {
-            matches!(item, WorkingItem::Orchestrator { lead, subagents, .. }
-                if !subagents.is_empty() && !self.activity_collapsed_working_leads.contains(&lead.id))
-        });
-        let cards: Vec<_> = items
-            .into_iter()
-            .take(if expanded { count } else { LIVE_AGENT_CAP })
-            .map(|item| self.working_item_card(item, now, cx))
-            .collect();
-        let count_text = if nested_subs > 0 {
-            format!("{count} · +{nested_subs} sub")
-        } else {
-            count.to_string()
-        };
+    fn activity_resize_handle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dragging = self.activity_resize.is_some();
         div()
+            .id("activity-dock-resize")
+            .debug_selector(|| "activity-dock-resize".into())
+            .group("activity-dock-resize")
+            .role(Role::Splitter)
+            .aria_label("Resize activity panel")
+            .cursor(CursorStyle::ResizeUpDown)
+            .w_full()
+            .h(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
             .child(
                 div()
+                    .h(px(3.))
+                    .w(px(32.))
+                    .rounded_full()
+                    .bg(if dragging {
+                        accent_color()
+                    } else {
+                        content(0.15)
+                    })
+                    .when(!dragging, |d| {
+                        d.group_hover("activity-dock-resize", |s| s.w(px(48.)).bg(content(0.35)))
+                    }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 2 {
+                        this.activity_resize = None;
+                        this.workspace.activity_dock_height =
+                            crate::workspace::ACTIVITY_DOCK_HEIGHT_DEFAULT;
+                        this.save_state(cx);
+                    } else {
+                        this.activity_resize =
+                            Some((event.position.y, this.workspace.activity_dock_height));
+                    }
+                    this.notify_sidebar(cx);
+                }),
+            )
+            .into_any()
+    }
+
+    fn segmented_activity_header(
+        &self,
+        working_total: usize,
+        has_working_approval: bool,
+        finished: usize,
+        unseen: usize,
+        showing_done: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let showing_working = !showing_done;
+        let working_dot = if has_working_approval {
+            rgb(AMBER).into()
+        } else {
+            accent_color()
+        };
+        let mut done_label = format!("Done, {finished} finished");
+        if unseen > 0 {
+            done_label.push_str(&format!(", {unseen} new"));
+        }
+
+        div()
+            .px_2()
+            .pb_1p5()
+            .child(
+                div()
+                    .id("sidebar-activity-tabs")
+                    .role(Role::TabList)
+                    .w_full()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px(px(14.))
-                    .py_1p5()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded_md()
+                    .bg(content(0.06))
                     .child(
                         div()
-                            .size(px(6.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(accent_color())
-                            .shadow(vec![
-                                BoxShadow::new(px(0.), px(0.), accent_color()).blur_radius(px(8.)),
-                            ]),
-                    )
-                    .child(
-                        div()
+                            .id("sidebar-working-tab")
+                            .debug_selector(|| "sidebar-working-tab".into())
+                            .role(Role::Tab)
+                            .aria_selected(showing_working)
+                            .aria_label(format!(
+                                "Working, {working_total} agent{}",
+                                if working_total == 1 { "" } else { "s" }
+                            ))
+                            .cursor_pointer()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(content(0.5))
-                            .child("Working"),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .rounded(px(5.))
+                            .px_2()
+                            .py_1()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(showing_working, |d| {
+                                d.bg(content(0.12)).text_color(content(1.))
+                            })
+                            .when(!showing_working, |d| {
+                                d.text_color(content(0.5))
+                                    .hover(|s| s.text_color(content(0.8)))
+                            })
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(working_dot)
+                                    .shadow(vec![
+                                        BoxShadow::new(px(0.), px(0.), working_dot)
+                                            .blur_radius(px(6.)),
+                                    ]),
+                            )
+                            .child(div().truncate().child("Working"))
+                            .child(
+                                div()
+                                    .debug_selector(|| "sidebar-working-count".into())
+                                    .flex_shrink_0()
+                                    .text_size(px(10.5))
+                                    .font_features(crate::right_panel::tabular())
+                                    .text_color(content(if showing_working { 0.65 } else { 0.45 }))
+                                    .child(working_total.to_string()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.activity_tab != ActivityTab::Working {
+                                    this.activity_tab = ActivityTab::Working;
+                                    this.notify_sidebar(cx);
+                                }
+                            })),
                     )
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(content(0.4))
-                            .child(count_text),
+                            .id("sidebar-done-toggle")
+                            .debug_selector(|| "sidebar-done-toggle".into())
+                            .role(Role::Tab)
+                            .aria_selected(showing_done)
+                            .aria_label(done_label)
+                            .cursor_pointer()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .rounded(px(5.))
+                            .px_2()
+                            .py_1()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(showing_done, |d| {
+                                d.bg(content(0.12)).text_color(content(1.))
+                            })
+                            .when(!showing_done, |d| {
+                                d.text_color(content(0.5))
+                                    .hover(|s| s.text_color(content(0.8)))
+                            })
+                            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(
+                                if unseen > 0 {
+                                    rgb(EMERALD).into()
+                                } else {
+                                    content(0.25)
+                                },
+                            ))
+                            .child(div().truncate().child("Done"))
+                            .map(|d| {
+                                if unseen > 0 && !showing_done {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.))
+                                            .rounded_full()
+                                            .bg(rgba((EMERALD << 8) | 0x2d))
+                                            .text_size(px(9.5))
+                                            .line_height(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_features(crate::right_panel::tabular())
+                                            .text_color(rgb(EMERALD))
+                                            .child(unseen.to_string()),
+                                    )
+                                } else {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .font_features(crate::right_panel::tabular())
+                                            .text_color(content(if showing_done {
+                                                0.65
+                                            } else {
+                                                0.45
+                                            }))
+                                            .child(finished.to_string()),
+                                    )
+                                }
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.activity_tab != ActivityTab::Done {
+                                    this.activity_tab = ActivityTab::Done;
+                                    this.notify_sidebar(cx);
+                                }
+                            })),
                     ),
+            )
+            .into_any()
+    }
+
+    fn working_only_header(&self, working_total: usize, has_working_approval: bool) -> AnyElement {
+        let dot = if has_working_approval {
+            rgb(AMBER).into()
+        } else {
+            accent_color()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(14.))
+            .pb_1p5()
+            .child(
+                div()
+                    .size(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(dot)
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), dot).blur_radius(px(8.)),
+                    ]),
             )
             .child(
                 div()
-                    .id("live-agents-list")
-                    .flex()
-                    .flex_col()
-                    .gap_px()
-                    .px_1()
-                    .when(extra == 0, |d| d.pb_1())
-                    .when(expanded || has_open_tree, |d| {
-                        d.max_h(px(360.)).overflow_y_scroll()
-                    })
-                    .children(cards),
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(content(0.55))
+                    .child("Working"),
             )
-            .when(extra > 0, |d| {
+            .child(
+                div()
+                    .debug_selector(|| "sidebar-working-count".into())
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .font_features(crate::right_panel::tabular())
+                    .text_color(content(0.45))
+                    .child(working_total.to_string()),
+            )
+            .into_any()
+    }
+
+    fn done_only_header(
+        &self,
+        finished: usize,
+        unseen: usize,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut label = format!("Done, {finished} finished");
+        if unseen > 0 {
+            label.push_str(&format!(", {unseen} new"));
+        }
+        div()
+            .id("sidebar-done-toggle")
+            .debug_selector(|| "sidebar-done-toggle".into())
+            .group("sidebar-done-toggle")
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_expanded(open)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(14.))
+            .when(open, |d| d.pb_1p5())
+            .when(!open, |d| d.py_1p5())
+            .hover(|s| s.bg(content(0.04)))
+            .child(
+                div()
+                    .size(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(if unseen > 0 {
+                        rgb(EMERALD).into()
+                    } else {
+                        content(0.25)
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(content(0.55))
+                    .group_hover("sidebar-done-toggle", |s| s.text_color(content(0.85)))
+                    .child("Done"),
+            )
+            .when(unseen > 0 && !open, |d| {
                 d.child(
                     div()
-                        .id("live-agents-more")
-                        .group("live-agents-more")
-                        .role(Role::Button)
-                        .aria_expanded(expanded)
-                        .cursor_pointer()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_1()
-                        .px_2()
-                        .py_1p5()
-                        .text_size(px(11.))
-                        .text_color(content(0.5))
-                        .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
-                        .child(
-                            icon(
-                                if expanded {
-                                    "chevron-up"
-                                } else {
-                                    "chevron-down"
-                                },
-                                12.,
-                            )
-                            .text_color(content(0.5))
-                            .group_hover("live-agents-more", |s| s.text_color(content(1.))),
-                        )
-                        .child(if expanded {
-                            "Show less".to_owned()
-                        } else {
-                            format!("{extra} more")
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.live_agents_expanded = !this.live_agents_expanded;
-                            this.notify_sidebar(cx);
-                        })),
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .rounded_full()
+                        .bg(rgba((EMERALD << 8) | 0x24))
+                        .text_size(px(10.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(EMERALD))
+                        .child(format!("{unseen} new")),
                 )
             })
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_features(crate::right_panel::tabular())
+                    .text_color(content(0.4))
+                    .child(finished.to_string()),
+            )
+            .child(
+                icon(if open { "chevron-up" } else { "chevron-down" }, 12.)
+                    .flex_shrink_0()
+                    .text_color(content(0.4))
+                    .group_hover("sidebar-done-toggle", |s| s.text_color(content(1.))),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.workspace.sidebar_done_open = !this.workspace.sidebar_done_open;
+                this.save_state(cx);
+                this.notify_sidebar(cx);
+            }))
+            .into_any()
+    }
+
+    fn working_scroll_body(
+        &mut self,
+        items: Vec<WorkingItem>,
+        dock_height: f32,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cards: Vec<_> = items
+            .into_iter()
+            .map(|item| self.working_item_card(item, now, cx))
+            .collect();
+        div()
+            .id("live-agents-list")
+            .debug_selector(|| "live-agents-list".into())
+            .flex()
+            .flex_col()
+            .gap_px()
+            .px_1()
+            .pb_1()
+            .max_h(px(dock_height))
+            .overflow_y_scroll()
+            .track_scroll(&self.activity_working_scroll)
+            .children(cards)
+            .into_any()
     }
 
     fn working_item_card(
@@ -1201,7 +1485,7 @@ impl Shell {
             .flex_col()
             .rounded_md()
             .px_2()
-            .py_1p5()
+            .py_1()
             .when(selected, |d| d.bg(content(0.1)))
             .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
             .child(
@@ -1221,17 +1505,32 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
+                            .text_size(px(12.5))
+                            .line_height(px(17.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(content(1.))
                             .child(lead.title),
                     )
-                    .children(pill),
+                    .map(|d| {
+                        if let Some(pill) = pill {
+                            d.child(pill)
+                        } else if let Some(elapsed) = elapsed {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.5))
+                                    .font_features(crate::right_panel::tabular())
+                                    .text_color(content(0.4))
+                                    .child(elapsed),
+                            )
+                        } else {
+                            d
+                        }
+                    }),
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt_0p5()
                     .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
@@ -1239,34 +1538,37 @@ impl Shell {
                     .gap_1p5()
                     .text_size(px(11.))
                     .line_height(px(SECONDARY_LINE_HEIGHT))
-                    .text_color(if show_approval_line {
-                        rgb(AMBER).into()
-                    } else {
-                        content(0.5)
-                    })
-                    .child(status)
-                    .child(div().min_w_0().truncate().child(activity_text)),
-            )
-            .child(
-                div()
-                    .mt_1()
-                    .pl(px(TITLE_CONTENT_INDENT))
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(11.))
-                    .line_height(px(SECONDARY_LINE_HEIGHT))
-                    .text_color(content(0.45))
                     .child(
                         div()
-                            .debug_selector(move || format!("live-agent-meta-mark-{id}"))
+                            .debug_selector(move || format!("live-agent-status-mark-{id}"))
                             .flex_shrink_0()
-                            .child(self.project_mark(&lead.cwd, META_ICON_SIZE)),
+                            .flex()
+                            .items_center()
+                            .child(status),
                     )
-                    .child(provider_icon(&lead.provider, META_ICON_SIZE))
-                    .child(div().flex_1().min_w_0().truncate().child(project))
-                    .children(elapsed.map(|elapsed| div().flex_shrink_0().child(elapsed))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if show_approval_line {
+                                rgb(AMBER).into()
+                            } else {
+                                content(0.5)
+                            })
+                            .child(activity_text),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.))
+                            .text_color(content(0.4))
+                            .child(provider_icon(&lead.provider, COMPACT_META_ICON_SIZE))
+                            .child(div().max_w(px(76.)).truncate().child(project)),
+                    ),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_from_activity(id, window, cx);
@@ -1421,16 +1723,16 @@ impl Shell {
             .into_any()
     }
 
-    /// The Done section: a folded header showing how many replies arrived
-    /// unseen across the last 24 hours, with grouped Orchestrator trees and
-    /// subtle time-bucket dividers once opened.
-    fn done_section(
+    /// The Done scrollable viewport: subtle time-bucket headers, dense single-line
+    /// rows (with inline expandable orchestrator trees), and a minimal bottom
+    /// hairline footer for Mark read / Clear.
+    fn done_scroll_body(
         &mut self,
         done: Vec<DoneItem>,
-        open: bool,
+        dock_height: f32,
         now: u64,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> AnyElement {
         let count = done.len();
         let unseen = done.iter().filter(|d| d.unseen()).count();
         let mut mark_read_ids = Vec::new();
@@ -1438,208 +1740,134 @@ impl Shell {
             item.session_ids(&mut mark_read_ids);
         }
 
-        let rows: Vec<AnyElement> = if open {
-            let show_buckets = count > 1
-                || done
-                    .first()
-                    .is_some_and(|d| now.saturating_sub(d.finished_at()) > ONE_HOUR_MS);
-            let overnight_unseen = done
-                .iter()
-                .filter(|d| {
-                    DoneBucket::from_age(now.saturating_sub(d.finished_at()))
-                        == DoneBucket::Overnight
-                        && d.unseen()
-                })
-                .count();
-            let mut out = Vec::with_capacity(done.len() + 3);
-            let mut last_bucket: Option<DoneBucket> = None;
-            for item in done {
-                if show_buckets {
-                    let bucket = DoneBucket::from_age(now.saturating_sub(item.finished_at()));
-                    if last_bucket != Some(bucket) {
-                        let hint = (bucket == DoneBucket::Overnight && overnight_unseen > 0)
-                            .then(|| format!("{overnight_unseen} unseen"));
-                        out.push(
-                            div()
-                                .px_2()
-                                .pt(px(if last_bucket.is_none() { 4. } else { 8. }))
-                                .pb(px(3.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(content(0.4))
-                                .child(bucket.label())
-                                .children(hint.map(|h| {
-                                    div()
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(EMERALD))
-                                        .child(h)
-                                }))
-                                .into_any(),
-                        );
-                        last_bucket = Some(bucket);
-                    }
+        let show_buckets = count > 1
+            || done
+                .first()
+                .is_some_and(|d| now.saturating_sub(d.finished_at()) > ONE_HOUR_MS);
+        let overnight_unseen = done
+            .iter()
+            .filter(|d| {
+                DoneBucket::from_age(now.saturating_sub(d.finished_at())) == DoneBucket::Overnight
+                    && d.unseen()
+            })
+            .count();
+        let mut rows = Vec::with_capacity(done.len() + 3);
+        let mut last_bucket: Option<DoneBucket> = None;
+        for item in done {
+            if show_buckets {
+                let bucket = DoneBucket::from_age(now.saturating_sub(item.finished_at()));
+                if last_bucket != Some(bucket) {
+                    let hint = (bucket == DoneBucket::Overnight && overnight_unseen > 0)
+                        .then(|| format!("{overnight_unseen} unseen"));
+                    rows.push(
+                        div()
+                            .px_2()
+                            .pt(px(if last_bucket.is_none() { 2. } else { 6. }))
+                            .pb(px(2.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(content(0.4))
+                            .child(bucket.label())
+                            .children(hint.map(|h| {
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(EMERALD))
+                                    .child(h)
+                            }))
+                            .into_any(),
+                    );
+                    last_bucket = Some(bucket);
                 }
-                out.push(self.done_item_row(item, now, cx));
             }
-            out
-        } else {
-            Vec::new()
-        };
-
-        let mut label = format!("Done, {count} finished");
-        if unseen > 0 {
-            label.push_str(&format!(", {unseen} new"));
+            rows.push(self.done_item_row(item, now, cx));
         }
 
+        // Reserve room for the 26px hairline footer inside the same dock height budget.
+        let list_max_h = (dock_height - 26.).max(110.);
         div()
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .id("sidebar-done-toggle")
-                    .debug_selector(|| "sidebar-done-toggle".into())
-                    .group("sidebar-done-toggle")
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .aria_expanded(open)
-                    .cursor_pointer()
+                    .id("sidebar-done-list")
+                    .debug_selector(|| "sidebar-done-list".into())
+                    .flex()
+                    .flex_col()
+                    .gap_px()
+                    .px_1()
+                    .pb_1()
+                    .max_h(px(list_max_h))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.activity_done_scroll)
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(content(0.06))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px(px(14.))
-                    .py_1p5()
-                    .hover(|s| s.bg(content(0.04)))
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(if unseen > 0 {
-                                rgb(EMERALD).into()
-                            } else {
-                                content(0.25)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(content(0.5))
-                            .group_hover("sidebar-done-toggle", |s| s.text_color(content(0.8)))
-                            .child("Done"),
-                    )
-                    .when(unseen > 0 && !open, |d| {
+                    .when(unseen > 0, |d| {
+                        let ids = mark_read_ids.clone();
                         d.child(
                             div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .rounded_full()
-                                .bg(rgba((EMERALD << 8) | 0x24))
-                                .text_size(px(10.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(EMERALD))
-                                .child(format!("{unseen} new")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(content(0.4))
-                            .child(count.to_string()),
-                    )
-                    .child(
-                        icon(if open { "chevron-up" } else { "chevron-down" }, 12.)
-                            .flex_shrink_0()
-                            .text_color(content(0.4))
-                            .group_hover("sidebar-done-toggle", |s| s.text_color(content(1.))),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace.sidebar_done_open = !this.workspace.sidebar_done_open;
-                        this.save_state(cx);
-                        this.notify_sidebar(cx);
-                    })),
-            )
-            .when(open, |d| {
-                d.child(
-                    div()
-                        .id("sidebar-done-list")
-                        .flex()
-                        .flex_col()
-                        .gap_px()
-                        .px_1()
-                        .pb_1()
-                        .max_h(px(340.))
-                        .overflow_y_scroll()
-                        .children(rows),
-                )
-                .child(
-                    div()
-                        .border_t_1()
-                        .border_color(content(0.06))
-                        .flex()
-                        .items_center()
-                        .when(unseen > 0, |d| {
-                            let ids = mark_read_ids.clone();
-                            d.child(
-                                div()
-                                    .id("sidebar-done-mark-read")
-                                    .debug_selector(|| "sidebar-done-mark-read".into())
-                                    .role(Role::Button)
-                                    .aria_label("Mark all done sessions as read")
-                                    .cursor_pointer()
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .px_2()
-                                    .py_1p5()
-                                    .text_size(px(11.))
-                                    .text_color(content(0.45))
-                                    .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
-                                    .child("Mark read")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        for &id in &ids {
-                                            if this.unseen_finished.remove(&id) {
-                                                this.refresh_session_mark(id, cx);
-                                            }
-                                        }
-                                        this.invalidate_chrome(cx);
-                                        this.notify_sidebar(cx);
-                                    })),
-                            )
-                            .child(div().w_px().h(px(14.)).bg(content(0.08)))
-                        })
-                        .child(
-                            div()
-                                .id("sidebar-done-clear")
-                                .debug_selector(|| "sidebar-done-clear".into())
+                                .id("sidebar-done-mark-read")
+                                .debug_selector(|| "sidebar-done-mark-read".into())
                                 .role(Role::Button)
-                                .aria_label("Clear done list")
+                                .aria_label("Mark all done sessions as read")
                                 .cursor_pointer()
                                 .flex_1()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .px_2()
-                                .py_1p5()
+                                .py_1()
                                 .text_size(px(11.))
-                                .text_color(content(0.4))
+                                .text_color(content(0.45))
                                 .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
-                                .child("Clear")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspace.recent_done.clear();
-                                    this.workspace.done_cleared_at = monocode_core::time::now_ms();
-                                    this.save_state(cx);
+                                .child("Mark read")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    for &id in &ids {
+                                        if this.unseen_finished.remove(&id) {
+                                            this.refresh_session_mark(id, cx);
+                                        }
+                                    }
+                                    this.invalidate_chrome(cx);
                                     this.notify_sidebar(cx);
                                 })),
-                        ),
-                )
-            })
+                        )
+                        .child(div().w_px().h(px(12.)).bg(content(0.08)))
+                    })
+                    .child(
+                        div()
+                            .id("sidebar-done-clear")
+                            .debug_selector(|| "sidebar-done-clear".into())
+                            .role(Role::Button)
+                            .aria_label("Clear done list")
+                            .cursor_pointer()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px_2()
+                            .py_1()
+                            .text_size(px(11.))
+                            .text_color(content(0.4))
+                            .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
+                            .child("Clear")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.recent_done.clear();
+                                this.workspace.done_cleared_at = monocode_core::time::now_ms();
+                                this.save_state(cx);
+                                this.notify_sidebar(cx);
+                            })),
+                    ),
+            )
+            .into_any()
     }
 
     fn done_item_row(&mut self, item: DoneItem, now: u64, cx: &mut Context<Self>) -> AnyElement {
@@ -1756,76 +1984,53 @@ impl Shell {
             ))
             .cursor_pointer()
             .w_full()
+            .h(px(DONE_ROW_HEIGHT))
+            .min_w_0()
             .flex()
-            .flex_col()
+            .items_center()
+            .gap(px(TITLE_ICON_GAP))
             .rounded_md()
             .px_2()
-            .py_1p5()
             .when(selected, |d| d.bg(content(0.1)))
             .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
             .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(TITLE_ICON_GAP))
-                    .child(
-                        icon("share", TITLE_ICON_SIZE)
-                            .flex_shrink_0()
-                            .text_color(rgb(LEAD_TINT)),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || format!("done-agent-title-{id}"))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .font_weight(if any_unseen {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(content(if any_unseen { 1. } else { 0.75 }))
-                            .child(lead.title),
-                    )
-                    .when(any_unseen, |d| {
-                        d.child(
-                            div()
-                                .size(px(6.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(rgb(EMERALD)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(content(0.4))
-                            .child(age),
-                    ),
+                icon("share", TITLE_ICON_SIZE)
+                    .flex_shrink_0()
+                    .text_color(rgb(LEAD_TINT)),
             )
             .child(
                 div()
-                    .mt_1()
-                    .pl(px(TITLE_CONTENT_INDENT))
+                    .debug_selector(move || format!("done-agent-title-{id}"))
+                    .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(11.))
-                    .line_height(px(SECONDARY_LINE_HEIGHT))
-                    .text_color(content(0.45))
-                    .child(
-                        div()
-                            .debug_selector(move || format!("done-agent-meta-mark-{id}"))
-                            .flex_shrink_0()
-                            .child(self.project_mark(&lead.cwd, META_ICON_SIZE)),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(project))
-                    .children(pill),
+                    .truncate()
+                    .text_size(px(12.5))
+                    .line_height(px(17.))
+                    .font_weight(if any_unseen {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(content(if any_unseen { 1. } else { 0.75 }))
+                    .child(lead.title),
+            )
+            .when(any_unseen, |d| {
+                d.child(
+                    div()
+                        .size(px(6.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(EMERALD)),
+                )
+            })
+            .children(pill)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .font_features(crate::right_panel::tabular())
+                    .text_color(content(0.4))
+                    .child(age),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_from_activity(id, window, cx);
@@ -1978,22 +2183,15 @@ impl Shell {
         let project = self.project_label(&agent.cwd);
         let age = monocode_core::time::relative(agent.finished_at, now);
         let duration = agent.duration_ms.map(live_elapsed);
-        let clock_pill = (duration.is_none() && agent.backfilled)
-            .then(|| format_local_clock(agent.finished_at))
-            .flatten();
         let selected = self.selected_sessions.contains(&id)
             || (self.workspace.active == Some(id) && !self.mono_active(cx));
         let display_title = match &orphan {
             Some((handle, _)) => format!("@{handle}"),
             None => agent.title.clone(),
         };
-        let subtitle = match &orphan {
-            Some((_, Some(lead_title))) => format!("{project} · {lead_title}"),
-            _ => project.clone(),
-        };
         let label = [
             Some(display_title.clone()),
-            Some(project.clone()),
+            Some(project),
             agent.unseen.then(|| "New reply".to_owned()),
             Some(if age == "now" {
                 "Finished just now".to_owned()
@@ -2013,108 +2211,66 @@ impl Shell {
             .aria_label(label)
             .cursor_pointer()
             .w_full()
+            .h(px(DONE_ROW_HEIGHT))
+            .min_w_0()
             .flex()
-            .flex_col()
+            .items_center()
+            .gap(px(TITLE_ICON_GAP))
             .rounded_md()
             .px_2()
-            .py_1p5()
             .when(selected, |d| d.bg(content(0.1)))
             .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
             .child(
                 div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(TITLE_ICON_GAP))
-                    .child(
-                        div()
-                            .debug_selector(move || format!("done-agent-title-mark-{id}"))
-                            .flex_shrink_0()
-                            .child(self.project_mark(&agent.cwd, TITLE_ICON_SIZE)),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || format!("done-agent-title-{id}"))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when(orphan.is_some(), |d| d.font_family(crate::fonts::mono()))
-                            .text_size(px(if orphan.is_some() { 12. } else { 13. }))
-                            .line_height(px(18.))
-                            .font_weight(if agent.unseen {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(content(if agent.unseen { 1. } else { 0.75 }))
-                            .child(display_title),
-                    )
-                    .when(orphan.is_some(), |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(4.))
-                                .rounded(px(4.))
-                                .bg(content(0.06))
-                                .text_size(px(9.5))
-                                .text_color(content(0.5))
-                                .child("Sub"),
-                        )
-                    })
-                    .when(agent.unseen, |d| {
-                        d.child(
-                            div()
-                                .size(px(6.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(rgb(EMERALD)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(content(0.4))
-                            .child(age),
-                    ),
+                    .debug_selector(move || format!("done-agent-title-mark-{id}"))
+                    .flex_shrink_0()
+                    .child(self.project_mark(&agent.cwd, TITLE_ICON_SIZE)),
             )
             .child(
                 div()
-                    .mt_1()
-                    .pl(px(TITLE_CONTENT_INDENT))
+                    .debug_selector(move || format!("done-agent-title-{id}"))
+                    .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(11.))
-                    .line_height(px(SECONDARY_LINE_HEIGHT))
-                    .text_color(content(0.45))
-                    .child(
-                        div()
-                            .debug_selector(move || format!("done-agent-meta-mark-{id}"))
-                            .flex_shrink_0()
-                            .child(provider_icon(&agent.provider, META_ICON_SIZE)),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(subtitle))
-                    .children(clock_pill.map(|clock| {
-                        div()
-                            .flex_shrink_0()
-                            .px(px(5.))
-                            .rounded(px(4.))
-                            .bg(content(0.06))
-                            .text_size(px(10.))
-                            .text_color(content(0.45))
-                            .child(clock)
-                    }))
-                    .children(duration.map(|duration| {
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(icon("check", DONE_CHECK_ICON_SIZE).text_color(rgb(EMERALD)))
-                            .child(duration)
-                    })),
+                    .truncate()
+                    .when(orphan.is_some(), |d| d.font_family(crate::fonts::mono()))
+                    .text_size(px(if orphan.is_some() { 11.5 } else { 12.5 }))
+                    .line_height(px(17.))
+                    .font_weight(if agent.unseen {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(content(if agent.unseen { 1. } else { 0.75 }))
+                    .child(display_title),
+            )
+            .when(orphan.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(4.))
+                        .rounded(px(4.))
+                        .bg(content(0.06))
+                        .text_size(px(9.5))
+                        .text_color(content(0.5))
+                        .child("Sub"),
+                )
+            })
+            .when(agent.unseen, |d| {
+                d.child(
+                    div()
+                        .size(px(6.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(EMERALD)),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .font_features(crate::right_panel::tabular())
+                    .text_color(content(0.4))
+                    .child(age),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_from_activity(id, window, cx);
@@ -2200,7 +2356,7 @@ impl Shell {
             .flex_col()
             .rounded_md()
             .px_2()
-            .py_1p5()
+            .py_1()
             .when(selected, |d| d.bg(content(0.1)))
             .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
             .child(
@@ -2222,8 +2378,8 @@ impl Shell {
                             .min_w_0()
                             .truncate()
                             .when(orphan.is_some(), |d| d.font_family(crate::fonts::mono()))
-                            .text_size(px(if orphan.is_some() { 12. } else { 13. }))
-                            .line_height(px(18.))
+                            .text_size(px(if orphan.is_some() { 11.5 } else { 12.5 }))
+                            .line_height(px(17.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(content(1.))
                             .child(display_title),
@@ -2239,29 +2395,19 @@ impl Shell {
                                 .text_color(content(0.5))
                                 .child("Sub"),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .mt_1()
-                    .pl(px(TITLE_CONTENT_INDENT))
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(11.))
-                    .line_height(px(SECONDARY_LINE_HEIGHT))
-                    .text_color(if agent.needs_approval {
-                        rgb(AMBER).into()
-                    } else {
-                        content(0.5)
                     })
-                    .child(status)
-                    .child(div().min_w_0().truncate().child(agent.activity)),
+                    .children(elapsed.map(|elapsed| {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .font_features(crate::right_panel::tabular())
+                            .text_color(content(0.4))
+                            .child(elapsed)
+                    })),
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt_0p5()
                     .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
@@ -2269,15 +2415,37 @@ impl Shell {
                     .gap_1p5()
                     .text_size(px(11.))
                     .line_height(px(SECONDARY_LINE_HEIGHT))
-                    .text_color(content(0.45))
                     .child(
                         div()
-                            .debug_selector(move || format!("live-agent-meta-mark-{id}"))
+                            .debug_selector(move || format!("live-agent-status-mark-{id}"))
                             .flex_shrink_0()
-                            .child(provider_icon(&agent.provider, META_ICON_SIZE)),
+                            .flex()
+                            .items_center()
+                            .child(status),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(subtitle))
-                    .children(elapsed.map(|elapsed| div().flex_shrink_0().child(elapsed))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if agent.needs_approval {
+                                rgb(AMBER).into()
+                            } else {
+                                content(0.5)
+                            })
+                            .child(agent.activity),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.))
+                            .text_color(content(0.4))
+                            .child(provider_icon(&agent.provider, COMPACT_META_ICON_SIZE))
+                            .child(div().max_w(px(76.)).truncate().child(subtitle)),
+                    ),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_from_activity(id, window, cx);
@@ -2662,11 +2830,11 @@ mod tests {
         let lead_title = visual
             .debug_bounds(selector(format!("live-agent-title-{lead}")))
             .unwrap();
-        let direct_meta_mark = visual
-            .debug_bounds(selector(format!("live-agent-meta-mark-{direct}")))
+        let direct_status_mark = visual
+            .debug_bounds(selector(format!("live-agent-status-mark-{direct}")))
             .unwrap();
-        let lead_meta_mark = visual
-            .debug_bounds(selector(format!("live-agent-meta-mark-{lead}")))
+        let lead_status_mark = visual
+            .debug_bounds(selector(format!("live-agent-status-mark-{lead}")))
             .unwrap();
         let working_sub = visual
             .debug_bounds(selector(format!("live-subagent-{worker}")))
@@ -2678,14 +2846,14 @@ mod tests {
             "direct working card title project mark renders at 16x16"
         );
         assert_eq!(
-            direct_meta_mark.size,
-            gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "direct working card provider icon renders at 16x16"
+            direct_status_mark.size,
+            gpui::size(px(super::STATUS_ICON_SIZE), px(super::STATUS_ICON_SIZE)),
+            "direct working card status icon renders at 14x14"
         );
         assert_eq!(
-            lead_meta_mark.size,
-            gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "orchestrator working card meta project mark renders at 16x16"
+            lead_status_mark.size,
+            gpui::size(px(super::STATUS_ICON_SIZE), px(super::STATUS_ICON_SIZE)),
+            "orchestrator working card status icon renders at 14x14"
         );
         assert_eq!(
             direct_title.left(),
@@ -2698,12 +2866,12 @@ mod tests {
             "title starts at card px_2 (8px) + 16px icon + 8px gap"
         );
         assert_eq!(
-            direct_meta_mark.left(),
+            direct_status_mark.left(),
             direct_title.left(),
             "direct working secondary row stays flush under the title"
         );
         assert_eq!(
-            lead_meta_mark.left(),
+            lead_status_mark.left(),
             lead_title.left(),
             "orchestrator working secondary row stays flush under the title"
         );
@@ -2750,30 +2918,24 @@ mod tests {
         let lead_done_title = visual
             .debug_bounds(selector(format!("done-agent-title-{lead}")))
             .unwrap();
-        let direct_done_meta_mark = visual
-            .debug_bounds(selector(format!("done-agent-meta-mark-{direct}")))
-            .unwrap();
-        let lead_done_meta_mark = visual
-            .debug_bounds(selector(format!("done-agent-meta-mark-{lead}")))
-            .unwrap();
         let done_sub = visual
             .debug_bounds(selector(format!("done-subagent-{worker}")))
             .unwrap();
 
         assert_eq!(
+            direct_done_card.size.height,
+            px(super::DONE_ROW_HEIGHT),
+            "direct done row uses compact 30px single-line height"
+        );
+        assert_eq!(
+            lead_done_card.size.height,
+            px(super::DONE_ROW_HEIGHT),
+            "orchestrator done row uses compact 30px single-line height"
+        );
+        assert_eq!(
             direct_done_title_mark.size,
             gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
             "direct done row title project mark renders at 16x16"
-        );
-        assert_eq!(
-            direct_done_meta_mark.size,
-            gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "direct done row provider icon renders at 16x16"
-        );
-        assert_eq!(
-            lead_done_meta_mark.size,
-            gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "orchestrator done row meta project mark renders at 16x16"
         );
         assert_eq!(
             direct_done_title.left(),
@@ -2784,16 +2946,6 @@ mod tests {
             direct_done_title.left() - direct_done_card.left(),
             px(8. + super::TITLE_CONTENT_INDENT),
             "done title starts at card px_2 (8px) + 16px icon + 8px gap"
-        );
-        assert_eq!(
-            direct_done_meta_mark.left(),
-            direct_done_title.left(),
-            "direct done secondary row stays flush under the title"
-        );
-        assert_eq!(
-            lead_done_meta_mark.left(),
-            lead_done_title.left(),
-            "orchestrator done secondary row stays flush under the title"
         );
         assert_eq!(
             done_sub.left() - lead_done_card.left(),
@@ -2810,5 +2962,144 @@ mod tests {
             done_sub.size.height / 2.,
             "rail branch arm meets the vertical midpoint of the done sub-agent row"
         );
+    }
+
+    #[gpui::test]
+    fn segmented_dock_shares_slot_scrolls_past_four_without_more_and_resets_height(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, done_session, working_a) = super::super::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let now = monocode_core::time::now_ms();
+
+        // Create 4 additional working sessions (5 total live) so we exceed the old cap of 4.
+        let extra_ids: Vec<i64> = window
+            .update(visual, |shell, _, cx| {
+                (0..4)
+                    .map(|_| {
+                        let summary = locked(&shell.store)
+                            .unwrap()
+                            .create("claude", &shell.workspace.project)
+                            .unwrap();
+                        let id = summary.id;
+                        shell.add(summary, cx);
+                        id
+                    })
+                    .collect()
+            })
+            .unwrap();
+
+        set_updated_at(window, done_session, now - 60_000, true, visual);
+        set_busy(window, done_session, true, visual);
+        set_busy(window, done_session, false, visual);
+
+        set_busy(window, working_a, true, visual);
+        for &id in &extra_ids {
+            set_busy(window, id, true, visual);
+        }
+
+        // Segmented header appears when both Working and Done have items, showing Working first.
+        assert!(visual.debug_bounds("sidebar-working-tab").is_some());
+        assert!(visual.debug_bounds("sidebar-done-toggle").is_some());
+        assert!(
+            visual.debug_bounds("live-agents-list").is_some(),
+            "Working viewport is visible by default"
+        );
+        assert!(
+            visual.debug_bounds("sidebar-done-list").is_none(),
+            "Done does not stack underneath Working in the segmented dock"
+        );
+        // All 5 working sessions mount directly for continuous scrolling (no 4-item cap).
+        assert!(
+            visual
+                .debug_bounds(selector(format!("live-agent-{working_a}")))
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds(selector(format!("live-agent-{}", extra_ids[3])))
+                .is_some(),
+            "fifth working agent renders directly in the scrollable list without a more button"
+        );
+
+        // Switch to Done segment inside the same slot.
+        let done_tab = visual.debug_bounds("sidebar-done-toggle").unwrap();
+        visual.simulate_click(done_tab.center(), Default::default());
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("live-agents-list").is_none(),
+            "Working hides when Done segment is active"
+        );
+        assert!(
+            visual
+                .debug_bounds(selector(format!("done-agent-{done_session}")))
+                .is_some(),
+            "Done row renders inside the shared slot"
+        );
+
+        // Switch back to Working segment.
+        let working_tab = visual.debug_bounds("sidebar-working-tab").unwrap();
+        visual.simulate_click(working_tab.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("live-agents-list").is_some());
+        assert!(visual.debug_bounds("sidebar-done-list").is_none());
+
+        // Top resize handle drags the dock height up, resets on double-click, and clamps on restore.
+        let handle = visual.debug_bounds("activity-dock-resize").unwrap();
+        let drag_start = handle.center();
+        visual.simulate_event(gpui::MouseDownEvent {
+            position: drag_start,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        visual.simulate_event(gpui::MouseMoveEvent {
+            position: drag_start - gpui::point(px(0.), px(60.)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        visual.simulate_mouse_up(
+            drag_start - gpui::point(px(0.), px(60.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.workspace.activity_dock_height,
+                    crate::workspace::ACTIVITY_DOCK_HEIGHT_DEFAULT + 60.
+                );
+            })
+            .unwrap();
+
+        let handle = visual.debug_bounds("activity-dock-resize").unwrap();
+        visual.simulate_event(gpui::MouseDownEvent {
+            position: handle.center(),
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        visual.simulate_mouse_up(handle.center(), MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.workspace.activity_dock_height,
+                    crate::workspace::ACTIVITY_DOCK_HEIGHT_DEFAULT
+                );
+                let restored = Workspace::restore(
+                    Some(r#"{"activity_dock_height": 999}"#),
+                    &[(working_a, String::new())],
+                    "/work/monocode",
+                );
+                assert_eq!(
+                    restored.activity_dock_height,
+                    crate::workspace::ACTIVITY_DOCK_HEIGHT_MAX
+                );
+            })
+            .unwrap();
     }
 }
