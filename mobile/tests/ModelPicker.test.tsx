@@ -11,10 +11,13 @@ import {
 import type { ModelCatalog } from "@/features/models/types";
 import type { AccountUsageSnapshot } from "@/features/models/useAccountUsage";
 import {
+  compactResetLabel,
+  resolveAccountTierBadge,
+  resolveMeterDisplay,
   summarizeProviderUsage,
   type UsageProviderSlide,
 } from "@/features/models/UsageDeck";
-import { setShowUsageBar } from "@/features/settings/usageBar";
+import { setShowRemainingUsage, setShowUsageBar } from "@/features/settings/usageBar";
 import type { Project } from "@/features/workspace/types";
 
 const desktop = vi.hoisted(() => ({
@@ -25,19 +28,57 @@ const desktop = vi.hoisted(() => ({
   back: vi.fn(),
   listModels: vi.fn(),
   usage: vi.fn(),
+  windowWidth: 393,
+  reducedMotion: true,
 }));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
+  useWindowDimensions: () => ({ width: desktop.windowWidth, height: 852 }),
+  AccessibilityInfo: {
+    isReduceTransparencyEnabled: async () => false,
+    addEventListener: () => ({ remove: () => {} }),
+  },
   View: ({
     children,
     accessibilityElementsHidden,
+    style,
   }: {
     children?: ReactNode;
     accessibilityElementsHidden?: boolean;
-  }) => (
-    <div aria-hidden={accessibilityElementsHidden || undefined}>{children}</div>
-  ),
-  ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+    style?: unknown;
+  }) => {
+    const flat = Array.isArray(style)
+      ? Object.assign({}, ...style.flat(Infinity).filter(Boolean))
+      : style;
+    const maxWidth =
+      flat && typeof flat === "object" && "maxWidth" in flat
+        ? String((flat as { maxWidth?: unknown }).maxWidth)
+        : undefined;
+    return (
+      <div
+        aria-hidden={accessibilityElementsHidden || undefined}
+        data-max-width={maxWidth}
+      >
+        {children}
+      </div>
+    );
+  },
+  ScrollView: ({
+    children,
+    contentContainerStyle,
+  }: {
+    children?: ReactNode;
+    contentContainerStyle?: unknown;
+  }) => {
+    const flat = Array.isArray(contentContainerStyle)
+      ? Object.assign({}, ...contentContainerStyle.flat(Infinity).filter(Boolean))
+      : contentContainerStyle;
+    const maxWidth =
+      flat && typeof flat === "object" && "maxWidth" in flat
+        ? String((flat as { maxWidth?: unknown }).maxWidth)
+        : undefined;
+    return <div data-scroll-max-width={maxWidth}>{children}</div>;
+  },
   RefreshControl: () => null,
   Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
   TextInput: forwardRef<
@@ -67,13 +108,17 @@ vi.mock("react-native", () => ({
   Pressable: ({
     children,
     onPress,
+    onPressIn,
+    onPressOut,
     accessibilityLabel,
     accessibilityRole,
     accessibilityState,
     disabled,
   }: {
-    children?: ReactNode;
-    onPress?: () => void;
+    children?: ReactNode | ((state: { pressed: boolean }) => ReactNode);
+    onPress?: (event?: { stopPropagation?: () => void }) => void;
+    onPressIn?: (event?: { stopPropagation?: () => void }) => void;
+    onPressOut?: () => void;
     accessibilityLabel?: string;
     accessibilityRole?: string;
     accessibilityState?: {
@@ -84,7 +129,11 @@ vi.mock("react-native", () => ({
     disabled?: boolean;
   }) => (
     <button
-      onClick={onPress}
+      onClick={(event) => {
+        onPressIn?.(event);
+        onPress?.(event);
+        onPressOut?.();
+      }}
       disabled={disabled}
       aria-label={accessibilityLabel}
       role={accessibilityRole}
@@ -92,13 +141,35 @@ vi.mock("react-native", () => ({
       aria-expanded={accessibilityState?.expanded}
       aria-selected={accessibilityState?.selected}
     >
-      {children}
+      {typeof children === "function" ? children({ pressed: false }) : children}
     </button>
   ),
   ActivityIndicator: () => null,
   Switch: () => null,
-  StyleSheet: { hairlineWidth: 1, absoluteFill: {} },
+  StyleSheet: {
+    hairlineWidth: 1,
+    absoluteFill: {},
+    create: <T,>(styles: T) => styles,
+  },
   Alert: { alert: vi.fn() },
+}));
+vi.mock("expo-linear-gradient", () => ({
+  LinearGradient: ({
+    children,
+    colors,
+  }: {
+    children?: ReactNode;
+    colors?: readonly string[];
+  }) => (
+    <div data-linear-gradient={colors ? colors.join(",") : ""}>{children}</div>
+  ),
+}));
+vi.mock("expo-blur", () => ({
+  BlurView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+}));
+vi.mock("expo-glass-effect", () => ({
+  GlassView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  isLiquidGlassAvailable: () => false,
 }));
 vi.mock("expo-haptics", () => ({
   selectionAsync: vi.fn(),
@@ -134,10 +205,13 @@ vi.mock("react-native-reanimated", () => {
         </div>
       ),
     },
+    cancelAnimation: () => {},
     Easing: {
       bezier: () => () => 0,
       linear: () => 0,
       inOut: () => () => 0,
+      in: () => () => 0,
+      cubic: () => 0,
       ease: () => 0,
     },
     FadeIn: anim,
@@ -147,7 +221,7 @@ vi.mock("react-native-reanimated", () => {
     interpolate: (v: number) => v,
     useAnimatedReaction: () => {},
     useAnimatedStyle: () => ({}),
-    useReducedMotion: () => true,
+    useReducedMotion: () => desktop.reducedMotion,
     useSharedValue: <T,>(initial: T) => {
       let current = initial;
       return {
@@ -157,6 +231,7 @@ vi.mock("react-native-reanimated", () => {
         },
       };
     },
+    withDelay: <T,>(_delay: number, value: T) => value,
     withRepeat: <T,>(value: T) => value,
     withSequence: <T,>(value: T) => value,
     withSpring: <T,>(value: T) => value,
@@ -233,25 +308,51 @@ vi.mock("@/features/sessions/ProviderLogo", () => ({
 vi.mock("@/ui/Icon", () => ({ Icon: () => null }));
 vi.mock("@/ui/theme", () => {
   const colors = {
-    content: "white",
-    muted: "gray",
-    faint: "dimgray",
-    accent: "blue",
-    caution: "amber",
-    deletions: "red",
-    fileRef: "violet",
-    stroke: "gray",
-    surface: "black",
-    surfaceRaised: "charcoal",
-    sheet: "black",
-    fill: "darkgray",
-    selection: "navy",
-    inverse: "black",
+    background: "#07080A",
+    drawer: "#0C0D10",
+    content: "#EBEBEB",
+    inkStrong: "#F4F5F7",
+    muted: "#A1A6B2",
+    faint: "#737782",
+    accent: "#F4F5F7",
+    caution: "#F5A524",
+    deletions: "#FF6467",
+    signalGreen: "#18E642",
+    signalCrimson: "#FF5454",
+    thermalUltra: "#B78BFA",
+    silverPlate: [
+      "#F7F8FA",
+      "#D9DDE3",
+      "#B8BFC9",
+      "#E5E8EE",
+      "#C4CBD5",
+    ] as const,
+    fileRef: "#c4b5fd",
+    stroke: "rgba(235, 235, 235, 0.08)",
+    hairline: "rgba(235, 235, 235, 0.06)",
+    surface: "#121318",
+    surfaceRaised: "#1A1C22",
+    sheet: "#121318",
+    fill: "rgba(235, 235, 235, 0.06)",
+    selection: "rgba(235, 235, 235, 0.10)",
+    inverse: "#07080A",
   };
   return {
     useColors: () => colors,
     useScheme: () => "dark",
     withAlpha: (color: string) => color,
+    contentAlpha: (_scheme: string, alpha: number) =>
+      `rgba(235, 235, 235, ${alpha})`,
+    TABULAR_NUMS: { fontVariant: ["tabular-nums"] },
+    radii: {
+      pill: 999,
+      card: 20,
+      ledge: 14,
+      row: 12,
+      chip: 8,
+      sheet: 28,
+      panel: 30,
+    },
     themedStyles: (create: (value: typeof colors) => object) => () =>
       create(colors),
   };
@@ -383,7 +484,10 @@ describe("model picker command deck and multi-provider usage", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    desktop.windowWidth = 393;
+    desktop.reducedMotion = true;
     setShowUsageBar(true);
+    setShowRemainingUsage(false);
     // Favorites are kept per desktop fingerprint: a fresh one per test.
     desktop.fingerprint = `model-picker-desktop-${Math.random()}`;
     desktop.deviceId = `model-picker-device-${Math.random()}`;
@@ -733,6 +837,223 @@ describe("model picker command deck and multi-provider usage", () => {
     expect(draft.chosen?.pick.modelSettings.reasoningEffort).toBe("high");
     click("Quick switch to Sonnet");
     expect(draft.chosen?.pick.model).toBe("claude:sonnet");
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("opens UsageDeck pre-expanded and focused on initialUsageProvider from Layer 4 deep-link", async () => {
+    const onClose = vi.fn();
+    function PreExpandedHost() {
+      draft = useSessionChoice(project, undefined);
+      useForgetChoiceOnLeave(project.id, undefined);
+      return (
+        <ModelList
+          projectId={project.id}
+          sessionId={undefined}
+          query=""
+          showHeader
+          initialUsageOpen
+          initialUsageProvider="claude"
+          onClose={onClose}
+          onOpenOptions={() => {}}
+        />
+      );
+    }
+    await act(async () => {
+      root.render(<PreExpandedHost />);
+      await Promise.resolve();
+    });
+    expect(container.querySelector("[data-collapsible]")).not.toBeNull();
+    expect(container.textContent).toContain("45% used");
+    expect(
+      container
+        .querySelector('[role="tab"][aria-label="Claude Code usage"]')
+        ?.getAttribute("aria-selected"),
+    ).toBe("true");
+
+    // Switching effort or Fast mode stays strictly in-place and never dismisses the sheet.
+    click("Reasoning effort: Extra High");
+    click("Fast mode");
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("renders brushed-silver tier plate, stale HH:MM timestamp, and remaining % mode in UsageDeck", async () => {
+    desktop.listModels.mockResolvedValue({
+      ...catalog,
+      accounts: [
+        { id: "default", provider: "codex", label: "Personal · Pro 5x" },
+        { id: "account-work", provider: "codex", label: "Work · Max 20x" },
+      ],
+    });
+    const fixedDate = new Date(2026, 5, 1, 18, 5, 0).getTime();
+    desktop.usage.mockResolvedValue({
+      accounts: {
+        default: {
+          status: { tone: "ready", label: "Ready", detail: null },
+          updatedAt: fixedDate,
+          stale: true,
+          meters: [
+            {
+              title: "5h",
+              usedPercent: 30,
+              percent: 30,
+              label: "30% used",
+              reset: "Resets in 2h",
+            },
+          ],
+        },
+      },
+    });
+    setShowRemainingUsage(true);
+    await render(undefined, true);
+    expect(container.textContent).toContain("70%");
+    click("Account: Personal · Pro 5x");
+    expect(container.textContent).toContain("Pro 5x");
+    expect(container.textContent).toContain("70% left");
+    expect(container.textContent).toContain("Last known · 18:05");
+    const silverPlate = container.querySelector(
+      '[data-linear-gradient*="#F7F8FA"]',
+    );
+    expect(silverPlate).not.toBeNull();
+    expect(silverPlate?.textContent).toBe("Pro 5x");
+  });
+
+  it("resolves remaining vs used percentages and plan tier metadata without double-inversion", () => {
+    expect(
+      resolveMeterDisplay(
+        {
+          title: "5h",
+          usedPercent: 30,
+          percent: 30,
+          label: "30% used",
+          reset: "Resets in 4h",
+        },
+        true,
+      ),
+    ).toEqual({
+      percent: 70,
+      label: "70% left",
+      mode: "remaining",
+      tone: "ready",
+    });
+
+    // Host already converted to remaining %: must not invert again.
+    expect(
+      resolveMeterDisplay(
+        {
+          title: "Weekly",
+          usedPercent: 84,
+          percent: 16,
+          label: "16% left",
+          reset: "Resets in 12h",
+        },
+        true,
+      ),
+    ).toEqual({
+      percent: 16,
+      label: "16% left",
+      mode: "remaining",
+      tone: "low",
+    });
+
+    expect(
+      resolveMeterDisplay(
+        {
+          title: "5h",
+          usedPercent: 95,
+          percent: 95,
+          label: "95% used",
+          reset: "reset due",
+        },
+        false,
+      ).tone,
+    ).toBe("exhausted");
+
+    expect(compactResetLabel("Resets in 6d")).toBe("6d");
+    expect(compactResetLabel("reset due")).toBe("reset due");
+    expect(compactResetLabel("5 hour window")).toBeNull();
+
+    expect(
+      resolveAccountTierBadge({
+        id: "default",
+        provider: "claude",
+        label: "Personal · Max 20x",
+      }),
+    ).toBe("Max 20x");
+
+    expect(
+      resolveAccountTierBadge(
+        { id: "default", provider: "codex", label: "Work" },
+        {
+          status: { tone: "ready", label: "Ready", detail: null },
+          updatedAt: 1,
+          stale: false,
+          meters: [],
+          ...({ plan: "Pro 5x" } as object),
+        },
+      ),
+    ).toBe("Pro 5x");
+
+    expect(
+      resolveAccountTierBadge({
+        id: "default",
+        provider: "codex",
+        label: "Personal",
+      }),
+    ).toBeNull();
+  });
+
+  it("activates whole-row thermal motion on Max effort and respects reduced motion", async () => {
+    desktop.reducedMotion = false;
+    await render(undefined, true);
+    click("Reasoning effort: Extra High");
+    // Max/XHigh renders floor, rim, wave sweep, and ignition ripple gradients when motion is enabled.
+    expect(container.querySelectorAll("[data-linear-gradient]").length).toBe(4);
+
+    // Under reduced motion, infinite wave & ignition gradients are omitted while static floor/rim stays.
+    desktop.reducedMotion = true;
+    await render(undefined, true);
+    expect(container.querySelectorAll("[data-linear-gradient]").length).toBe(2);
+  });
+
+  it("applies responsive 520pt maxWidth constraint on iPad / wide windows", async () => {
+    desktop.windowWidth = 820;
+    await render(undefined, true);
+    expect(
+      container.querySelector('[data-max-width="520"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-scroll-max-width="520"]'),
+    ).not.toBeNull();
+  });
+
+  it("never dismisses QuickModelTray when tapping effort stops or the already-active model", async () => {
+    const onClose = vi.fn();
+    function TrayHost() {
+      draft = useSessionChoice(project, undefined);
+      useForgetChoiceOnLeave(project.id, undefined);
+      return (
+        <QuickModelTray
+          visible
+          projectId={project.id}
+          onClose={onClose}
+          onOpenAll={() => {}}
+        />
+      );
+    }
+    await act(async () => {
+      root.render(<TrayHost />);
+      await Promise.resolve();
+    });
+    click("Reasoning effort: Extra High");
+    expect(draft.chosen?.pick.modelSettings.reasoningEffort).toBe("xhigh");
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Tapping the already-active model keeps the tray open.
+    click("Quick switch to GPT");
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Tapping outside on the guarded backdrop closes it.
+    click("Close quick model switcher");
     expect(onClose).toHaveBeenCalledOnce();
   });
 });
