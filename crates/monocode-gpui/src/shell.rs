@@ -745,6 +745,10 @@ pub(crate) struct Shell {
     /// The live agents card's spinners, apart from the sidebar rows' marks.
     live_marks: HashMap<i64, Entity<SessionMark>>,
     live_agents_expanded: bool,
+    /// Orchestrator leads unfolded inside the activity card's Done list.
+    activity_expanded_done_leads: HashSet<i64>,
+    /// Orchestrator leads explicitly folded inside the activity card's Working list.
+    activity_collapsed_working_leads: HashSet<i64>,
     /// Repaints the live agents card when one of its elapsed times changes.
     live_tick: Option<gpui::Task<()>>,
     /// Milliseconds until the next elapsed label in the live agents card changes.
@@ -1190,6 +1194,8 @@ impl Shell {
             tab_marks: HashMap::new(),
             live_marks: HashMap::new(),
             live_agents_expanded: false,
+            activity_expanded_done_leads: HashSet::new(),
+            activity_collapsed_working_leads: HashSet::new(),
             live_tick: None,
             live_next_change: 1000,
             busy_sessions: HashSet::new(),
