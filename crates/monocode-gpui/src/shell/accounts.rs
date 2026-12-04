@@ -67,19 +67,35 @@ impl Shell {
             return;
         }
         let profile = center.read(cx).profile(id);
-        let view = session
-            .and_then(|id| self.sessions.get(&id).cloned())
-            .or_else(|| {
+        let explicit = session.is_some();
+        let view = match session {
+            Some(id) => self.sessions.get(&id).cloned().or_else(|| {
                 self.monos
                     .as_ref()
                     .and_then(|m| m.read(cx).chat())
-                    .filter(|v| Some(v.read(cx).summary.id) == session)
-            });
+                    .filter(|v| v.read(cx).summary.id == id)
+            }),
+            None => self
+                .monos
+                .as_ref()
+                .filter(|_| self.mono_active(cx))
+                .and_then(|m| m.read(cx).chat())
+                .or_else(|| {
+                    self.workspace.active.and_then(|id| {
+                        self.sessions
+                            .get(&self.workspace.session_for_pane(id))
+                            .cloned()
+                    })
+                }),
+        };
         let Some(view) = view else {
             return;
         };
         let current = view.read(cx);
         if current.summary.provider != kind.id() || current.summary.cwd != project {
+            return;
+        }
+        if !explicit && current.busy {
             return;
         }
         // The footer can be used while a restored/evicted conversation is
@@ -89,13 +105,19 @@ impl Shell {
             let owner = cx.weak_entity();
             let id = id.to_owned();
             let project = project.to_owned();
-            let session = Some(current.summary.id);
+            let deferred_session = explicit.then_some(current.summary.id);
             view.update(cx, |view, cx| {
                 view.defer_history_action(
                     move |_, cx| {
                         cx.defer(move |cx| {
                             let _ = owner.update(cx, |shell, cx| {
-                                shell.select_provider_account(kind, &id, &project, session, cx)
+                                shell.select_provider_account(
+                                    kind,
+                                    &id,
+                                    &project,
+                                    deferred_session,
+                                    cx,
+                                )
                             });
                         });
                     },
@@ -108,7 +130,8 @@ impl Shell {
             return;
         }
         // An idle conversation moves to the account in place, limited or not.
-        // Only a running turn falls through to a fresh session.
+        // Only a running turn falls through to a fresh session (when explicitly
+        // switched from that session's footer).
         if !current.busy {
             if current.summary.has_messages || current.account_recovery_limit(cx).is_some() {
                 view.update(cx, |v, cx| v.switch_account(profile, cx));
@@ -116,6 +139,9 @@ impl Shell {
                 view.update(cx, |v, cx| v.set_blank_account(profile, cx));
                 self.update_usage_provider(cx);
             }
+            return;
+        }
+        if !explicit {
             return;
         }
         let mut settings = current.settings.clone();
@@ -372,6 +398,182 @@ mod tests {
                 assert_eq!(view.settings.account.id, monocode_core::accounts::DEFAULT);
                 assert!(view.settings.usage_limit.is_none());
                 assert_eq!(shell.sessions.len(), count);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn settings_use_switches_idle_matching_antigravity_session_without_disturbing_busy_or_other_provider(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _, claude_id) = crate::shell::tests::window(cx);
+        let (agy_id, adc_id, initial_sessions, initial_tabs) = window
+            .update(cx, |shell, _, cx| {
+                let center = crate::accounts::get(cx).unwrap();
+                let adc = center.update(cx, |center, _| {
+                    center.book.add(Kind::Antigravity, "Work GCP").unwrap()
+                });
+                let summary = {
+                    let store = locked(&shell.store).unwrap();
+                    store.save_provider_accounts(&center.read(cx).book).unwrap();
+                    store.create("antigravity", "/work/monocode").unwrap()
+                };
+                let agy_id = summary.id;
+                shell.add(summary, cx);
+                (
+                    agy_id,
+                    adc.id,
+                    shell.sessions.len(),
+                    shell.workspace.tabs.len(),
+                )
+            })
+            .unwrap();
+
+        // 1. With a Claude tab active, choosing an Antigravity account with session: None
+        //    updates project selection without disturbing the Claude tab or creating tabs.
+        window
+            .update(cx, |_, _, cx| {
+                let center = crate::accounts::get(cx).unwrap();
+                center.update(cx, |center, cx| {
+                    center.choose(
+                        Kind::Antigravity,
+                        adc_id.clone(),
+                        "/work/monocode".into(),
+                        None,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                let center = crate::accounts::get(cx).unwrap();
+                assert_eq!(
+                    center
+                        .read(cx)
+                        .book
+                        .selected(Kind::Antigravity, "/work/monocode"),
+                    adc_id
+                );
+                assert_eq!(
+                    shell.sessions[&claude_id].read(cx).settings.account.id,
+                    monocode_core::accounts::DEFAULT
+                );
+                assert_eq!(
+                    shell.sessions[&agy_id].read(cx).settings.account.id,
+                    monocode_core::accounts::DEFAULT
+                );
+                assert_eq!(shell.sessions.len(), initial_sessions);
+                assert_eq!(shell.workspace.tabs.len(), initial_tabs);
+
+                // Activate the Antigravity conversation (starts on Default, blank & idle).
+                shell.activate_session(agy_id, w, cx);
+                center.update(cx, |center, cx| {
+                    center.choose(
+                        Kind::Antigravity,
+                        adc_id.clone(),
+                        "/work/monocode".into(),
+                        None,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // 2. Idle blank matching Antigravity conversation switches in place.
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(shell.sessions[&agy_id].read(cx).settings.account.id, adc_id);
+                assert_eq!(shell.sessions.len(), initial_sessions);
+                assert_eq!(shell.workspace.tabs.len(), initial_tabs + 1);
+
+                // Mark it as having messages (still idle) and switch back to Default via session: None.
+                shell.sessions[&agy_id].update(cx, |v, _| v.summary.has_messages = true);
+                let center = crate::accounts::get(cx).unwrap();
+                center.update(cx, |center, cx| {
+                    center.choose(
+                        Kind::Antigravity,
+                        monocode_core::accounts::DEFAULT.into(),
+                        "/work/monocode".into(),
+                        None,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // 3. Idle matching conversation with messages also switches in place.
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(
+                    shell.sessions[&agy_id].read(cx).settings.account.id,
+                    monocode_core::accounts::DEFAULT
+                );
+                assert_eq!(shell.sessions.len(), initial_sessions);
+                assert_eq!(shell.workspace.tabs.len(), initial_tabs + 1);
+
+                // 4. Busy matching conversation must NOT be disrupted or spawn a new tab when session is None.
+                shell.sessions[&agy_id].update(cx, |v, _| v.busy = true);
+                let center = crate::accounts::get(cx).unwrap();
+                center.update(cx, |center, cx| {
+                    center.choose(
+                        Kind::Antigravity,
+                        adc_id.clone(),
+                        "/work/monocode".into(),
+                        None,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let center = crate::accounts::get(cx).unwrap();
+                assert_eq!(
+                    center
+                        .read(cx)
+                        .book
+                        .selected(Kind::Antigravity, "/work/monocode"),
+                    adc_id
+                );
+                assert_eq!(
+                    shell.sessions[&agy_id].read(cx).settings.account.id,
+                    monocode_core::accounts::DEFAULT
+                );
+                assert_eq!(shell.sessions.len(), initial_sessions);
+                assert_eq!(shell.workspace.tabs.len(), initial_tabs + 1);
+                assert_eq!(shell.workspace.active, Some(agy_id));
+
+                // 5. Explicit switch from the active session's footer (session: Some) preserves spawning a new tab when busy.
+                center.update(cx, |center, cx| {
+                    center.choose(
+                        Kind::Antigravity,
+                        adc_id.clone(),
+                        "/work/monocode".into(),
+                        Some(agy_id),
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(shell.sessions.len(), initial_sessions + 1);
+                let active_id = shell.workspace.active.unwrap();
+                assert_ne!(active_id, agy_id);
+                assert_eq!(
+                    shell.sessions[&active_id].read(cx).settings.account.id,
+                    adc_id
+                );
+                assert_eq!(
+                    shell.sessions[&agy_id].read(cx).settings.account.id,
+                    monocode_core::accounts::DEFAULT
+                );
             })
             .unwrap();
     }

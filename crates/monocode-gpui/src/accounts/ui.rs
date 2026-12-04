@@ -5,6 +5,24 @@ use crate::{
     theme::*,
 };
 use gpui::{AnyElement, App, Div, FontWeight, MouseButton, Role, SharedString, div, px};
+pub(super) const DEFAULT_ANTIGRAVITY_SWITCH_LABEL: &str = "Switch login";
+pub(super) const DEFAULT_ANTIGRAVITY_SWITCH_ARIA_LABEL: &str = "Switch Antigravity Google login";
+
+pub(super) fn settings_row_badge(
+    kind: Kind,
+    identity: Option<&accounts::Identity>,
+) -> Option<String> {
+    identity
+        .and_then(|i| {
+            if kind == Kind::Antigravity {
+                i.plan.as_ref().or(i.organization.as_ref())
+            } else {
+                i.organization.as_ref().or(i.plan.as_ref())
+            }
+        })
+        .cloned()
+}
+
 fn account_button(
     id: SharedString,
     label: SharedString,
@@ -638,11 +656,13 @@ impl Accounts {
             .into_any_element()
     }
 
-    pub(crate) fn settings_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(crate) fn settings_rows(&mut self, project: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
         for kind in accounts::PROVIDERS {
             let accounts = self.book.list(kind);
             let count = accounts.len();
+            let selected_id = self.book.selected(kind, project);
+            let can_switch_profiles = accounts::supports_profiles(kind) && count > 1;
             let adding = self.editor.as_ref().is_some_and(|e| {
                 e.kind == kind && e.id.is_none() && e.surface == Surface::Settings
             });
@@ -739,12 +759,10 @@ impl Accounts {
                 let masked = self.mask_emails
                     && identity.and_then(|i| i.email.as_ref()).is_some()
                     && !self.revealed.contains(&key);
-                let org = identity
-                    .and_then(|i| i.organization.as_ref().or(i.plan.as_ref()))
-                    .cloned();
+                let org = settings_row_badge(kind, identity);
                 let show_switch = kind == Kind::Antigravity && account.is_default();
                 let mut controls = div()
-                    .when(!show_switch, |d| d.w(px(96.)))
+                    .when(!show_switch && !can_switch_profiles, |d| d.w(px(96.)))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -754,15 +772,16 @@ impl Accounts {
                     controls = controls.child(
                         secondary_button(
                             "switch-default-antigravity",
-                            "Switch Antigravity Google account",
+                            DEFAULT_ANTIGRAVITY_SWITCH_ARIA_LABEL,
                             false,
                             self.working,
                         )
+                        .debug_selector(|| "switch-default-antigravity".into())
                         .h_6()
                         .px(px(8.))
                         .py_0()
-                        .text_size(px(11.))
-                        .child("Switch")
+                        .text_size(px(10.))
+                        .child(DEFAULT_ANTIGRAVITY_SWITCH_LABEL)
                         .when(!self.working, |d| {
                             d.on_click(cx.listener(|this, _, window, cx| {
                                 this.prompt_switch_antigravity_account(window, cx);
@@ -770,9 +789,68 @@ impl Accounts {
                         }),
                     );
                 }
+                if can_switch_profiles {
+                    if account.id == selected_id {
+                        let active_sel_id = id.clone();
+                        controls = controls.child(
+                            div()
+                                .id(SharedString::from(format!("active-{id}-{}", kind.id())))
+                                .debug_selector(move || {
+                                    format!("account-active-{}-{active_sel_id}", kind.id())
+                                })
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded_md()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .bg(accent(0.14))
+                                .text_color(accent(1.))
+                                .text_size(px(10.))
+                                .line_height(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .whitespace_nowrap()
+                                .child(icon("check", 11.).text_color(accent(1.)))
+                                .child("Active"),
+                        );
+                    } else {
+                        let use_id = id.clone();
+                        let use_sel_id = id.clone();
+                        let project_owned = project.to_owned();
+                        controls = controls.child(
+                            secondary_button(
+                                SharedString::from(format!("use-{id}-{}", kind.id())),
+                                format!("Use {}", account.label),
+                                false,
+                                self.working,
+                            )
+                            .debug_selector(move || {
+                                format!("account-use-{}-{use_sel_id}", kind.id())
+                            })
+                            .h_6()
+                            .px(px(8.))
+                            .py_0()
+                            .text_size(px(10.))
+                            .child("Use")
+                            .when(!self.working, |d| {
+                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.choose(
+                                        kind,
+                                        use_id.clone(),
+                                        project_owned.clone(),
+                                        None,
+                                        cx,
+                                    );
+                                }))
+                            }),
+                        );
+                    }
+                }
                 if account.is_default() {
                     controls = controls.child(
                         div()
+                            .when(show_switch || can_switch_profiles, |d| d.ml_1())
                             .mr_1()
                             .text_size(px(10.))
                             .text_color(content(0.3))
@@ -840,7 +918,17 @@ impl Accounts {
                                             .child(account.label.clone()),
                                     )
                                     .children(org.map(|org| {
+                                        let badge_id = id.clone();
+                                        let badge_text = org.clone();
                                         div()
+                                            .debug_selector(move || {
+                                                format!(
+                                                    "account-badge-{}-{badge_id}-{badge_text}",
+                                                    kind.id()
+                                                )
+                                            })
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .px_1()
                                             .rounded_sm()
                                             .bg(content(0.07))

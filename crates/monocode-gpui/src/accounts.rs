@@ -469,35 +469,62 @@ impl Accounts {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if key.profile.id != accounts::DEFAULT
-                    && !this.book.exists(key.kind, &key.profile.id)
-                {
-                    return;
-                }
-                let state = this.usage.entry(key.clone()).or_default();
-                if state.generation != generation {
-                    return;
-                }
-                let queued = std::mem::take(&mut state.queued);
-                let refreshed = result.is_ok();
-                state.complete(result);
-                if refreshed
-                    && let Some(action) = this.reset_actions.get_mut(&key)
-                    && !action.applying()
-                {
-                    action.row = None;
-                }
-                if let Some(identity) = state.snapshot.as_ref().and_then(|s| s.identity.clone()) {
-                    this.identities
-                        .insert((key.kind, key.profile.id.clone()), identity);
-                }
-                if queued {
-                    this.refresh(key, true, cx);
-                }
-                cx.notify();
+                this.complete_refresh(key, generation, result, cx);
             });
         })
         .detach();
+        cx.notify();
+    }
+    fn complete_refresh(
+        &mut self,
+        key: Key,
+        generation: u64,
+        result: Result<Snapshot, FetchError>,
+        cx: &mut Context<Self>,
+    ) {
+        if key.profile.id != accounts::DEFAULT && !self.book.exists(key.kind, &key.profile.id) {
+            return;
+        }
+        let state = self.usage.entry(key.clone()).or_default();
+        if state.generation != generation {
+            return;
+        }
+        let queued = std::mem::take(&mut state.queued);
+        let refreshed = result.is_ok();
+        let adc_quota_unavailable = matches!(
+            &result,
+            Err(err)
+                if key.kind == Kind::Antigravity
+                    && key.profile.id != accounts::DEFAULT
+                    && err.unavailable
+                    && !err.message.to_ascii_lowercase().contains("cli not found")
+        );
+        state.complete(result);
+        let snapshot_identity = state.snapshot.as_ref().and_then(|s| s.identity.clone());
+        if refreshed
+            && let Some(action) = self.reset_actions.get_mut(&key)
+            && !action.applying()
+        {
+            action.row = None;
+        }
+        if let Some(identity) = snapshot_identity {
+            self.identities
+                .insert((key.kind, key.profile.id.clone()), identity);
+        } else if adc_quota_unavailable
+            && let Some(tier) = accounts::antigravity::cached_tier(&key.profile)
+        {
+            let identity_key = (Kind::Antigravity, key.profile.id.clone());
+            if let Some(identity) = self.identities.get_mut(&identity_key) {
+                identity.plan = Some(tier);
+            } else {
+                self.identity_loading.remove(&identity_key);
+                *self.identity_generation.entry(identity_key).or_default() += 1;
+                self.identity(key.kind, &key.profile.id, cx);
+            }
+        }
+        if queued {
+            self.refresh(key, true, cx);
+        }
         cx.notify();
     }
     pub(crate) fn load_provider(&mut self, kind: Kind, force: bool, cx: &mut Context<Self>) {
@@ -2220,7 +2247,7 @@ mod tests {
     struct SettingsRowsHarness(Entity<Accounts>);
     impl Render for SettingsRowsHarness {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let rows = self.0.update(cx, |accounts, cx| accounts.settings_rows(cx));
+            let rows = self.0.update(cx, |accounts, cx| accounts.settings_rows("/fixture", cx));
             gpui::div().size_full().children(rows)
         }
     }
@@ -2266,7 +2293,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let rows = accounts.settings_rows(cx);
+            let rows = accounts.settings_rows("/fixture", cx);
             assert_eq!(rows.len(), accounts::PROVIDERS.len());
             cx.notify();
         });
@@ -2278,7 +2305,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 accounts.update(cx, |accounts, cx| {
                     accounts.start_edit(Kind::Antigravity, None, Surface::Settings, window, cx);
-                    let rows = accounts.settings_rows(cx);
+                    let rows = accounts.settings_rows("/fixture", cx);
                     assert_eq!(rows.len(), accounts::PROVIDERS.len());
                 });
             })
@@ -2289,7 +2316,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 accounts.update(cx, |accounts, cx| {
                     accounts.set_antigravity_mode(AntigravityEditorMode::GeminiApiKey, cx);
-                    let rows = accounts.settings_rows(cx);
+                    let rows = accounts.settings_rows("/fixture", cx);
                     assert_eq!(rows.len(), accounts::PROVIDERS.len());
                     accounts.cancel_editor(Some(window), cx);
                 });
@@ -3022,7 +3049,7 @@ for line in sys.stdin:
             claude_cached.complete(Ok(snapshot_with_used(30.)));
             accounts.usage.insert(claude_key, claude_cached);
 
-            let rows = accounts.settings_rows(cx);
+            let rows = accounts.settings_rows("/fixture", cx);
             assert_eq!(rows.len(), accounts::PROVIDERS.len());
             cx.notify();
             adc.id
@@ -3149,6 +3176,339 @@ for line in sys.stdin:
             accounts::antigravity::remember_tier(&adc_profile, "Gemini Enterprise");
             accounts.invalidate(Kind::Antigravity, &adc.id, cx);
             assert_eq!(accounts::antigravity::cached_tier(&adc_profile), None);
+        });
+    }
+
+    #[gpui::test]
+    fn settings_rows_use_active_switch_login_and_antigravity_tier_badge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        accounts::antigravity::use_memory_secret_store_for_tests();
+        assert_eq!(ui::DEFAULT_ANTIGRAVITY_SWITCH_LABEL, "Switch login");
+        assert_eq!(
+            ui::DEFAULT_ANTIGRAVITY_SWITCH_ARIA_LABEL,
+            "Switch Antigravity Google login"
+        );
+        let adc_identity = accounts::Identity {
+            plan: Some("Gemini Enterprise Plus".into()),
+            name: Some("ent-proj · global".into()),
+            organization: Some("ent-proj".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ui::settings_row_badge(Kind::Antigravity, Some(&adc_identity)).as_deref(),
+            Some("Gemini Enterprise Plus")
+        );
+        assert_eq!(
+            ui::settings_row_badge(
+                Kind::Antigravity,
+                Some(&accounts::Identity {
+                    organization: Some("ent-proj".into()),
+                    ..Default::default()
+                })
+            )
+            .as_deref(),
+            Some("ent-proj")
+        );
+        let claude_identity = accounts::Identity {
+            plan: Some("Max".into()),
+            organization: Some("Acme".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ui::settings_row_badge(Kind::Claude, Some(&claude_identity)).as_deref(),
+            Some("Acme")
+        );
+        assert_eq!(
+            ui::settings_row_badge(
+                Kind::Codex,
+                Some(&accounts::Identity {
+                    plan: Some("Plus".into()),
+                    ..Default::default()
+                })
+            )
+            .as_deref(),
+            Some("Plus")
+        );
+
+        let dir = TestDir::new();
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let root = dir.path().to_path_buf();
+        let mut entity = None;
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                let accounts = cx.new(|cx| Accounts::new(root.clone(), Book::default(), store, cx));
+                entity = Some(accounts.clone());
+                cx.new(|_| SettingsRowsHarness(accounts))
+            })
+            .unwrap()
+        });
+        let accounts = entity.unwrap();
+
+        let selected_events = Arc::new(std::sync::Mutex::new(Vec::<(
+            Kind,
+            String,
+            String,
+            Option<i64>,
+        )>::new()));
+        let recorded = selected_events.clone();
+        accounts.update(cx, |_, cx| {
+            let entity = cx.entity();
+            cx.subscribe(&entity, move |_, _, event: &AccountEvent, _| {
+                if let AccountEvent::Select {
+                    kind,
+                    id,
+                    project,
+                    session,
+                } = event
+                {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push((*kind, id.clone(), project.clone(), *session));
+                }
+            })
+            .detach();
+        });
+
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        // 1. With only 1 account per provider, Use/Active are hidden, while Default Antigravity keeps Switch login.
+        assert!(visual.debug_bounds("switch-default-antigravity").is_some());
+        assert!(visual.debug_bounds("account-active-antigravity-default").is_none());
+        assert!(visual.debug_bounds("account-use-antigravity-default").is_none());
+        assert!(visual.debug_bounds("account-active-claude-default").is_none());
+        assert!(visual.debug_bounds("account-active-devin-default").is_none());
+
+        // 2. Adding a second Antigravity ADC profile and Claude profile shows Active/Use and tier badges.
+        let (adc_id, claude_id) = accounts.update(visual, |accounts, cx| {
+            let adc = accounts.book.add(Kind::Antigravity, "Work GCP").unwrap();
+            let claude = accounts.book.add(Kind::Claude, "Work Claude").unwrap();
+            accounts
+                .identities
+                .insert((Kind::Antigravity, adc.id.clone()), adc_identity);
+            accounts
+                .identities
+                .insert((Kind::Claude, claude.id.clone()), claude_identity);
+            cx.notify();
+            (adc.id, claude.id)
+        });
+        visual.refresh().unwrap();
+
+        let bounds = |visual: &mut gpui::VisualTestContext, selector: String| {
+            visual.debug_bounds(Box::leak(selector.into_boxed_str()))
+        };
+
+        assert!(
+            bounds(
+                visual,
+                format!("account-badge-antigravity-{adc_id}-Gemini Enterprise Plus")
+            )
+            .is_some(),
+            "Antigravity ADC row must prefer identity.plan over organization"
+        );
+        assert!(
+            bounds(visual, format!("account-badge-antigravity-{adc_id}-ent-proj")).is_none()
+        );
+        assert!(
+            bounds(visual, format!("account-badge-claude-{claude_id}-Acme")).is_some(),
+            "Claude row keeps organization priority"
+        );
+
+        let switch_bounds = visual
+            .debug_bounds("switch-default-antigravity")
+            .expect("Default Antigravity Switch login button renders");
+        let active_default = visual
+            .debug_bounds("account-active-antigravity-default")
+            .expect("Active badge renders on selected Default Antigravity");
+        assert!(
+            switch_bounds.right() <= active_default.left(),
+            "Switch login and Active badge must not collide"
+        );
+        assert!(bounds(visual, format!("account-active-antigravity-{adc_id}")).is_none());
+        let use_adc = bounds(visual, format!("account-use-antigravity-{adc_id}"))
+            .expect("Use button renders on non-active ADC profile");
+        assert!(visual.debug_bounds("account-active-claude-default").is_some());
+        assert!(bounds(visual, format!("account-use-claude-{claude_id}")).is_some());
+        assert!(
+            visual.debug_bounds("account-active-codex-default").is_none(),
+            "1-account Codex provider hides Active/Use"
+        );
+        assert!(
+            visual.debug_bounds("account-active-devin-default").is_none(),
+            "Devin (no profile support) hides Active/Use"
+        );
+
+        // 3. Clicking Use switches the selected profile for the project and emits Select with session: None.
+        visual.simulate_click(use_adc.center(), Default::default());
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        assert_eq!(
+            accounts.read_with(visual, |a, _| a.book.selected(Kind::Antigravity, "/fixture")),
+            adc_id
+        );
+        assert_eq!(
+            *selected_events.lock().unwrap(),
+            vec![(Kind::Antigravity, adc_id.clone(), "/fixture".into(), None)]
+        );
+        assert!(bounds(visual, format!("account-active-antigravity-{adc_id}")).is_some());
+        let use_default = visual
+            .debug_bounds("account-use-antigravity-default")
+            .expect("Default Antigravity now shows Use");
+        let switch_after = visual.debug_bounds("switch-default-antigravity").unwrap();
+        assert!(
+            switch_after.right() <= use_default.left(),
+            "Switch login and Use button must not collide"
+        );
+    }
+
+    #[gpui::test]
+    fn complete_refresh_updates_adc_identity_plan_from_cached_tier_when_quota_unavailable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let (accounts, _) = test_accounts(dir.path().to_path_buf(), cx);
+        let adc_file = dir.path().join("adc.json");
+        std::fs::write(
+            &adc_file,
+            r#"{"type":"authorized_user","quota_project_id":"ent-proj"}"#,
+        )
+        .unwrap();
+
+        accounts.update(cx, |accounts, cx| {
+            let adc = accounts.book.add(Kind::Antigravity, "Work GCP").unwrap();
+            let api = accounts.book.add(Kind::Antigravity, "AI Studio").unwrap();
+            let adc_profile = accounts.profile(&adc.id);
+            let api_profile = accounts.profile(&api.id);
+            accounts::antigravity::save_profile(
+                &adc_profile,
+                &accounts::antigravity::AntigravityProfileInput::Adc {
+                    credentials_path: adc_file.to_string_lossy().into_owned(),
+                    quota_project: Some("ent-proj".into()),
+                    location: Some("global".into()),
+                },
+            )
+            .unwrap();
+            accounts::antigravity::save_profile(
+                &api_profile,
+                &accounts::antigravity::AntigravityProfileInput::GeminiApiKey {
+                    api_key: "AIza-test".into(),
+                    base_url: None,
+                },
+            )
+            .unwrap();
+
+            let adc_identity_key = (Kind::Antigravity, adc.id.clone());
+            let adc_usage_key = Key::new(Kind::Antigravity, adc_profile.clone(), None);
+            accounts.identities.insert(
+                adc_identity_key.clone(),
+                accounts::Identity {
+                    name: Some("ent-proj · global".into()),
+                    plan: Some("Google Cloud ADC".into()),
+                    organization: Some("ent-proj".into()),
+                    ..Default::default()
+                },
+            );
+            accounts::antigravity::remember_tier(&adc_profile, "Gemini Enterprise Plus");
+
+            // 1. CLI-not-found and non-unavailable errors must NOT update identity.plan.
+            accounts.complete_refresh(
+                adc_usage_key.clone(),
+                0,
+                Err(unavailable_error("Antigravity CLI not found")),
+                cx,
+            );
+            assert_eq!(
+                accounts
+                    .identities
+                    .get(&adc_identity_key)
+                    .and_then(|i| i.plan.as_deref()),
+                Some("Google Cloud ADC")
+            );
+            accounts.complete_refresh(
+                adc_usage_key.clone(),
+                0,
+                Err(FetchError {
+                    message: "Provider request timed out".into(),
+                    unavailable: false,
+                }),
+                cx,
+            );
+            assert_eq!(
+                accounts
+                    .identities
+                    .get(&adc_identity_key)
+                    .and_then(|i| i.plan.as_deref()),
+                Some("Google Cloud ADC")
+            );
+
+            // 2. Quota-unavailable /usage error immediately updates stored ADC identity.plan from cached_tier.
+            accounts.complete_refresh(
+                adc_usage_key.clone(),
+                0,
+                Err(unavailable_error("No Antigravity quota is available.")),
+                cx,
+            );
+            let updated = accounts.identities.get(&adc_identity_key).unwrap();
+            assert_eq!(updated.plan.as_deref(), Some("Gemini Enterprise Plus"));
+            assert_eq!(updated.name.as_deref(), Some("ent-proj · global"));
+            assert_eq!(updated.organization.as_deref(), Some("ent-proj"));
+
+            // 3. When identity wasn't stored yet, complete_refresh clears identity_loading and bumps generation to reload.
+            accounts.identities.remove(&adc_identity_key);
+            accounts.identity_loading.insert(adc_identity_key.clone());
+            let prev_gen = accounts
+                .identity_generation
+                .get(&adc_identity_key)
+                .copied()
+                .unwrap_or_default();
+            accounts.complete_refresh(
+                adc_usage_key,
+                0,
+                Err(unavailable_error("No Antigravity quota is available.")),
+                cx,
+            );
+            assert!(!accounts.identity_loading.contains(&adc_identity_key));
+            assert_eq!(
+                accounts
+                    .identity_generation
+                    .get(&adc_identity_key)
+                    .copied()
+                    .unwrap_or_default(),
+                prev_gen + 1
+            );
+
+            // 4. Gemini API Key profile keeps its plan unchanged.
+            let api_identity_key = (Kind::Antigravity, api.id.clone());
+            accounts.identities.insert(
+                api_identity_key.clone(),
+                accounts::Identity {
+                    name: Some("Google AI Studio".into()),
+                    plan: Some("Gemini API Key".into()),
+                    ..Default::default()
+                },
+            );
+            accounts.complete_refresh(
+                Key::new(Kind::Antigravity, api_profile, None),
+                0,
+                Err(unavailable_error(
+                    "Gemini API key profiles bill through Google AI Studio.",
+                )),
+                cx,
+            );
+            assert_eq!(
+                accounts
+                    .identities
+                    .get(&api_identity_key)
+                    .and_then(|i| i.plan.as_deref()),
+                Some("Gemini API Key")
+            );
+
+            accounts::antigravity::invalidate_tier(&adc_profile);
         });
     }
 }

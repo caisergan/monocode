@@ -212,8 +212,9 @@ impl UsageStrip {
                 .as_ref()
                 .is_some_and(|ids| ids.iter().any(|id| id == kind.id()))
         };
-        let shown =
-            |kind: Kind, chip: &Entity<UsageFooter>| picked(kind) || chip.read(cx).has_usage();
+        let shown = |kind: Kind, chip: &Entity<UsageFooter>| {
+            picked(kind) || chip.read(cx).has_display(cx)
+        };
         let others = self
             .chips
             .iter()
@@ -526,6 +527,156 @@ mod tests {
                 };
                 strip.set_preferences(&prefs, cx);
                 assert_eq!(strip.kinds(), [Kind::Claude]);
+            })
+            .unwrap();
+    }
+
+    fn unavailable(message: &str) -> FetchError {
+        FetchError {
+            message: message.into(),
+            unavailable: true,
+        }
+    }
+
+    #[gpui::test]
+    fn antigravity_chip_stays_visible_for_configured_adc_and_api_key_profiles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let (adc_id, api_id, empty_id) = center.update(cx, |center, _| {
+            let adc = center.book.add(Kind::Antigravity, "Work GCP").unwrap();
+            let api = center.book.add(Kind::Antigravity, "AI Studio").unwrap();
+            let empty = center.book.add(Kind::Antigravity, "Unconfigured").unwrap();
+            center.identities.insert(
+                (Kind::Antigravity, adc.id.clone()),
+                monocode_core::accounts::Identity {
+                    plan: Some("Google Cloud ADC".into()),
+                    name: Some("work-proj · global".into()),
+                    organization: Some("work-proj".into()),
+                    ..Default::default()
+                },
+            );
+            center.identities.insert(
+                (Kind::Antigravity, api.id.clone()),
+                monocode_core::accounts::Identity {
+                    plan: Some("Gemini API Key".into()),
+                    name: Some("Google AI Studio".into()),
+                    ..Default::default()
+                },
+            );
+            (adc.id, api.id, empty.id)
+        });
+
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageStrip::new(Kind::Claude, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |strip, _, cx| {
+                strip.installed = Some(vec![Kind::Claude, Kind::Antigravity]);
+                let prefs = Preferences {
+                    footer_usage_providers: None,
+                    usage_follows_tab: true,
+                    ..Default::default()
+                };
+                strip.set_preferences(&prefs, cx);
+                strip.context(
+                    Kind::Claude,
+                    Default::default(),
+                    None,
+                    "/p".into(),
+                    Some(1),
+                    cx,
+                );
+                let visible = |strip: &UsageStrip, cx: &App| {
+                    strip
+                        .visible(cx)
+                        .into_iter()
+                        .map(|(k, _)| k)
+                        .collect::<Vec<_>>()
+                };
+                let agy_chip = |strip: &UsageStrip| {
+                    strip
+                        .chips
+                        .iter()
+                        .find(|(k, _)| *k == Kind::Antigravity)
+                        .unwrap()
+                        .1
+                        .clone()
+                };
+                strip.chips[0]
+                    .1
+                    .update(cx, |chip, _| chip.cache[index(Kind::Claude)].complete(snapshot(20.)));
+
+                // Default Antigravity with no usage stays hidden when Claude is active.
+                agy_chip(strip).update(cx, |chip, _| {
+                    chip.cache[index(Kind::Antigravity)]
+                        .complete(Err(unavailable("Not signed in")));
+                });
+                assert_eq!(visible(strip, cx), [Kind::Claude]);
+
+                // Switching Antigravity to a configured Google Cloud ADC profile keeps the chip visible.
+                center.update(cx, |center, _| {
+                    center.book.select(Kind::Antigravity, "/p", &adc_id).unwrap();
+                });
+                strip.sync(cx);
+                agy_chip(strip).update(cx, |chip, _| {
+                    chip.cache[index(Kind::Antigravity)]
+                        .complete(Err(unavailable("No Antigravity quota.")));
+                });
+                assert_eq!(visible(strip, cx), [Kind::Claude, Kind::Antigravity]);
+
+                // Enriched ADC tier keeps the chip visible as well.
+                center.update(cx, |center, _| {
+                    center
+                        .identities
+                        .get_mut(&(Kind::Antigravity, adc_id.clone()))
+                        .unwrap()
+                        .plan = Some("Gemini Enterprise Plus".into());
+                });
+                assert_eq!(visible(strip, cx), [Kind::Claude, Kind::Antigravity]);
+
+                // Missing agy CLI hides the chip.
+                agy_chip(strip).update(cx, |chip, _| {
+                    chip.cache[index(Kind::Antigravity)]
+                        .complete(Err(unavailable("Antigravity CLI not found")));
+                });
+                assert_eq!(visible(strip, cx), [Kind::Claude]);
+
+                // Switching Antigravity to a configured Gemini API Key profile keeps the chip visible.
+                center.update(cx, |center, _| {
+                    center.book.select(Kind::Antigravity, "/p", &api_id).unwrap();
+                });
+                strip.sync(cx);
+                agy_chip(strip).update(cx, |chip, _| {
+                    chip.cache[index(Kind::Antigravity)].complete(Err(unavailable(
+                        "Gemini API key profiles bill through Google AI Studio.",
+                    )));
+                });
+                assert_eq!(visible(strip, cx), [Kind::Claude, Kind::Antigravity]);
+
+                // Unconfigured isolated profile (no identity) does not force the chip visible.
+                center.update(cx, |center, _| {
+                    center
+                        .book
+                        .select(Kind::Antigravity, "/p", &empty_id)
+                        .unwrap();
+                });
+                strip.sync(cx);
+                agy_chip(strip).update(cx, |chip, _| {
+                    chip.cache[index(Kind::Antigravity)]
+                        .complete(Err(unavailable("Antigravity profile is not configured.")));
+                });
+                assert_eq!(visible(strip, cx), [Kind::Claude]);
             })
             .unwrap();
     }
