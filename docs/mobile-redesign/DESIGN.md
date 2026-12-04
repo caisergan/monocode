@@ -15,9 +15,9 @@ MonoCode Mobile is the handheld extension of MonoCode Native (`crates/monocode-g
 The visual system anchors mobile directly in MonoCode Native's surface grammar (`crates/monocode-gpui/src/theme.rs`, `docs/screenshot.jpg`) while preserving the Obsidian Instrument telemetry aesthetic:
 
 - **MonoCode Native Translucent Content-Ink Model (`content(alpha)`):** Rather than stacking muddy opaque greys, interactive fills, hover/pressed plates, composer ledges, user bubbles, and hairline dividers are derived from translucent content ink (`#EBEBEB` / `#F4F5F7` at `3%`, `6%`, `10%`, `14%`, `20%` alpha) painted over deep obsidian canvases (`#07080A` to `#0C0D10`, deepening MonoCode Native's `#141414` chat plane for OLED phones).
-- **Reference 2 (Frameless Obsidian Restraint) as Default Canvas:** Headlines, weekly quota heroes, session feeds, transcript prose, and activity heatmaps sit directly on the obsidian canvas (`#07080A` root, `#0C0D10` drawer/rail). Hierarchy comes from typographic scale, negative space, vertical rhythm, and `content(0.06)` hairlines.
+- **Reference 2 (Frameless Obsidian Restraint) as Default Canvas:** Headlines, session feeds, transcript prose, and file lists sit directly on the obsidian canvas (`#07080A` root, `#0C0D10` drawer/rail). Hierarchy comes from typographic scale, negative space, vertical rhythm, and `content(0.06)` hairlines.
 - **Reference 1 (Bento Modularity) for Selective Semantic Insets:** Bounded containers (`#121318` / `content(0.04)` over obsidian with a `content(0.08)` rim) are reserved strictly for:
-  1. **Identity or hardware badges** (Account tier card with the brushed-silver `Pro 5x` plate inside the Usage Deck).
+  1. **Identity or hardware badges** (Compact brushed-silver `Pro 5x` / `Max 20x` tier badge inside the `UsageDeck` embedded in `ModelPicker.tsx`).
   2. **Interactive control decks & file groups** (Active Model Deck in `ModelPicker`, `Staged Changes` / `Changes` groups in `ChangesView`, inline File Diff Cards in Transcript).
   3. **Urgent interruptions or docked ledges** (`ApprovalCard`, `QuestionCard`, `UsageLimitCard`, `ChangesShelf`, `AgentsPanel`, `/btw` side-thread sheet).
   4. **Floating glass chrome** (Layer 1 top capsule bar, morphing composer, Layer 4 floating multi-provider telemetry pill).
@@ -30,14 +30,14 @@ The interface stays **95% achromatic obsidian, neutral graphite, and `#EBEBEB`/`
 
 | Role | Token | Dark Hex | Strict Usage Boundary |
 | --- | --- | --- | --- |
-| **Live Quota & Health** | `--signal-green` | `#18E642` | Weekly quota remaining bar, Layer 4 live telemetry ring, healthy host connection dot. Never used for decorative icons or generic buttons. |
+| **Live Quota & Health** | `--signal-green` | `#18E642` | Healthy 5h & Weekly quota bars inside `UsageDeck`, Layer 4 live ring, orbital working arc sweep, healthy host connection dot. Never used for decorative icons or generic buttons. |
 | **Needs You & Caution** | `--signal-amber` | `#F5A524` | Blocked approvals/questions (`Needs you`), low quota (`<=20%` remaining), context ring `>=75%`, Full Access lock state, `Max` reasoning effort, Plan mode pill. |
 | **Exhausted & Destructive** | `--signal-crimson` | `#FF5454` | Exhausted quota (`0%` / `<=10%`), context ring `>=90%`, destructive actions (Delete, Close Agent, Undo All, Stop All), session errors. |
 | **Authentic Diff Additions** | `--diff-add-fg` / `--diff-add-bg` | `#00D492` / `#10B981` | MonoCode Native `DIFF_ADD` (`right_panel.rs` / `theme.rs`): tabular `+N` counts, 5-square diffstat add cells, `15%` diff row wash, `25%` gutter wash. Keeps code diffs distinct from `#18E642` live quota glow. |
 | **Authentic Diff Deletions** | `--diff-del-fg` / `--diff-del-bg` | `#FF6467` / `#F43F5E` | MonoCode Native `DIFF_DEL`: tabular `-N` counts, 5-square diffstat del cells, `15%` diff row wash, `25%` gutter wash. |
-| **Neutral Interactive Focus** | `--ink-primary` | `#F4F5F7` | Active segmented tabs, selected provider pills, primary send/commit CTAs, sparkline peaks, platinum heatmap highs. Replaces legacy blue `#4c9ef5` so live signals stay unmistakable. |
+| **Neutral Interactive Focus** | `--ink-primary` | `#F4F5F7` | Active segmented tabs, selected provider pills, primary send/commit CTAs. Replaces legacy blue `#4c9ef5` so live signals stay unmistakable. |
 
-*Theme Compatibility:* Existing `THEMES` (`mono`, `ocean`, `grove`, `ember`, `iris`, `rose`) and per-Mono `AccentOverride` stay intact, with **Obsidian (`mono`)** as the default and an optional **Cobalt** heatmap ramp (Ref 1) in Settings.
+*Theme Compatibility:* Existing `THEMES` (`mono`, `ocean`, `grove`, `ember`, `iris`, `rose`) and per-Mono `AccentOverride` stay intact, with **Obsidian (`mono`)** as the default.
 
 ---
 
@@ -75,37 +75,35 @@ Every resting chrome fill, ledge card, chip, and border derives from `content` i
 
 | Category | Token | Obsidian Dark | Alabaster Light | Application |
 | --- | --- | --- | --- | --- |
-| **Live Telemetry** | `--signal-green` / glow | `#18E642` / `rgba(24,230,66,0.28)` | `#08A82F` / `rgba(8,168,47,0.18)` | Hero weekly quota bar, Layer 4 live ring, connected host dot |
-| **Caution / Blocked** | `--signal-amber` | `#F5A524` (`#FBBF24` git `M`) | `#C27600` (`#B45309` git `M`) | Needs You, approval/question, low quota, `>=75%` context ring, Max effort, modified `M` |
-| **Danger / Exhausted** | `--signal-crimson` | `#FF5454` | `#D92638` | Exhausted quota, `>=90%` context ring, destructive buttons, failed agents |
-| **Ultra / Orchestrator** | `--thermal-ultra` / `--signal-cobalt` | `#B78BFA` / `#3B9EFF` | `#7C3AED` / `#1A6FD4` | Ultra effort tick, optional Cobalt heatmap, untracked `U` (`#38BDF8`) |
+| **Live Telemetry** | `--signal-green` / glow | `#18E642` / `rgba(24,230,66,0.28)` | `#08A82F` / `rgba(8,168,47,0.18)` | Healthy 5h & Weekly quota bars in `UsageDeck`, Layer 4 live ring, orbital working arc sweep, connected host dot |
+| **Caution / Blocked** | `--signal-amber` | `#F5A524` (`#FBBF24` git `M`) | `#C27600` (`#B45309` git `M`) | Needs You, approval/question, low quota (`<=20%`), orbital caution arc sweep, `>=75%` context ring, Max effort, modified `M` |
+| **Danger / Exhausted** | `--signal-crimson` | `#FF5454` | `#D92638` | Exhausted quota (`<=10%`), `>=90%` context ring, destructive buttons, failed agents |
+| **Ultra / Orchestrator** | `--thermal-ultra` / `--signal-cobalt` | `#B78BFA` / `#3B9EFF` | `#7C3AED` / `#1A6FD4` | Ultra effort tick, untracked `U` (`#38BDF8`) |
 | **Diff Additions** | `--diff-add-fg` / row / gutter | `#00D492` / `rgba(16,185,129,0.15)` / `0.25` | `#047857` / `rgba(16,185,129,0.15)` / `0.25` | `+N` counters, 5-square diffstat add cells, unified diff `+` rows |
 | **Diff Deletions** | `--diff-del-fg` / row / gutter | `#FF6467` / `rgba(244,63,94,0.15)` / `0.25` | `#BE123C` / `rgba(244,63,94,0.15)` / `0.25` | `-N` counters, 5-square diffstat del cells, unified diff `-` rows |
 | **Dark+ Syntax** | `keyword` / `callable` / `string` / `type` / `number` / `comment` / `property` | `#569CD6` / `#DCDCAA` / `#CE9178` / `#4EC9B0` / `#B5CEA8` / `#6A9955` / `#9CDCFE` | `#0000FF` / `#795E26` / `#A31515` / `#267F99` / `#098658` / `#008000` / `#001080` | Inline File Diff Cards, Unified Diff Viewer, fenced Markdown code blocks |
 
-#### Specular Rims, Hardware Plate & Heatmap Ramps
+#### Specular Rims & Metallic Tier Plate
 
 | Token | Value (Dark) | Value (Light) | Application |
 | --- | --- | --- | --- |
 | `--rim-specular` | `linear-gradient(135deg, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0.03) 45%, rgba(255,255,255,0.02) 70%, rgba(255,255,255,0.10) 100%)` | `linear-gradient(135deg, rgba(255,255,255,0.9) 0%, rgba(14,16,21,0.06) 50%, rgba(14,16,21,0.12) 100%)` | Glass capsules & Android `LiquidView` specular border |
-| `--silver-plate` | `linear-gradient(135deg, #F7F8FA 0%, #D9DDE3 32%, #B8BFC9 58%, #E5E8EE 84%, #C4CBD5 100%)` | Same plate with `1px solid rgba(14,16,21,0.12)` | Brushed-silver metallic `Pro 5x` hardware card in Account module (engraved emblem at `#181A20` 34% opacity) |
-| **Heatmap Platinum (Default, Ref 2)** | L0 `#111317`, L1 `#272A33`, L2 `#565B69`, L3 `#9CA2B0`, L4 `#F2F4F8` | L0 `#E7EAF0`, L1 `#C7CDD9`, L2 `#8F98AA`, L3 `#4D5566`, L4 `#0E1015` | 7-row token activity grid + luminance-mapped cost sparkline (`#2A2D36` to `#F2F4F8`) |
-| **Heatmap Cobalt (Optional, Ref 1)** | L0 `#111317`, L1 `#0C2747`, L2 `#134E8E`, L3 `#1D82E6`, L4 `#6CC4FF` | Same light scale with cobalt peak `#1A6FD4` | Opt-in Cobalt accent mode in Settings |
+| `--silver-plate` | `linear-gradient(135deg, #F7F8FA 0%, #D9DDE3 32%, #B8BFC9 58%, #E5E8EE 84%, #C4CBD5 100%)` | Same plate with `1px solid rgba(14,16,21,0.12)` | Compact brushed-silver metallic tier badge (`Pro 5x` / `Max 20x`) inside `UsageDeck` in `ModelPicker.tsx` (engraved emblem at `#181A20` 34% opacity) |
 
 ### 2.2 Typography Scale & Tabular Numerals
 
 - **Primary UI Font:** System SF Pro (`-apple-system` / `System` on iOS, `Inter` / `Roboto` fallback on Android).
 - **Technical / Code Font:** SF Mono (`Menlo` on iOS, `monospace` on Android).
-- **Strict Tabular Numeral Rule:** Every percentage, token figure, `tok/s` speed readout, elapsed agent clock, cache TTL countdown, USD estimate, and `+add -del` counter MUST apply `fontVariant: ["tabular-nums"]` (`font-variant-numeric: tabular-nums`) so live ticks never jitter horizontally.
+- **Strict Tabular Numeral Rule:** Every percentage, token figure, `tok/s` speed readout, elapsed agent clock, cache TTL countdown, per-turn cost, and `+add -del` counter MUST apply `fontVariant: ["tabular-nums"]` (`font-variant-numeric: tabular-nums`) so live ticks never jitter horizontally.
 
 | Token | Size / Line | Weight | Tracking | Font | Usage |
 | --- | --- | --- | --- | --- | --- |
-| `display.kpi` | `32pt / 36pt` | `700` | `-0.8px` | UI Sans (tabular) | Hero weekly quota (`97%`) |
-| `title.metric` | `22pt / 26pt` | `700` | `-0.5px` | UI Sans (tabular) | 30d cost (`$1,301`), Account tier (`Pro 5x`), Token totals (`16.9M`) |
+| `display.kpi` | `32pt / 36pt` | `700` | `-0.8px` | UI Sans (tabular) | Primary quota readout (`97%`) inside `UsageDeck` |
+| `title.metric` | `22pt / 26pt` | `700` | `-0.5px` | UI Sans (tabular) | Provider tier (`Pro 5x` / `Max 20x`), quota percentages, turn metrics |
 | `title.screen` | `17pt / 22pt` | `700` | `-0.35px` | UI Sans | Session title, drawer active row, modal header |
 | `body.primary` | `15pt / 21pt` | `500` | `-0.15px` | UI Sans | Session card title, transcript prose, file name |
 | `body.secondary` | `13pt / 18pt` | `500` | `0px` | UI Sans | Branch name, model name, `Worked for 2m 39s`, ledge pill copy |
-| `label.micro` | `11.5pt / 15pt` | `600` | `+0.3px` | UI Sans | Section age groups (`ACTIVE`, `TODAY`, `YESTERDAY`), `WEEKLY QUOTA`, effort stops |
+| `label.micro` | `11.5pt / 15pt` | `600` | `+0.3px` | UI Sans | Section age groups (`ACTIVE`, `TODAY`, `YESTERDAY`), `5H` / `WEEKLY` quota labels, effort stops |
 | `code.diff` | `12.5pt / 18pt` | `500` | `0px` | Mono (tabular) | Inline file diff lines, unified diffs, git status (`M`/`A`/`D`/`U`), `tok/s` & diffstat numbers |
 
 ### 2.3 Radii, Elevation & Glass Material Hierarchy
@@ -114,8 +112,8 @@ All curved corners use continuous squircles (`borderCurve: "continuous"` on iOS)
 
 | Surface Level | Radius | Fill / Material | Border | Where Used |
 | --- | --- | --- | --- | --- |
-| **L0 Canvas** | `0` | Solid `--bg-canvas` (`#07080A`) | None | Root screens, frameless telemetry blocks, `AsciiField` home backdrop |
-| **L1 Native Ledge / Inset** | `14pt` (top ledge) / `20pt` (inset modules) | `--ink-fill-03` (`content(0.03)`) or `--bg-inset` (`#121318`) | `hairlineWidth` `--ink-fill-10` | Composer ledge cards (`ChangesShelf`, `SubagentDock`), inline File Diff Cards, Account card, Active Model Deck, Staged/Changes groups |
+| **L0 Canvas** | `0` | Solid `--bg-canvas` (`#07080A`) | None | Root screens, frameless session feeds, `AsciiField` home backdrop |
+| **L1 Native Ledge / Inset** | `14pt` (top ledge) / `20pt` (inset modules) | `--ink-fill-03` (`content(0.03)`) or `--bg-inset` (`#121318`) | `hairlineWidth` `--ink-fill-10` | Composer ledge cards (`ChangesShelf`, `SubagentDock`), inline File Diff Cards, embedded `UsageDeck`, Active Model Deck, Staged/Changes groups |
 | **L2 Interactive Control** | `12pt` (tracks/rows) / `8pt` (chips) | `--ink-fill-06` / `--ink-fill-10` | `hairlineWidth` `--ink-fill-10` | Subagent chips, inline Composer model pill, `EffortScrubber` track, access bar, search input |
 | **L3 Floating Glass Chrome** | `999pt` (pills, circles) / `24pt` (expanded composer) / `28pt` (floating sheets) / `30pt` (all-4-corners `AgentsPanelModal`) | **iOS 26+:** `GlassView` (`expo-glass-effect`, `glassEffectStyle="regular"`, `tintColor` `rgba(12,13,18,0.52)`)<br>**Android / older iOS:** `LinearGradient` (`--rim-specular`, `1px` padding) wrapping `BlurView` (`intensity={34}`, `blurMethod="dimezisBlurViewSdk31Plus"`, tint `rgba(18,19,24,0.74)`) | Native glass specular rim (iOS) / gradient hairline (Android) | Layer 1 top chrome, segmented switch, morphing composer, floating `AgentsPanelModal`, Layer 4 floating multi-provider telemetry pill, `/btw` floating sheet |
 
@@ -125,11 +123,11 @@ All curved corners use continuous squircles (`borderCurve: "continuous"` on iOS)
 2. **Velocity Handoff & Interruptibility:** Swipes (Usage providers, Layer 4 `UsageStrip` cycling, Project Pages, Drawer) and vertical sheet drags project release velocity (`projectVelocity(v, 0.994..0.998)`) into `withSpring`. Grabbing any mid-flight sheet or ledge cancels the spring on the UI thread with zero snap-back.
 3. **Causal Haptics (`expo-haptics`):** `selectionAsync()` on segmented switches, effort detents, and `UsageStrip` provider swipes; `impactAsync(Light)` on ledge pill toggles (`ChangesShelf`, `ContextMeter`, `/btw`); `impactAsync(Medium)` on Stop turn, Keep All, and staging; `notificationAsync(Warning)` on `Full` access, `Undo All`, and blocked-agent triage; `notificationAsync(Success)` on commit and settled handoff.
 4. **Authentic MonoCode Working Animations:** All live working indicators run on synchronized clocks and respect `useReducedMotion()` / `prefers-reduced-motion`:
-   - `Shimmer.tsx` / `.shimmer-text`: `1.6s` monochrome light-band sweep on `Working...` and active status labels.
+   - `Shimmer.tsx` / `.shimmer-text`: `2.8s` dual-layer monochrome light-band sweep over solid `54%` base ink so `Working...` and active status labels remain continuously visible (never disappearing between sweeps).
    - `useFrameToggle.ts`: `300ms` 2-frame `rest <-> talk` sprite toggle on working `PixelMascot` Monos and busy `ProjectMascot` Projects, plus the `BULB` pixel lightbulb indicator for `needs-you`.
    - `TerminalSpinner.tsx`: `80ms` synchronized 10-frame braille spinner.
-   - Breathing artwork rings: `1040ms` amber caution pulse (`#F5A524`) and `2200ms` emerald working pulse (`#18E642`).
-5. **Accessibility Degradation:** `useReducedMotion()` / `prefers-reduced-motion` freezes `AsciiField` on one frame, pauses sprite toggles/shimmer/breathing rings onto static states, turns spring morphs into `120ms` cross-fades, and replaces animated rings/clocks with static tabular states. Reduced transparency falls back to opaque `#121318` with `1px` `content(0.12)` rim (`>=10:1` text contrast).
+   - **Orbital Specular Arc Sweep (Non-Blinking Artwork Rings):** Calm steady hairline base ring (`22%` emerald / `26%` amber) traced by a smooth rotating orbital light arc (`2.8s` emerald `#18E642` working sweep, `3.2s` amber `#F5A524` caution sweep; static ring under `useReducedMotion()` / `prefers-reduced-motion`).
+5. **Accessibility Degradation:** `useReducedMotion()` / `prefers-reduced-motion` freezes `AsciiField` on one frame, pauses sprite toggles/shimmer/orbital arc sweeps onto static states, turns spring morphs into `120ms` cross-fades, and replaces animated rings/clocks with static tabular states. Reduced transparency falls back to opaque `#121318` with `1px` `content(0.12)` rim (`>=10:1` text contrast).
 
 ---
 
@@ -195,7 +193,7 @@ Directly above the Active Session `Composer`, a single calm `34pt` horizontal **
 
 Replaces loose multi-badge rows with MonoCode's crisp 3-line scannable session card directly on `#07080A`, separated by `1px` `content(0.06)` hairlines:
 
-- **Line 1 (Harness + Status/Age):** Provider emblem (`14pt`) + model name (`Claude Opus 5`, `Cursor Grok 4.6`) in `12.5pt` `content(0.55)` on left; right-aligned tabular age (`3m`, `22m`, `7h 59m`), synchronized `80ms` `TerminalSpinner` braille spinner / `1.6s` `.shimmer-text` `Working...` label, or `#F5A524` `Needs approval` pill.
+- **Line 1 (Harness + Status/Age):** Provider emblem (`14pt`) + model name (`Claude Opus 5`, `Cursor Grok 4.6`) in `12.5pt` `content(0.55)` on left; right-aligned tabular age (`3m`, `22m`, `7h 59m`), synchronized `80ms` `TerminalSpinner` braille spinner / `2.8s` dual-layer `.shimmer-text` `Working...` label, or `#F5A524` `Needs approval` pill.
 - **Line 2 (Headline):** Bold `15pt` single-line truncated session title (`#F4F5F7`).
 - **Line 3 (Branch + Diffstat + Orchestration):** Monospace `⎇ monocode/main` on left; right-aligned tabular `+478 -2` (`#00D492` / `#FF6467`), tappable orchestration chip (`3 agents`) when lead, and project/worktree glyph.
 - **Age Group Headers (`sidebar_list.rs`):** Sticky uppercase micro-labels (`11.5pt`, `content(0.45)`): **`Active`** (running or Needs You pinned first on mobile), **`Today`**, **`Yesterday`**, **`Last 7 days`**, **`Older`**.
@@ -206,7 +204,7 @@ Translates MonoCode Native's multi-provider footer usage strip into Mobile's **L
 
 - **Multi-Provider Cycling:** Instead of locking Layer 4 to a single provider, horizontal swipe (with 1:1 finger tracking + `selectionAsync()` haptic detent) or subtle pagination dots cycle cleanly across all enabled usage-reporting providers (`Codex 97% · 6d left` -> `Claude 72% · 4h left` -> `Antigravity 16% · 12h left`).
 - **Active-Session Follow:** Matches `usage_follows_tab` in `strip.rs` by defaulting the visible slot to the active workspace/session's provider.
-- **1-Tap Portal:** Tapping the pill opens the full Ref 1 / Ref 2 **Usage & Accounts Telemetry Deck** pre-selected on the currently visible provider.
+- **1-Tap Portal:** Tapping the pill opens `ModelPicker.tsx` with the compact, slidable multi-provider **`UsageDeck`** pre-expanded and focused on the currently visible provider (zero standalone usage route).
 
 ---
 
@@ -216,7 +214,7 @@ Translates MonoCode Native's multi-provider footer usage strip into Mobile's **L
 
 Auditing `mobile/src/` highlights six friction points solved by this unified spec:
 
-1. **Quota & Multi-Provider Telemetry Is Buried (`ModelPicker.tsx`, `UsageDeck.tsx`):** Checking usage requires two taps inside the model picker and lacks token totals, spend sparklines, heatmaps, and multi-provider cycling.
+1. **Quota & Multi-Provider Telemetry Is Buried (`ModelPicker.tsx`, `UsageDeck.tsx`):** Checking usage from Home requires opening the model picker and manually expanding `UsageDeck`, with no glanceable floating multi-provider strip or 1-tap jump into the pre-expanded deck.
 2. **Changes Is Hidden From Primary Navigation (`projectHeader.tsx`):** `PROJECT_VIEWS` only exposes `["chat", "sessions"]`, burying `ChangesView` inside menus instead of giving modified files top-level swipe access and an in-transcript `ChangesShelf`.
 3. **Flat Charcoal + Scattered Blue (`theme.ts`):** `#131313` background and `#4c9ef5` accents flatten OLED depth and dilute amber/crimson urgency when agents block.
 4. **Missing MonoCode Native Live Instruments (`Composer.tsx`, `TranscriptTurn.tsx`):** Mobile hides context window fill (`ContextMeter`), prompt cache TTL (`CacheHit`), live streaming `tok/s` (`LiveSpeed`), per-turn `ChangesShelf` review, and `/btw` side questions that MonoCode Native users rely on daily.
@@ -237,7 +235,6 @@ Auditing `mobile/src/` highlights six friction points solved by this unified spe
 │  • Page 2: Git Changes & Unified Diff                    │
 │  • Pushed Stack: Transcript + Composer Ledge System      │
 │    (ChangesShelf | SubagentDock | ContextMeter | /btw)   │
-│  • Modal/Route: Usage & Accounts Telemetry Deck          │
 ├──────────────────────────────────────────────────────────┤
 │ LAYER 4: Floating Multi-Provider UsageStrip / Triage     │
 │         ╭──────────────────────────────────────╮         │
@@ -245,10 +242,11 @@ Auditing `mobile/src/` highlights six friction points solved by this unified spe
 │         ╰──────────────────────────────────────╯         │
 └──────────────────────────────────────────────────────────┘
   LAYER 3: Native Sheets & Drawers (Overlay)
-  • Left Swipe / Scope Pill   -> Workspace Drawer + Host Selector
-  • Inline Composer Model Pill -> Model Command Deck (tap) / QuickModelTray (long-press)
-  • Ledge /btw Trigger        -> Floating Isolated Side-Thread Sheet
-  • Utility Cog               -> Settings & Host Telemetry
+  • Left Swipe / Scope Pill    -> Workspace Drawer + Host Selector
+  • Inline Composer Model Pill -> Model Command Deck + Embedded UsageDeck (tap) / QuickModelTray (long-press)
+  • Layer 4 UsageStrip Pill    -> Model Command Deck with UsageDeck pre-expanded
+  • Ledge /btw Trigger         -> Floating Isolated Side-Thread Sheet
+  • Utility Cog                -> Settings & Host Diagnostics
 ```
 
 #### Layer 1: Persistent Obsidian Capsule Top Chrome
@@ -260,29 +258,24 @@ Auditing `mobile/src/` highlights six friction points solved by this unified spe
 1. **Workspace Command Home (`New`):** Top-fading monochrome `AsciiField` haze dissolving into `#07080A`, quiet worktree/branch selector (`~/path ⎇ main`), and a **calm 3-layer bottom stack** (`NowWorking` pill -> Resting Composer -> Floating `UsageStrip` pill) with zero separate amber approval bar stacked above `NowWorking`. Tapping `NowWorking` fans out staggered `MiniPills` (`45ms` stagger, matching `LiveSessions.tsx`), and opening Agents launches MonoCode's floating all-4-corners `30pt`-radius `AgentsPanelModal` hovering `10pt` above the Composer (`12pt` side margins, open-glass hairline-divided rows with zero nested cards, circular `⌄` collapse, and quiet bottom `Autonomous on host` driver footer, matching `AgentsDock.tsx`). Inside the resting obsidian glass `Composer` capsule, the compact inline `30pt` Model Selector pill (`[✺ Opus 5.5]`) sits immediately to the left of the Mic/Send button (replacing any floating bar above the composer): tap opens the Model Command Deck directly; long-press opens `QuickModelTray` (`mobile/src/features/models/QuickModelTray.tsx`) anchored above the composer.
 2. **Sessions & Orchestration Feed (`Sessions`):** Frameless hairline-divided 3-line MonoCode Native `SessionCard` rows grouped under `Active`, `Today`, `Yesterday`, `Last 7 days`, `Older`, with inline `+add -del` diffstats, `#F5A524` `Needs approval` pills, and tappable `N agents` chips. Bottom glass search + filter capsule.
 3. **Active Session Transcript + Composer Ledge (Pushed Route):** Full-bleed native transcript with `content(0.10)` user bubbles, quiet `⌄ +N previous tool calls` folds, inline File Diff Cards (`TS src/... +100 -217`), `✓ Worked for 2m 39s · 84.2 tok/s` footers, and the single calm Composer Ledge hosting `ChangesShelf`, `SubagentDock`, `ContextMeter`+`CacheHit`, and `/btw`. Child sessions show a tappable **Lead Lineage Pill** opening `SiblingSwitcherMenu`.
-4. **Usage & Accounts Telemetry Deck (1-Tap from Layer 4 Pill or Model Sheet):** Ref 2 frameless obsidian canvas + Ref 1 modular completeness:
-   - Top `< Return` + `Usage` + refresh/settings -> horizontally swipeable Provider Rail (`Overview`, `Codex`, `Claude`, `Antigravity`, etc.).
-   - **Frameless Hero Weekly Quota:** `32pt` tabular remaining (`97% remaining`, `3% used`, `Resets in 6d 23h`), full-width `8pt` `#18E642` progress bar (`#F5A524` at `<=20%`, `#FF5454` at `<=10%`), and 3-column hairline token stats (`24h`, `30d`, `All-time`).
-   - **Selective Inset Account Module (`#121318`, `20pt` radius):** Plan tier (`Pro 5x`), credits, signature **brushed-silver metallic hardware plate** (`--silver-plate`) with engraved provider emblem, reset count, and 1-tap multi-account switcher.
-   - **Frameless Cost Sparkline & 7-Row Heatmap:** 30d estimate (`$1,301`), rounded monochrome platinum bar sparkline, and `Daily | Weekly | Cumulative` 7-row activity heatmap (Platinum default, Cobalt option).
-5. **Git Changes & Unified Diff (`Changes`):** Top-level swipeable page (and modal route). Collapsible `#121318` `Staged Changes` and `Changes` inset groups with `#00D492`/`#FF6467` `+add -del` counts, circular stage toggles, Dark+ syntax-highlighted Unified Diff sheets, and contextual glass bottom CTA (`Stage All` -> `Commit N files` -> `Publish Branch` / `Create PR`).
+4. **Git Changes & Unified Diff (`Changes`):** Top-level swipeable page (and modal route). Collapsible `#121318` `Staged Changes` and `Changes` inset groups with `#00D492`/`#FF6467` `+add -del` counts, circular stage toggles, Dark+ syntax-highlighted Unified Diff sheets, and contextual glass bottom CTA (`Stage All` -> `Commit N files` -> `Publish Branch` / `Create PR`).
 
 #### Layer 3: Supporting Native Sheets
-- **Workspace & Host Drawer:** Unified section order on phone & iPad: **Host Selector pill** -> Filter & New Mono actions -> `Chats (~)` -> `Monos` -> `Projects` -> Bottom glass search + Settings cog.
-- **Model & Command Sheet (`ModelPicker`):** Inline search, top-right radial quota pill (deep-linking to `/usage`), pinned `#121318` **Active Configuration Deck** (Model identity + Fast toggle + `EffortScrubber` with amber Max / violet Ultra ticks + 4-mode `InlineAccessBar`), Provider Rail, and hairline model list.
-- **Settings & Host Telemetry Sheet:** Paired host diagnostics, appearance & heatmap ramp (`Platinum` vs. `Cobalt`, `AsciiField` monochrome vs. tinted), default model/effort, and usage display mode (`Remaining %` vs. `Used %`).
+- **Workspace & Host Drawer:** Unified section order on phone & iPad: **Host Selector pill** -> Filter & New Mono actions -> `Chats (~)` -> `Monos` -> `Projects` -> Bottom glass search + Settings cog (no standalone `Telemetry` section).
+- **Model & Command Sheet (`ModelPicker.tsx`) with Embedded `UsageDeck`:** Inline search and a top-right header radial-ring quota pill (`[○ 97% ▾]`) that toggles MonoCode Mobile's compact, slidable multi-provider **`UsageDeck`** directly inside the sheet (also opened pre-expanded in 1 tap from the detached floating bottom `UsageStrip` pill on Home). Inside the Obsidian `UsageDeck`: horizontal swipe across enabled providers, `#18E642` healthy / `#F5A524` low (`<=20%`) / `#FF5454` exhausted (`<=10%`) 5h & Weekly quota bars, tabular reset countdowns, 1-tap multi-account switcher, and a compact brushed-silver metallic tier badge (`--silver-plate`, e.g. `Pro 5x` / `Max 20x`), powered 100% by `accounts.usage`. Below the header sits the pinned `#121318` **Active Configuration Deck** (Model identity + Fast toggle + `EffortScrubber` with amber Max / violet Ultra ticks + 4-mode `InlineAccessBar`), Provider Rail, and hairline model list.
+- **Settings & Host Diagnostics Sheet:** Paired host diagnostics, appearance (`AsciiField` monochrome vs. tinted, theme presets), default model/effort, and usage display mode (`Remaining %` vs. `Used %`).
 
 #### Layer 4: Detached Floating Multi-Provider Telemetry / Triage Pill
 Centered `36pt` obsidian glass capsule (`--rim-specular` border) floating above the home indicator on non-keyboard screens (auto-tucking smoothly when the keyboard rises or while typing):
 1. **Priority 1 (Amber Triage):** Any blocked session/agent in active scope morphs the pill into an amber-rimmed triage bar: `● 1 Needs You · builder-agent · Review ↗`. Tapping jumps directly to the blocked prompt.
 2. **Priority 2 (Active Run Summary):** On `Sessions` / `Changes` while runs are active and unblocked, swipe cycles between provider usage chips and `2 running · Codex · Tap to inspect`.
-3. **Priority 3 (Multi-Provider `UsageStrip` Default):** Displays active provider's live ring + tabular summary (`Codex 97% · 6d left`) with subtle pagination dots to swipe horizontally across enabled providers (`Claude 72%`, `Antigravity 16%`). Tapping opens the Usage Telemetry Deck focused on that provider.
+3. **Priority 3 (Multi-Provider `UsageStrip` Default):** Displays active provider's live ring + tabular summary (`Codex 97% · 6d left`) with subtle pagination dots to swipe horizontally across enabled providers (`Claude 72%`, `Antigravity 16%`). Tapping opens `ModelPicker.tsx` with the compact `UsageDeck` pre-expanded and focused on that provider.
 
 ### 4.3 Responsive iPad / Wide Window (`>=740pt`) Adaptation
 
 Preserves `WorkspaceLayout.tsx`'s `SIDEBAR_WIDTH (260) + MIN_CONTENT_WIDTH (480) = 740pt` breakpoint:
-- **Persistent Left Obsidian Rail (`260pt`, `#0C0D10`):** Exact unified hierarchy (`Host Selector` -> `Search` -> `Chats (~)` -> `Monos` -> `Projects` -> `Recent Sessions`), separated by `1px` `content(0.06)` hairline.
-- **Adaptive Content Canvas (`>=480pt`):** Usage Telemetry Deck switches to a **2-column upper grid** (`65%` frameless Weekly Quota left, `35%` inset Account + `--silver-plate` right) above full-width Cost Sparkline and 7-row Heatmap; Transcript prose caps at `720pt` centered (`COLUMN` spirit); Composer Ledge shows up to 3 `SubagentDock` chips before `+N` folding; Layer 4 pill docks centered within the content pane.
+- **Persistent Left Obsidian Rail (`260pt`, `#0C0D10`):** Exact unified hierarchy (`Host Selector` -> `Search` -> `Chats (~)` -> `Monos` -> `Projects` -> `Recent Sessions`), separated by `1px` `content(0.06)` hairline (no standalone `Telemetry` section).
+- **Adaptive Content Canvas (`>=480pt`):** `ModelPicker.tsx` renders as a centered floating command sheet (`520pt` max width) with the slidable `UsageDeck` cleanly embedded below the header radial-ring pill; Transcript prose caps at `720pt` centered (`COLUMN` spirit); Composer Ledge shows up to 3 `SubagentDock` chips before `+N` folding; Layer 4 pill docks centered within the content pane.
 
 ---
 
@@ -295,9 +288,8 @@ Preserves `WorkspaceLayout.tsx`'s `SIDEBAR_WIDTH (260) + MIN_CONTENT_WIDTH (480)
 | **1. Workspace Command Home (`New`)** | Layer 1 (`New` active) -> monochrome `AsciiField` top haze fading into `#07080A` -> worktree/branch selector -> calm 3-layer bottom stack (`NowWorking` pill -> Resting `Composer` with inline `30pt` `[✺ Opus 5.5]` Model Selector pill immediately left of Mic/Send -> Floating Layer 4 `UsageStrip` pill), with zero separate amber approval bar above `NowWorking`. | Tap `NowWorking` to fan out `45ms`-staggered `MiniPills` (`LiveSessions.tsx`); open Agents for floating all-4-corners `30pt`-radius `AgentsPanelModal` hovering `10pt` above Composer (`12pt` side margins, open-glass hairline rows, `⌄` collapse, `Autonomous on host` footer); tap inline Model pill for Model Command Deck or long-press for `QuickModelTray` anchored above Composer; swipe left to `Sessions`, edge-swipe right for Drawer. |
 | **2. Sessions & Orchestration Feed (`Sessions`)** | Layer 1 (`Sessions` active) -> age-grouped (`Active`, `Today`, `Yesterday`, `Last 7 days`, `Older`) 3-line MonoCode Native `SessionCard` list on `#07080A` with provider+model, bold title, `⎇ branch`, `+add -del`, and `N agents` chip. Bottom glass search + filter pill. | Tap row to push session; tap `N agents` chip to open lead with `AgentsPanel`; swipe left for Rename / Delete; filter by status (`Needs you`, `Working`, `All`) or harness. |
 | **3. Active Session Transcript + Composer Ledge** | Layer 1 (`< Back`, title + branch or `Lead Lineage Pill`, `Agents`/`Changes` + `•••`) -> native transcript (`⌄ +N previous tool calls`, inline File Diff Cards `TS src/... +100 -217`, `✓ Worked for 2m 39s · 84.2 tok/s`) -> **Composer Ledge** (`ChangesShelf` pill + 5-square bar, `SubagentDock` chips, `ContextMeter` 14px ring, `/btw`) -> `Composer`. | Tap `ChangesShelf` pill to unfold `> N Files \| Undo All \| Keep All \| Review`; tap `SubagentDock` chip for half-screen `AgentsPanel`; tap `ContextMeter` ring for `292k / 1M · 94% cache hit · TTL` popover; tap `btw` or type `/btw` for isolated side sheet; tap inline File Diff Card for Unified Diff. |
-| **4. Usage & Accounts Telemetry Deck** | Modal/sheet obsidian canvas (`#07080A`): `< Return` + `Usage` + refresh/settings -> provider pills -> frameless Weekly Quota hero + `#18E642` bar + 3-col tokens -> `#121318` Account inset with `--silver-plate` badge -> Cost sparkline -> 7-row Heatmap (`Daily \| Weekly \| Cumulative`). | Swipe horizontally across providers 1:1; tap Account module to switch active provider account; scrub sparkline/heatmap cells for exact day tooltip; switch Platinum vs. Cobalt in Settings. |
-| **5. Git Changes & Unified Diff (`Changes`)** | Layer 1 (`Changes` active with file count badge) -> collapsible `#121318` `Staged Changes` & `Changes` groups -> file rows with check toggle, icon, path, `#00D492`/`#FF6467` `+N -M`, status letter -> contextual bottom glass CTA pill. | Optimistic stage/unstage toggle; header `+`/`-` for Stage/Unstage All; tap file row for Dark+ syntax-highlighted Unified Diff; tap bottom CTA for `CommitSheet`. |
-| **6. Drawer, Model & Settings Sheets** | `#0C0D10` Drawer with Host Selector; `#121318` `ModelPicker` with pinned Active Configuration Deck (`EffortScrubber` + 4-mode `InlineAccessBar`); Settings with host diagnostics, appearance, and default model/effort. | Switch paired hosts live from Drawer top pill; scrub `EffortScrubber` with detents; configure heatmap ramp (`Platinum` vs. `Cobalt`) and usage display mode in Settings. |
+| **4. Git Changes & Unified Diff (`Changes`)** | Layer 1 (`Changes` active with file count badge) -> collapsible `#121318` `Staged Changes` & `Changes` groups -> file rows with check toggle, icon, path, `#00D492`/`#FF6467` `+N -M`, status letter -> contextual bottom glass CTA pill. | Optimistic stage/unstage toggle; header `+`/`-` for Stage/Unstage All; tap file row for Dark+ syntax-highlighted Unified Diff; tap bottom CTA for `CommitSheet`. |
+| **5. Drawer, Model (+ Embedded `UsageDeck`) & Settings Sheets** | `#0C0D10` Drawer with Host Selector; `#121318` `ModelPicker.tsx` with header `[○ 97% ▾]` quota pill toggling the compact, slidable multi-provider `UsageDeck` (`#18E642`/`#F5A524`/`#FF5454` 5h & Weekly bars, reset countdowns, multi-account switcher, compact `--silver-plate` `Pro 5x`/`Max 20x` tier badge) above the pinned Active Configuration Deck (`EffortScrubber` + 4-mode `InlineAccessBar`); Settings with host diagnostics, appearance, and default model/effort. | Switch paired hosts live from Drawer top pill; toggle `UsageDeck` via header `[○ 97% ▾]` pill or open pre-expanded in 1 tap from the floating bottom `UsageStrip` pill; swipe providers and switch accounts inside `UsageDeck`; scrub `EffortScrubber` with detents; configure usage display mode in Settings. |
 
 ### 5.2 Edge & Operational State Matrix
 
@@ -308,7 +300,7 @@ Preserves `WorkspaceLayout.tsx`'s `SIDEBAR_WIDTH (260) + MIN_CONTENT_WIDTH (480)
 | **Blocked Approval / Question (`Needs You`)** | Amber `#F5A524` is promoted exclusively: Layer 4 pill escalates to amber triage; `SessionCard` shows `Needs approval` / `Needs answer`; inside session, blocking card preempts open ledges while `SubagentDock` folds to a `36pt` coexistence strip. | 1-tap `Approve` / `Always Allow` / `Deny` or inline option tap directly in `AgentsPanel` or blocking card. |
 | **Multi-Agent Orchestration & Child Lineage** | Lead sessions dock `SubagentDock` chips on the Composer Ledge and promote Orchestrator mark in top bar. Child sessions show tappable `Lead Lineage Pill` (`<share> Lead title ▾`) with amber dot if any sibling is blocked, plus `DelegatedBriefCard` at top of transcript. | Tap chip for `AgentsPanel` (`Needs You`, `Working`, `Done`, `Past`); tap `Lead Lineage Pill` for `SiblingSwitcherMenu` (`router.replace` between siblings, `router.navigate` back to lead). |
 | **Context Pressure & Cache Expiry** | `ContextMeter` ring turns `#F5A524` at `>=75%` and `#FF5454` at `>=90%`. On Claude idle turns, expired prompt cache displays `Cache expired` inside the popover and an optional muted amber dot beside the ring. | Tap ring to inspect token fill + cache hit % + TTL countdown before deciding whether to compact or start a fresh session. |
-| **Quota Stale / Exhausted / Older Host** | Stale usage keeps last bars visible with muted `Last known · 18:05`. Exhausted (`0%` left) shifts quota bar & Layer 4 ring to `#FF5454` and mounts `UsageLimitCard` with account switcher. Older hosts gracefully omit unsupported optional UI (`ContextMeter`, `/btw`, heatmap) with zero broken placeholders. | Pull-to-refresh usage; tap alternative account in inset Account card to switch immediately. |
+| **Quota Stale / Exhausted / Older Host** | Stale usage keeps last bars visible with muted `Last known · 18:05`. Exhausted (`0%` left) shifts quota bar & Layer 4 ring to `#FF5454` and mounts `UsageLimitCard` with account switcher. Older hosts gracefully omit unsupported optional UI (`ContextMeter`, `/btw`) with zero broken placeholders. | Pull-to-refresh usage; tap an alternative account in the embedded `UsageDeck` to switch immediately. |
 
 ---
 
@@ -320,7 +312,7 @@ Every redesigned capability maps directly to existing files in `mobile/src/` and
 
 | Redesigned Element | Target File(s) in `mobile/src/` | Concrete Phase 2 Changes | Existing Packages Used |
 | --- | --- | --- | --- |
-| **Obsidian + Translucent Content-Ink Tokens** | `src/ui/theme.ts`, `src/features/changes/diffTheme.ts` | Upgrade dark palette to `#07080A` canvas, `#0C0D10` rail/drawer, `#121318` inset, `#141414` code plane, `#EBEBEB`/`#F4F5F7` ink; expose `contentAlpha(a)` helpers (`0.03`, `0.04`, `0.06`, `0.10`, `0.14`, `0.20`), `signalGreen` (`#18E642`), `silverPlate`, and `heatmap: { platinum, cobalt }`. Align `diffTheme.ts` foregrounds with MonoCode Native `DIFF_ADD` (`#00D492`) / `DIFF_DEL` (`#FF6467`) and `15%`/`25%` `#10B981`/`#F43F5E` fills. | `expo-sqlite/kv-store`, React Native `StyleSheet` |
+| **Obsidian + Translucent Content-Ink Tokens** | `src/ui/theme.ts`, `src/features/changes/diffTheme.ts` | Upgrade dark palette to `#07080A` canvas, `#0C0D10` rail/drawer, `#121318` inset, `#141414` code plane, `#EBEBEB`/`#F4F5F7` ink; expose `contentAlpha(a)` helpers (`0.03`, `0.04`, `0.06`, `0.10`, `0.14`, `0.20`), `signalGreen` (`#18E642`), and `silverPlate`. Align `diffTheme.ts` foregrounds with MonoCode Native `DIFF_ADD` (`#00D492`) / `DIFF_DEL` (`#FF6467`) and `15%`/`25%` `#10B981`/`#F43F5E` fills. | `expo-sqlite/kv-store`, React Native `StyleSheet` |
 | **Liquid Glass Chrome & Tactile Springs** | `src/ui/LiquidView.tsx` | Replace `pressedScale = 1.05` bounce with critically damped `pressedScale = 0.97` (`dampingRatio: 1.0`, `140ms`); deepen obsidian glass tint (`rgba(12,13,18,0.52)`); upgrade `BORDER_GRADIENT` to `--rim-specular`; honor `useReducedMotion()` and reduced transparency. | `expo-glass-effect`, `expo-blur`, `expo-linear-gradient`, `react-native-reanimated`, `expo-haptics` |
 | **`AsciiField` Monochrome Obsidian Haze** | `src/features/background/AsciiField.tsx`, `src/features/sessions/EmptySession.tsx` | Add `variant="obsidian" \| "tinted"` prop defaulting to monochrome platinum ramp (`content(0.16..0.34)`) over `#07080A`; retain `still` default on empty sessions and `useReducedMotion()` freeze. | `react-native-reanimated` |
 | **3-Segment Top Nav (`New \| Sessions \| Changes`)** | `src/features/workspace/projectHeader.tsx`, `src/features/workspace/ProjectPages.tsx`, `src/ui/SegmentedSwitch.tsx`, `src/features/workspace/ProjectScreen.tsx` | Restore `"changes"` to `PROJECT_VIEWS` for git projects (`["chat", "sessions", "changes"]`), keep `["chat", "sessions"]` for `Chats (~)`. Add tabular `badgeCount` to `SegmentedSwitch`. Mount `ChangesView` as Page 2. | `react-native-reanimated`, `react-native-gesture-handler`, `expo-haptics` |
@@ -331,7 +323,8 @@ Every redesigned capability maps directly to existing files in `mobile/src/` and
 | **`/btw` Isolated Side Thread Sheet** | **New:** `src/features/sessions/BtwSheet.tsx` | Floating `72%` obsidian sheet triggered from ledge `btw` chip or `/btw` slash command; isolated input, quick model picker, and independent streaming transcript that never mutates parent turn queue. | `react-native-reanimated`, `react-native-keyboard-controller`, `src/ui/ModalSheet.tsx` |
 | **MonoCode Native Transcript Grammar & Inline Diff Cards** | `src/features/sessions/TranscriptTurn.tsx`, `src/features/sessions/transcriptFormat.ts`, `src/features/sessions/TurnMetricsSheet.tsx`, **New:** `src/features/sessions/InlineFileDiffCard.tsx` | Refine fold disclosure (`⌄ +N previous tool calls`) with opaque `content(0.14)` rails; add `LiveSpeed` (`Writing` / `Paused` / `Finished` `tok/s` at `200-250ms` smoothing) alongside `✓ Worked for ...`; add tappable inline File Diff Cards (`TS src/... +100 -217`) using existing Dark+ syntax runs and diff palette. | `react-native-reanimated`, `expo-router`, `@expo/ui/swift-ui` |
 | **3-Line `SessionCard` & Age Groups** | `src/features/sessions/SessionsPage.tsx`, `src/features/sessions/SessionCard.tsx` | Refactor rows to frameless 3-line MonoCode Native card (Provider+Model+Status/Age, Bold Title, `⎇ branch` + `+add -del` + `N agents` chip) grouped under `Active`, `Today`, `Yesterday`, `Last 7 days`, `Older`. | `react-native-gesture-handler`, `react-native-reanimated`, `expo-haptics` |
-| **Layer 4 Multi-Provider `UsageStrip` & Telemetry Deck** | **New:** `src/features/models/FloatingTelemetryPill.tsx`, `src/features/models/UsageDeck.tsx`, `src/features/models/useAccountUsage.ts`, **New route:** `src/app/usage.tsx` | Build priority-aware Layer 4 pill (`Needs You` > `Active Run` > swipeable multi-provider `UsageStrip` following active session provider); auto-tuck on keyboard open. Refactor `UsageDeck` into frameless Ref 2 canvas + `#121318` inset Account card with `--silver-plate`, SVG sparkline, and 7-row heatmap. | `expo-glass-effect` (`LiquidView`), `expo-linear-gradient`, `react-native-svg`, `react-native-gesture-handler`, `react-native-keyboard-controller`, `expo-router` |
+| **Layer 4 Multi-Provider `UsageStrip` & Embedded `UsageDeck`** | **New:** `src/features/models/FloatingTelemetryPill.tsx`, `src/features/models/UsageDeck.tsx`, `src/features/models/ModelPicker.tsx`, `src/features/models/useAccountUsage.ts` | Build priority-aware Layer 4 pill (`Needs You` > `Active Run` > swipeable multi-provider `UsageStrip` following active session provider); auto-tuck on keyboard open. Tapping opens `ModelPicker.tsx` with the compact, slidable multi-provider `UsageDeck` pre-expanded (also toggled via the `[○ 97% ▾]` header pill). Restyle `UsageDeck` with Obsidian tokens (`#18E642` healthy / `#F5A524` low / `#FF5454` exhausted 5h & Weekly quota bars, reset countdowns, multi-account switcher, compact `--silver-plate` `Pro 5x` / `Max 20x` tier badge). No standalone usage route. | `expo-glass-effect` (`LiquidView`), `expo-linear-gradient`, `react-native-svg`, `react-native-gesture-handler`, `react-native-keyboard-controller` |
+| **Dual-Layer `Shimmer` & Orbital Specular Arc Rings** | `src/ui/Shimmer.tsx`, `src/features/sessions/LiveSessions.tsx`, `src/features/models/FloatingTelemetryPill.tsx` | Update `Shimmer.tsx` to a `2.8s` dual-layer monochrome light-band sweep over solid `54%` base ink so `Working...` never disappears between sweeps. Replace blinking/breathing artwork rings with a non-blinking Orbital Specular Arc Sweep (`22%` emerald / `26%` amber steady hairline base ring + `2.8s` emerald `#18E642` / `3.2s` amber `#F5A524` rotating orbital arc; static under `useReducedMotion()`). | `react-native-reanimated`, `react-native-svg`, `expo-linear-gradient` |
 | **Unified Drawer, iPad Rail & Model/Changes Polish** | `src/features/workspace/WorkspaceDrawer.tsx`, `src/features/workspace/WorkspaceSidebar.tsx`, `src/features/models/ModelPicker.tsx`, `src/features/models/EffortScrubber.tsx`, `src/features/changes/ChangesView.tsx` | Unify phone drawer and iPad rail order + add search to `WorkspaceSidebar`; apply `#121318` inset + `content(0.10)` rim to `ModelPicker` Active Deck and `ChangesView` groups; tune `EffortScrubber` spring to `dampingRatio: 0.96`. | `react-native-reanimated`, `react-native-gesture-handler`, `expo-haptics` |
 
 ### 6.2 Wire Protocol Status: Existing Payloads vs. Additive Host/Desktop Fields
@@ -345,14 +338,13 @@ Every new Mobile Native component degrades gracefully when connected to an older
 | **`LiveSpeed` (`tok/s`)** | Settled `Turn.outputRate` and `Turn.durationMs` already exist once a turn completes (`transcriptFormat.ts` already formats rates identically to GPUI). | Additive `liveSpeed?: { rate: number; average?: number; state: "writing" \| "paused" \| "finished" }` streamed on active watch frames (throttled `200-250ms`). | Shows settled `outputRate` after completion; hides live streaming rate mid-turn on older hosts. |
 | **`SubagentDock` Chips** | `SessionSummary.orchestration` (`agents[]`, `runningCount`, `blockedCount`, `failedCount`), `AgentEntry` (`status`, `waiting`, `outcome`, `updatedAt`), `AgentRequest`. | Additive `startedAt?: number` on `AgentEntry` for accurate live 1Hz elapsed timers on running chips (currently only `updatedAt` is sent). | Falls back to live spinner / status dot without elapsed clock until `startedAt` is present. |
 | **`/btw` Side Thread** | None yet on mobile wire (currently desktop/GPUI local). | Additive RPCs `btw.list`, `btw.send`, `btw.stop`, `btw.watch` scoped by `sessionId` returning isolated side-thread rows, status, and optional model override. | Hide `btw` ledge chip and `/btw` command when host does not advertise `btw` capability. |
-| **Multi-Provider `UsageStrip` & Telemetry Deck** | `accounts.usage` returns `AccountUsageSnapshot` (`status`, `updatedAt`, `stale`, `meters[]`, `groups[]`) across configured providers, powering weekly/5h bars, reset timers, and multi-account switching immediately. | Additive optional fields on `AccountUsageSnapshot`: `planTier`, `creditsRemaining`, `resetCount`, `tokenStats: { day, month, total }`, `costEstimate: { dayUsd, monthUsd, dailySeries[] }`, `activityHeatmap: number[]` (7 x N buckets). | Weekly/5h meters, provider cycling, and account switching work immediately; sparkline and heatmap sections hide cleanly when omitted. |
+| **Multi-Provider `UsageStrip` & Embedded `UsageDeck`** | `accounts.usage` already returns `AccountUsageSnapshot` (`status`, `updatedAt`, `stale`, `meters[]`, `groups[]`) across configured providers, powering 5h & Weekly quota bars, reset countdowns, multi-account switching, and plan tier metadata immediately. | **None required for Phase 2.** Powered 100% by the existing `accounts.usage` payload (zero speculative backend fields needed). | Works out of the box on all current hosts; stale snapshots retain last-known bars with muted timestamp. |
 
 ### 6.3 Open Design Decisions to Validate in the HTML Prototype
 
-Validate these five decisions directly inside `docs/mobile-redesign/index.html` before Phase 2 React Native production edits begin:
+Validate these four decisions directly inside `docs/mobile-redesign/index.html` before Phase 2 React Native production edits begin:
 
 1. **Composer Ledge Density at `375pt` Width:** Verify that `[ +184 -42 ▪▪▪▪▪ ⌄ ]`, `[ ● agent 1m14s ]`, `[ ◔ 29% ]`, and `[ btw ]` breathe cleanly on a compact `375pt` phone screen (with horizontal scroll or automatic compacting of `SubagentDock` to 1 chip + `+N` when `ChangesShelf` is also visible).
 2. **`AsciiField` Monochrome vs. Subtle Project Tint:** Confirm whether pure monochrome platinum (`content(0.16..0.34)`) feels most authentically MonoCode on the Home empty canvas, or whether a subtle `<=18%` project hue tint helps distinguish workspaces at a glance.
 3. **Layer 4 `UsageStrip` Swipe Ergonomics on `New` Screen:** Confirm that horizontal provider cycling (`Codex 97%` -> `Claude 72%` -> `Antigravity 16%`) on the Layer 4 pill never conflicts with the horizontal `ProjectPages` swipe (`New` <-> `Sessions` <-> `Changes`), using gesture capture priority on the pill container.
-4. **Heatmap Default Ramp (Platinum vs. Cobalt):** Confirm monochrome platinum (Ref 2) as default against the optional Cobalt ramp (Ref 1) in Settings.
-5. **Brushed-Silver Plate in Alabaster Light Mode:** Verify `--silver-plate` contrast on `#FFFFFF` inset cards (anodized aluminum border vs. dark titanium plate).
+4. **Brushed-Silver Plate in Alabaster Light Mode:** Verify `--silver-plate` tier badge contrast inside the embedded `UsageDeck` on `#FFFFFF` light sheets (anodized aluminum border vs. dark titanium plate).
