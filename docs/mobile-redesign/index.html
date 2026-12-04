@@ -936,12 +936,11 @@ html[data-viewport="ipad"] .seg-switch button {
   to { transform: rotate(360deg); }
 }
 @keyframes mcShimmer {
-  0% { background-position: 100% 0; }
-  100% { background-position: -100% 0; }
+  0% { background-position: 100% 0, 0 0; }
+  100% { background-position: 0% 0, 0 0; }
 }
-@keyframes nwBreathe {
-  0%, 100% { opacity: 0.22; }
-  50% { opacity: 1; }
+@keyframes orbitalSweep {
+  to { transform: rotate(360deg); }
 }
 @keyframes miniPillRise {
   0% { opacity: 0; transform: translateY(16px) scale(0.86); }
@@ -964,24 +963,28 @@ html[data-viewport="ipad"] .seg-switch button {
   animation: spin 0.65s var(--ease-spring);
 }
 
-/* Exact MonoCode monochrome light-band shimmer sweep (src/styles/index.css + mobile/src/ui/Shimmer.tsx) */
+/* Exact MonoCode 2-layer monochrome shimmer sweep: solid base text never disappears */
 .mc-shimmer {
   display: inline-block;
+  max-width: 100%;
   background-image:
     linear-gradient(
       90deg,
-      rgba(235, 235, 235, 0.42) 0%,
-      rgba(235, 235, 235, 0.42) 38%,
-      #FFFFFF 50%,
-      rgba(235, 235, 235, 0.42) 62%,
-      rgba(235, 235, 235, 0.42) 100%
+      transparent 32%,
+      rgba(255, 255, 255, 0.96) 50%,
+      transparent 68%
+    ),
+    linear-gradient(
+      rgba(235, 235, 235, 0.54),
+      rgba(235, 235, 235, 0.54)
     );
-  background-size: 260% 100%;
-  background-repeat: no-repeat;
+  background-size: 260% 100%, 100% 100%;
+  background-position: 100% 0, 0 0;
+  background-repeat: no-repeat, no-repeat;
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
-  animation: mcShimmer 1.6s linear infinite;
+  animation: mcShimmer 2.8s linear infinite;
 }
 
 /* Synchronized 300ms rest <-> talk 2-frame PixelMascot & ProjectMascot animation */
@@ -1010,11 +1013,22 @@ html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: inl
     -webkit-background-clip: initial;
     background-clip: initial;
   }
-  .nw-ring,
-  .ap-breathing-ring,
+  .nw-ring::before,
+  .ap-breathing-ring::before,
   .mascot-bulb-glow,
   .mini-pill {
     animation: none !important;
+  }
+  .nw-ring::before,
+  .ap-breathing-ring::before {
+    opacity: 0;
+  }
+  .nw-ring,
+  .ap-breathing-ring {
+    border-color: rgba(24, 230, 66, 0.55);
+  }
+  .nw-ring.caution {
+    border-color: rgba(245, 165, 36, 0.65);
   }
   html[data-mascot-talk="true"] .mascot-animated .mascot-frame-rest { display: inline; }
   html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: none; }
@@ -1343,15 +1357,45 @@ html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: inl
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  border: 1.5px solid var(--emerald);
-  background: rgba(24, 230, 66, 0.10);
+  border: 1.5px solid rgba(24, 230, 66, 0.22);
+  background: rgba(24, 230, 66, 0.05);
   pointer-events: none;
-  animation: nwBreathe 2200ms ease-in-out infinite;
+}
+.nw-ring::before {
+  content: "";
+  position: absolute;
+  inset: -1.5px;
+  border-radius: 50%;
+  padding: 1.5px;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 215deg,
+    rgba(24, 230, 66, 0.34) 295deg,
+    var(--emerald) 348deg,
+    rgba(255, 255, 255, 0.92) 360deg
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  animation: orbitalSweep 2.8s linear infinite;
+  will-change: transform;
 }
 .nw-ring.caution {
-  border-color: var(--amber);
-  background: rgba(245, 165, 36, 0.12);
-  animation-duration: 1040ms;
+  border-color: rgba(245, 165, 36, 0.26);
+  background: rgba(245, 165, 36, 0.06);
+}
+.nw-ring.caution::before {
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 205deg,
+    rgba(245, 165, 36, 0.38) 290deg,
+    var(--amber) 348deg,
+    rgba(255, 244, 214, 0.94) 360deg
+  );
+  animation-duration: 3.2s;
 }
 .nw-copy {
   flex: 1;
@@ -4852,10 +4896,30 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  border: 1.5px solid var(--emerald);
-  background: rgba(24, 230, 66, 0.10);
+  border: 1.5px solid rgba(24, 230, 66, 0.22);
+  background: rgba(24, 230, 66, 0.05);
   pointer-events: none;
-  animation: nwBreathe 2200ms ease-in-out infinite;
+}
+.ap-breathing-ring::before {
+  content: "";
+  position: absolute;
+  inset: -1.5px;
+  border-radius: 50%;
+  padding: 1.5px;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 215deg,
+    rgba(24, 230, 66, 0.34) 295deg,
+    var(--emerald) 348deg,
+    rgba(255, 255, 255, 0.92) 360deg
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  animation: orbitalSweep 2.8s linear infinite;
+  will-change: transform;
 }
 .ap-caution-beacon {
   position: absolute;
