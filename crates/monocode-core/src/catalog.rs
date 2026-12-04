@@ -343,9 +343,15 @@ pub struct ModelControl {
     pub current: String,
     pub choices: Vec<(String, String)>,
 }
+/// How long a failed or empty model discovery is remembered before
+/// `models_for` probes the CLI again. Explicit `refresh_models_for` and
+/// `invalidate` / `invalidate_all` bypass it.
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(120);
+
 #[derive(Default)]
 struct CatalogCache {
     entries: Vec<(Kind, crate::accounts::Profile, Vec<Model>)>,
+    failures: std::collections::HashMap<(Kind, crate::accounts::Profile), (Instant, String)>,
     generation: std::collections::HashMap<(Kind, crate::accounts::Profile), u64>,
 }
 fn cache() -> &'static Mutex<CatalogCache> {
@@ -424,6 +430,7 @@ pub fn persist_in(path: std::path::PathBuf) {
             {
                 continue;
             }
+            cache.failures.remove(&(kind, entry.account.clone()));
             cache.entries.push((kind, entry.account, entry.models));
         }
     }
@@ -492,31 +499,36 @@ fn save() {
 }
 /// A CLI update changes every account's catalog for that provider.
 pub fn invalidate_all(kind: Kind) {
-    {
-        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-        // Bump fetches still in flight too, so none stores a pre-update catalog.
-        let accounts: Vec<_> = cache
-            .entries
-            .iter()
-            .map(|(k, profile, ..)| (*k, profile))
-            .chain(cache.generation.keys().map(|(k, profile)| (*k, profile)))
-            .filter(|(k, _)| *k == kind)
-            .map(|(_, profile)| profile.clone())
-            .collect();
-        for account in accounts {
-            *cache.generation.entry((kind, account)).or_default() += 1;
-        }
-        cache.entries.retain(|(k, ..)| *k != kind);
-    }
+    invalidate_all_in(cache(), kind);
     save();
 }
-pub fn invalidate(kind: Kind, account: &crate::accounts::Profile) {
-    {
-        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-        *cache.generation.entry((kind, account.clone())).or_default() += 1;
-        cache.entries.retain(|(k, p, _)| *k != kind || p != account);
+fn invalidate_all_in(store: &Mutex<CatalogCache>, kind: Kind) {
+    let mut cache = store.lock().unwrap_or_else(|e| e.into_inner());
+    // Bump fetches still in flight too, so none stores a pre-update catalog.
+    let accounts: Vec<_> = cache
+        .entries
+        .iter()
+        .map(|(k, profile, ..)| (*k, profile))
+        .chain(cache.failures.keys().map(|(k, profile)| (*k, profile)))
+        .chain(cache.generation.keys().map(|(k, profile)| (*k, profile)))
+        .filter(|(k, _)| *k == kind)
+        .map(|(_, profile)| profile.clone())
+        .collect();
+    for account in accounts {
+        *cache.generation.entry((kind, account)).or_default() += 1;
     }
+    cache.entries.retain(|(k, ..)| *k != kind);
+    cache.failures.retain(|(k, _), _| *k != kind);
+}
+pub fn invalidate(kind: Kind, account: &crate::accounts::Profile) {
+    invalidate_in(cache(), kind, account);
     save();
+}
+fn invalidate_in(store: &Mutex<CatalogCache>, kind: Kind, account: &crate::accounts::Profile) {
+    let mut cache = store.lock().unwrap_or_else(|e| e.into_inner());
+    *cache.generation.entry((kind, account.clone())).or_default() += 1;
+    cache.entries.retain(|(k, p, _)| *k != kind || p != account);
+    cache.failures.remove(&(kind, account.clone()));
 }
 /// A model's catalog name from any account's cached catalog, without querying.
 pub fn cached_name(kind: Kind, id: &str) -> Option<String> {
@@ -590,6 +602,7 @@ pub(crate) fn remember_for_tests(
     models: Vec<Model>,
 ) {
     let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.failures.remove(&(kind, account.clone()));
     cache.entries.retain(|(k, p, _)| *k != kind || p != account);
     cache.entries.push((kind, account.clone(), models));
 }
@@ -597,25 +610,113 @@ pub fn models(kind: Kind) -> Result<Vec<Model>, String> {
     models_for(kind, &crate::accounts::Profile::default())
 }
 /// The account's catalog: the saved one if there is one, else a fresh query.
+/// Recent failed or empty probes are cached for `NEGATIVE_CACHE_TTL` so
+/// repeated lookups don't re-spawn failing or unauthenticated CLIs.
 pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<Model>, String> {
-    if let Some(models) = cached_models_for(kind, account) {
-        return Ok(models);
-    }
-    refresh_models_for(kind, account)
+    models_for_with(
+        cache(),
+        kind,
+        account,
+        Instant::now,
+        NEGATIVE_CACHE_TTL,
+        || probe_models_for(kind, account),
+        save,
+    )
 }
-/// Query the CLI again. A failed refresh leaves the saved catalog in place.
+/// Query the CLI again, bypassing both the saved catalog and any negative
+/// cache entry. A failed refresh leaves the saved catalog in place.
 pub fn refresh_models_for(
     kind: Kind,
     account: &crate::accounts::Profile,
 ) -> Result<Vec<Model>, String> {
-    let cache = cache();
-    let generation = cache
+    refresh_models_for_with(
+        cache(),
+        kind,
+        account,
+        Instant::now,
+        || probe_models_for(kind, account),
+        save,
+    )
+}
+fn models_for_with(
+    store: &Mutex<CatalogCache>,
+    kind: Kind,
+    account: &crate::accounts::Profile,
+    now: impl Fn() -> Instant,
+    negative_ttl: Duration,
+    probe: impl FnOnce() -> Result<Vec<Model>, String>,
+    persist: impl FnOnce(),
+) -> Result<Vec<Model>, String> {
+    {
+        let mut cache = store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, models)) = cache
+            .entries
+            .iter()
+            .find(|(k, profile, _)| *k == kind && profile == account)
+        {
+            return Ok(models.clone());
+        }
+        let key = (kind, account.clone());
+        if let Some((failed_at, error)) = cache.failures.get(&key) {
+            if now().saturating_duration_since(*failed_at) < negative_ttl {
+                return Err(error.clone());
+            }
+            cache.failures.remove(&key);
+        }
+    }
+    refresh_models_for_with(store, kind, account, now, probe, persist)
+}
+fn refresh_models_for_with(
+    store: &Mutex<CatalogCache>,
+    kind: Kind,
+    account: &crate::accounts::Profile,
+    now: impl Fn() -> Instant,
+    probe: impl FnOnce() -> Result<Vec<Model>, String>,
+    persist: impl FnOnce(),
+) -> Result<Vec<Model>, String> {
+    let key = (kind, account.clone());
+    let generation = *store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .generation
-        .get(&(kind, account.clone()))
-        .copied()
-        .unwrap_or(0);
+        .entry(key.clone())
+        .or_default();
+    let result = probe().and_then(|models| {
+        if models.is_empty() {
+            Err(format!("{} returned an empty model catalog", kind.label()))
+        } else {
+            Ok(models)
+        }
+    });
+    match result {
+        Ok(models) => {
+            {
+                let mut cache = store.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.generation.get(&key).copied().unwrap_or(0) != generation {
+                    return Ok(models);
+                }
+                cache.failures.remove(&key);
+                cache
+                    .entries
+                    .retain(|(k, profile, _)| *k != kind || profile != account);
+                cache.entries.push((kind, account.clone(), models.clone()));
+            }
+            persist();
+            Ok(models)
+        }
+        Err(error) => {
+            let mut cache = store.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.generation.get(&key).copied().unwrap_or(0) == generation {
+                cache.failures.insert(key, (now(), error.clone()));
+            }
+            Err(error)
+        }
+    }
+}
+fn probe_models_for(
+    kind: Kind,
+    account: &crate::accounts::Profile,
+) -> Result<Vec<Model>, String> {
     let value = if kind == Kind::Fx {
         cli_json(kind, &["models", "--json"])?
     } else if kind.is_acp() || kind.is_pi() {
@@ -724,23 +825,6 @@ pub fn refresh_models_for(
     if models.is_empty() {
         return Err(format!("{} returned an empty model catalog", kind.label()));
     }
-    {
-        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache
-            .generation
-            .get(&(kind, account.clone()))
-            .copied()
-            .unwrap_or(0)
-            != generation
-        {
-            return Ok(models);
-        }
-        cache
-            .entries
-            .retain(|(k, profile, _)| *k != kind || profile != account);
-        cache.entries.push((kind, account.clone(), models.clone()));
-    }
-    save();
     Ok(models)
 }
 
@@ -1638,5 +1722,235 @@ mod tests {
         let kept = migrate_saved_catalogs(current);
         assert_eq!(kept.local.len(), 1);
         assert!(kept.remote[0].models.contains_key("antigravity"));
+    }
+
+    #[test]
+    fn negative_cache_suppresses_repeated_failures_and_empty_catalogs_until_ttl_refresh_or_invalidation()
+    {
+        let store = Mutex::new(CatalogCache::default());
+        let account = crate::accounts::Profile {
+            id: "neg-account-a".into(),
+            root: None,
+        };
+        let other_account = crate::accounts::Profile {
+            id: "neg-account-b".into(),
+            root: None,
+        };
+        let t0 = Instant::now();
+        let mut probes = 0;
+
+        // 1. Failed discovery is negatively cached for NEGATIVE_CACHE_TTL.
+        let err = models_for_with(
+            &store,
+            Kind::Devin,
+            &account,
+            || t0,
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Err("Devin not authenticated".into())
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(err, "Devin not authenticated");
+        assert_eq!(probes, 1);
+
+        // Within TTL, models_for returns the cached error without re-probing.
+        let cached_err = models_for_with(
+            &store,
+            Kind::Devin,
+            &account,
+            || t0 + Duration::from_secs(30),
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Ok(vec![model("swe-1", "SWE-1")])
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(cached_err, "Devin not authenticated");
+        assert_eq!(probes, 1);
+
+        // Another account or provider is not affected by account A's negative entry.
+        let other_rows = models_for_with(
+            &store,
+            Kind::Devin,
+            &other_account,
+            || t0 + Duration::from_secs(30),
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Ok(vec![model("swe-other", "SWE Other")])
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(other_rows[0].id, "swe-other");
+        assert_eq!(probes, 2);
+
+        // 2. Empty model list is converted into an error and negatively cached too.
+        let empty_err = models_for_with(
+            &store,
+            Kind::Grok,
+            &account,
+            || t0,
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Ok(Vec::new())
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(empty_err.contains("empty model catalog"), "{empty_err}");
+        assert_eq!(probes, 3);
+        let empty_cached = models_for_with(
+            &store,
+            Kind::Grok,
+            &account,
+            || t0 + Duration::from_secs(30),
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Ok(vec![model("grok-code", "Grok Code")])
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(empty_cached, empty_err);
+        assert_eq!(probes, 3);
+
+        // 3. Explicit refresh bypasses the negative cache immediately and clears it on success.
+        let mut persisted = 0;
+        let refreshed = refresh_models_for_with(
+            &store,
+            Kind::Devin,
+            &account,
+            || t0 + Duration::from_secs(35),
+            || {
+                probes += 1;
+                Ok(vec![model("swe-2", "SWE-2")])
+            },
+            || persisted += 1,
+        )
+        .unwrap();
+        assert_eq!(refreshed[0].id, "swe-2");
+        assert_eq!(probes, 4);
+        assert_eq!(persisted, 1);
+
+        // Positive cache now serves subsequent models_for calls, even if a later explicit refresh fails.
+        let failed_refresh = refresh_models_for_with(
+            &store,
+            Kind::Devin,
+            &account,
+            || t0 + Duration::from_secs(40),
+            || {
+                probes += 1;
+                Err("transient failure".into())
+            },
+            || persisted += 1,
+        )
+        .unwrap_err();
+        assert_eq!(failed_refresh, "transient failure");
+        assert_eq!(probes, 5);
+        assert_eq!(persisted, 1);
+        let kept = models_for_with(
+            &store,
+            Kind::Devin,
+            &account,
+            || t0 + Duration::from_secs(45),
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Err("must not re-probe when positive cache exists".into())
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(kept[0].id, "swe-2");
+        assert_eq!(probes, 5);
+
+        // 4. After TTL expiry, Grok's negative entry expires and re-probes.
+        let grok_after_ttl = models_for_with(
+            &store,
+            Kind::Grok,
+            &account,
+            || t0 + NEGATIVE_CACHE_TTL,
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Ok(vec![model("grok-code", "Grok Code")])
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(grok_after_ttl[0].id, "grok-code");
+        assert_eq!(probes, 6);
+
+        // 5. invalidate / invalidate_all clear negative cache immediately, and an
+        // invalidation while a failing probe is in flight prevents stale failure caching.
+        let _ = models_for_with(
+            &store,
+            Kind::Fx,
+            &account,
+            || t0,
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Err("fx login required".into())
+            },
+            || {},
+        );
+        assert_eq!(probes, 7);
+        invalidate_in(&store, Kind::Fx, &account);
+        let fx_ok = models_for_with(
+            &store,
+            Kind::Fx,
+            &account,
+            || t0 + Duration::from_secs(1),
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Ok(vec![model("fx-1", "FX 1")])
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(fx_ok[0].id, "fx-1");
+        assert_eq!(probes, 8);
+
+        let _ = models_for_with(
+            &store,
+            Kind::Dsh,
+            &account,
+            || t0,
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                // Simulate invalidate_all racing while the failing probe is in flight.
+                invalidate_all_in(&store, Kind::Dsh);
+                Err("stale pre-update failure".into())
+            },
+            || {},
+        );
+        assert_eq!(probes, 9);
+        // Because generation changed mid-flight, the stale failure must NOT be cached.
+        let dsh_ok = models_for_with(
+            &store,
+            Kind::Dsh,
+            &account,
+            || t0 + Duration::from_secs(1),
+            NEGATIVE_CACHE_TTL,
+            || {
+                probes += 1;
+                Ok(vec![model("dsh-1", "DSH 1")])
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(dsh_ok[0].id, "dsh-1");
+        assert_eq!(probes, 10);
     }
 }

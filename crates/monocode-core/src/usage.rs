@@ -4,6 +4,7 @@ mod antigravity;
 pub(crate) mod claude;
 mod devin;
 pub(crate) mod hermes;
+pub use hermes::model_provider as hermes_model_provider;
 mod opencode;
 mod pi;
 
@@ -207,16 +208,42 @@ fn fetch_unordered(
 }
 
 fn fetch_devin() -> Result<Snapshot, FetchError> {
-    let version =
-        crate::accounts::login::cli_output(Kind::Devin, &["--version"], &Default::default())
-            .map_err(FetchError::unavailable)?;
+    fetch_devin_with(
+        crate::provider::resolve(Kind::Devin).is_some(),
+        devin::read_credentials(),
+        || crate::accounts::login::cli_output(Kind::Devin, &["--version"], &Default::default()),
+        |app_version, cli_version, credentials| {
+            devin::fetch_sync(app_version, cli_version, &credentials)
+        },
+    )
+}
+
+fn fetch_devin_with<V, F>(
+    cli_installed: bool,
+    credentials: Option<devin::Credentials>,
+    cli_version_probe: V,
+    fetch: F,
+) -> Result<Snapshot, FetchError>
+where
+    V: FnOnce() -> Result<String, String>,
+    F: FnOnce(&str, &str, devin::Credentials) -> Result<devin::DevinUsageFetch, String>,
+{
+    if !cli_installed {
+        return Err(FetchError::unavailable("Devin CLI not found"));
+    }
+    // Check local credentials before spawning `devin --version` (up to 15s timeout)
+    // so signed-out Devin fails fast without launching a subprocess.
+    let Some(credentials) = credentials else {
+        return Err(FetchError::unavailable("Devin not signed in"));
+    };
+    let version = cli_version_probe().map_err(FetchError::unavailable)?;
     let version = regex::Regex::new(r"\d+(?:\.\d+)+")
         .unwrap()
         .find(&version)
         .ok_or_else(|| FetchError::failed("Devin CLI version unknown"))?
         .as_str();
-    let result =
-        devin::fetch_sync(env!("CARGO_PKG_VERSION"), version).map_err(FetchError::failed)?;
+    let result = fetch(env!("CARGO_PKG_VERSION"), version, credentials)
+        .map_err(FetchError::failed)?;
     let Some(usage) = result.usage else {
         let message = result
             .error
@@ -708,5 +735,90 @@ mod tests {
             resets_at: None,
         };
         assert_eq!(w.countdown(0), "5h");
+    }
+
+    #[test]
+    fn devin_fails_fast_without_credentials_or_binary_before_spawning_cli() {
+        let missing = fetch_devin_with(
+            false,
+            None,
+            || panic!("must not spawn devin --version when CLI is missing"),
+            |_, _, _| panic!("must not fetch when CLI is missing"),
+        )
+        .unwrap_err();
+        assert!(missing.unavailable);
+        assert_eq!(missing.message, "Devin CLI not found");
+
+        let signed_out = fetch_devin_with(
+            true,
+            None,
+            || panic!("must not spawn devin --version when Devin is signed out"),
+            |_, _, _| panic!("must not fetch when Devin is signed out"),
+        )
+        .unwrap_err();
+        assert!(signed_out.unavailable);
+        assert_eq!(signed_out.message, "Devin not signed in");
+
+        let creds = devin::Credentials {
+            api_key: "test-key".into(),
+            api_server: "https://server.codeium.com".into(),
+        };
+        let bad_version = fetch_devin_with(
+            true,
+            Some(creds.clone()),
+            || Ok("devin unknown".into()),
+            |_, _, _| panic!("must not fetch with unknown CLI version"),
+        )
+        .unwrap_err();
+        assert!(!bad_version.unavailable);
+        assert_eq!(bad_version.message, "Devin CLI version unknown");
+
+        let probe_err = fetch_devin_with(
+            true,
+            Some(creds.clone()),
+            || Err("Provider request timed out".into()),
+            |_, _, _| panic!("must not fetch when --version fails"),
+        )
+        .unwrap_err();
+        assert!(probe_err.unavailable);
+        assert_eq!(probe_err.message, "Provider request timed out");
+
+        let mut seen_version = String::new();
+        let snapshot = fetch_devin_with(
+            true,
+            Some(creds),
+            || Ok("devin 3000.6.7\n".into()),
+            |_, cli_version, credentials| {
+                seen_version = cli_version.to_owned();
+                assert_eq!(credentials.api_key, "test-key");
+                Ok(devin::DevinUsageFetch {
+                    status: "ok".into(),
+                    http_status: Some(200),
+                    usage: Some(devin::DevinUsage {
+                        name: Some("Ada".into()),
+                        email: Some("ada@example.com".into()),
+                        plan: Some("Pro".into()),
+                        daily_remaining_percent: Some(75.),
+                        daily_resets_at: Some(1_800_000_000),
+                        weekly_remaining_percent: Some(40.),
+                        weekly_resets_at: Some(1_800_500_000),
+                        extra_usage_balance_micros: Some(2_500_000),
+                    }),
+                    error: None,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_version, "3000.6.7");
+        assert_eq!(snapshot.windows.len(), 2);
+        assert_eq!(snapshot.windows[0].minutes, 1440);
+        assert_eq!(snapshot.windows[0].used_percent, 25.);
+        assert_eq!(snapshot.windows[1].minutes, 10080);
+        assert_eq!(snapshot.windows[1].used_percent, 60.);
+        assert_eq!(snapshot.extra_usage_balance, Some(2.5));
+        assert_eq!(
+            snapshot.identity.as_ref().and_then(|i| i.email.as_deref()),
+            Some("ada@example.com")
+        );
     }
 }

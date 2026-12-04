@@ -2,7 +2,19 @@
 //! legacy binary resolver, verify their CLI contract before marking them installed.
 use super::*;
 use std::sync::OnceLock;
-type IdentityCache = HashMap<(Kind, PathBuf), Option<std::time::SystemTime>>;
+
+/// How long a failed `--help` probe is remembered for the same binary path and
+/// modification time so unrelated or broken binaries aren't re-probed repeatedly.
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IdentityEntry {
+    modified: Option<std::time::SystemTime>,
+    matched: bool,
+    checked_at: Instant,
+}
+type IdentityCache = HashMap<(Kind, PathBuf), IdentityEntry>;
+
 pub(super) fn matches(kind: Kind, path: &Path) -> bool {
     if kind == Kind::Cursor {
         if path.components().any(|p| p.as_os_str() == ".grok") {
@@ -27,11 +39,54 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
     }
     static CACHE: OnceLock<Mutex<IdentityCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
+    matches_with(
+        cache,
+        kind,
+        path,
+        Instant::now,
+        NEGATIVE_CACHE_TTL,
+        probe_help,
+    )
+}
+
+fn matches_with(
+    cache: &Mutex<IdentityCache>,
+    kind: Kind,
+    path: &Path,
+    now: impl Fn() -> Instant,
+    negative_ttl: Duration,
+    probe: impl FnOnce(Kind, &Path) -> bool,
+) -> bool {
     let key = (kind, path.to_path_buf());
     let modified = path.metadata().ok().and_then(|m| m.modified().ok());
-    if cache.lock().unwrap().get(&key) == Some(&modified) {
-        return true;
+    if let Some(entry) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        if entry.modified == modified {
+            if entry.matched {
+                return true;
+            }
+            if now().saturating_duration_since(entry.checked_at) < negative_ttl {
+                return false;
+            }
+        }
     }
+    let valid = probe(kind, path);
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        key,
+        IdentityEntry {
+            modified,
+            matched: valid,
+            checked_at: now(),
+        },
+    );
+    valid
+}
+
+fn probe_help(kind: Kind, path: &Path) -> bool {
     let mut command = Command::new(path);
     command
         .arg("--help")
@@ -55,11 +110,7 @@ pub(super) fn matches(kind: Kind, path: &Path) -> bool {
     process::terminate(&mut child);
     drop(rx);
     let _ = reader.join();
-    let valid = help_matches(kind, &text.to_lowercase());
-    if valid {
-        cache.lock().unwrap().insert(key, modified);
-    }
-    valid
+    help_matches(kind, &text.to_lowercase())
 }
 fn help_matches(kind: Kind, text: &str) -> bool {
     match kind {
@@ -99,5 +150,115 @@ mod tests {
             Kind::Dsh,
             "usage: dsh [--profile] <name>\ndsh: boot a deepseek harness profile"
         ));
+    }
+
+    #[test]
+    fn negative_probe_cache_suppresses_repeats_until_ttl_or_file_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fx");
+        std::fs::write(&binary, "not-fx-coding-agent").unwrap();
+        let cache = Mutex::new(IdentityCache::new());
+        let t0 = Instant::now();
+        let mut probes = 0;
+
+        // First probe fails and is cached negatively.
+        assert!(!matches_with(
+            &cache,
+            Kind::Fx,
+            &binary,
+            || t0,
+            NEGATIVE_CACHE_TTL,
+            |_, _| {
+                probes += 1;
+                false
+            },
+        ));
+        assert_eq!(probes, 1);
+
+        // Within TTL with the same mtime, the negative cache short-circuits without probing.
+        assert!(!matches_with(
+            &cache,
+            Kind::Fx,
+            &binary,
+            || t0 + Duration::from_secs(30),
+            NEGATIVE_CACHE_TTL,
+            |_, _| {
+                probes += 1;
+                true
+            },
+        ));
+        assert_eq!(probes, 1);
+
+        // A different Kind at the same path is cached independently.
+        assert!(!matches_with(
+            &cache,
+            Kind::Pi,
+            &binary,
+            || t0 + Duration::from_secs(30),
+            NEGATIVE_CACHE_TTL,
+            |_, _| {
+                probes += 1;
+                false
+            },
+        ));
+        assert_eq!(probes, 2);
+
+        // Once TTL expires, the binary is probed again and a positive result replaces the negative one.
+        assert!(matches_with(
+            &cache,
+            Kind::Fx,
+            &binary,
+            || t0 + NEGATIVE_CACHE_TTL,
+            NEGATIVE_CACHE_TTL,
+            |_, _| {
+                probes += 1;
+                true
+            },
+        ));
+        assert_eq!(probes, 3);
+
+        // Positive entries stay cached past the negative TTL while mtime is unchanged.
+        assert!(matches_with(
+            &cache,
+            Kind::Fx,
+            &binary,
+            || t0 + NEGATIVE_CACHE_TTL * 10,
+            NEGATIVE_CACHE_TTL,
+            |_, _| {
+                probes += 1;
+                false
+            },
+        ));
+        assert_eq!(probes, 3);
+
+        // Removing the file changes its metadata (`Some(mtime)` -> `None`), invalidating the cache immediately.
+        std::fs::remove_file(&binary).unwrap();
+        assert!(!matches_with(
+            &cache,
+            Kind::Fx,
+            &binary,
+            || t0 + NEGATIVE_CACHE_TTL * 10,
+            NEGATIVE_CACHE_TTL,
+            |_, _| {
+                probes += 1;
+                false
+            },
+        ));
+        assert_eq!(probes, 4);
+
+        // Creating a new file changes `None` -> `Some(mtime)` and bypasses the negative cache immediately.
+        std::fs::write(&binary, "fx coding agent").unwrap();
+        assert!(matches_with(
+            &cache,
+            Kind::Fx,
+            &binary,
+            || t0 + NEGATIVE_CACHE_TTL * 10 + Duration::from_secs(1),
+            NEGATIVE_CACHE_TTL,
+            |_, _| {
+                probes += 1;
+                true
+            },
+        ));
+        assert_eq!(probes, 5);
     }
 }
