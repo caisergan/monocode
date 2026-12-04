@@ -379,8 +379,8 @@ impl Shell {
                             this.refresh_sidebar_structure(cx);
                             this.invalidate_chrome(cx);
                         } else if sidebar_activity_changed {
-                            // Working/Done card spans every project.
-                            this.notify_sidebar(cx);
+                            // Working/Done card and project mascots span every project.
+                            this.notify_activity_chrome(cx);
                         }
                         reveal = this.take_ready_agent_reveals(&env_id);
                         if rerun {
@@ -677,7 +677,7 @@ impl Shell {
                                 cx,
                             )
                         {
-                            self.notify_sidebar(cx);
+                            self.notify_activity_chrome(cx);
                         }
                     } else if needs_input {
                         should_refresh_project = true;

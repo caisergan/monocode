@@ -13,15 +13,22 @@ use gpui::{
 use monocode_core::project_appearance::{
     Background, COLORS, Effect, MASCOTS, ProjectAppearance, Scope, import_image,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 pub(crate) enum Event {
     Changed(ProjectAppearance),
     Close,
 }
 
-// The original 8x8 project sprites from projectMascots.ts.
-const SPRITES: [[&str; 8]; 10] = [
+pub(crate) type SpriteFrame = [&'static str; 8];
+
+/// Full two-frame arcade mascot beat (`0..0.5` REST at `y=0`, `0.5..1` TALK at `y=-1px`),
+/// matching `--mascot-beat: 460ms` in `src/styles/index.css`.
+pub(crate) const MASCOT_BEAT: Duration = Duration::from_millis(460);
+
+// Keep this order in sync with monocode_core::project_appearance::MASCOTS
+// and src/features/projects/model/projectMascots.ts: the name hash indexes it.
+pub(crate) const REST_SPRITES: [SpriteFrame; 10] = [
     [
         "..#..#..", ".######.", "##.##.##", "########", ".######.", ".#.##.#.", "#.#..#.#",
         "........",
@@ -63,24 +70,107 @@ const SPRITES: [[&str; 8]; 10] = [
         "........",
     ],
 ];
-fn mascot(index: usize, side: f32, color: gpui::Hsla) -> AnyElement {
+
+pub(crate) const TALK_SPRITES: [SpriteFrame; 10] = [
+    [
+        "..#..#..", ".######.", "##.##.##", "########", ".######.", "#.####.#", ".#....#.",
+        "#......#",
+    ],
+    [
+        "..####..", ".######.", "#.##.###", "########", "########", "########", "########",
+        ".##.##.#",
+    ],
+    [
+        "....#...", ".######.", ".#.##.#.", ".######.", ".##..##.", ".######.", ".#....#.",
+        "........",
+    ],
+    [
+        ".#....#.", ".##..##.", "########", "#.####.#", "########", "########", ".######.",
+        ".#....#.",
+    ],
+    [
+        ".######.", "########", "##.##.##", "########", ".##..##.", ".######.", ".#....#.",
+        "..####..",
+    ],
+    [
+        "#......#", "##....##", ".######.", "##.##.##", "########", ".######.", "#.#..#.#",
+        "........",
+    ],
+    [
+        "........", "..####..", ".######.", "########", "##.##.##", "...##...", "...##...",
+        "..####..",
+    ],
+    [
+        "...##...", "..####..", "..#..#..", "..####..", ".######.", ".######.", "##....##",
+        "...##...",
+    ],
+    [
+        "...#####", "...##.##", "...#####", ".#######", "########", "#####...", "..##.##.",
+        "..#...#.",
+    ],
+    [
+        "##....##", "#.####.#", "########", "########", ".######.", "##....##", "#......#",
+        "........",
+    ],
+];
+
+/// Paints one 8x8 mascot frame using physical-pixel snapping and merged filled
+/// runs (matching SVG's `crispEdges` + `mascotPath`), with a `-1px` vertical
+/// hop on the `talk` frame.
+pub(crate) fn paint_mascot(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    index: usize,
+    talk: bool,
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
+    let rows = if talk {
+        &TALK_SPRITES[index]
+    } else {
+        &REST_SPRITES[index]
+    };
+    let unit = bounds.size.width / 8.;
+    let hop = if talk { px(-1.) } else { px(0.) };
+    let origin = bounds.origin + gpui::point(px(0.), hop);
+    let scale = window.scale_factor();
+    let snap = |position: gpui::Pixels| (position * scale).round() / scale;
+    for (y, row) in rows.iter().enumerate() {
+        let pixels = row.as_bytes();
+        let mut x = 0;
+        while x < pixels.len() {
+            if pixels[x] != b'#' {
+                x += 1;
+                continue;
+            }
+            let begin = x;
+            while x < pixels.len() && pixels[x] == b'#' {
+                x += 1;
+            }
+            let left = snap(origin.x + unit * begin as f32);
+            let right = snap(origin.x + unit * x as f32);
+            let top = snap(origin.y + unit * y as f32);
+            let bottom = snap(origin.y + unit * (y + 1) as f32);
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::new(
+                    gpui::point(left, top),
+                    gpui::size(right - left, bottom - top),
+                ),
+                color,
+            ));
+        }
+    }
+}
+
+fn mascot(index: usize, side: f32, color: gpui::Hsla, active: bool) -> AnyElement {
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| {
-            let unit = bounds.size.width / 8.;
-            for (y, row) in SPRITES[index].iter().enumerate() {
-                for (x, pixel) in row.bytes().enumerate() {
-                    if pixel == b'#' {
-                        window.paint_quad(gpui::fill(
-                            gpui::Bounds::new(
-                                bounds.origin + gpui::point(unit * x as f32, unit * y as f32),
-                                gpui::size(unit, unit),
-                            ),
-                            color,
-                        ));
-                    }
-                }
-            }
+        move |bounds, _, window, cx| {
+            // Two poses, so the low clock rate is plenty. Inactive mascots and
+            // reduced motion must never lease the pulse clock.
+            let talk = active
+                && crate::pulse::request(crate::pulse::Rate::Low, window, cx)
+                && crate::pulse::phase(MASCOT_BEAT, cx) >= 0.5;
+            paint_mascot(bounds, index, talk, color, window);
         },
     )
     .size(px(side))
@@ -93,6 +183,14 @@ fn shows_chats_icon(appearance: &ProjectAppearance, project: &str) -> bool {
     project == "~" && appearance.logo.is_none() && appearance.mascot.is_none()
 }
 pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: f32) -> AnyElement {
+    project_icon_active(appearance, project, side, false)
+}
+pub(crate) fn project_icon_active(
+    appearance: &ProjectAppearance,
+    project: &str,
+    side: f32,
+    active: bool,
+) -> AnyElement {
     if shows_chats_icon(appearance, project) {
         return icon("message-multiple", side)
             .text_color(content(0.7))
@@ -113,11 +211,20 @@ pub(crate) fn project_icon(appearance: &ProjectAppearance, project: &str, side: 
             appearance.mascot(project),
             side,
             rgb(appearance.color(project)).into(),
+            active,
         ),
     }
 }
 /// Sidebar.tsx's CurrentProjectIcon: a 10px mascot inside a 20px tile.
+#[allow(dead_code)]
 pub(crate) fn header_project_icon(appearance: &ProjectAppearance, project: &str) -> AnyElement {
+    header_project_icon_active(appearance, project, false)
+}
+pub(crate) fn header_project_icon_active(
+    appearance: &ProjectAppearance,
+    project: &str,
+    active: bool,
+) -> AnyElement {
     if project.starts_with("remote://") && appearance.logo.is_none() {
         return div()
             .size(px(20.))
@@ -146,7 +253,7 @@ pub(crate) fn header_project_icon(appearance: &ProjectAppearance, project: &str)
             .flex()
             .items_center()
             .justify_center()
-            .child(project_icon(
+            .child(project_icon_active(
                 appearance,
                 project,
                 if shows_chats_icon(appearance, project) {
@@ -154,6 +261,7 @@ pub(crate) fn header_project_icon(appearance: &ProjectAppearance, project: &str)
                 } else {
                     10.
                 },
+                active,
             ))
             .into_any_element(),
     }
@@ -494,7 +602,7 @@ impl Render for AppearanceControls {
                                         d.bg(content(0.1)).border_1().border_color(content(0.3))
                                     })
                                     .hover(|s| s.bg(content(0.08)))
-                                    .child(mascot(ix, 12., content(0.75)))
+                                    .child(mascot(ix, 12., content(0.75), false))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.appearance.mascot = Some(name.into());
                                         this.save(cx);
@@ -1095,5 +1203,214 @@ impl Render for BackgroundDialog {
                     .on_click(cx.listener(|this,_,_,cx|{this.background=Background::default();this.effect_open=false;this.error=None;this.save(cx);}))))
             )
             .children(self.effect_popup(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn all_ten_mascots_have_valid_distinct_rest_and_talk_frames() {
+        assert_eq!(REST_SPRITES.len(), MASCOTS.len());
+        assert_eq!(TALK_SPRITES.len(), MASCOTS.len());
+        for (ix, name) in MASCOTS.iter().enumerate() {
+            let rest = REST_SPRITES[ix];
+            let talk = TALK_SPRITES[ix];
+            assert_ne!(
+                rest, talk,
+                "mascot {name} must have distinct REST and TALK frames"
+            );
+            for (frame_name, frame) in [("REST", rest), ("TALK", talk)] {
+                let mut filled = 0usize;
+                for (row_ix, row) in frame.iter().enumerate() {
+                    assert_eq!(
+                        row.len(),
+                        8,
+                        "mascot {name} {frame_name} row {row_ix} must be 8 columns wide"
+                    );
+                    for byte in row.bytes() {
+                        assert!(
+                            matches!(byte, b'.' | b'#'),
+                            "mascot {name} {frame_name} row {row_ix} contains invalid pixel {byte:?}"
+                        );
+                        if byte == b'#' {
+                            filled += 1;
+                        }
+                    }
+                }
+                assert!(
+                    filled > 0,
+                    "mascot {name} {frame_name} must contain at least one filled pixel"
+                );
+            }
+        }
+    }
+
+    struct MascotHost {
+        project: String,
+        appearance: ProjectAppearance,
+        active: bool,
+        header: bool,
+    }
+    impl Render for MascotHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mark = if self.header {
+                header_project_icon_active(&self.appearance, &self.project, self.active)
+            } else {
+                project_icon_active(&self.appearance, &self.project, 12., self.active)
+            };
+            div()
+                .size(px(40.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().debug_selector(|| "mascot-slot".into()).child(mark))
+        }
+    }
+
+    fn sprite_top_y(
+        window: gpui::WindowHandle<MascotHost>,
+        visual: &mut VisualTestContext,
+    ) -> Option<f32> {
+        window
+            .update(visual, |_, window, _| {
+                window
+                    .painted_quads()
+                    .iter()
+                    .map(|quad| quad.bounds.top().0)
+                    .reduce(f32::min)
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn active_project_mascot_leases_pulse_hops_and_respects_reduced_motion(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (view, visual) = cx.add_window_view(|_, _| MascotHost {
+            project: "/work/demo".into(),
+            appearance: ProjectAppearance {
+                mascot: Some("invader".into()),
+                ..Default::default()
+            },
+            active: false,
+            header: false,
+        });
+        let window = visual.window_handle().downcast::<MascotHost>().unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        assert_eq!(
+            visual.debug_bounds("mascot-slot").unwrap().size,
+            gpui::size(px(12.), px(12.)),
+            "inactive mascot keeps 12x12 layout bounds"
+        );
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::running(cx),
+                "inactive mascot must not start the pulse clock"
+            );
+        });
+        let rest_top = sprite_top_y(window, visual).expect("mascot draws filled quads");
+
+        // Activating leases pulse and switches to the TALK frame with a -1px hop on half-beat.
+        view.update(visual, |host, cx| {
+            host.active = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            assert!(
+                crate::pulse::running(cx),
+                "active mascot must lease the shared pulse clock"
+            );
+        });
+        visual.executor().advance_clock(MASCOT_BEAT / 2);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        assert_eq!(
+            visual.debug_bounds("mascot-slot").unwrap().size,
+            gpui::size(px(12.), px(12.)),
+            "active hopping mascot preserves exact 12x12 layout bounds"
+        );
+        let talk_top = sprite_top_y(window, visual).expect("active mascot draws filled quads");
+        assert!(
+            (rest_top - talk_top - 1.0 * visual.update(|window, _| window.scale_factor())).abs()
+                < 0.5,
+            "TALK frame hops up by -1px (rest_top={rest_top}, talk_top={talk_top})"
+        );
+
+        // Returning to inactive releases the lease and parks the pulse clock.
+        view.update(visual, |host, cx| {
+            host.active = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::running(cx),
+                "deactivated mascot must release the pulse clock"
+            );
+        });
+
+        // Reduced motion never leases pulse even when active.
+        visual.update(|_, cx| cx.set_reduce_motion(true));
+        view.update(visual, |host, cx| {
+            host.active = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::running(cx),
+                "reduced motion must not lease pulse"
+            );
+        });
+
+        // Non-mascot fallbacks (default Chats "~" icon and remote:// internet icon) stay static.
+        // Switch away from the active mascot before turning motion back on so the
+        // reduced-motion toggle itself does not paint the previous active mascot.
+        view.update(visual, |host, cx| {
+            host.active = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| cx.set_reduce_motion(false));
+        for project in ["~", "remote://env/repo"] {
+            view.update(visual, |host, cx| {
+                host.project = project.into();
+                host.appearance = ProjectAppearance::default();
+                host.active = true;
+                host.header = false;
+                cx.notify();
+            });
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            visual.update(|_, cx| {
+                assert!(
+                    !crate::pulse::running(cx),
+                    "non-mascot fallback for {project} must never lease pulse"
+                );
+            });
+        }
+
+        // Static header wrapper stays idle too.
+        view.update(visual, |host, cx| {
+            host.project = "/work/demo".into();
+            host.appearance = ProjectAppearance::default();
+            host.active = false;
+            host.header = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let _ = header_project_icon(&ProjectAppearance::default(), "/work/demo");
+        visual.update(|_, cx| assert!(!crate::pulse::running(cx)));
     }
 }
