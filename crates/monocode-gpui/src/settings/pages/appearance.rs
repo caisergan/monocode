@@ -139,6 +139,20 @@ impl SettingsView {
                 |this, v, cx| this.update(cx, |p| p.apply_workspace_theme(v)),
             )],
         ));
+        theme.push(self.row(
+            Some("composer-snow"),
+            false,
+            "Composer snow",
+            Some("Gentle snowfall, accumulating snowdrift, and corner frost around the composer.".into()),
+            vec![self.toggle(
+                "composer-snow",
+                "Composer snow",
+                p.composer_snow,
+                false,
+                cx,
+                |this, on, cx| this.update(cx, |p| p.composer_snow = on),
+            )],
+        ));
         #[cfg(target_os = "linux")]
         if cx.compositor_name() == "Wayland" {
             theme.push(self.row(

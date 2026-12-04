@@ -43,6 +43,8 @@ pub(crate) struct Preferences {
     pub theme: String,
     pub wayland_window_decorations: bool,
     pub workspace_theme: String,
+    /// Gentle winter snowfall, accumulating snowdrift, and corner frost around the composer.
+    pub composer_snow: bool,
     // Retain the legacy inset-only key when reading and saving preferences.
     // Window materials now use the shared opacity and main-pane glass values.
     pub inset_glass: bool,
@@ -158,6 +160,7 @@ impl Default for Preferences {
             theme: "dark".into(),
             wayland_window_decorations: true,
             workspace_theme: "default".into(),
+            composer_snow: false,
             inset_glass: true,
             accent_color: None,
             diff_palette: "default".into(),
@@ -240,6 +243,9 @@ impl Preferences {
         self.theme_hue = (color.h * 360.).round() as u32;
         self.theme_saturation = (color.s * 100.).round() as u32;
         self.theme_dark_lightness = ((color.l * 100.).round() as u32).min(30);
+        if id == "winter" {
+            self.composer_snow = true;
+        }
         self.workspace_theme = id;
     }
 
@@ -269,6 +275,7 @@ impl Preferences {
         self.wayland_window_decorations = d.wayland_window_decorations;
         self.accent_color = d.accent_color;
         self.workspace_theme = d.workspace_theme;
+        self.composer_snow = d.composer_snow;
         self.sidebar_opacity = d.sidebar_opacity;
         self.sidebar_blur = d.sidebar_blur;
         self.theme_hue = d.theme_hue;

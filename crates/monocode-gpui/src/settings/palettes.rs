@@ -171,6 +171,24 @@ pub(crate) const PALETTES: &[(&str, &str, Palette, Palette)] = &[
         },
     ),
     (
+        "winter",
+        "Winter",
+        Palette {
+            surface: 0x11151d,
+            panel: 0x0a0d13,
+            solid: 0x181d27,
+            content: 0xeaf0f8,
+            accent: 0x8ec5ff,
+        },
+        Palette {
+            surface: 0xf0f4fa,
+            panel: 0xffffff,
+            solid: 0xffffff,
+            content: 0x1c2536,
+            accent: 0x3776cf,
+        },
+    ),
+    (
         "arcade",
         "Arcade",
         Palette {

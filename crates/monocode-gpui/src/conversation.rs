@@ -149,6 +149,8 @@ pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
 pub(crate) struct OpenSession(pub(crate) i64);
 /// A continued chat sent its first message: its source is now linked.
 pub(crate) struct ContinuedLinked(pub(crate) i64);
+/// The user dismissed composer snow from the hover pill above the composer.
+pub(crate) struct HideSnow;
 pub(crate) struct Conversation {
     editing_last_turn: edit_last_turn::State,
     btw: Option<Entity<btw::Btw>>,
@@ -276,6 +278,9 @@ pub(crate) struct Conversation {
     arcade: Option<Entity<crate::arcade::Arcade>>,
     ink: Option<Entity<crate::ink_field::InkField>>,
     runner: Option<Entity<crate::composer_runner::Runner>>,
+    snow: Option<Entity<crate::composer_snow::ComposerSnow>>,
+    composer_hovered: bool,
+    hide_snow_hovered: bool,
     cancel: Arc<AtomicBool>,
     title_cancel: Option<Arc<AtomicBool>>,
     /// The first-message placeholder a provider-sent name may still replace.
@@ -776,6 +781,9 @@ impl Conversation {
             arcade: None,
             ink: None,
             runner: None,
+            snow: None,
+            composer_hovered: false,
+            hide_snow_hovered: false,
             cancel: Arc::new(AtomicBool::new(false)),
             title_cancel: None,
             provider_title_seed: None,
@@ -1790,6 +1798,7 @@ impl EventEmitter<ChooseFolder> for Conversation {}
 impl EventEmitter<OpenSessionChanges> for Conversation {}
 impl EventEmitter<OpenSession> for Conversation {}
 impl EventEmitter<ContinuedLinked> for Conversation {}
+impl EventEmitter<HideSnow> for Conversation {}
 impl EventEmitter<Transfer> for Conversation {}
 
 impl Conversation {
@@ -3121,6 +3130,83 @@ impl Conversation {
         runner.update(cx, |r, cx| r.configure(self.busy, name, color, cx));
         Some(runner)
     }
+    fn composer_snow(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::composer_snow::ComposerSnow>> {
+        let enabled = cx
+            .try_global::<crate::settings::Preferences>()
+            .is_some_and(|p| p.composer_snow);
+        if !enabled {
+            self.snow = None;
+            self.composer_hovered = false;
+            self.hide_snow_hovered = false;
+            return None;
+        }
+        if self.snow.is_none() {
+            let seed = (self.summary.id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2026_1225;
+            self.snow = Some(cx.new(|_| crate::composer_snow::ComposerSnow::new(seed)));
+        }
+        self.snow.clone()
+    }
+    fn hide_snow_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !(self.composer_hovered || self.hide_snow_hovered) {
+            return None;
+        }
+        Some(
+            // Hover bridge down to the composer's top edge keeps the pill open
+            // as the pointer moves from the composer up toward "Hide snow".
+            div()
+                .id("composer-hide-snow-zone")
+                .absolute()
+                .right(px(4.))
+                .top(px(-38.))
+                .h(px(38.))
+                .pb(px(10.))
+                .flex()
+                .items_start()
+                .justify_end()
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if this.hide_snow_hovered != *hovered {
+                        this.hide_snow_hovered = *hovered;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .id("composer-hide-snow")
+                        .debug_selector(|| "composer-hide-snow".into())
+                        .role(Role::Button)
+                        .aria_label("Hide snow")
+                        .cursor_pointer()
+                        .px(px(9.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(content(0.14))
+                        .bg(floating_fill().opacity(0.86))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(content(0.75))
+                        .hover(|s| s.bg(floating_fill().opacity(0.96)).text_color(content(1.)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.composer_hovered = false;
+                            this.hide_snow_hovered = false;
+                            this.snow = None;
+                            cx.emit(HideSnow);
+                            cx.notify();
+                        }))
+                        .child("Hide snow")
+                        .child(icon("close", 10.)),
+                )
+                .into_any_element(),
+        )
+    }
     fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let radius = COMPOSER_RADIUS;
         let command = if self.follow_ups.draft_selected {
@@ -3137,6 +3223,9 @@ impl Conversation {
         self.input
             .update(cx, |input, cx| input.selected_command(command, cx));
         let runner = self.composer_runner(cx);
+        let snow = self.composer_snow(cx);
+        let snow_frost = snow.as_ref().map(|s| s.read(cx).frost_handle());
+        let hide_snow = snow.as_ref().and_then(|_| self.hide_snow_pill(cx));
         let beside = cx
             .try_global::<crate::settings::Preferences>()
             .is_some_and(|p| p.model_controls == "beside");
@@ -3276,9 +3365,20 @@ impl Conversation {
                             window.prevent_default();
                         }),
                     )
+                    .when(snow.is_some(), |d| {
+                        d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if this.composer_hovered != *hovered {
+                                this.composer_hovered = *hovered;
+                                cx.notify();
+                            }
+                        }))
+                    })
                     .child(self.completion.read(cx).composer_probe())
                     .child(self.btw_home.0.probe())
                     .child(composer_surface(radius))
+                    .children(
+                        snow_frost.map(|frost| crate::composer_snow::frost_overlay(radius, frost)),
+                    )
                     .children(self.attachment_chips(cx))
                     .when_some(
                         self.settings
@@ -3429,7 +3529,11 @@ impl Conversation {
                                     .children(self.swarm_stop_confirm_popover(cx)),
                             ),
                     )
-                    .children(self.attachment_drop_overlay(12.)),
+                    .children(self.attachment_drop_overlay(12.))
+                    .children(snow.map(|snow| {
+                        snow.cached(crate::composer_snow::ComposerSnow::placement())
+                    }))
+                    .children(hide_snow),
             )
             .children(runner.map(|runner| {
                 runner.cached(crate::composer_runner::Runner::placement())

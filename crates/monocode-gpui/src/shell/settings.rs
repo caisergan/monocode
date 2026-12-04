@@ -406,6 +406,7 @@ impl Shell {
             session.read(cx).transcript.clone().update(cx, |view, cx| {
                 view.apply_preferences(&self.workspace.preferences, cx)
             });
+            session.update(cx, |_, cx| cx.notify());
         }
         self.usage_footer.update(cx, |footer, cx| {
             footer.set_preferences(&self.workspace.preferences, cx)

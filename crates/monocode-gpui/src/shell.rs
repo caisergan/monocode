@@ -1580,6 +1580,18 @@ impl Shell {
                 this.notify_sidebar(cx);
             },
         ));
+        self.observations.push(cx.subscribe(
+            &view,
+            |this, _, _: &crate::conversation::HideSnow, cx| {
+                if this.workspace.preferences.composer_snow {
+                    this.workspace.preferences.composer_snow = false;
+                    this.persist(cx);
+                    this.apply_preferences(cx);
+                    this.sync_settings(cx);
+                    cx.notify();
+                }
+            },
+        ));
         self.observations
             .push(cx.subscribe(&view, move |this, _, _: &SessionChanged, cx| {
                 let Some(view) = this.sessions.get(&id) else {
