@@ -511,8 +511,8 @@ pub(crate) struct ShellMenu {
 /// where the window has none, as in macOS fullscreen).
 const TRAFFIC_LIGHTS: f32 = if cfg!(target_os = "macos") { 78. } else { 10. };
 const NO_TRAFFIC_LIGHTS: f32 = 10.;
-// The tab strip's padding; the trailing side also has the 2px gap before the
-// strip's drag area.
+// The tab strip's padding; the trailing side also has `TITLE_TAB_GAP` before
+// the strip's drag area.
 const STRIP_LEAD: f32 = 6.;
 const STRIP_TRAIL: f32 = 6.;
 const STRIP_PAD: f32 = STRIP_LEAD + STRIP_TRAIL;
@@ -529,8 +529,10 @@ const BADGED_TAB_CHROME: f32 = 56.;
 /// Left padding (8), 16px mascot avatar, gap (6) and close-button room (28) of
 /// a Mono title tab.
 const MONO_TAB_CHROME: f32 = 58.;
-/// The new-tab button and its leading margin.
-const STRIP_NEW_TAB: f32 = TAB_PLATE_HEIGHT + 2.;
+/// Gap between adjacent tabs in the title strip (and before the new-tab button).
+pub(super) const TITLE_TAB_GAP: f32 = 4.;
+/// The new-tab button (the strip's `TITLE_TAB_GAP` separates it from the last tab).
+const STRIP_NEW_TAB: f32 = TAB_PLATE_HEIGHT;
 const CORNER_TABS_LEAD: f32 = 7.;
 const CORNER_CONTROL_GAP: f32 = 4.;
 const CORNER_BUTTONS_WIDTH: f32 = 48. + 2. * CORNER_CONTROL_GAP;
@@ -8018,7 +8020,7 @@ impl Shell {
                                 },
                             );
                         }
-                        cursor += lead + width + trail + 2.;
+                        cursor += lead + width + trail + TITLE_TAB_GAP;
                     }
                 }
                 self.skip_tab_click = true;
@@ -8082,7 +8084,8 @@ impl Shell {
         }
         // Every tab passed by the dragged tab or group steps over by its whole
         // width, so variable-width tabs never overlap mid-drag.
-        let span = d.bounds[d.block.end - 1].right() - d.bounds[d.block.start].left() + px(2.);
+        let span =
+            d.bounds[d.block.end - 1].right() - d.bounds[d.block.start].left() + px(TITLE_TAB_GAP);
         if d.to > d.block.start && ix >= d.block.end && ix < d.to + d.block.len() {
             return -span;
         }
@@ -8315,7 +8318,7 @@ impl Shell {
                 lead + trail
             })
             .sum();
-        let room = viewport - STRIP_PAD - STRIP_NEW_TAB - share * 2. - margins;
+        let room = viewport - STRIP_PAD - STRIP_NEW_TAB - share * TITLE_TAB_GAP - margins;
         let agents_taking = |crowded: bool| -> f32 {
             slots
                 .iter()
@@ -8380,7 +8383,7 @@ impl Shell {
         let slot_size = |tab: &TitleTab, open: f32| {
             (
                 snap(base_width(tab) * open),
-                snap(crate::tab_motion::GAP * (1. - open)),
+                snap(TITLE_TAB_GAP * (1. - open)),
             )
         };
         let used: f32 = slots
@@ -8389,18 +8392,18 @@ impl Shell {
                 crate::tab_motion::Slot::Live { key, open }
                 | crate::tab_motion::Slot::Closing { key, open, .. } => {
                     if *open >= 1. {
-                        base_width(key) + 2.
+                        base_width(key) + TITLE_TAB_GAP
                     } else {
                         let (w, give) = slot_size(key, *open);
-                        w + 2. - give
+                        w + TITLE_TAB_GAP - give
                     }
                 }
             })
             .sum();
         // The settled tabs take back what snapping left over, a device pixel
-        // each from the left, so the new-tab button keeps its usual 2px gap.
+        // each from the left, so the new-tab button keeps its usual 4px gap.
         let mut extra: HashMap<TitleTab, f32> = HashMap::new();
-        let mut new_tab_lead = 2.;
+        let mut new_tab_lead = 0.;
         if crowded {
             let leftover = (viewport - STRIP_PAD - STRIP_NEW_TAB - margins - used).max(0.);
             let settled: Vec<&TitleTab> = slots
@@ -8634,9 +8637,10 @@ impl Shell {
                                 .rounded_full()
                                 .bg(accent_color())
                         };
-                        d.when(insert == Some(ix), |d| d.child(bar().left(px(-2.))))
+                        let bar_inset = (TITLE_TAB_GAP + 2.) / 2.;
+                        d.when(insert == Some(ix), |d| d.child(bar().left(px(-bar_inset))))
                             .when(insert == Some(count) && ix + 1 == count, |d| {
-                                d.child(bar().right(px(-2.)))
+                                d.child(bar().right(px(-bar_inset)))
                             })
                     })
                     .on_mouse_down(
@@ -8852,9 +8856,9 @@ impl Shell {
                     .track_scroll(&self.tab_scroll)
                     .flex()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(px(TITLE_TAB_GAP))
                     .pl(px(STRIP_LEAD))
-                    .pr(px(STRIP_TRAIL - 2.))
+                    .pr(px(STRIP_TRAIL - TITLE_TAB_GAP))
                     .children(elements)
                     .child(
                         div()
@@ -11367,8 +11371,8 @@ mod tests {
         let second = cx
             .debug_bounds(Box::leak(format!("title-tab-{b}").into_boxed_str()))
             .unwrap();
-        assert_eq!(mono.left() - second.right(), px(2.));
-        assert_eq!(second.left() - first.right(), px(2.));
+        assert_eq!(mono.left() - second.right(), px(TITLE_TAB_GAP));
+        assert_eq!(second.left() - first.right(), px(TITLE_TAB_GAP));
         assert_eq!(mono.size.height, first.size.height);
         assert_eq!(first.size, second.size);
         assert!(
@@ -11587,9 +11591,16 @@ mod tests {
                 .debug_bounds(Box::leak(format!("title-tab-{id}").into_boxed_str()))
                 .unwrap()
         };
-        let short_w = bounds(visual, first).size.width.as_f32();
-        let medium_w = bounds(visual, medium).size.width.as_f32();
-        let long_w = bounds(visual, long).size.width.as_f32();
+        let short_b = bounds(visual, first);
+        let medium_b = bounds(visual, medium);
+        let long_b = bounds(visual, long);
+        let new_tab_b = visual.debug_bounds("new-tab").unwrap();
+        assert_eq!(medium_b.left() - short_b.right(), px(TITLE_TAB_GAP));
+        assert_eq!(long_b.left() - medium_b.right(), px(TITLE_TAB_GAP));
+        assert_eq!(new_tab_b.left() - long_b.right(), px(TITLE_TAB_GAP));
+        let short_w = short_b.size.width.as_f32();
+        let medium_w = medium_b.size.width.as_f32();
+        let long_w = long_b.size.width.as_f32();
         assert!(
             short_w >= SELECTED_TAB_MIN_WIDTH && short_w < medium_w,
             "short tab ({short_w}) should be snugger than medium tab ({medium_w})"
