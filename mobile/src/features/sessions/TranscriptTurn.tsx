@@ -1,11 +1,29 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { createContext, memo, use, useEffect, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+} from "react-native";
+import Animated, {
+  cancelAnimation,
+  Easing,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from "react-native-reanimated";
 
 import { PixelMascot } from "@/features/mascots/PixelMascot";
 import { useCollapsedToolCalls } from "@/features/settings/toolCalls";
 import type {
+  FoldEntry,
+  LiveSpeedInfo,
   Turn,
   TurnItem,
   WorkKind,
@@ -20,6 +38,7 @@ import {
   DelegatedBriefCard,
   type DelegatedBriefContext,
 } from "./DelegatedBriefCard";
+import { InlineFileDiffCard } from "./InlineFileDiffCard";
 import { LaunchedSessions } from "./LaunchedSessionCard";
 import { DocumentCard, MonoChoices } from "./MonoCards";
 import { Markdown } from "./Markdown";
@@ -28,8 +47,10 @@ import { sessionErrorContent, type SessionErrorNotice } from "./sessionError";
 import {
   dayStamp,
   formatClockTime,
+  formatLiveSpeed,
   formatWorkingDuration,
   hasTurnMetrics,
+  validTokenRate,
 } from "./transcriptFormat";
 import { TurnMetricsSheet } from "./TurnMetricsSheet";
 
@@ -39,51 +60,76 @@ export type TranscriptAgent = { name: string; mascot: string; color: string };
 type HeaderItem = Extract<TurnItem, { type: "header" }>;
 
 const GUTTER = 20;
-/** One size for the work, fold line to steps, matching the reply text. */
-const WORK_TEXT = 16;
-const WORK_LINE = 24;
+/** Quiet fold disclosure line typography. */
+const FOLD_TEXT = 13;
+const FOLD_LINE = 18;
+/** Work phase & step text sizing. */
+const WORK_TEXT = 14;
+const WORK_LINE = 20;
 /** The fold line's mark, sized to its label. */
-const FOLD_MARK = 16;
-/** A phase's icon, the same size, so its steps' rail runs under its centre. */
-const PHASE_ICON = 16;
-/** Where a rail's branch starts, so its curve lands on the centre of a row's
- *  first line: 4 of row padding plus half a line, less the 8px curve. */
+const FOLD_MARK = 14;
+/** A phase's icon, sized so its steps' rail runs under its centre. */
+const PHASE_ICON = 15;
+/** Where a rail's branch starts, landing on the centre of a row's first line. */
 const BRANCH_TOP = 4 + WORK_LINE / 2 - 8;
 /** Where the fold's rail runs: the centre of the mark on the fold line. */
 const RAIL_X = GUTTER + FOLD_MARK / 2;
 /** Where a row's content starts, level with the fold line's label. */
 const CONTENT_X = GUTTER + FOLD_MARK + 6;
-/** The desktop's `text-content/45` icons. */
-/** The desktop footer's `text-content/40` buttons. */
-/** The desktop's rail: content at 14% over the background, opaque so lines meet cleanly. */
-/** The desktop's `bg-content/[0.07]` pills: day stamps and a Mono's signature. */
+/** Wide / iPad viewport breakpoint matching WorkspaceLayout (260 + 480). */
+const WIDE_VIEWPORT_BREAKPOINT = 740;
+const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
+
+const useSafeReducedMotion: () => boolean =
+  typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
+function countFoldToolCalls(entries: readonly FoldEntry[]): number {
+  let total = 0;
+  for (const entry of entries) {
+    if (entry.type === "phase") {
+      total += Math.max(1, entry.steps.length);
+    }
+  }
+  return total;
+}
 
 /**
- * One turn, laid out as AgentTranscript does: the prompt in a bubble on the
- * right, the work folded behind one status line, the answer as full-width
- * Markdown, and when it landed underneath. A Mono's turn signs with its mascot
- * and name in a pill and keeps its work in that line.
+ * One turn, laid out in MonoCode Native's transcript grammar: prompt in an
+ * obsidian content(0.10) bubble, quiet tool fold with opaque content(0.14)
+ * tree rails, inline File Diff Cards, full-width Markdown replies, live
+ * streaming `LiveSpeed` telemetry, and a tappable `✓ Worked for ...` receipt
+ * footer opening TurnMetricsSheet.
  */
 export const TranscriptTurn = memo(function TranscriptTurn({
   turn,
   agent,
   delegatedFrom,
   isFirstTurn = false,
+  liveSpeed,
   onError,
 }: {
   turn: Turn;
   agent?: TranscriptAgent;
   delegatedFrom?: DelegatedBriefContext;
   isFirstTurn?: boolean;
+  /** Optional live streaming throughput telemetry for active turns. */
+  liveSpeed?: LiveSpeedInfo | null;
   onError: (notice: SessionErrorNotice) => void;
 }) {
   const styles = useStyles();
+  const { width } = useWindowDimensions();
+  const isWide = width >= WIDE_VIEWPORT_BREAKPOINT;
   const firstUserIndex =
     delegatedFrom && isFirstTurn
       ? turn.items.findIndex((entry) => entry.type === "user")
       : -1;
+  const activeSpeedText =
+    !turn.footer && liveSpeed && liveSpeed.state !== "finished"
+      ? formatLiveSpeed(liveSpeed)
+      : undefined;
+
   return (
-    <View>
+    <View style={isWide ? styles.wideColumn : undefined}>
       {turn.stampAt != null ? <DaySeparator at={turn.stampAt} /> : null}
       {turn.items.map((item, index) => {
         const previous = turn.items[index - 1];
@@ -126,6 +172,15 @@ export const TranscriptTurn = memo(function TranscriptTurn({
                 <Reply text={item.text} streaming={!!item.streaming} />
               </View>
             );
+          case "fileDiff":
+            return (
+              <View key={item.id} style={styles.fileDiffWrap}>
+                <InlineFileDiffCard
+                  file={item.file}
+                  previewLines={item.previewLines}
+                />
+              </View>
+            );
           case "sessions":
             return <LaunchedSessions key={item.id} sessions={item.sessions} />;
           case "choices":
@@ -144,10 +199,86 @@ export const TranscriptTurn = memo(function TranscriptTurn({
             );
         }
       })}
-      {turn.footer ? <TurnFooter turn={turn} /> : null}
+      {activeSpeedText && liveSpeed ? (
+        <LiveSpeedIndicator info={liveSpeed} label={activeSpeedText} />
+      ) : null}
+      {turn.footer ? <TurnFooter turn={turn} liveSpeed={liveSpeed} /> : null}
     </View>
   );
 });
+
+/**
+ * Compact active-turn `LiveSpeed` badge: writing state uses content(0.75) with
+ * a subtle pulsing cursor dot (static under reduced motion); paused state dims
+ * to content(0.45).
+ */
+function LiveSpeedIndicator({
+  info,
+  label,
+}: {
+  info: LiveSpeedInfo;
+  label: string;
+}) {
+  const styles = useStyles();
+  const reducedMotion = useSafeReducedMotion();
+  const writing = info.state === "writing";
+  const hasReanimated =
+    typeof useSharedValue === "function" &&
+    typeof useAnimatedStyle === "function" &&
+    typeof withRepeat === "function" &&
+    typeof withTiming === "function";
+
+  return (
+    <View
+      testID="live-speed-indicator"
+      accessibilityLabel={`Streaming speed ${label}`}
+      style={styles.liveSpeedRow}
+    >
+      {writing ? (
+        hasReanimated && !reducedMotion ? (
+          <PulsingDot />
+        ) : (
+          <View style={styles.liveSpeedDotStatic} />
+        )
+      ) : null}
+      <Text
+        style={[
+          styles.liveSpeedText,
+          writing ? styles.liveSpeedWriting : styles.liveSpeedPaused,
+        ]}
+      >
+        {label}
+      </Text>
+    </View>
+  );
+}
+
+function PulsingDot() {
+  const styles = useStyles();
+  const opacity = useSharedValue(0.35);
+
+  useEffect(() => {
+    opacity.set(
+      withRepeat(
+        withTiming(1, {
+          duration: 700,
+          easing: Easing?.inOut ? Easing.inOut(Easing.ease) : undefined,
+        }),
+        -1,
+        true,
+      ),
+    );
+    return () => {
+      if (typeof cancelAnimation === "function") cancelAnimation(opacity);
+    };
+  }, [opacity]);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    opacity: opacity.get(),
+  }));
+
+  return <Animated.View style={[styles.liveSpeedDot, animatedStyle]} />;
+}
 
 function OrchestrationUpdateNotice({
   item,
@@ -172,7 +303,7 @@ function OrchestrationUpdateNotice({
         accessibilityLabel={`Update from agents: ${item.text}`}
         style={({ pressed }) => [styles.orchNoticeHeader, pressed && styles.pressed]}
       >
-        <Icon name="share" size={15} color={colors.accent} />
+        <Icon name="share" size={15} color={colors.orchFg ?? colors.accent} />
         <View style={styles.orchNoticeText}>
           <Text style={styles.orchNoticeKicker}>Update from agents</Text>
           <Text style={styles.orchNoticeSummary} numberOfLines={open ? undefined : 2}>
@@ -222,17 +353,45 @@ function ErrorNotice({ item, onPress }: { item: SessionErrorNotice; onPress: () 
 }
 
 /**
- * What a finished turn leaves under the answer, as on desktop: copy the reply,
- * its token metrics, and when it landed. Handoff and second opinion stay on
- * the desktop.
+ * MonoCode Native finished turn footer: `✓ Worked for 2m 39s · 84 tok/s`
+ * tappable to open TurnMetricsSheet, paired with copy and completion clock.
  */
-function TurnFooter({ turn }: { turn: Turn }) {
+function TurnFooter({
+  turn,
+  liveSpeed,
+}: {
+  turn: Turn;
+  liveSpeed?: LiveSpeedInfo | null;
+}) {
   const colors = useColors();
   const styles = useStyles();
   const [showMetrics, setShowMetrics] = useState(false);
   // Mounted on first open and kept, so the sheet can animate closed.
   const [metricsOpened, setMetricsOpened] = useState(false);
-  const showMetricsButton = hasTurnMetrics(turn.metrics, turn.outputRate);
+  const settledRate =
+    validTokenRate(turn.outputRate) ??
+    validTokenRate(liveSpeed?.average) ??
+    validTokenRate(liveSpeed?.rate);
+  const settledRateText =
+    settledRate != null
+      ? formatLiveSpeed({
+          rate: settledRate,
+          average: settledRate,
+          state: "finished",
+        })
+      : undefined;
+  const workedLabel =
+    turn.durationMs != null
+      ? formatWorkingDuration(turn.durationMs, undefined, true)
+      : null;
+  const showMetricsButton = hasTurnMetrics(turn.metrics, settledRate);
+  const openMetrics = () => {
+    void Haptics.selectionAsync();
+    setMetricsOpened(true);
+    setShowMetrics(true);
+  };
+  const hasReceipt = !!workedLabel || !!settledRateText;
+
   return (
     <View style={styles.footer}>
       {metricsOpened && showMetricsButton ? (
@@ -241,18 +400,67 @@ function TurnFooter({ turn }: { turn: Turn }) {
           onDismiss={() => setShowMetrics(false)}
           metrics={turn.metrics}
           elapsedMs={turn.durationMs ?? null}
-          outputRate={turn.outputRate}
+          outputRate={settledRate}
           completedAt={turn.completedAt}
         />
       ) : null}
+
+      {hasReceipt ? (
+        showMetricsButton ? (
+          <Pressable
+            onPress={openMetrics}
+            accessibilityRole="button"
+            accessibilityLabel="Turn metrics"
+            hitSlop={6}
+            style={({ pressed }) => [
+              styles.receiptButton,
+              (pressed || showMetrics) && styles.footerButtonActive,
+            ]}
+          >
+            {workedLabel ? (
+              <>
+                <Icon
+                  name="check"
+                  size={13}
+                  color={withAlpha(colors.content, 0.45)}
+                />
+                <Text style={styles.receiptLabel}>{workedLabel}</Text>
+              </>
+            ) : null}
+            {workedLabel && settledRateText ? (
+              <Text style={styles.receiptDot}>·</Text>
+            ) : null}
+            {settledRateText ? (
+              <Text style={styles.receiptRate}>{settledRateText}</Text>
+            ) : null}
+          </Pressable>
+        ) : (
+          <View style={styles.receiptButton}>
+            {workedLabel ? (
+              <>
+                <Icon
+                  name="check"
+                  size={13}
+                  color={withAlpha(colors.content, 0.45)}
+                />
+                <Text style={styles.receiptLabel}>{workedLabel}</Text>
+              </>
+            ) : null}
+            {workedLabel && settledRateText ? (
+              <Text style={styles.receiptDot}>·</Text>
+            ) : null}
+            {settledRateText ? (
+              <Text style={styles.receiptRate}>{settledRateText}</Text>
+            ) : null}
+          </View>
+        )
+      ) : null}
+
       <View style={styles.footerActions}>
         {turn.copyText ? <CopyButton text={turn.copyText} /> : null}
-        {showMetricsButton ? (
+        {showMetricsButton && !hasReceipt ? (
           <Pressable
-            onPress={() => {
-              setMetricsOpened(true);
-              setShowMetrics(true);
-            }}
+            onPress={openMetrics}
             accessibilityRole="button"
             accessibilityLabel="Turn metrics"
             hitSlop={6}
@@ -265,9 +473,12 @@ function TurnFooter({ turn }: { turn: Turn }) {
           </Pressable>
         ) : null}
       </View>
+
       {turn.completedAt != null ? (
         <>
-          {turn.copyText || showMetricsButton ? <View style={styles.footerDot} /> : null}
+          {hasReceipt || turn.copyText || showMetricsButton ? (
+            <View style={styles.footerDot} />
+          ) : null}
           <Text style={styles.footerTime}>{formatClockTime(turn.completedAt)}</Text>
         </>
       ) : null}
@@ -411,25 +622,29 @@ function Reaction({ emoji }: { emoji: string }) {
 }
 
 /**
- * The line a turn's work folds behind: the provider's mark and the model's
- * clock, ticking while it works and how long it took once done. Tapped open,
- * the work hangs off it on a rail: the agent's notes, muted, between the
- * phases of its work, as on desktop.
+ * Quiet MonoCode Native tool fold: single muted 13pt disclosure line
+ * (`⌄ +N previous tool calls` or live working label), expanding structured
+ * research / edit / run phases connected by opaque content(0.14) tree rails.
  */
 function FoldLine({ item }: { item: HeaderItem }) {
   const colors = useColors();
   const styles = useStyles();
   const [open, setOpen] = useState(false);
   const elapsed = useElapsed(item.live ? item.startedAt : undefined);
+  const toolCalls = countFoldToolCalls(item.entries);
   const label =
     item.label ??
     (item.live
       ? (item.waiting ?? formatWorkingDuration(elapsed, item.model))
-      : formatWorkingDuration(item.durationMs ?? null, item.model, true));
+      : toolCalls > 0
+        ? `+${toolCalls} previous tool ${toolCalls === 1 ? "call" : "calls"}`
+        : formatWorkingDuration(item.durationMs ?? null, item.model, true));
   const expandable = item.entries.length > 0;
   const shown = open && expandable;
   const mark = shown ? (
     <Icon name="chevronDown" size={FOLD_MARK} color={withAlpha(colors.content, 0.45)} />
+  ) : expandable && !item.live ? (
+    <Icon name="chevronRight" size={FOLD_MARK} color={withAlpha(colors.content, 0.45)} />
   ) : item.harness ? (
     <ProviderLogo harness={item.harness} size={FOLD_MARK} color={withAlpha(colors.content, 0.45)} />
   ) : null;
@@ -449,7 +664,7 @@ function FoldLine({ item }: { item: HeaderItem }) {
       >
         {mark}
         {item.live ? (
-          <Shimmer style={styles.foldLabel} duration={1}>
+          <Shimmer style={styles.foldLabel} duration={2.8}>
             {label}
           </Shimmer>
         ) : (
@@ -591,6 +806,11 @@ function useElapsed(startedAt: number | undefined) {
 }
 
 const useStyles = themedStyles((colors) => ({
+  wideColumn: {
+    maxWidth: 720,
+    alignSelf: "center",
+    width: "100%",
+  },
   daySeparator: {
     alignItems: "center",
     paddingTop: 24,
@@ -655,6 +875,7 @@ const useStyles = themedStyles((colors) => ({
     paddingHorizontal: 12,
     color: withAlpha(colors.content, 0.4),
     fontSize: 12,
+    fontVariant: ["tabular-nums"],
   },
   emoji: {
     fontSize: 56,
@@ -687,14 +908,14 @@ const useStyles = themedStyles((colors) => ({
   foldLabel: {
     flexShrink: 1,
     color: withAlpha(colors.content, 0.5),
-    fontSize: WORK_TEXT,
-    lineHeight: WORK_LINE,
+    fontSize: FOLD_TEXT,
+    lineHeight: FOLD_LINE,
+    fontWeight: "500",
   },
   drop: {
     position: "absolute",
     left: RAIL_X,
-    // The mark's bottom edge: 4 padding plus half the line and half the mark.
-    top: 4 + (WORK_LINE + FOLD_MARK) / 2,
+    top: 4 + (FOLD_LINE + FOLD_MARK) / 2,
     bottom: 0,
     width: 1,
     backgroundColor: colors.rail,
@@ -843,6 +1064,10 @@ const useStyles = themedStyles((colors) => ({
   replyUnderLine: {
     paddingTop: 4,
   },
+  fileDiffWrap: {
+    paddingHorizontal: GUTTER,
+    paddingVertical: 6,
+  },
   notice: {
     paddingHorizontal: GUTTER,
     paddingVertical: 8,
@@ -855,7 +1080,7 @@ const useStyles = themedStyles((colors) => ({
     marginVertical: 8,
     borderRadius: 14,
     borderCurve: "continuous",
-    backgroundColor: withAlpha(colors.content, 0.04),
+    backgroundColor: colors.inkFill03 ?? withAlpha(colors.content, 0.03),
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.stroke,
     overflow: "hidden",
@@ -884,7 +1109,7 @@ const useStyles = themedStyles((colors) => ({
   },
   orchNoticeBody: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.stroke,
+    borderTopColor: colors.hairline ?? colors.stroke,
     paddingHorizontal: 14,
     paddingVertical: 10,
   },
@@ -903,7 +1128,7 @@ const useStyles = themedStyles((colors) => ({
     minHeight: 64,
     borderRadius: 16,
     borderCurve: "continuous",
-    backgroundColor: withAlpha(colors.content, 0.04),
+    backgroundColor: colors.inkFill04 ?? withAlpha(colors.content, 0.04),
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.stroke,
   },
@@ -922,14 +1147,73 @@ const useStyles = themedStyles((colors) => ({
     fontSize: 12,
     lineHeight: 17,
   },
+  liveSpeedRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: GUTTER,
+    paddingTop: 4,
+    paddingBottom: 8,
+  },
+  liveSpeedDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
+    backgroundColor: withAlpha(colors.content, 0.75),
+  },
+  liveSpeedDotStatic: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
+    backgroundColor: withAlpha(colors.content, 0.75),
+  },
+  liveSpeedText: {
+    fontFamily: MONO_FONT,
+    fontSize: 12,
+    lineHeight: 16,
+    fontVariant: ["tabular-nums"],
+  },
+  liveSpeedWriting: {
+    color: withAlpha(colors.content, 0.75),
+  },
+  liveSpeedPaused: {
+    color: withAlpha(colors.content, 0.45),
+  },
   footer: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    flexWrap: "wrap",
+    gap: 8,
     paddingLeft: GUTTER - 4,
     paddingRight: GUTTER,
     paddingTop: 4,
     paddingBottom: 12,
+  },
+  receiptButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 4,
+    paddingVertical: 3,
+    borderRadius: 6,
+  },
+  receiptLabel: {
+    color: withAlpha(colors.content, 0.5),
+    fontSize: 13,
+    fontWeight: "500",
+    lineHeight: 18,
+    fontVariant: ["tabular-nums"],
+  },
+  receiptDot: {
+    color: withAlpha(colors.content, 0.3),
+    fontSize: 12,
+  },
+  receiptRate: {
+    color: withAlpha(colors.content, 0.45),
+    fontFamily: MONO_FONT,
+    fontSize: 12,
+    lineHeight: 16,
+    fontVariant: ["tabular-nums"],
   },
   footerActions: {
     flexDirection: "row",
@@ -951,6 +1235,7 @@ const useStyles = themedStyles((colors) => ({
   },
   footerTime: {
     color: withAlpha(colors.content, 0.35),
-    fontSize: 14,
+    fontSize: 13,
+    fontVariant: ["tabular-nums"],
   },
 }));

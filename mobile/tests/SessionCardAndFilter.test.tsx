@@ -9,7 +9,7 @@ import {
   SessionFilterMenu,
   type SessionFilter,
 } from "@/features/sessions/SessionFilterMenu";
-import { sameRow } from "@/features/sessions/SessionsPage";
+import { groupSessionsByAge, sameRow } from "@/features/sessions/SessionsPage";
 import type { SessionSummary } from "@/features/workspace/types";
 
 const runtime = vi.hoisted(() => ({ os: "android" as "android" | "ios" }));
@@ -140,25 +140,39 @@ vi.mock("@/ui/LiquidView", () => ({
   LiquidView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
 vi.mock("@/ui/Icon", () => ({
-  Icon: ({ name }: { name: string }) => <span data-icon={name} />,
+  Icon: ({ name, color }: { name: string; color?: string }) => (
+    <span data-icon={name} data-color={color} />
+  ),
+}));
+vi.mock("@/ui/Shimmer", () => ({
+  Shimmer: ({ children }: { children?: ReactNode }) => (
+    <span data-shimmer>{children}</span>
+  ),
 }));
 vi.mock("@/ui/theme", () => {
   const colors = {
-    content: "#fff",
-    muted: "#888",
-    faint: "#555",
-    accent: "#4c9ef5",
-    caution: "#fbbf24",
-    deletions: "#f87171",
-    fill: "#222",
-    selection: "#333",
-    stroke: "#444",
-    sheet: "#181818",
-    surfaceRaised: "#2a2a2a",
-    background: "#131313",
+    content: "#EBEBEB",
+    inkStrong: "#F4F5F7",
+    muted: "#A1A6B2",
+    faint: "#737782",
+    accent: "#F4F5F7",
+    caution: "#F5A524",
+    additions: "#00D492",
+    deletions: "#FF6467",
+    orchFg: "rgba(246, 207, 255, 0.92)",
+    orchFill: "rgba(246, 207, 255, 0.11)",
+    orchBorder: "rgba(246, 207, 255, 0.28)",
+    fill: "rgba(235, 235, 235, 0.06)",
+    hairline: "rgba(235, 235, 235, 0.06)",
+    inkFill06: "rgba(235, 235, 235, 0.06)",
+    selection: "rgba(235, 235, 235, 0.10)",
+    stroke: "rgba(235, 235, 235, 0.08)",
+    sheet: "#121318",
+    surfaceRaised: "#1A1C22",
+    background: "#07080A",
   };
   return {
-    radii: { card: 22, row: 12, pill: 999 },
+    radii: { card: 20, row: 12, pill: 999 },
     useColors: () => colors,
     themedStyles: (build: (c: typeof colors) => object) => () => build(colors),
     withAlpha: (hex: string, alpha: number) => `${hex}/${alpha}`,
@@ -485,6 +499,103 @@ describe("SessionCard waiting, lead badges, and sameRow", () => {
       },
     });
     expect(sameRow(lead1, lead2)).toBe(false);
+
+    const diff1 = baseSession({
+      sessionDiffTotals: { files: 2, additions: 10, deletions: 4 },
+    });
+    const diff2 = baseSession({
+      sessionDiffTotals: { files: 2, additions: 15, deletions: 4 },
+    });
+    expect(sameRow(diff1, { ...diff1 })).toBe(true);
+    expect(sameRow(diff1, diff2)).toBe(false);
+  });
+
+  it("renders optional 3-line SessionCard diffstat (+add -del) and omits when absent or zero", () => {
+    act(() =>
+      root.render(
+        <SessionCard
+          detailed
+          session={baseSession({
+            branch: "feat/obsidian",
+            modelName: "Claude Opus 5",
+            sessionDiffTotals: { files: 4, additions: 478, deletions: 2 },
+          })}
+          onPress={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("Claude Opus 5");
+    expect(host.textContent).toContain("Ship mobile orchestration");
+    expect(host.textContent).toContain("feat/obsidian");
+    expect(host.textContent).toContain("+478");
+    expect(host.textContent).toContain("-2");
+
+    // Zero or absent diff totals hide cleanly (graceful older-host fallback).
+    act(() =>
+      root.render(
+        <SessionCard
+          detailed
+          session={baseSession({
+            sessionDiffTotals: { files: 0, additions: 0, deletions: 0 },
+          })}
+          onPress={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.textContent).not.toContain("+0");
+    expect(host.textContent).not.toContain("-0");
+  });
+
+  it("groups sessions in strict Active / Today / Yesterday / Last 7 days / Older order", () => {
+    const now = new Date(2026, 4, 15, 14, 0, 0).getTime();
+    const hour = 60 * 60 * 1000;
+    const day = 24 * hour;
+
+    const older = baseSession({ id: "older", updatedAt: now - 14 * day });
+    const week = baseSession({ id: "week", updatedAt: now - 4 * day });
+    const yesterday = baseSession({ id: "yesterday", updatedAt: now - day });
+    const today1 = baseSession({ id: "today-1", updatedAt: now - 2 * hour });
+    const today2 = baseSession({ id: "today-2", updatedAt: now - 4 * hour });
+    const liveOld = baseSession({ id: "live-old", busy: true, updatedAt: now - 10 * day });
+    const waitingOld = baseSession({
+      id: "waiting-old",
+      waiting: "approval",
+      updatedAt: now - 8 * day,
+    });
+
+    const grouped = groupSessionsByAge(
+      [older, week, yesterday, today1, today2, liveOld, waitingOld],
+      now,
+    );
+
+    expect(
+      grouped.map((entry) =>
+        entry.kind === "header"
+          ? `H:${entry.label}`
+          : `S:${entry.id}:${entry.showDivider ? "div" : "end"}`,
+      ),
+    ).toEqual([
+      "H:Active",
+      "S:live-old:div",
+      "S:waiting-old:end",
+      "H:Today",
+      "S:today-1:div",
+      "S:today-2:end",
+      "H:Yesterday",
+      "S:yesterday:end",
+      "H:Last 7 days",
+      "S:week:end",
+      "H:Older",
+      "S:older:end",
+    ]);
+
+    // Empty groups are omitted cleanly.
+    const onlyToday = groupSessionsByAge([today1], now);
+    expect(onlyToday.map((e) => (e.kind === "header" ? e.label : e.id))).toEqual([
+      "Today",
+      "today-1",
+    ]);
+    expect(groupSessionsByAge([], now)).toEqual([]);
   });
 });
 
