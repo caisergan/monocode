@@ -468,12 +468,7 @@ const ChatsRow = memo(function ChatsRow({
   onPress: (id: string) => void;
 }) {
   const colors = useColors();
-  const scheme = useScheme();
   const styles = useStyles();
-  const hairline =
-    typeof contentAlpha === "function"
-      ? contentAlpha(scheme, 0.06)
-      : (colors.hairline ?? colors.stroke);
   const shown = useDrawerOpen();
   const hostSubtitle = hostName ? `~ · ${hostName}` : "~";
   const workingLabel = workingCount > 1 ? `${workingCount} working` : "Working…";

@@ -358,7 +358,7 @@ it("preserves React child identity and draft state across compact/expanded trans
     useEffect(() => { mounted(); return disposed; }, []);
     return <>
       <button onClick={() => setDraft("Keep my draft")}>Draft</button>
-      <input readOnly value={draft} />
+      <input data-draft readOnly value={draft} />
       <div data-transcript data-width={width}>Conversation</div>
     </>;
   }
@@ -371,7 +371,7 @@ it("preserves React child identity and draft state across compact/expanded trans
     resize(width, pane);
     expect(container.querySelector("[data-transcript]")).toBe(transcript);
     expect(transcript.dataset.width).toBe(String(pane));
-    expect(container.querySelector("input")!.value).toBe("Keep my draft");
+    expect(container.querySelector<HTMLInputElement>("[data-draft]")!.value).toBe("Keep my draft");
   }
   expect(mounted).toHaveBeenCalledTimes(1);
   expect(disposed).not.toHaveBeenCalled();
@@ -429,13 +429,13 @@ it("uses window width before measurement, then the local pane width", () => {
 });
 
 it("hides the workspace sidebar for Mono-only mode without replacing the conversation", () => {
-  act(() => root.render(<WorkspaceLayout><input defaultValue="Keep my draft" /></WorkspaceLayout>));
+  act(() => root.render(<WorkspaceLayout><input data-draft defaultValue="Keep my draft" /></WorkspaceLayout>));
   resize(1000, 740);
   expect(container.querySelector('[data-testid="workspace-sidebar"]')).not.toBeNull();
-  const composer = container.querySelector("input");
-  act(() => root.render(<WorkspaceLayout sidebar={false}><input defaultValue="Keep my draft" /></WorkspaceLayout>));
+  const composer = container.querySelector<HTMLInputElement>("[data-draft]");
+  act(() => root.render(<WorkspaceLayout sidebar={false}><input data-draft defaultValue="Keep my draft" /></WorkspaceLayout>));
   expect(container.querySelector('[data-testid="workspace-sidebar"]')).toBeNull();
-  expect(container.querySelector("input")).toBe(composer);
+  expect(container.querySelector("[data-draft]")).toBe(composer);
   expect(composer!.value).toBe("Keep my draft");
 });
 

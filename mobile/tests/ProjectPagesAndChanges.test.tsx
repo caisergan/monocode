@@ -561,9 +561,9 @@ describe("Wave 2D: ProjectHeader, SegmentedSwitch, ProjectPages, ChangesView, Co
 
     const stagedCard = container.querySelector<HTMLElement>('[data-testid="changes-section-staged"]')!;
     const unstagedCard = container.querySelector<HTMLElement>('[data-testid="changes-section-unstaged"]')!;
-    expect(stagedCard.style.backgroundColor).toBe("rgb(18, 19, 24)"); // #121318
+    expect(stagedCard.style.backgroundColor).toBe("#121318");
     expect(stagedCard.style.borderRadius).toBe("20px");
-    expect(unstagedCard.style.backgroundColor).toBe("rgb(18, 19, 24)");
+    expect(unstagedCard.style.backgroundColor).toBe("#121318");
     expect(container.textContent).toContain("+42");
     expect(container.textContent).toContain("-7");
     expect(container.textContent).toContain("M");
@@ -608,8 +608,9 @@ describe("Wave 2D: ProjectHeader, SegmentedSwitch, ProjectPages, ChangesView, Co
       barAction(0, 0, {
         branch: "feat/obsidian",
         defaultBranch: "main",
-        remote: "origin",
-        upstream: null,
+        files: 0,
+        remote: true,
+        upstream: false,
         ahead: 0,
         behind: 0,
         aheadOfDefault: 1,
@@ -621,8 +622,9 @@ describe("Wave 2D: ProjectHeader, SegmentedSwitch, ProjectPages, ChangesView, Co
       barAction(0, 0, {
         branch: "feat/obsidian",
         defaultBranch: "main",
-        remote: "origin",
-        upstream: "origin/feat/obsidian",
+        files: 0,
+        remote: true,
+        upstream: true,
         ahead: 0,
         behind: 0,
         aheadOfDefault: 2,
@@ -643,8 +645,9 @@ describe("Wave 2D: ProjectHeader, SegmentedSwitch, ProjectPages, ChangesView, Co
           status={{
             branch: "feat/obsidian",
             defaultBranch: "main",
-            remote: "origin",
-            upstream: "origin/feat/obsidian",
+            files: 2,
+            remote: true,
+            upstream: true,
             ahead: 0,
             behind: 0,
             aheadOfDefault: 0,
@@ -687,7 +690,7 @@ describe("Wave 2D: ProjectHeader, SegmentedSwitch, ProjectPages, ChangesView, Co
   it("renders DiffScreen over nativePlane with 15% row wash, 25% gutter wash, and Dark+ syntax runs", () => {
     act(() => root.render(<DiffScreen file={sampleFiles[0]} />));
     const rootEl = container.querySelector<HTMLElement>('[data-testid="diff-screen-root"]')!;
-    expect(rootEl.style.backgroundColor).toBe("rgb(20, 20, 20)"); // #141414 nativePlane
+    expect(rootEl.style.backgroundColor).toBe("#141414"); // #141414 nativePlane
     expect(mocks.lastHeaderBlurColor).toBe("#141414");
     expect(mocks.lastCodeViewProps?.palette).toEqual(["#569CD6", "#CE9178"]);
     const rows = mocks.lastCodeViewProps?.rows as Array<{

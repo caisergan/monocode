@@ -5,6 +5,7 @@ import { SegmentedSwitch } from "@/ui/SegmentedSwitch.android";
 
 const animation = vi.hoisted(() => ({ reaction: undefined as undefined | (() => void) }));
 vi.mock("react-native-reanimated", () => ({
+  useReducedMotion: () => false,
   useAnimatedReaction: (read: () => number | null, react: (next: number | null, previous: number | null) => void) => {
     useEffect(() => {
       let previous: number | null = null;
