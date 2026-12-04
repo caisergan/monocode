@@ -694,9 +694,9 @@ html[data-viewport="ipad"] .ipad-sidebar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 5px;
-  height: 44px;
-  padding: 0 11px;
+  gap: 8px;
+  height: 48px;
+  padding: 0 14px;
   flex-shrink: 0;
   position: relative;
   z-index: 15;
@@ -735,12 +735,14 @@ html[data-viewport="ipad"] .ipad-sidebar {
 }
 
 .circle-btn {
-  width: 32px;
-  height: 32px;
+  width: 38px;
+  height: 38px;
   border-radius: 50%;
   background: var(--glass-bg);
   border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-specular), 0 4px 12px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--glass-specular), 0 4px 14px rgba(0, 0, 0, 0.30);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -752,6 +754,31 @@ html[data-viewport="ipad"] .ipad-sidebar {
   background: rgba(34, 37, 47, 0.88);
   color: var(--text-primary);
   border-color: rgba(255,255,255,0.18);
+}
+.circle-btn.drawer-btn {
+  color: var(--text-primary);
+}
+.drawer-status-dot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 7px;
+  height: 7px;
+  box-sizing: content-box;
+  border-radius: 50%;
+  border: 2px solid #07080A;
+  pointer-events: none;
+}
+.drawer-status-dot.emerald {
+  background: rgba(24, 230, 66, 0.85);
+}
+.drawer-status-dot.amber {
+  background: var(--amber);
+  box-shadow: 0 0 8px rgba(245, 165, 36, 0.52);
+}
+.drawer-status-dot.crimson {
+  background: var(--crimson);
+  box-shadow: 0 0 8px rgba(242, 85, 102, 0.52);
 }
 .circle-btn.sm {
   width: 30px;
@@ -787,56 +814,63 @@ html[data-viewport="ipad"] .ipad-sidebar {
   border-color: rgba(0,0,0,0.2);
 }
 
-/* Centered Segmented Switch (New | Sessions | Changes) */
+/* Centered Icon-Only Liquid Glass Segmented Switch (New | Sessions | Changes) */
 .seg-switch {
   display: inline-flex;
   align-items: center;
   padding: 3px;
-  height: 32px;
+  height: 38px;
   border-radius: 999px;
-  background: rgba(18, 20, 26, 0.85);
+  background: rgba(18, 20, 26, 0.84);
   border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-specular), 0 4px 14px rgba(0, 0, 0, 0.28);
-  gap: 1px;
+  box-shadow: var(--glass-specular), 0 4px 14px rgba(0, 0, 0, 0.30);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  gap: 4px;
   flex-shrink: 0;
 }
 .seg-switch button {
-  height: 24px;
-  padding: 0 7px;
+  height: 30px;
+  padding: 0 13px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 550;
   color: var(--text-muted);
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  justify-content: center;
+  gap: 5px;
   transition: all 0.2s var(--ease-spring);
   white-space: nowrap;
 }
+.seg-switch button svg {
+  flex-shrink: 0;
+}
 html[data-viewport="ipad"] .seg-switch button {
-  padding: 0 12px;
-  font-size: 12px;
-  gap: 5px;
+  padding: 0 16px;
+  gap: 6px;
 }
 .seg-switch button:hover {
   color: var(--text-secondary);
 }
 .seg-switch button.active {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.12);
   color: #FFFFFF;
   font-weight: 600;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 4px rgba(0, 0, 0, 0.24);
 }
 .seg-count {
   font-size: 10px;
   font-weight: 650;
-  padding: 0 4px;
-  height: 14px;
+  padding: 0 4.5px;
+  min-width: 15px;
+  height: 15px;
   border-radius: 999px;
   background: rgba(255,255,255,0.10);
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   font-variant-numeric: tabular-nums;
 }
 .seg-switch button.active .seg-count {
@@ -1032,15 +1066,18 @@ html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: inl
   height: 28px;
   padding: 0 11px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.045);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(12, 14, 19, 0.72);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   font-size: 11.5px;
   color: var(--text-secondary);
   max-width: 100%;
 }
 .worktree-pill:hover {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(20, 23, 31, 0.84);
+  border-color: rgba(255, 255, 255, 0.16);
 }
 .wt-branch {
   font-family: var(--font-mono);
@@ -1123,24 +1160,24 @@ html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: inl
   margin: 4px 6px;
 }
 
-/* MonoCode Native AsciiField top-fading wave haze on Home */
+/* MonoCode Native AsciiField top-fading animated wave backdrop on Home */
 .ascii-field-layer {
   position: absolute;
   top: 0;
   left: 0;
   right: 0;
-  height: 48%;
+  height: 55%;
   pointer-events: none;
   overflow: hidden;
   z-index: 1;
-  -webkit-mask-image: linear-gradient(180deg, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.62) 48%, rgba(0,0,0,0) 100%);
-  mask-image: linear-gradient(180deg, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.62) 48%, rgba(0,0,0,0) 100%);
+  -webkit-mask-image: linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.88) 42%, rgba(0,0,0,0.34) 74%, rgba(0,0,0,0) 100%);
+  mask-image: linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.88) 42%, rgba(0,0,0,0.34) 74%, rgba(0,0,0,0) 100%);
 }
 .ascii-field-canvas {
   display: block;
   width: 100%;
   height: 100%;
-  opacity: 0.17;
+  opacity: 0.44;
 }
 
 .home-center {
@@ -1282,6 +1319,11 @@ html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: inl
   gap: 4px;
   flex-shrink: 0;
   white-space: nowrap;
+}
+.mini-agents-chip svg {
+  width: 12.5px;
+  height: 12.5px;
+  flex-shrink: 0;
 }
 .mini-agents-chip.caution {
   background: var(--amber-soft);
@@ -1469,6 +1511,7 @@ html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: inl
   display: none;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 10px 12px 6px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   font-size: 12px;
@@ -1480,7 +1523,9 @@ html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: inl
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: 1;
   min-width: 0;
+  overflow: hidden;
   color: var(--text-secondary);
 }
 .composer-ctx-branch {
@@ -1648,11 +1693,6 @@ html[data-viewport="ipad"] .composer-tools-left {
   background: var(--mc-ink-10);
   color: var(--mc-ink);
 }
-.composer-tool-pill.fast-on {
-  background: var(--amber-soft);
-  border-color: var(--amber-border);
-  color: var(--amber);
-}
 .composer-tool-pill.access-full {
   background: var(--amber-soft);
   border-color: var(--amber-border);
@@ -1785,10 +1825,15 @@ html[data-viewport="ipad"] .composer-tools-left {
   color: var(--text-secondary);
   flex-shrink: 0;
 }
+.mode-chip svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
 .mode-chip.orchestrator {
-  background: var(--emerald-soft);
-  border-color: var(--emerald-border);
-  color: #B4FBC2;
+  background: rgba(246, 207, 255, 0.11);
+  border-color: rgba(246, 207, 255, 0.28);
+  color: rgba(246, 207, 255, 0.92);
 }
 .mode-chip.plan {
   background: var(--amber-soft);
@@ -2427,6 +2472,11 @@ html[data-surface="bento"] .session-item.is-selected {
   flex-shrink: 0;
   white-space: nowrap;
 }
+.orch-badge svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
 .orch-badge.blocked {
   background: var(--amber-soft);
   border-color: var(--amber-border);
@@ -2904,7 +2954,7 @@ html[data-surface="bento"] .session-item.is-selected {
 }
 
 /* ==========================================================================
-   MONOCODE NATIVE COMPOSER LEDGE SYSTEM (ChangesShelf + Subagent + Context + /btw)
+   MONOCODE NATIVE COMPOSER LEDGE SYSTEM (ChangesShelf + Subagent + Context)
    ========================================================================== */
 .mc-ledge-bar {
   margin: 0 2px;
@@ -2985,13 +3035,6 @@ html[data-surface="bento"] .session-item.is-selected {
 }
 .diff-sq.add { background: var(--mc-diff-add); }
 .diff-sq.del { background: var(--mc-diff-del); }
-
-.mc-btw-pill {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 0 8px;
-}
 
 /* Docked ChangesShelf Card above Composer (changes_shelf.rs + docs/screenshot.jpg) */
 .changes-shelf-card {
@@ -3164,139 +3207,6 @@ html[data-surface="bento"] .session-item.is-selected {
 }
 .ctx-cache-ttl.warn {
   color: var(--amber);
-}
-
-/* Sleek MonoCode /btw Side-Question Floating Sheet (btw.rs) */
-.btw-overlay-backdrop {
-  position: absolute;
-  inset: 0;
-  z-index: 40;
-  background: rgba(4, 5, 9, 0.56);
-  backdrop-filter: blur(5px);
-  -webkit-backdrop-filter: blur(5px);
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  padding: 50px 8px 8px;
-  animation: fadeSlideUp 0.2s var(--ease-spring);
-}
-.btw-sheet {
-  width: 100%;
-  max-height: 76%;
-  border-radius: 20px;
-  background: rgba(14, 16, 21, 0.98);
-  border: 1px solid rgba(235, 235, 235, 0.13);
-  box-shadow: var(--glass-specular), 0 24px 60px rgba(0, 0, 0, 0.78);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.btw-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 9px 10px;
-  border-bottom: 1px solid rgba(235, 235, 235, 0.08);
-  background: var(--mc-ink-03);
-  flex-shrink: 0;
-}
-.btw-header-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1;
-}
-.btw-tag {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--mc-ink);
-  padding: 3px 7px;
-  border-radius: 7px;
-  background: var(--mc-ink-10);
-  flex-shrink: 0;
-}
-.btw-tab-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 7px;
-  background: var(--mc-ink-06);
-  font-size: 11.5px;
-  color: var(--mc-ink);
-  min-width: 0;
-  overflow: hidden;
-}
-.btw-tab-chip span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.btw-header-right {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-.btw-model-chip {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 999px;
-  background: var(--mc-ink-06);
-  border: 1px solid var(--mc-ink-10);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  font-weight: 550;
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-.btw-model-chip:hover {
-  background: var(--mc-ink-10);
-  color: var(--mc-ink);
-}
-.btw-subnote {
-  padding: 6px 12px 2px;
-  font-size: 11px;
-  color: var(--text-faint);
-  flex-shrink: 0;
-}
-.btw-stream {
-  flex: 1;
-  min-height: 110px;
-  overflow-y: auto;
-  padding: 8px 12px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.btw-input-bar {
-  padding: 8px 10px;
-  border-top: 1px solid rgba(235, 235, 235, 0.08);
-  background: var(--mc-ink-03);
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-shrink: 0;
-}
-.btw-input {
-  flex: 1;
-  min-width: 0;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 10px;
-  background: rgba(7, 8, 10, 0.72);
-  border: 1px solid var(--mc-ink-09);
-  font-size: 12.5px;
-  color: var(--mc-ink);
-}
-.btw-input::placeholder {
-  color: var(--text-faint);
 }
 
 /* Interactive Approval Card */
@@ -4614,9 +4524,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   width: 34px;
   height: 34px;
   border-radius: 50%;
-  background: rgba(24, 230, 66, 0.13);
-  border: 1px solid rgba(24, 230, 66, 0.24);
-  color: var(--emerald);
+  background: rgba(246, 207, 255, 0.11);
+  border: 1px solid rgba(246, 207, 255, 0.28);
+  color: rgba(246, 207, 255, 0.92);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -5674,10 +5584,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
             <div class="wb-control-row">
               <div class="wb-control-title">MonoCode Native Shelves</div>
               <div class="wb-nav-grid">
-                <button id="wbOpenBtwBtn" class="wb-nav-btn span-2 pressable" type="button">
-                  <span>Open /btw Sheet</span>
-                  <span class="wb-badge emerald">btw</span>
-                </button>
                 <button id="wbToggleChangesShelfBtn" class="wb-nav-btn span-2 pressable" type="button">
                   <span>Toggle Changes Shelf</span>
                   <span class="wb-badge emerald">+184</span>
@@ -5799,15 +5705,18 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   }
 
   const ICONS = {
-    menu: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h11M2.5 8h8.5M2.5 11.5h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
-    settings: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M7.12 3.38 L7.31 1.79 L8.69 1.79 L8.88 3.38 L10.64 4.11 L11.91 3.12 L12.88 4.09 L11.89 5.36 L12.62 7.12 L14.21 7.31 L14.21 8.69 L12.62 8.88 L11.89 10.64 L12.88 11.91 L11.91 12.88 L10.64 11.89 L8.88 12.62 L8.69 14.21 L7.31 14.21 L7.12 12.62 L5.36 11.89 L4.09 12.88 L3.12 11.91 L4.11 10.64 L3.38 8.88 L1.79 8.69 L1.79 7.31 L3.38 7.12 L4.11 5.36 L3.12 4.09 L4.09 3.12 L5.36 4.11 Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="8" r="2.05" stroke="currentColor" stroke-width="1.25"/></svg>`,
+    panelLeft: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M11 3H13C16.7712 3 18.6569 3 19.8284 4.17157C21 5.34315 21 7.22876 21 11V13C21 16.7712 21 18.6569 19.8284 19.8284C18.6569 21 16.7712 21 13 21H11C7.22876 21 5.34315 21 4.17157 19.8284C3 18.6569 3 16.7712 3 13V11C3 7.22876 3 5.34315 4.17157 4.17157C5.34315 3 7.22876 3 11 3Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75"/><path d="M8.5 8L8.5 16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75"/></svg>`,
+    segNew: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M16.4249 4.60509L17.4149 3.6151C18.2351 2.79497 19.5648 2.79497 20.3849 3.6151C21.205 4.43524 21.205 5.76493 20.3849 6.58507L19.3949 7.57506M16.4249 4.60509L9.76558 11.2644C9.25807 11.772 8.89804 12.4078 8.72397 13.1041L8 16L10.8959 15.276C11.5922 15.102 12.228 14.7419 12.7356 14.2344L19.3949 7.57506M16.4249 4.60509L19.3949 7.57506" stroke="currentColor" stroke-linejoin="round" stroke-width="1.8"/><path d="M18.9999 13.5C18.9999 16.7875 18.9999 18.4312 18.092 19.5376C17.9258 19.7401 17.7401 19.9258 17.5375 20.092C16.4312 21 14.7874 21 11.4999 21H11C7.22876 21 5.34316 21 4.17159 19.8284C3.00003 18.6569 3 16.7712 3 13V12.5C3 9.21252 3 7.56879 3.90794 6.46244C4.07417 6.2599 4.2599 6.07417 4.46244 5.90794C5.56879 5 7.21252 5 10.5 5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/></svg>`,
+    segSessions: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M8 5.5L20 5.5" stroke="currentColor" stroke-linecap="round" stroke-width="1.85"/><path d="M8 12.5L20 12.5" stroke="currentColor" stroke-linecap="round" stroke-width="1.85"/><path d="M8 19.5L20 19.5" stroke="currentColor" stroke-linecap="round" stroke-width="1.85"/><circle cx="4.25" cy="5.5" r="1.15" fill="currentColor"/><circle cx="4.25" cy="12.5" r="1.15" fill="currentColor"/><circle cx="4.25" cy="19.5" r="1.15" fill="currentColor"/></svg>`,
+    segChanges: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M5.9925 12V18M9 14.9925L3 14.9925" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/><path d="M3 22H9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/><path d="M13 22C16.7712 22 18.6569 22 19.8284 20.8284C21 19.6569 21 17.7712 21 14V10.6569C21 9.83935 21 9.4306 20.8478 9.06306C20.6955 8.69552 20.4065 8.40649 19.8284 7.82843L15.0919 3.09188C14.593 2.593 14.3436 2.34355 14.0345 2.19575C13.9702 2.165 13.9044 2.13772 13.8372 2.11401C13.5141 2 13.1614 2 12.4558 2C9.21082 2 7.58831 2 6.48933 2.88607C6.26732 3.06508 6.06508 3.26731 5.88608 3.48933C5.14374 4.41003 5.02332 5.69818 5.00378 8M14 2.5V3C14 5.82843 14 7.24264 14.8787 8.12132C15.7574 9 17.1716 9 20 9H20.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/></svg>`,
+    settings: `<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M7.12 3.38 L7.31 1.79 L8.69 1.79 L8.88 3.38 L10.64 4.11 L11.91 3.12 L12.88 4.09 L11.89 5.36 L12.62 7.12 L14.21 7.31 L14.21 8.69 L12.62 8.88 L11.89 10.64 L12.88 11.91 L11.91 12.88 L10.64 11.89 L8.88 12.62 L8.69 14.21 L7.31 14.21 L7.12 12.62 L5.36 11.89 L4.09 12.88 L3.12 11.91 L4.11 10.64 L3.38 8.88 L1.79 8.69 L1.79 7.31 L3.38 7.12 L4.11 5.36 L3.12 4.09 L4.09 3.12 L5.36 4.11 Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="8" r="2.05" stroke="currentColor" stroke-width="1.25"/></svg>`,
     back: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     branch: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="4.5" cy="3.5" r="1.7" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="5.5" r="1.7" stroke="currentColor" stroke-width="1.4"/><circle cx="4.5" cy="12.5" r="1.7" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 5.2v5.6M11.5 7.2c0 2.5-7 1.3-7 3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
     plus: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>`,
     minus: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3.5 8h9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>`,
     mic: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="5.6" y="2" width="4.8" height="7.6" rx="2.4" stroke="currentColor" stroke-width="1.45"/><path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2V14.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>`,
     send: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 12.5V3.5M4.3 7.2L8 3.5l3.7 3.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-    agents: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="4" cy="4.2" r="1.8" stroke="currentColor" stroke-width="1.35"/><circle cx="12" cy="4.2" r="1.8" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35"/><path d="M5.4 5.6L7.1 10.4M10.6 5.6L8.9 10.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
+    agents: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M9 4.5C5.50442 5.70104 3 8.94175 3 12.7511C3 13.9579 3.25134 15.1076 3.70591 16.1534M15 4.5C18.4956 5.70104 21 8.94175 21 12.7511C21 13.7736 20.8195 14.7552 20.4879 15.6674M16.5 20.3296C15.1762 21.074 13.6393 21.5 12 21.5C10.3607 21.5 8.82378 21.074 7.5 20.3296" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/><path d="M15 5C15 6.65685 13.6569 8 12 8C10.3431 8 9 6.65685 9 5C9 3.34315 10.3431 2 12 2C13.6569 2 15 3.34315 15 5Z" stroke="currentColor" stroke-width="1.85"/><circle cx="5" cy="19" r="3" stroke="currentColor" stroke-width="1.85"/><circle cx="19" cy="19" r="3" stroke="currentColor" stroke-width="1.85"/></svg>`,
     changes: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4.5 2.5h5.2L13 5.8v7.7a1 1 0 0 1-1 1H4.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.35"/><path d="M6.2 8.2h3.6M8 6.4V10M6.2 11.7h3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
     dots: `<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.5" cy="8" r="1.25"/></svg>`,
     chevUp: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 10l4-4 4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
@@ -5989,55 +5898,103 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     return `Cache expires in ${m}m ${String(s).padStart(2, "0")}s`;
   }
 
-  // Authentic MonoCode AsciiField.tsx top-fading wave field renderer (zero overflow canvas)
-  function drawHomeAsciiField() {
+  // Authentic MonoCode AsciiField.tsx top-fading animated interfering-wave renderer (~15fps, single managed rAF loop)
+  let asciiRafId = null;
+  let asciiStartTs = 0;
+  let asciiLastDrawTs = 0;
+
+  function stopHomeAsciiLoop() {
+    if (asciiRafId !== null) {
+      cancelAnimationFrame(asciiRafId);
+      asciiRafId = null;
+    }
+  }
+
+  function drawHomeAsciiField(t = 1.8) {
     const canvas = document.getElementById("homeAsciiCanvas");
-    if (!canvas) return;
+    if (!canvas) return false;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    if (rect.width <= 0 || rect.height <= 0) return false;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    if (!ctx) return false;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, rect.width, rect.height);
 
-    const RAMP = " .·:-=+*";
-    const HUES = ["#D5DCE6", "#A6B5CA", "#8B9CB8", "#B4C2D6", "#98B8B0"];
+    const RAMP = " .·:-=+*#%@";
+    const HUES = ["#8EB8F8", "#B794F6", "#D2A8E8", "#C8D6E8", "#74E2B8"];
     const fontSize = 10;
     const lineHeight = 12;
-    const charWidth = 6.2;
-    const cols = Math.floor(rect.width / charWidth);
+    const charWidth = 6.02;
+    const cols = Math.ceil(rect.width / charWidth);
     const rows = Math.ceil(rect.height / lineHeight);
     const cx = cols / 2;
     const cy = -rows * 0.1;
-    const t = 1.8;
 
-    ctx.font = `${fontSize}px "SF Mono", Menlo, Monaco, Consolas, monospace`;
+    ctx.font = `500 ${fontSize}px "SF Mono", Menlo, Monaco, Consolas, monospace`;
     ctx.textBaseline = "top";
 
     for (let y = 0; y < rows; y++) {
-      const fade = Math.pow(1 - y / Math.max(1, rows), 1.55);
-      if (fade <= 0.02) continue;
+      const fade = Math.pow(1 - y / Math.max(1, rows), 1.5);
+      if (fade <= 0.025) continue;
       for (let x = 0; x < cols; x++) {
         const dx = x - cx;
         const dy = (y - cy) * 2;
         const wave =
-          Math.sin(x * 0.11 + t * 0.6) +
-          Math.sin(y * 0.23 - t * 0.45) +
-          Math.sin((x + y * 2) * 0.07 + t * 0.3) +
-          Math.sin(Math.sqrt(dx * dx + dy * dy) * 0.16 - t * 0.9) +
-          Math.sin(x * 0.42 - y * 0.6 + t * 1.3) * 0.6;
-        const level = Math.pow(Math.max(0, (wave + 4.6) / 9.2), 1.35) * fade;
+          Math.sin(x * 0.11 + t * 0.65) +
+          Math.sin(y * 0.23 - t * 0.48) +
+          Math.sin((x + y * 2) * 0.07 + t * 0.34) +
+          Math.sin(Math.sqrt(dx * dx + dy * dy) * 0.16 - t * 0.92) +
+          Math.sin(x * 0.42 - y * 0.6 + t * 1.32) * 0.6;
+        const level = Math.pow(Math.max(0, (wave + 4.6) / 9.2), 1.32) * fade;
         const charIdx = Math.min(RAMP.length - 1, Math.floor(level * RAMP.length));
         const ch = RAMP[charIdx];
         if (ch === " ") continue;
-        const sweep = ((x * 0.012 + y * 0.025 + wave * 0.05 - t * 0.04) % 1 + 1) % 1;
+        const sweep = ((x * 0.012 + y * 0.025 + wave * 0.055 - t * 0.05) % 1 + 1) % 1;
         ctx.fillStyle = HUES[Math.floor(sweep * HUES.length)];
         ctx.fillText(ch, x * charWidth, y * lineHeight);
       }
     }
+    return true;
+  }
+
+  function startHomeAsciiLoop() {
+    stopHomeAsciiLoop();
+    if (state.screen !== "home") return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      drawHomeAsciiField(1.8);
+      return;
+    }
+    if (!asciiStartTs) {
+      asciiStartTs = performance.now() - 1800;
+    }
+    const now0 = performance.now();
+    drawHomeAsciiField((now0 - asciiStartTs) / 1000);
+    asciiLastDrawTs = now0;
+
+    const tick = (now) => {
+      if (state.screen !== "home" || !document.getElementById("homeAsciiCanvas")) {
+        asciiRafId = null;
+        return;
+      }
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        drawHomeAsciiField(1.8);
+        asciiRafId = null;
+        return;
+      }
+      if (now - asciiLastDrawTs >= 66) {
+        asciiLastDrawTs = now;
+        drawHomeAsciiField((now - asciiStartTs) / 1000);
+      }
+      asciiRafId = requestAnimationFrame(tick);
+    };
+    asciiRafId = requestAnimationFrame(tick);
   }
 
   /* ========================================================================
@@ -6194,7 +6151,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       drawerOpen: false,
       activeSheet: null, // null | agents | models | diff | commit | settings | monoProfile | monoDoc
       popover: null, // null | worktree | attach | siblings | txMore | drawerHost | newMono
-      transcriptLedge: null, // Rule of One: null | changes | context | btw | slash | quickModels
+      transcriptLedge: null, // Rule of One: null | changes | context | slash | quickModels
 
       // MonoCode Native telemetry & controls
       shelfStatus: "active", // active | kept | undone
@@ -6205,23 +6162,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       cacheHitSession: 68,
       cacheExpiresSec: 252, // 4m 12s live ticking countdown
       subagentElapsedSec: 74, // 1m 14s live ticking clock
-
-      // /btw isolated side-question threads (btw.rs)
-      btwModel: "Haiku 5", // Haiku 5 | Gemini 4 Flash
-      btwDraft: "",
-      btwStreaming: false,
-      btwActiveId: "btw-1",
-      btwThreads: [
-        {
-          id: "btw-1",
-          title: "Why inline UsageDeck?",
-          status: "completed",
-          messages: [
-            { role: "user", text: "Why embed UsageDeck inside the Model Command Deck instead of a separate page?" },
-            { role: "assistant", text: "Accounts and 5-hour/Weekly quotas sit right next to model selection and reasoning effort, so switching providers or accounts takes one tap without leaving the sheet." },
-          ],
-        },
-      ],
 
       // Reference A/B toggles
       surface: "frameless", // frameless | bento
@@ -6866,7 +6806,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   const BRAILLE_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
   const SLASH_COMMANDS = [
-    { cmd: "/btw", title: "Side question", desc: "Isolated thread", hint: "isolated" },
     { cmd: "/plan", title: "Plan mode", desc: "Plan before edits", hint: "mode" },
     { cmd: "/compact", title: "Compact context", desc: "Free context window", hint: "context" },
     { cmd: "/review", title: "Review changes", desc: "Open 4 changed files", hint: "diff" },
@@ -6887,21 +6826,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     state.composerDraft = "";
     state.transcriptLedge = null;
     state.popover = null;
-    if (cmd === "/btw") {
-      if (state.screen !== "transcript") {
-        state.prevScreen = state.screen;
-        state.screen = "transcript";
-      }
-      state.activeSheet = null;
-      state.composerExpanded = false;
-      state.transcriptLedge = "btw";
-      renderAll();
-      setTimeout(() => {
-        const inp = document.getElementById("btwInput");
-        if (inp) inp.focus();
-      }, 30);
-      return;
-    }
     if (cmd === "/plan") {
       state.composerMode = "plan";
       showToast("Plan mode enabled", "amber");
@@ -6926,62 +6850,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       showToast("Opened Changes shelf");
       renderAll();
     }
-  }
-
-  function sendBtwMessage() {
-    const text = state.btwDraft.trim();
-    if (!text || state.btwStreaming) return;
-    if (state.hostMode === "offline") {
-      showToast("Reconnect host to ask /btw", "crimson");
-      return;
-    }
-    let thread = state.btwThreads.find((t) => t.id === state.btwActiveId);
-    if (!thread) {
-      thread = state.btwThreads[0];
-      state.btwActiveId = thread.id;
-    }
-    if (thread.messages.length === 0) {
-      thread.title = text.length > 26 ? text.slice(0, 26).trim() + "…" : text;
-    }
-    thread.messages.push({ role: "user", text });
-    const reply = {
-      role: "assistant",
-      streaming: true,
-      spinnerIdx: 0,
-      text: "",
-    };
-    thread.messages.push(reply);
-    thread.status = "running";
-    state.btwDraft = "";
-    state.btwStreaming = true;
-    renderContentPane();
-
-    const fullAnswer = `Answered via ${state.btwModel} without touching the main turn: the current branch (${state.branch}) keeps all 4 modified files cleanly staged for review while leaving your lead turn uninterrupted.`;
-    const chunks = [
-      `Answered via ${state.btwModel} without touching the main turn: `,
-      `the current branch (${state.branch}) keeps all 4 modified files cleanly ready for review `,
-      `while leaving your lead turn uninterrupted.`,
-    ];
-    let step = 0;
-    const tick = setInterval(() => {
-      step++;
-      reply.spinnerIdx = step % BRAILLE_FRAMES.length;
-      if (step <= chunks.length) {
-        reply.text = chunks.slice(0, step).join("");
-        renderContentPane();
-        const sc = document.getElementById("btwStream");
-        if (sc) sc.scrollTop = sc.scrollHeight;
-      } else {
-        clearInterval(tick);
-        reply.streaming = false;
-        reply.text = fullAnswer;
-        thread.status = "completed";
-        state.btwStreaming = false;
-        renderContentPane();
-        const sc = document.getElementById("btwStream");
-        if (sc) sc.scrollTop = sc.scrollHeight;
-      }
-    }, 240);
   }
 
   function navigateTo(screen, opts = {}) {
@@ -7193,10 +7061,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     return `
       <header class="app-header">
         ${showDrawerTrigger ? `
-          <button class="glass-capsule pressable" type="button" data-action="open-drawer" aria-label="Open workspace drawer">
-            ${ICONS.menu}
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:78px">${escapeHtml(proj.name)}</span>
-            <span class="dot-ind ${statusDotClass}"></span>
+          <button class="circle-btn drawer-btn pressable" type="button" data-action="open-drawer" aria-label="Open workspace drawer" title="Workspace drawer">
+            ${ICONS.panelLeft}
+            <span class="drawer-status-dot ${statusDotClass}" aria-hidden="true"></span>
           </button>
         ` : `
           <div class="glass-capsule compact" style="cursor:default">
@@ -7206,18 +7073,20 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
         `}
 
         <nav class="seg-switch" aria-label="Workspace views">
-          <button type="button" class="${activeTab === "home" ? "active" : ""}" data-nav="home">New</button>
-          <button type="button" class="${activeTab === "sessions" ? "active" : ""}" data-nav="sessions">
-            <span>Sessions</span>
+          <button type="button" class="${activeTab === "home" ? "active" : ""}" data-nav="home" aria-label="New session" title="New session">
+            ${ICONS.segNew}
+          </button>
+          <button type="button" class="${activeTab === "sessions" ? "active" : ""}" data-nav="sessions" aria-label="Sessions" title="Sessions">
+            ${ICONS.segSessions}
             ${needsCount > 0 ? `<span class="seg-count amber">${needsCount}</span>` : ""}
           </button>
-          <button type="button" class="${activeTab === "changes" ? "active" : ""}" data-nav="changes">
-            <span>Changes</span>
+          <button type="button" class="${activeTab === "changes" ? "active" : ""}" data-nav="changes" aria-label="Changes" title="Changes">
+            ${ICONS.segChanges}
             ${changedCount > 0 ? `<span class="seg-count">${changedCount}</span>` : ""}
           </button>
         </nav>
 
-        <button class="circle-btn pressable" type="button" data-action="open-settings" aria-label="Settings">
+        <button class="circle-btn pressable" type="button" data-action="open-settings" aria-label="Settings" title="Settings">
           ${ICONS.settings}
         </button>
       </header>
@@ -7322,8 +7191,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     const fullAccess = state.accessMode === "full-access";
     const slashOpen = state.transcriptLedge === "slash";
     const quickModelsOpen = state.transcriptLedge === "quickModels";
-    const ctxRatio = state.contextUsedK / state.contextWindowK;
-    const ctxPct = Math.round(ctxRatio * 100);
     const accessShort = state.accessMode === "full-access"
       ? "Full"
       : state.accessMode === "auto"
@@ -7367,7 +7234,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
 
     return `
       <div class="composer-shell ${expanded ? "expanded" : ""}" id="composerShell">
-        ${state.screen !== "transcript" && state.transcriptLedge === "context" ? renderContextPopover() : ""}
         ${quickModelsOpen ? renderQuickModelTray() : ""}
         ${slashOpen ? `
           <div class="slash-popover" role="listbox" aria-label="Slash commands and skills">
@@ -7404,20 +7270,14 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
 
         ${showContext ? `
           <div class="composer-context-row">
-            <div class="composer-ctx-left" style="min-width:0;overflow:hidden">
+            <div class="composer-ctx-left">
               <span style="display:inline-flex;flex-shrink:0;opacity:0.85">${monocodeMarkSvg(14)}</span>
               <span style="font-family:var(--font-mono);font-size:11px;color:var(--mc-ink);flex-shrink:0">~/${escapeHtml(proj.name)}</span>
               <span style="display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden">${ICONS.branch}<span class="composer-ctx-branch">${escapeHtml(state.branch)}</span></span>
             </div>
-            <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
-              <button class="more-dots-btn pressable" style="width:auto;padding:0 5px;gap:4px;color:var(--text-muted);font-size:10.5px" type="button" data-action="toggle-context-pop" title="Context window: ${ctxPct}%">
-                ${contextRingSvg(ctxRatio, 13)}
-                <span class="tabular">${ctxPct}%</span>
-              </button>
-              <button class="more-dots-btn pressable" type="button" data-action="collapse-composer" title="Collapse composer" aria-label="Collapse composer">
-                ${ICONS.chevDown}
-              </button>
-            </div>
+            <button class="more-dots-btn pressable" type="button" data-action="collapse-composer" title="Collapse composer" aria-label="Collapse composer">
+              ${ICONS.chevDown}
+            </button>
           </div>
         ` : ""}
 
@@ -7478,13 +7338,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
                 ${ICONS.gauge}
                 <span>${escapeHtml(eff.full)}</span>
               </button>
-
-              ${mod.supportsFast ? `
-                <button class="composer-tool-pill pressable ${state.fastMode ? "fast-on" : ""}" type="button" data-action="toggle-fast" title="Toggle Fast mode" aria-label="Toggle Fast mode">
-                  ${ICONS.bolt}
-                  <span>Fast</span>
-                </button>
-              ` : ""}
 
               <button class="composer-tool-pill pressable ${fullAccess ? "access-full" : ""}" type="button" data-action="cycle-access-quick" title="Cycle access level">
                 ${ICONS.lock}
@@ -7558,7 +7411,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     ];
 
     return `
-      <!-- MonoCode Native Top-Fading AsciiField Wave Haze (0..48% height) -->
+      <!-- MonoCode Native Top-Fading Animated AsciiField Wave Backdrop (0..55% height) -->
       <div class="ascii-field-layer" aria-hidden="true">
         <canvas id="homeAsciiCanvas" class="ascii-field-canvas"></canvas>
       </div>
@@ -8060,8 +7913,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
 
         ${renderComposer({ showContext: true, orchestratorActive: isLead && totalAgents > 0 })}
       </div>
-
-      ${state.transcriptLedge === "btw" ? renderBtwFloatingSheet() : ""}
     `;
   }
 
@@ -8069,7 +7920,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     const sum = getTotalChangedSummary();
     const changesOpen = state.transcriptLedge === "changes";
     const contextOpen = state.transcriptLedge === "context";
-    const btwOpen = state.transcriptLedge === "btw";
     const ctxRatio = state.contextUsedK / state.contextWindowK;
     const ctxPct = Math.round(ctxRatio * 100);
 
@@ -8133,11 +7983,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           aria-expanded="${contextOpen}" aria-label="Context and prompt cache meter">
           ${contextRingSvg(ctxRatio, 14)}
           <span class="tabular" style="font-size:11px">${ctxPct}%</span>
-        </button>
-
-        <button class="mc-ledge-pill mc-btw-pill pressable ${btwOpen ? "open" : ""}" type="button" data-action="toggle-btw-sheet"
-          aria-expanded="${btwOpen}" aria-label="Ask isolated side question">
-          <span>btw</span>
         </button>
       </div>
     `;
@@ -8203,67 +8048,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           <div class="ctx-cache-headline tabular">${state.cacheHitLatest}% cache hit</div>
           <div class="ctx-cache-line tabular">Latest turn · ${state.cacheHitSession}% this session</div>
           <div class="ctx-cache-ttl tabular ${ttlWarn ? "warn" : ""}" data-live-clock="cache-ttl">${formatCacheLifetime(state.cacheExpiresSec)}</div>
-        </div>
-      </div>
-    `;
-  }
-
-  function renderBtwFloatingSheet() {
-    const thread = state.btwThreads.find((t) => t.id === state.btwActiveId) || state.btwThreads[0];
-    const hasBtwDraft = state.btwDraft.trim().length > 0;
-    const modelHarness = state.btwModel === "Haiku 5" ? "claude" : "antigravity";
-    return `
-      <div class="btw-overlay-backdrop" id="btwBackdrop">
-        <div class="btw-sheet" role="dialog" aria-label="Side question">
-          <div class="btw-header">
-            <div class="btw-header-left">
-              <span class="btw-tag">/btw</span>
-              <span class="btw-tab-chip">
-                <span class="dot-ind ${thread.status === "running" ? "amber" : "emerald"}" style="width:5.5px;height:5.5px"></span>
-                <span>${escapeHtml(thread.title)}</span>
-              </span>
-            </div>
-            <div class="btw-header-right">
-              <button class="btw-model-chip pressable" type="button" data-action="cycle-btw-model" title="Switch side-question model">
-                ${providerBadgeHtml(modelHarness, 13)}
-                <span>${escapeHtml(state.btwModel)}</span>
-              </button>
-              <button class="more-dots-btn pressable" type="button" data-action="btw-new-thread" title="New side question" aria-label="New side question">
-                ${ICONS.plus}
-              </button>
-              <button class="more-dots-btn pressable" type="button" data-action="close-btw-sheet" title="Fold back into composer" aria-label="Close side question">
-                ${ICONS.chevDown}
-              </button>
-            </div>
-          </div>
-          <div class="btw-subnote">Isolated read-only side thread · won't interrupt the main turn</div>
-          <div id="btwStream" class="btw-stream no-scroll">
-            ${thread.messages.length === 0 ? `
-              <div style="padding:18px 8px;text-align:center;font-size:12px;color:var(--text-faint)">
-                Ask a quick question using a snapshot of this session.
-              </div>
-            ` : thread.messages.map((msg) => {
-              if (msg.role === "user") {
-                return `<div class="user-bubble" style="font-size:12.5px;padding:8px 11px">${escapeHtml(msg.text)}</div>`;
-              }
-              return `
-                <div class="assistant-block" style="font-size:12.5px;line-height:1.5;gap:5px">
-                  <div style="display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--text-muted)">
-                    ${providerBadgeHtml(modelHarness, 13)}
-                    <span>${escapeHtml(state.btwModel)}</span>
-                    ${msg.streaming ? `<span class="mc-spinner">⠋</span>` : ""}
-                  </div>
-                  <div>${escapeHtml(msg.text || "Thinking…")}</div>
-                </div>
-              `;
-            }).join("")}
-          </div>
-          <div class="btw-input-bar">
-            <input id="btwInput" class="btw-input" type="text" placeholder="Ask a side question without interrupting this turn..." value="${escapeHtml(state.btwDraft)}" />
-            <button class="composer-round sm pressable ${hasBtwDraft ? "primary" : ""}" type="button" data-action="btw-send" aria-label="Send side question">
-              ${ICONS.send}
-            </button>
-          </div>
         </div>
       </div>
     `;
@@ -8383,8 +8167,8 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     return `
       <header class="app-header">
         ${showDrawerTrigger ? `
-          <button class="circle-btn sm pressable" type="button" data-action="open-drawer" aria-label="Workspace drawer">
-            ${ICONS.menu}
+          <button class="circle-btn sm drawer-btn pressable" type="button" data-action="open-drawer" aria-label="Workspace drawer">
+            ${ICONS.panelLeft}
           </button>
         ` : `<div style="width:8px"></div>`}
 
@@ -9392,7 +9176,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     lastRenderedScreen = state.screen;
     bindLiveInputs();
     if (state.screen === "home") {
-      requestAnimationFrame(drawHomeAsciiField);
+      startHomeAsciiLoop();
+    } else {
+      stopHomeAsciiLoop();
     }
   }
 
@@ -9578,33 +9364,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           sendComposerMessage();
-        }
-      });
-    }
-
-    const btwInp = document.getElementById("btwInput");
-    if (btwInp) {
-      btwInp.addEventListener("input", (e) => {
-        const had = state.btwDraft.trim().length > 0;
-        state.btwDraft = e.target.value;
-        const hasNow = state.btwDraft.trim().length > 0;
-        if (had !== hasNow) {
-          const pos = e.target.selectionStart;
-          renderContentPane();
-          const nextBtw = document.getElementById("btwInput");
-          if (nextBtw) {
-            nextBtw.focus();
-            nextBtw.setSelectionRange(pos, pos);
-          }
-        }
-      });
-      btwInp.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") {
-          state.transcriptLedge = null;
-          renderContentPane();
-        } else if (e.key === "Enter") {
-          e.preventDefault();
-          sendBtwMessage();
         }
       });
     }
@@ -9843,13 +9602,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
 
     sheetBackdropDown = false;
     drawerBackdropDown = false;
-
-    // Close /btw floating sheet when clicking outside panel
-    if (e.target.id === "btwBackdrop") {
-      state.transcriptLedge = null;
-      renderContentPane();
-      return;
-    }
 
     // Open inline file diff chip inside transcript
     const diffChip = e.target.closest("[data-open-diff]");
@@ -10514,7 +10266,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
         renderActiveSheet();
         break;
 
-      // MonoCode Native Slash Commands, Ledge Shelves, ContextMeter, /btw & UsageStrip
+      // MonoCode Native Slash Commands, Ledge Shelves, ContextMeter & UsageStrip
       case "toggle-slash-pop":
         setTranscriptLedge("slash");
         renderContentPane();
@@ -10556,40 +10308,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       case "toggle-context-pop":
         setTranscriptLedge("context");
         renderContentPane();
-        break;
-      case "toggle-btw-sheet":
-        setTranscriptLedge("btw");
-        renderContentPane();
-        if (state.transcriptLedge === "btw") {
-          setTimeout(() => {
-            const inp = document.getElementById("btwInput");
-            if (inp) inp.focus();
-          }, 30);
-        }
-        break;
-      case "close-btw-sheet":
-        state.transcriptLedge = null;
-        renderContentPane();
-        break;
-      case "cycle-btw-model":
-        state.btwModel = state.btwModel === "Haiku 5" ? "Gemini 4 Flash" : "Haiku 5";
-        showToast(`/btw model: ${state.btwModel}`);
-        renderContentPane();
-        break;
-      case "btw-new-thread": {
-        const nid = "btw-" + Date.now();
-        state.btwThreads.push({ id: nid, title: "New question", status: "draft", messages: [] });
-        state.btwActiveId = nid;
-        state.btwDraft = "";
-        renderContentPane();
-        setTimeout(() => {
-          const inp = document.getElementById("btwInput");
-          if (inp) inp.focus();
-        }, 20);
-        break;
-      }
-      case "btw-send":
-        sendBtwMessage();
         break;
       case "toggle-msg-metrics": {
         const midx = Number(actEl.getAttribute("data-msg-idx"));
@@ -10755,7 +10473,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     if (state.viewport === "ipad") state.drawerOpen = false;
     renderAll();
     if (state.screen === "home") {
-      setTimeout(drawHomeAsciiField, 410);
+      setTimeout(() => {
+        if (state.screen === "home") startHomeAsciiLoop();
+      }, 410);
     }
   });
   document.getElementById("wbHostSeg").addEventListener("click", (e) => {
@@ -10796,17 +10516,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
         uiAgent.step = "Refining UsageDeck tier badges";
       }
     }
-    renderAll();
-  });
-
-  document.getElementById("wbOpenBtwBtn").addEventListener("click", () => {
-    state.activeSessionId = "sess-1";
-    state.activeChildAgentId = null;
-    state.drawerOpen = false;
-    state.activeSheet = null;
-    state.popover = null;
-    state.screen = "transcript";
-    state.transcriptLedge = state.transcriptLedge === "btw" ? null : "btw";
     renderAll();
   });
 
@@ -10856,6 +10565,11 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
 
   // Synchronized MonoCode working clocks (respecting prefers-reduced-motion: reduce)
   const reducedMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  if (typeof reducedMotionMq.addEventListener === "function") {
+    reducedMotionMq.addEventListener("change", () => {
+      if (state.screen === "home") startHomeAsciiLoop();
+    });
+  }
 
   // 1) Exact TerminalSpinner.tsx 80ms synchronized 10-frame braille spinner across all .mc-spinner nodes
   let brailleTick = 0;
@@ -10899,7 +10613,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   const startScreen = params.get("screen");
   if (startScreen && ["home", "sessions", "transcript", "changes", "mono", "drawer", "models", "settings"].includes(startScreen)) {
     navigateTo(startScreen, { openAgentsSheet: pSheet === "agents", keepLedge: Boolean(pLedge) });
-    if (pLedge && ["changes", "context", "btw", "slash", "quickModels"].includes(pLedge)) {
+    if (pLedge && ["changes", "context", "slash", "quickModels"].includes(pLedge)) {
       state.transcriptLedge = pLedge;
       renderAll();
     }
