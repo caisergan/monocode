@@ -214,6 +214,24 @@ impl UsageFooter {
             .is_some_and(|s| !s.windows.is_empty())
             || self.has_banked_resets()
     }
+    /// Whether the chip has meaningful content to show in the strip: either
+    /// usage windows/resets, or a configured isolated Antigravity profile
+    /// (Google Cloud ADC or Gemini API Key) that bills outside consumer quota.
+    pub(crate) fn has_display(&self, cx: &App) -> bool {
+        if self.has_usage() {
+            return true;
+        }
+        if self.kind != Kind::Antigravity
+            || self.key.profile.id == monocode_core::accounts::DEFAULT
+            || self.isolated_antigravity_plan(cx).is_none()
+        {
+            return false;
+        }
+        !self.cache[index(self.kind)]
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.to_ascii_lowercase().contains("cli not found"))
+    }
     pub(crate) fn fetching(&self) -> bool {
         self.cache[index(self.kind)].fetching
     }
@@ -1199,6 +1217,7 @@ mod tests {
                     unavailable: true,
                 }));
                 assert!(footer.login_view(cx));
+                assert!(!footer.has_display(cx));
                 assert_eq!(
                     footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
                     "Not connected"
@@ -1209,7 +1228,7 @@ mod tests {
             .unwrap();
         cx.refresh().unwrap();
 
-        // Isolated Gemini API Key profile -> login_view() is false and non-error billing heading.
+        // Isolated Gemini API Key profile -> login_view() is false, has_display() is true, and non-error billing heading.
         window
             .update(cx, |footer, _, cx| {
                 footer.context(
@@ -1220,11 +1239,13 @@ mod tests {
                     None,
                     cx,
                 );
+                assert!(footer.has_display(cx));
                 footer.cache[index(Kind::Antigravity)].complete(Err(FetchError {
                     message: "Gemini API key profiles bill through Google AI Studio.".into(),
                     unavailable: true,
                 }));
                 assert!(!footer.login_view(cx));
+                assert!(footer.has_display(cx));
                 assert_eq!(
                     footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
                     "Billed via Google AI Studio"
@@ -1235,7 +1256,7 @@ mod tests {
             .unwrap();
         cx.refresh().unwrap();
 
-        // Isolated Google Cloud ADC profile -> login_view() is false and ADC billing heading.
+        // Isolated Google Cloud ADC profile -> login_view() is false, has_display() is true, and ADC billing heading.
         window
             .update(cx, |footer, _, cx| {
                 footer.context(
@@ -1246,20 +1267,23 @@ mod tests {
                     None,
                     cx,
                 );
+                assert!(footer.has_display(cx));
                 footer.cache[index(Kind::Antigravity)].complete(Err(FetchError {
                     message: "No Antigravity quota.".into(),
                     unavailable: true,
                 }));
                 assert!(!footer.login_view(cx));
+                assert!(footer.has_display(cx));
                 assert_eq!(
                     footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
                     "Billed via Google Cloud ADC"
                 );
-                // Missing agy CLI and transient timeout must NOT masquerade as Google Cloud ADC ready.
+                // Missing agy CLI must NOT keep chip displayed or masquerade as Google Cloud ADC ready.
                 footer.cache[index(Kind::Antigravity)].complete(Err(FetchError {
                     message: "Antigravity CLI not found".into(),
                     unavailable: true,
                 }));
+                assert!(!footer.has_display(cx));
                 assert_eq!(
                     footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
                     "Not connected"

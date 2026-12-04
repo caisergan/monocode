@@ -34,7 +34,15 @@ pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, 
         profile,
     )
     .map_err(map_cli_error)?;
-    let mut snapshot = parse(&output)?;
+    let mut snapshot = match parse(&output) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            if profile.id != crate::accounts::DEFAULT && err.unavailable {
+                let _ = crate::accounts::antigravity::fetch_tier(profile);
+            }
+            return Err(err);
+        }
+    };
     let tier = crate::accounts::antigravity::fetch_tier(profile);
     snapshot.identity = if profile.id == crate::accounts::DEFAULT {
         Some(crate::accounts::Identity {
@@ -503,5 +511,150 @@ elif sys.argv[1:] == ['acp']:
             Some("Google Account")
         );
         assert_eq!(fallback.groups.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adc_profile_probes_acp_tier_even_when_usage_returns_no_quota_buckets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::accounts::antigravity::lock_antigravity_binary_test();
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(v) = &self.1 {
+                        std::env::set_var(self.0, v);
+                    } else {
+                        std::env::remove_var(self.0);
+                    }
+                }
+            }
+        }
+        struct TierGuard(crate::accounts::Profile);
+        impl Drop for TierGuard {
+            fn drop(&mut self) {
+                crate::accounts::antigravity::invalidate_tier(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let adc_file = dir.path().join("adc.json");
+        std::fs::write(
+            &adc_file,
+            r#"{"type":"authorized_user","quota_project_id":"enterprise-proj"}"#,
+        )
+        .unwrap();
+        let profile = crate::accounts::Profile::new("usage-adc-no-quota", dir.path());
+        crate::accounts::antigravity::save_profile(
+            &profile,
+            &crate::accounts::antigravity::AntigravityProfileInput::Adc {
+                credentials_path: adc_file.to_string_lossy().into_owned(),
+                quota_project: None,
+                location: Some("us-central1".into()),
+            },
+        )
+        .unwrap();
+        let _adc_tier_guard = TierGuard(profile.clone());
+        let _default_tier_guard = TierGuard(crate::accounts::Profile::default());
+        crate::accounts::antigravity::invalidate_tier(&profile);
+        crate::accounts::antigravity::invalidate_tier(&crate::accounts::Profile::default());
+
+        let fake_agy = dir.path().join("agy");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] == ['-p', '/usage', '--output-format', 'json']:
+    if os.environ.get('EMPTY_USAGE_OUTPUT') == '1':
+        sys.exit(0)
+    print(json.dumps({{
+        'response': 'No quota buckets for GCP ADC.',
+        'command': {{'name': 'usage', 'data': {{'groups': []}}}}
+    }}))
+elif sys.argv[1:] == ['acp']:
+    assert os.environ.get('AGY_ADC_AUTH') == 'true'
+    assert os.environ.get('GOOGLE_APPLICATION_CREDENTIALS') == {:?}
+    for line in sys.stdin:
+        req = json.loads(line)
+        rid = req.get('id')
+        m = req.get('method')
+        if m == 'initialize':
+            print(json.dumps({{'jsonrpc': '2.0', 'id': rid, 'result': {{'protocolVersion': 1}}}}), flush=True)
+        elif m == 'session/new':
+            print(json.dumps({{
+                'jsonrpc': '2.0',
+                'id': rid,
+                'result': {{
+                    'sessionId': 'adc-tier-probe-1',
+                    '_meta': {{
+                        'antigravity': {{
+                            'tier': {{
+                                'name': 'Gemini Enterprise Plus',
+                                'id': 'gemini-enterprise-plus'
+                            }}
+                        }}
+                    }}
+                }}
+            }}), flush=True)
+        elif m == 'session/close':
+            print(json.dumps({{'jsonrpc': '2.0', 'id': rid, 'result': {{}}}}), flush=True)
+            break
+"#,
+                adc_file.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _bin_guard = EnvGuard(
+            "MONOCODE_ANTIGRAVITY_BINARY",
+            std::env::var_os("MONOCODE_ANTIGRAVITY_BINARY"),
+        );
+        let _empty_guard = EnvGuard(
+            "EMPTY_USAGE_OUTPUT",
+            std::env::var_os("EMPTY_USAGE_OUTPUT"),
+        );
+        unsafe {
+            std::env::set_var("MONOCODE_ANTIGRAVITY_BINARY", &fake_agy);
+            std::env::remove_var("EMPTY_USAGE_OUTPUT");
+        }
+
+        // 1. Quota-unavailable JSON on an isolated ADC profile still probes ACP tier.
+        let err = fetch_for(&profile).unwrap_err();
+        assert!(err.unavailable);
+        assert_eq!(err.message, "No quota buckets for GCP ADC.");
+        assert_eq!(
+            crate::accounts::antigravity::cached_tier(&profile).as_deref(),
+            Some("Gemini Enterprise Plus")
+        );
+        assert_eq!(
+            profile
+                .identity(Kind::Antigravity)
+                .and_then(|identity| identity.plan)
+                .as_deref(),
+            Some("Gemini Enterprise Plus")
+        );
+
+        // 2. Non-unavailable parse failure (empty output) does not probe ACP tier.
+        crate::accounts::antigravity::invalidate_tier(&profile);
+        unsafe {
+            std::env::set_var("EMPTY_USAGE_OUTPUT", "1");
+        }
+        let err = fetch_for(&profile).unwrap_err();
+        assert!(!err.unavailable);
+        assert_eq!(crate::accounts::antigravity::cached_tier(&profile), None);
+
+        // 3. Signed-out / quota-unavailable default profile does not probe ACP tier.
+        unsafe {
+            std::env::remove_var("EMPTY_USAGE_OUTPUT");
+        }
+        let err = fetch_for(&crate::accounts::Profile::default()).unwrap_err();
+        assert!(err.unavailable);
+        assert_eq!(
+            crate::accounts::antigravity::cached_tier(&crate::accounts::Profile::default()),
+            None
+        );
     }
 }

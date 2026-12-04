@@ -17,7 +17,7 @@ impl SettingsView {
                 for kind in monocode_core::accounts::PROVIDERS {
                     center.load_provider(kind, false, cx);
                 }
-                center.settings_rows(cx)
+                center.settings_rows(&self.ctx.cwd, cx)
             })
         } else {
             vec![note("Provider accounts load with the workspace.")]
