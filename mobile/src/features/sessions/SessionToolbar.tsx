@@ -7,6 +7,7 @@ import {
   Modal,
   Platform,
   Pressable,
+  StyleSheet,
   Text,
   TextInput,
   View,
@@ -16,6 +17,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import type {
   OrchestrationInfo,
+  SessionDiffTotals,
   SessionSummary,
 } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
@@ -35,6 +37,7 @@ import { confirmStopLeadAndAgents } from "./confirmStopLead";
 import { useSessionActions } from "./useSessionActions";
 
 const ORCHESTRATOR_MARK = require("../../../assets/images/orchestrator-mark.png");
+const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
 
 const failed = (title: string) => (reason: unknown) =>
   Alert.alert(title, reason instanceof Error ? reason.message : String(reason));
@@ -69,17 +72,20 @@ export type ChildAgentActions = {
 /**
  * A session's title on the left of the stack's header, beside the back button
  * rather than centred: its title over its project and branch (or a tappable
- * parent-lead lineage pill on child agent chats), each cut short before the
- * buttons on the right.
+ * `#F6CFFF`-tinted parent-lead lineage pill on child agent chats), each cut
+ * short before the buttons on the right.
  */
 export function SessionTitle({
   title,
   subtitle,
+  diffTotals,
   lineage,
   onClose,
 }: {
   title: string;
   subtitle: string;
+  /** Optional per-session diffstat rendered beside subtitle in tabular `#00D492`/`#FF6467`. */
+  diffTotals?: Pick<SessionDiffTotals, "additions" | "deletions"> | null;
   /** Child agent lineage trigger — replaces the muted subtitle with a tappable lead pill. */
   lineage?: SessionLineage;
   /** Presented as a sheet: a close button before the title, in place of back. */
@@ -98,6 +104,9 @@ export function SessionTitle({
     ),
     80,
   );
+  const orchFg = colors.orchFg ?? colors.accent;
+  const showDiffTotals =
+    !!diffTotals && (diffTotals.additions > 0 || diffTotals.deletions > 0);
   const lineagePill = lineage ? (
     <Pressable
       accessibilityRole="button"
@@ -106,7 +115,7 @@ export function SessionTitle({
       onPress={lineage.onPress}
       style={({ pressed }) => [styles.lineagePill, pressed && styles.pressed]}
     >
-      <Icon name="share" size={12} color={colors.accent} />
+      <Icon name="share" size={12} color={orchFg} />
       <Text
         style={styles.lineageLabel}
         numberOfLines={1}
@@ -121,23 +130,36 @@ export function SessionTitle({
           style={styles.lineageCautionDot}
         />
       ) : null}
-      <Icon name="chevronDown" size={12} color={colors.accent} />
+      <Icon name="chevronDown" size={12} color={orchFg} />
     </Pressable>
   ) : null;
 
-  if (Platform.OS === "android")
+  const subtitleNode = showDiffTotals && diffTotals ? (
+    <View style={styles.metaRow}>
+      <Text style={styles.meta} numberOfLines={1} ellipsizeMode="middle">
+        {subtitle}
+      </Text>
+      <View style={styles.diffInline}>
+        <Text style={styles.diffAdd}>+{diffTotals.additions}</Text>
+        <Text style={styles.diffDel}>-{diffTotals.deletions}</Text>
+      </View>
+    </View>
+  ) : (
+    <Text style={styles.meta} numberOfLines={1} ellipsizeMode="middle">
+      {subtitle}
+    </Text>
+  );
+
+  if (Platform.OS === "android") {
     return (
       <View style={styles.androidTitle}>
         <Text style={styles.name} numberOfLines={1} ellipsizeMode="tail">
           {title}
         </Text>
-        {lineagePill ?? (
-          <Text style={styles.meta} numberOfLines={1} ellipsizeMode="middle">
-            {subtitle}
-          </Text>
-        )}
+        {lineagePill ?? subtitleNode}
       </View>
     );
+  }
   return (
     <Stack.Toolbar placement="left">
       {onClose ? (
@@ -152,11 +174,7 @@ export function SessionTitle({
           <Text style={styles.name} numberOfLines={1}>
             {title}
           </Text>
-          {lineagePill ?? (
-            <Text style={styles.meta} numberOfLines={1}>
-              {subtitle}
-            </Text>
-          )}
+          {lineagePill ?? subtitleNode}
         </View>
       </Stack.Toolbar.View>
     </Stack.Toolbar>
@@ -165,9 +183,9 @@ export function SessionTitle({
 
 /**
  * A session's buttons on the right of the stack's header: its changes (or,
- * on orchestrated leads, the sticky in-place Orchestrator mark while Changes
- * moves to the top of the menu); then a menu with the desktop sidebar's
- * actions for it.
+ * on orchestrated leads, the sticky `#F6CFFF`-tinted Orchestrator mark while
+ * Changes moves to the top of the menu); then a menu with the desktop
+ * sidebar's actions for it.
  */
 export function SessionToolbar({
   projectId,
@@ -177,6 +195,8 @@ export function SessionToolbar({
   harness,
   changed,
   diffSummary,
+  additions,
+  deletions,
   hideChanges = false,
   orchestration,
   agentsPanelOpen,
@@ -196,6 +216,10 @@ export function SessionToolbar({
   changed: number;
   /** Compact diff summary shown as Changes subtitle inside the lead's ••• menu. */
   diffSummary?: string;
+  /** Optional addition count for fallback Changes subtitle when diffSummary is omitted. */
+  additions?: number;
+  /** Optional deletion count for fallback Changes subtitle when diffSummary is omitted. */
+  deletions?: number;
   /** Hides git Changes controls (e.g. for project-independent Chats sessions). */
   hideChanges?: boolean;
   /** Orchestration info when this session is a lead; swaps Changes in place for Agents. */
@@ -235,15 +259,19 @@ export function SessionToolbar({
   const agentsA11y = blockedLabel
     ? `Agents, ${agentsLabel}, ${blockedLabel}`
     : `Agents, ${agentsLabel}`;
+  const hasDiffCounts = (additions ?? 0) > 0 || (deletions ?? 0) > 0;
   const changesSubtitle =
     diffSummary ??
     (changed > 0
-      ? `${changed} ${changed === 1 ? "file" : "files"}`
+      ? hasDiffCounts
+        ? `${changed} ${changed === 1 ? "file" : "files"} · +${additions ?? 0} -${deletions ?? 0}`
+        : `${changed} ${changed === 1 ? "file" : "files"}`
       : "No changes");
   const canStopLeadAndAgents =
     isOrchestratedLead &&
     !!onStopLeadAndAgents &&
     (!!session?.busy || leadHasLiveAgents(orchestration));
+  const orchFg = colors.orchFg ?? colors.content;
 
   const openChanges = () =>
     router.push({
@@ -414,9 +442,12 @@ export function SessionToolbar({
                   : undefined
               }
               onPress={onOpenAgents}
-              style={styles.androidButton}
+              style={[
+                styles.androidButton,
+                agentsPanelOpen && styles.androidOrchActive,
+              ]}
             >
-              <Icon name="share" size={20} color={colors.content} />
+              <Icon name="share" size={20} color={orchFg} />
             </Pressable>
           ) : !hideChanges ? (
             <Pressable
@@ -476,7 +507,9 @@ export function SessionToolbar({
               <Text
                 style={[
                   styles.badgeText,
-                  badgeTone === "caution" && styles.badgeTextDark,
+                  badgeTone === "caution"
+                    ? styles.badgeTextDark
+                    : { color: colors.inverse ?? "#ffffff" },
                 ]}
               >
                 {badgeCount}
@@ -544,7 +577,7 @@ export function SessionToolbar({
         <Stack.Toolbar.Button
           icon={ORCHESTRATOR_MARK}
           iconRenderingMode="template"
-          tintColor={colors.content}
+          tintColor={orchFg}
           selected={agentsPanelOpen}
           accessibilityLabel={agentsA11y}
           accessibilityHint={
@@ -561,7 +594,10 @@ export function SessionToolbar({
               style={{
                 backgroundColor:
                   badgeTone === "caution" ? colors.caution : colors.accent,
-                color: badgeTone === "caution" ? "#000000" : "#ffffff",
+                color:
+                  badgeTone === "caution"
+                    ? "#000000"
+                    : (colors.inverse ?? "#ffffff"),
               }}
             >
               {String(badgeCount)}
@@ -688,6 +724,10 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     justifyContent: "center",
   },
+  androidOrchActive: {
+    backgroundColor: colors.orchFill ?? withAlpha(colors.content, 0.08),
+    borderRadius: 20,
+  },
   badge: {
     position: "absolute",
     top: 0,
@@ -696,11 +736,16 @@ const useStyles = themedStyles((colors) => ({
     height: 20,
     paddingHorizontal: 4,
     borderRadius: 10,
-    backgroundColor: "#ff3b30",
+    backgroundColor: colors.signalCrimson ?? "#FF5454",
     alignItems: "center",
     justifyContent: "center",
   },
-  badgeText: { color: "#ffffff", fontSize: 12, fontWeight: "600" },
+  badgeText: {
+    color: "#ffffff",
+    fontSize: 12,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+  },
   badgeTextDark: { color: "#000000" },
   lineagePill: {
     flexDirection: "row",
@@ -713,12 +758,16 @@ const useStyles = themedStyles((colors) => ({
     paddingRight: 7,
     paddingVertical: 1.5,
     borderRadius: 999,
-    backgroundColor: colors.accent?.startsWith("#")
-      ? withAlpha(colors.accent, 0.14)
-      : colors.fill,
+    backgroundColor:
+      colors.orchFill ??
+      (colors.accent?.startsWith("#")
+        ? withAlpha(colors.accent, 0.14)
+        : colors.fill),
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.orchBorder ?? colors.stroke,
   },
   lineageLabel: {
-    color: colors.accent,
+    color: colors.orchFg ?? colors.accent,
     fontSize: 12.5,
     fontWeight: "500",
     lineHeight: 16,
@@ -742,9 +791,12 @@ const useStyles = themedStyles((colors) => ({
   },
   renameDialog: {
     borderRadius: 20,
+    borderCurve: "continuous",
     padding: 20,
     gap: 16,
     backgroundColor: colors.sheet,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
   },
   renameInput: {
     color: colors.content,
@@ -761,12 +813,39 @@ const useStyles = themedStyles((colors) => ({
     marginLeft: -8,
   },
   name: {
-    color: colors.content,
+    color: colors.inkStrong ?? colors.content,
     fontSize: 17,
     fontWeight: "700",
+  },
+  metaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0,
   },
   meta: {
     color: colors.muted,
     fontSize: 13,
+    flexShrink: 1,
+  },
+  diffInline: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+  diffAdd: {
+    color: colors.additions ?? "#00D492",
+    fontFamily: MONO_FONT,
+    fontSize: 12,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+  },
+  diffDel: {
+    color: colors.deletions ?? "#FF6467",
+    fontFamily: MONO_FONT,
+    fontSize: 12,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
   },
 }));

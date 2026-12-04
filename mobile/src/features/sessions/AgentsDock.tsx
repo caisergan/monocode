@@ -36,8 +36,6 @@ import Animated, {
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
-  withRepeat,
-  withSequence,
   withSpring,
   withTiming,
 } from "react-native-reanimated";
@@ -65,8 +63,15 @@ import {
   useGlassEntrance,
   usePopStyle,
 } from "@/ui/LiquidView";
+import { OrbitalRing } from "@/ui/OrbitalRing";
 import { GLASS_MIN_OPACITY } from "@/ui/SceneFade";
-import { radii, themedStyles, useColors, withAlpha } from "@/ui/theme";
+import {
+  radii,
+  TABULAR_NUMS,
+  themedStyles,
+  useColors,
+  withAlpha,
+} from "@/ui/theme";
 
 import {
   agentCanStop,
@@ -86,6 +91,12 @@ export type AgentsDockProps = {
   requests: readonly AgentRequest[];
   /** True while the lead itself shows an ApprovalCard or QuestionCard. */
   hasLeadBlockingCard?: boolean;
+  /**
+   * When true, suppresses the folded peeking deck, coexistence strip, and
+   * keyboard-up urgent pill (used when ComposerLedge renders the SubagentDock
+   * trigger chips) while keeping AgentsPanelModal and settled handoff active.
+   */
+  hideDeckTrigger?: boolean;
   /** Controlled expanded Half-Screen Panel state (toggled by deck tap or header button). */
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -261,9 +272,17 @@ function driverDotColor(
   driver: OrchestrationDriver | undefined,
   colors: ReturnType<typeof useColors>,
 ): string {
-  if (driver === "host") return colors.additions;
+  if (driver === "host") return colors.signalGreen ?? colors.additions;
   if (driver === "desktop") return colors.accent;
   return colors.caution;
+}
+
+function formatAgentElapsed(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  if (safe < 60) return `${safe}s`;
+  const minutes = Math.floor(safe / 60);
+  const seconds = safe % 60;
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
 /**
@@ -279,6 +298,7 @@ export function AgentsDock({
   orchestration,
   requests,
   hasLeadBlockingCard = false,
+  hideDeckTrigger = false,
   open,
   onOpenChange,
   onOpenAgent,
@@ -375,11 +395,20 @@ export function AgentsDock({
     setLastLiveAgents(liveAgents);
   }
 
-  const showUrgentPill = !open && keyboardUp && needsYou.length > 0;
+  const showUrgentPill =
+    !hideDeckTrigger && !open && keyboardUp && needsYou.length > 0;
   const showCoexistStrip =
-    !open && !keyboardUp && hasLeadBlockingCard && liveAgents.length > 0;
+    !hideDeckTrigger &&
+    !open &&
+    !keyboardUp &&
+    hasLeadBlockingCard &&
+    liveAgents.length > 0;
   const showFullDeck =
-    !open && !keyboardUp && !hasLeadBlockingCard && liveAgents.length > 0;
+    !hideDeckTrigger &&
+    !open &&
+    !keyboardUp &&
+    !hasLeadBlockingCard &&
+    liveAgents.length > 0;
   const showSettledPill =
     !open && !keyboardUp && !hasLeadBlockingCard && liveAgents.length === 0 && !!settled;
 
@@ -501,7 +530,7 @@ function KeyboardUrgentPill({
     <View style={styles.urgentWrap}>
       <LiquidView
         borderRadius={radii.pill}
-        pressedScale={0.985}
+        pressedScale={0.97}
         haptics={false}
         onPress={onPress}
         accessibilityLabel={`${text}. Tap to review agents`}
@@ -550,7 +579,7 @@ function CoexistenceStrip({
     <View style={styles.coexistWrap}>
       <LiquidView
         borderRadius={18}
-        pressedScale={0.985}
+        pressedScale={0.97}
         haptics={false}
         onPress={onPress}
         accessibilityLabel={`${summaryLabel}. Open agents panel`}
@@ -559,7 +588,7 @@ function CoexistenceStrip({
         <Icon
           name="share"
           size={14}
-          color={hasUrgent ? colors.caution : colors.accent}
+          color={hasUrgent ? colors.caution : (colors.orchFg ?? colors.accent)}
         />
         <Text style={styles.coexistText} numberOfLines={1}>
           {needsPart ? (
@@ -684,7 +713,7 @@ function FoldedDeck({
           <View style={[styles.deckCardSlot, styles.deckTopSlot]}>
             <LiquidView
               borderRadius={DECK_RADIUS}
-              pressedScale={0.985}
+              pressedScale={0.97}
               haptics={false}
               onPress={onOpenPanel}
               accessibilityLabel={deckA11y}
@@ -786,7 +815,7 @@ function SettledHandoffPill({
       >
         <LiquidView
           borderRadius={DECK_RADIUS}
-          pressedScale={0.985}
+          pressedScale={0.97}
           haptics={false}
           onPress={onPress}
           accessibilityLabel={`${title}. Open agents panel`}
@@ -893,6 +922,22 @@ function AgentsPanelModal({
   const [actingQuestions, setActingQuestions] = useState<
     Record<string, "answering" | "skipping">
   >({});
+
+  // Single 1Hz clock for running agent rows that report `startedAt`.
+  const hasClockedWorking = useMemo(
+    () =>
+      open &&
+      working.some(
+        (agent) => agent.status === "running" && agent.startedAt != null,
+      ),
+    [open, working],
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!hasClockedWorking) return;
+    const interval = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [hasClockedWorking]);
 
   // Reanimated 4 UI-thread animation & gesture state.
   const prevOpenRef = useRef<boolean>(!animateOnMount && open);
@@ -1394,7 +1439,7 @@ function AgentsPanelModal({
               <View style={styles.panelHeaderRow}>
                 <View style={styles.panelHeaderLeft}>
                   <View style={styles.panelOrchMark}>
-                    <Icon name="share" size={18} color={colors.accent} />
+                    <Icon name="share" size={18} color={colors.orchFg ?? colors.accent} />
                   </View>
                   <View style={styles.panelTitleStack}>
                     <Text style={styles.panelTitle}>Agents</Text>
@@ -1529,6 +1574,7 @@ function AgentsPanelModal({
                       {index > 0 ? <View style={styles.rowDivider} /> : null}
                       <WorkingRow
                         agent={agent}
+                        nowMs={nowMs}
                         connected={connected}
                         stopping={stoppingIds.has(agent.name)}
                         reducedMotion={reducedMotion}
@@ -1620,7 +1666,7 @@ function AgentsPanelModal({
               {/* 5. Empty State */}
               {isEmptyOrchestrator ? (
                 <View style={styles.emptyState}>
-                  <Icon name="share" size={22} color={colors.accent} />
+                  <Icon name="share" size={22} color={colors.orchFg ?? colors.accent} />
                   <Text style={styles.emptyText}>
                     Orchestrator active — no agents spawned yet.
                   </Text>
@@ -1710,37 +1756,16 @@ function AgentAvatar({
 }) {
   const styles = useStyles();
   const colors = useColors();
-  const glow = useSharedValue(0.65);
-
-  useEffect(() => {
-    if (mode !== "working" || reducedMotion) {
-      cancelAnimation(glow);
-      glow.set(0.65);
-      return;
-    }
-    glow.set(
-      withRepeat(
-        withSequence(
-          withTiming(1, { duration: 1100, easing: Easing.inOut(Easing.sin) }),
-          withTiming(0.25, {
-            duration: 1100,
-            easing: Easing.inOut(Easing.sin),
-          }),
-        ),
-        -1,
-      ),
-    );
-    return () => cancelAnimation(glow);
-  }, [mode, reducedMotion, glow]);
-
-  const ringStyle = useAnimatedStyle(() => ({ opacity: glow.get() }));
 
   return (
     <View style={[styles.avatar, mode === "past" && styles.avatarDimmed]}>
       {mode === "working" ? (
-        <Animated.View
-          pointerEvents="none"
-          style={[styles.breathingRing, ringStyle]}
+        <OrbitalRing
+          size={36}
+          strokeWidth={1.5}
+          tone="working"
+          active={!reducedMotion}
+          style={styles.orbitalOverlay}
         />
       ) : null}
       <ProviderLogo harness={harness} size={19} color={colors.content} />
@@ -2075,6 +2100,7 @@ function NeedsYouRow({
 
 function WorkingRow({
   agent,
+  nowMs,
   connected,
   stopping,
   reducedMotion,
@@ -2082,6 +2108,7 @@ function WorkingRow({
   onStop,
 }: {
   agent: AgentEntry;
+  nowMs: number;
   connected: boolean;
   stopping: boolean;
   reducedMotion: boolean;
@@ -2092,12 +2119,16 @@ function WorkingRow({
   const model = agent.modelName || agent.model;
   const sub = workingSubtitleText(agent);
   const stopDisabled = !connected || stopping;
+  const elapsed =
+    agent.status === "running" && agent.startedAt != null
+      ? formatAgentElapsed((nowMs - agent.startedAt) / 1000)
+      : null;
 
   return (
     <View style={styles.rowContainer}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${agent.name}, ${sub}`}
+        accessibilityLabel={`${agent.name}, ${sub}${elapsed ? `, ${elapsed}` : ""}`}
         disabled={!agent.sessionId}
         onPress={onOpen}
         style={({ pressed }) => [styles.rowMain, pressed && styles.rowPressed]}
@@ -2117,6 +2148,7 @@ function WorkingRow({
                 {model}
               </Text>
             ) : null}
+            {elapsed ? <Text style={styles.rowTime}>{elapsed}</Text> : null}
           </View>
           <View style={styles.rowSubRow}>
             <TerminalSpinner style={styles.spinner} />
@@ -2351,6 +2383,7 @@ const useStyles = themedStyles((colors) => ({
     color: colors.content,
     fontSize: 12.5,
     fontWeight: "600",
+    ...TABULAR_NUMS,
   },
   urgentCta: {
     flexDirection: "row",
@@ -2380,6 +2413,7 @@ const useStyles = themedStyles((colors) => ({
     color: colors.content,
     fontSize: 12.5,
     fontWeight: "600",
+    ...TABULAR_NUMS,
   },
   coexistCta: {
     flexDirection: "row",
@@ -2526,8 +2560,8 @@ const useStyles = themedStyles((colors) => ({
   },
   panel: {
     position: "absolute",
-    left: 10,
-    right: 10,
+    left: 12,
+    right: 12,
     borderRadius: PANEL_RADIUS,
     borderCurve: "continuous",
     overflow: "hidden",
@@ -2579,7 +2613,9 @@ const useStyles = themedStyles((colors) => ({
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: withAlpha(colors.accent, 0.14),
+    backgroundColor: colors.orchFill ?? withAlpha(colors.accent, 0.14),
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.orchBorder ?? colors.stroke,
     alignItems: "center",
     justifyContent: "center",
     flexShrink: 0,
@@ -2599,6 +2635,7 @@ const useStyles = themedStyles((colors) => ({
     fontSize: 13,
     lineHeight: 17,
     marginTop: 1,
+    ...TABULAR_NUMS,
   },
   collapseHit: {
     width: 44,
@@ -2656,7 +2693,7 @@ const useStyles = themedStyles((colors) => ({
     height: StyleSheet.hairlineWidth,
     marginLeft: 62,
     marginRight: 16,
-    backgroundColor: colors.stroke,
+    backgroundColor: colors.hairline ?? colors.stroke,
   },
 
   // Rows aligned to 14px left avatar spine & 62px text spine
@@ -2739,7 +2776,7 @@ const useStyles = themedStyles((colors) => ({
     textAlign: "center",
   },
 
-  // 36x36 Avatar disk + breathing ring / amber beacon / outcome badge
+  // 36x36 Avatar disk + orbital ring / amber beacon / outcome badge
   avatar: {
     width: 36,
     height: 36,
@@ -2753,12 +2790,10 @@ const useStyles = themedStyles((colors) => ({
   avatarDimmed: {
     opacity: 0.65,
   },
-  breathingRing: {
-    ...StyleSheet.absoluteFill,
-    borderRadius: 18,
-    borderWidth: 1.5,
-    borderColor: colors.accent,
-    backgroundColor: withAlpha(colors.accent, 0.1),
+  orbitalOverlay: {
+    position: "absolute",
+    top: 0,
+    left: 0,
   },
   cautionBeaconOuter: {
     position: "absolute",
@@ -2999,7 +3034,7 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     justifyContent: "space-between",
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.stroke,
+    borderTopColor: colors.hairline ?? colors.stroke,
   },
   pastToggleLabel: {
     color: colors.muted,
@@ -3038,7 +3073,7 @@ const useStyles = themedStyles((colors) => ({
     paddingHorizontal: 16,
     paddingVertical: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.stroke,
+    borderTopColor: colors.hairline ?? colors.stroke,
   },
   driverDot: {
     width: 7,

@@ -13,7 +13,7 @@ import { Platform, StyleSheet, Text as RNText, View, useWindowDimensions } from 
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import type { TurnMetrics } from "@/features/workspace/types";
-import { themedStyles, withAlpha, useColors } from "@/ui/theme";
+import { radii, themedStyles, withAlpha, useColors } from "@/ui/theme";
 
 import {
   formatClockTime,
@@ -22,16 +22,16 @@ import {
 } from "./transcriptFormat";
 
 const CARD_SHAPE = shapes.roundedRectangle({
-  cornerRadius: 20,
+  cornerRadius: radii.card,
   roundedCornerStyle: "continuous",
 });
 const SECONDARY = foregroundStyle({ type: "hierarchical", style: "secondary" });
 
 /**
  * Native bottom sheet with one turn's token metrics, sized to fit them: its
- * rates, then each token count in full, as rows. Built from
- * SwiftUI views rather than React Native ones, so the sheet can measure the
- * content and rise only as far as it needs.
+ * rates (including cache hit, cache TTL, output speed, duration, list cost),
+ * then each token count in full, styled as an Obsidian `#121318` inset with
+ * `content(0.06)` hairlines and strict tabular numerals.
  */
 export function TurnMetricsSheet({
   isPresented,
@@ -51,15 +51,17 @@ export function TurnMetricsSheet({
   const { highlights, tokens } = turnMetricsSheet(metrics, elapsedMs, outputRate);
   // SwiftUI stacks have no Android view, so Android builds the same sheet
   // from React Native views.
-  if (Platform.OS === "android") return (
-    <AndroidSheet
-      isPresented={isPresented}
-      onDismiss={onDismiss}
-      highlights={highlights}
-      tokens={tokens}
-      completedAt={completedAt}
-    />
-  );
+  if (Platform.OS === "android") {
+    return (
+      <AndroidSheet
+        isPresented={isPresented}
+        onDismiss={onDismiss}
+        highlights={highlights}
+        tokens={tokens}
+        completedAt={completedAt}
+      />
+    );
+  }
   return (
     <BottomSheet
       isPresented={isPresented}
@@ -72,7 +74,7 @@ export function TurnMetricsSheet({
             Turn metrics
           </Text>
           {completedAt != null ? (
-            <Text modifiers={[font({ textStyle: "subheadline" }), SECONDARY]}>
+            <Text modifiers={[font({ textStyle: "subheadline" }), SECONDARY, monospacedDigit()]}>
               {`Finished at ${formatClockTime(completedAt)}`}
             </Text>
           ) : null}
@@ -85,7 +87,7 @@ export function TurnMetricsSheet({
   );
 }
 
-/** Stats as rows in one rounded card, under an optional heading. */
+/** Stats as rows in one rounded Obsidian inset card, under an optional heading. */
 function StatGroup({ title, stats }: { title?: string; stats: MetricStat[] }) {
   const colors = useColors();
   return (
@@ -101,7 +103,12 @@ function StatGroup({ title, stats }: { title?: string; stats: MetricStat[] }) {
           {title}
         </Text>
       ) : null}
-      <VStack spacing={0} modifiers={[background(withAlpha(colors.content, 0.07), CARD_SHAPE)]}>
+      <VStack
+        spacing={0}
+        modifiers={[
+          background(colors.inkFill04 ?? withAlpha(colors.content, 0.04), CARD_SHAPE),
+        ]}
+      >
         {stats.map((stat, index) => (
           <Fragment key={stat.label}>
             {index > 0 ? (
@@ -111,11 +118,7 @@ function StatGroup({ title, stats }: { title?: string; stats: MetricStat[] }) {
               <Text modifiers={[SECONDARY]}>{stat.label}</Text>
               <Spacer />
               <Text modifiers={[font({ weight: "medium" }), monospacedDigit()]}>
-                {stat.unit === "%"
-                  ? `${stat.value}%`
-                  : stat.unit
-                    ? `${stat.value} ${stat.unit}`
-                    : stat.value}
+                {statValue(stat)}
               </Text>
             </HStack>
           </Fragment>
@@ -155,9 +158,13 @@ function AndroidSheet({
       <RNHostView matchContents={{ vertical: true }}>
         <View style={[styles.sheet, { width, paddingBottom: Math.max(bottom, 12) + 12 }]}>
           <View style={styles.header}>
-            <RNText accessibilityRole="header" style={styles.title}>Turn metrics</RNText>
+            <RNText accessibilityRole="header" style={styles.title}>
+              Turn metrics
+            </RNText>
             {completedAt != null ? (
-              <RNText style={styles.subtitle}>{`Finished at ${formatClockTime(completedAt)}`}</RNText>
+              <RNText style={styles.subtitle}>
+                {`Finished at ${formatClockTime(completedAt)}`}
+              </RNText>
             ) : null}
           </View>
           {highlights.length > 0 ? <AndroidStatGroup stats={highlights} /> : null}
@@ -189,15 +196,58 @@ function AndroidStatGroup({ title, stats }: { title?: string; stats: MetricStat[
 }
 
 const useStyles = themedStyles((colors) => ({
-  sheet: { paddingTop: 28, paddingHorizontal: 20, gap: 20 },
+  sheet: {
+    paddingTop: 28,
+    paddingHorizontal: 20,
+    gap: 20,
+    backgroundColor: colors.sheet,
+  },
   header: { gap: 2 },
-  title: { color: colors.content, fontSize: 20, fontWeight: "600" },
-  subtitle: { color: colors.muted, fontSize: 15 },
+  title: {
+    color: colors.inkStrong ?? colors.content,
+    fontSize: 20,
+    fontWeight: "600",
+    letterSpacing: -0.3,
+  },
+  subtitle: {
+    color: colors.muted,
+    fontSize: 14,
+    fontVariant: ["tabular-nums"],
+  },
   group: { gap: 8 },
-  groupTitle: { color: colors.muted, fontSize: 13, fontWeight: "600", paddingLeft: 4 },
-  card: { backgroundColor: withAlpha(colors.content, 0.07), borderRadius: 20, overflow: "hidden" },
-  divider: { height: StyleSheet.hairlineWidth, marginLeft: 16, backgroundColor: withAlpha(colors.content, 0.12) },
-  row: { flexDirection: "row", justifyContent: "space-between", paddingHorizontal: 16, paddingVertical: 13 },
-  label: { color: colors.muted, fontSize: 16 },
-  value: { color: colors.content, fontSize: 16, fontWeight: "500", fontVariant: ["tabular-nums"] },
+  groupTitle: {
+    color: withAlpha(colors.content, 0.45),
+    fontSize: 11.5,
+    fontWeight: "600",
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
+    paddingLeft: 4,
+  },
+  card: {
+    backgroundColor: colors.inkFill03 ?? withAlpha(colors.content, 0.03),
+    borderRadius: radii.card,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
+    overflow: "hidden",
+  },
+  divider: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 16,
+    backgroundColor: colors.hairline ?? withAlpha(colors.content, 0.06),
+  },
+  row: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingHorizontal: 16,
+    paddingVertical: 13,
+  },
+  label: { color: colors.muted, fontSize: 15 },
+  value: {
+    color: colors.inkStrong ?? colors.content,
+    fontSize: 15,
+    fontWeight: "500",
+    fontVariant: ["tabular-nums"],
+  },
 }));

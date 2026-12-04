@@ -21,6 +21,7 @@ import {
   Switch,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
   type LayoutChangeEvent,
   type ListRenderItemInfo,
@@ -47,7 +48,15 @@ import type { Harness } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { Collapsible } from "@/ui/Collapsible";
 import { Icon, type IconName } from "@/ui/Icon";
-import { themedStyles, useColors, withAlpha } from "@/ui/theme";
+import {
+  contentAlpha,
+  radii,
+  themedStyles,
+  useColors,
+  useScheme,
+  withAlpha,
+  type Scheme,
+} from "@/ui/theme";
 
 import { ACCESS_MODES } from "./access";
 import { EffortScrubber, effortWarmTone } from "./EffortScrubber";
@@ -82,6 +91,28 @@ import {
 const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
 /** Search rows drawn at once; each has its own press and star springs. */
 const SEARCH_LIMIT = 60;
+const WIDE_BREAKPOINT = 740;
+const WIDE_SHEET_MAX_WIDTH = 520;
+
+const REDUCE_MOTION_OPT =
+  ReduceMotion?.System !== undefined
+    ? { reduceMotion: ReduceMotion.System }
+    : {};
+
+const useSafeReducedMotion: () => boolean =
+  typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
+const useSafeWindowDimensions: () => { width: number; height: number } =
+  typeof useWindowDimensions === "function"
+    ? useWindowDimensions
+    : () => ({ width: 393, height: 852 });
+
+const safeContentAlpha = (scheme: Scheme, alpha: number): string =>
+  typeof contentAlpha === "function"
+    ? contentAlpha(scheme, alpha)
+    : scheme === "dark"
+      ? `rgba(235, 235, 235, ${alpha})`
+      : `rgba(14, 16, 21, ${alpha})`;
 
 const HARNESS_SHORT_LABELS: Partial<Record<Harness, string>> = {
   claude: "Claude",
@@ -111,11 +142,6 @@ const EMPTY_USAGE_STATE: ProviderUsageState = {
 };
 
 const EMPTY_ACCOUNTS: ModelAccount[] = [];
-const LIST_SEPARATOR_STYLE = { height: 4 } as const;
-
-function ListRowSeparator() {
-  return <View style={LIST_SEPARATOR_STYLE} />;
-}
 
 type ModelListItem =
   | { kind: "heading"; key: string; title: string }
@@ -125,6 +151,7 @@ type ModelListItem =
       entry: CatalogModel;
       showLogo: boolean;
       harnessLabel?: string;
+      showHairline?: boolean;
     }
   | { kind: "searchMore"; key: string; shownCount: number };
 
@@ -387,8 +414,8 @@ type RailTab = "saved" | Harness;
  * - Compact header with inline morphing search & radial-ring Quota Pill
  * - Smoothly expandable slidable Multi-Provider Usage Deck
  * - Pinned Active Configuration Deck (Model identity + Fast pill + Thermal Effort Scrubber + Inline 4-mode Access bar)
- * - Horizontal Provider Rail (★ Saved favorites/recents + all providers) with directional slide
- * - Crafted model rows with tactile press scale, checkmarks, and favorite pinning
+ * - Horizontal Provider Rail (★ Saved favorites/recents + all providers)
+ * - Virtualized crafted model rows with tactile press scale, checkmarks, and favorite pinning
  */
 export function ModelList({
   projectId,
@@ -396,6 +423,8 @@ export function ModelList({
   query: externalQuery = "",
   onOpenOptions: _onOpenOptions,
   showHeader = false,
+  initialUsageOpen = false,
+  initialUsageProvider,
   onClose,
 }: {
   projectId: string | undefined;
@@ -404,12 +433,19 @@ export function ModelList({
   onOpenOptions: () => void;
   /** Render the unified inline header (Model + Quota Ring + Inline Search + Done/Close). */
   showHeader?: boolean;
+  /** Pre-expand the embedded UsageDeck on open (e.g. from Layer 4 UsageStrip). */
+  initialUsageOpen?: boolean;
+  /** Focus this provider slide inside the embedded UsageDeck on open. */
+  initialUsageProvider?: Harness;
   onClose?: () => void;
 }) {
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
   const insets = useSafeAreaInsets();
-  const reducedMotion = useReducedMotion();
+  const reducedMotion = useSafeReducedMotion();
+  const { width: windowWidth } = useSafeWindowDimensions();
+  const isWide = windowWidth >= WIDE_BREAKPOINT;
   const defaultModel = useDefaultModel();
   const [showUsageBar] = useShowUsageBar();
   const { favorites, recents, toggleFavorite, recordRecent } =
@@ -443,16 +479,47 @@ export function ModelList({
   const [searchingInline, setSearchingInline] = useState(false);
   const [inlineQuery, setInlineQuery] = useState("");
   const searchInputRef = useRef<TextInput>(null);
+  const searchFocusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeQuery = showHeader ? inlineQuery : externalQuery;
   const needle = activeQuery.trim().toLowerCase();
   const searching = searchingInline || needle.length > 0;
 
-  // Usage drawer + active provider slide (resets cleanly whenever choiceHarness changes)
-  const [usageOpen, setUsageOpen] = useState(false);
+  // Usage drawer + active provider slide (pre-expanded when opened from Layer 4 UsageStrip)
+  const [usageOpen, setUsageOpen] = useState(Boolean(initialUsageOpen));
   const [usageOverride, setUsageOverride] = useState<{
     forHarness: Harness | undefined;
     provider: Harness;
-  } | null>(null);
+    fromInitial?: boolean;
+  } | null>(
+    initialUsageProvider
+      ? {
+          forHarness: undefined,
+          provider: initialUsageProvider,
+          fromInitial: true,
+        }
+      : null,
+  );
+  const [trackedInitialUsage, setTrackedInitialUsage] = useState({
+    open: initialUsageOpen,
+    provider: initialUsageProvider,
+  });
+  if (
+    trackedInitialUsage.open !== initialUsageOpen ||
+    trackedInitialUsage.provider !== initialUsageProvider
+  ) {
+    setTrackedInitialUsage({
+      open: initialUsageOpen,
+      provider: initialUsageProvider,
+    });
+    if (initialUsageOpen) setUsageOpen(true);
+    if (initialUsageProvider) {
+      setUsageOverride({
+        forHarness: choice?.harness,
+        provider: initialUsageProvider,
+        fromInitial: true,
+      });
+    }
+  }
   const [dirty, setDirty] = useState(false);
   const [whisper, setWhisper] = useState<string | null>(null);
   const whisperTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -462,14 +529,16 @@ export function ModelList({
   const activeTab: RailTab = selectedTab ?? choice?.harness ?? "saved";
 
   const choiceHarness = choice?.harness;
-  const usageProvider =
-    usageOverride && usageOverride.forHarness === choiceHarness
+  const usageProvider = usageOverride
+    ? usageOverride.fromInitial || usageOverride.forHarness === choiceHarness
       ? usageOverride.provider
-      : null;
+      : null
+    : null;
 
   useEffect(() => {
     return () => {
       if (whisperTimer.current) clearTimeout(whisperTimer.current);
+      if (searchFocusTimer.current) clearTimeout(searchFocusTimer.current);
     };
   }, []);
 
@@ -540,8 +609,11 @@ export function ModelList({
   }, [usageSlides, usageOpen, activeUsageProvider, choiceHarness]);
 
   const headerUsageSummary = useMemo(
-    () => (headerUsageSlide ? summarizeProviderUsage(headerUsageSlide) : null),
-    [headerUsageSlide],
+    () =>
+      headerUsageSlide
+        ? summarizeProviderUsage(headerUsageSlide, { showRemaining })
+        : null,
+    [headerUsageSlide, showRemaining],
   );
 
   const harnessLabels = useMemo(() => {
@@ -600,8 +672,12 @@ export function ModelList({
   );
 
   const handlePickModel = (entry: CatalogModel) => {
+    const prevHarness = choice?.harness;
     const adapted = pick(entry);
     recordRecent(entry.id);
+    if (prevHarness && entry.harness !== prevHarness) {
+      setUsageOverride(null);
+    }
     setDirty(true);
     if (adapted) {
       setWhisper(adapted);
@@ -721,12 +797,13 @@ export function ModelList({
           key: "search:heading",
           title: `${searchMatches.length} ${searchMatches.length === 1 ? "match" : "matches"} across providers`,
         },
-        ...shownMatches.map((entry) => ({
+        ...shownMatches.map((entry, idx) => ({
           kind: "model" as const,
           key: `search:${entry.id}`,
           entry,
           showLogo: true,
           harnessLabel: harnessLabels[entry.harness],
+          showHairline: idx > 0,
         })),
       ];
       if (searchMatches.length > shownMatches.length) {
@@ -747,15 +824,16 @@ export function ModelList({
           key: "saved:pinned",
           title: "Pinned favorites",
         });
-        for (const entry of savedPinned) {
+        savedPinned.forEach((entry, idx) => {
           items.push({
             kind: "model",
             key: `pinned:${entry.id}`,
             entry,
             showLogo: true,
             harnessLabel: harnessLabels[entry.harness],
+            showHairline: idx > 0,
           });
-        }
+        });
       }
       if (savedRecents.length > 0) {
         items.push({
@@ -763,15 +841,16 @@ export function ModelList({
           key: "saved:recents",
           title: "Recently used",
         });
-        for (const entry of savedRecents) {
+        savedRecents.forEach((entry, idx) => {
           items.push({
             kind: "model",
             key: `recent:${entry.id}`,
             entry,
             showLogo: true,
             harnessLabel: harnessLabels[entry.harness],
+            showHairline: idx > 0,
           });
-        }
+        });
       }
       return items;
     }
@@ -786,14 +865,15 @@ export function ModelList({
           title: group.name,
         });
       }
-      for (const entry of group.models) {
+      group.models.forEach((entry, idx) => {
         items.push({
           kind: "model",
           key: `tab:${activeTab}:${entry.id}`,
           entry,
           showLogo: false,
+          showHairline: idx > 0,
         });
-      }
+      });
     }
     return items;
   }, [
@@ -812,11 +892,18 @@ export function ModelList({
 
   const selectedModelId = choice?.model;
   const defaultModelId = defaultModel?.pick.model;
+  const hairlineColor = safeContentAlpha(scheme, 0.06);
 
   // Keep FlatList cell rendering completely decoupled from usageOpen and usage snapshots.
   const listExtraData = useMemo(
-    () => ({ selectedModelId, defaultModelId, favoriteSet, reducedMotion }),
-    [selectedModelId, defaultModelId, favoriteSet, reducedMotion],
+    () => ({
+      selectedModelId,
+      defaultModelId,
+      favoriteSet,
+      reducedMotion,
+      hairlineColor,
+    }),
+    [selectedModelId, defaultModelId, favoriteSet, reducedMotion, hairlineColor],
   );
 
   const keyExtractor = useCallback((item: ModelListItem) => item.key, []);
@@ -834,17 +921,24 @@ export function ModelList({
         );
       }
       return (
-        <ModelRow
-          entry={item.entry}
-          selected={item.entry.id === selectedModelId}
-          isDefault={item.entry.id === defaultModelId}
-          starred={favoriteSet.has(item.entry.id)}
-          showLogo={item.showLogo}
-          harnessLabel={item.harnessLabel}
-          reducedMotion={reducedMotion}
-          onSelect={onSelectModel}
-          onToggleStar={toggleFavorite}
-        />
+        <Fragment>
+          {item.showHairline ? (
+            <View
+              style={[styles.rowHairline, { backgroundColor: hairlineColor }]}
+            />
+          ) : null}
+          <ModelRow
+            entry={item.entry}
+            selected={item.entry.id === selectedModelId}
+            isDefault={item.entry.id === defaultModelId}
+            starred={favoriteSet.has(item.entry.id)}
+            showLogo={item.showLogo}
+            harnessLabel={item.harnessLabel}
+            reducedMotion={reducedMotion}
+            onSelect={onSelectModel}
+            onToggleStar={toggleFavorite}
+          />
+        </Fragment>
       );
     },
     [
@@ -852,6 +946,7 @@ export function ModelList({
       defaultModelId,
       favoriteSet,
       reducedMotion,
+      hairlineColor,
       onSelectModel,
       toggleFavorite,
       styles,
@@ -906,8 +1001,10 @@ export function ModelList({
             <UsageDeck
               slides={usageSlides}
               activeProviderId={activeUsageProvider}
+              initialProvider={initialUsageProvider}
               activeModelHarness={choice.harness}
               existingSession={!!sessionId}
+              showRemaining={showRemaining}
               onChangeProvider={handleChangeUsageProvider}
               onPickAccount={handlePickAccount}
               onRefreshProvider={multiUsage.refresh}
@@ -918,10 +1015,24 @@ export function ModelList({
       ) : null}
 
       {/* Pinned Active Model Command Deck (Inline Effort + Fast + Access + Other Settings) */}
-      <View style={styles.activeDeck}>
+      <View
+        onStartShouldSetResponder={() => true}
+        style={[
+          styles.activeDeck,
+          { borderColor: safeContentAlpha(scheme, 0.1) },
+        ]}
+      >
         {/* Row 1: Identity + Fast Mode Tactile Pill */}
         <View style={styles.deckIdentity}>
-          <View style={styles.deckLogoBox}>
+          <View
+            style={[
+              styles.deckLogoBox,
+              {
+                backgroundColor: safeContentAlpha(scheme, 0.06),
+                borderColor: safeContentAlpha(scheme, 0.1),
+              },
+            ]}
+          >
             <ProviderLogo harness={choice.harness} size={19} />
           </View>
           <View style={styles.deckNameCol}>
@@ -939,13 +1050,19 @@ export function ModelList({
               accessibilityRole="switch"
               accessibilityLabel="Fast mode"
               accessibilityState={{ checked: fastOn }}
-              onPress={() => {
+              hitSlop={{ top: 7, bottom: 7, left: 6, right: 6 }}
+              onPress={(event) => {
+                event?.stopPropagation?.();
                 void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                 setSetting(fast.setting.id, fastOn ? fast.off : fast.on);
                 setDirty(true);
               }}
               style={({ pressed }) => [
                 styles.fastPill,
+                {
+                  backgroundColor: safeContentAlpha(scheme, 0.06),
+                  borderColor: safeContentAlpha(scheme, 0.1),
+                },
                 fastOn && {
                   backgroundColor: withAlpha(colors.caution, 0.16),
                   borderColor: withAlpha(colors.caution, 0.4),
@@ -1054,6 +1171,10 @@ export function ModelList({
               onPress={() => handleSelectTab(tab.id)}
               style={({ pressed }) => [
                 styles.providerTab,
+                {
+                  backgroundColor: safeContentAlpha(scheme, 0.04),
+                  borderColor: safeContentAlpha(scheme, 0.08),
+                },
                 active && styles.providerTabActive,
                 pressed && styles.pressedScale,
               ]}
@@ -1084,9 +1205,11 @@ export function ModelList({
                 <View
                   style={[
                     styles.providerActiveDot,
-                    active && {
-                      backgroundColor: colors.inverse,
-                      opacity: 0.55,
+                    {
+                      backgroundColor: active
+                        ? colors.inverse
+                        : (colors.signalGreen ?? colors.accent),
+                      opacity: active ? 0.55 : 1,
                     },
                   ]}
                 />
@@ -1139,7 +1262,6 @@ export function ModelList({
       extraData={listExtraData}
       ListHeaderComponent={listHeader}
       ListEmptyComponent={listEmpty}
-      ItemSeparatorComponent={ListRowSeparator}
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}
       initialNumToRender={16}
@@ -1158,6 +1280,7 @@ export function ModelList({
       }
       contentContainerStyle={[
         styles.scrollContent,
+        isWide && styles.wideContent,
         { paddingBottom: insets.bottom + 36 },
       ]}
     />
@@ -1170,10 +1293,18 @@ export function ModelList({
   return (
     <View style={styles.sheetRoot}>
       {/* Unified Inline Sheet Header (Model + Quota Ring Pill + Search + Done/Close) */}
-      <View style={styles.sheetHeader}>
+      <View style={[styles.sheetHeader, isWide && styles.wideContent]}>
         {searchingInline ? (
           <>
-            <View style={styles.searchBar}>
+            <View
+              style={[
+                styles.searchBar,
+                {
+                  backgroundColor: safeContentAlpha(scheme, 0.06),
+                  borderColor: safeContentAlpha(scheme, 0.2),
+                },
+              ]}
+            >
               <Icon name="search" size={15} color={colors.muted} />
               <TextInput
                 ref={searchInputRef}
@@ -1201,6 +1332,10 @@ export function ModelList({
             <Pressable
               accessibilityRole="button"
               onPress={() => {
+                if (searchFocusTimer.current) {
+                  clearTimeout(searchFocusTimer.current);
+                  searchFocusTimer.current = null;
+                }
                 setSearchingInline(false);
                 setInlineQuery("");
                 void Haptics.selectionAsync();
@@ -1226,14 +1361,25 @@ export function ModelList({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Find a model"
+              hitSlop={6}
               onPress={() => {
                 void Haptics.selectionAsync();
                 setUsageOpen(false);
                 setSearchingInline(true);
-                setTimeout(() => searchInputRef.current?.focus(), 60);
+                if (searchFocusTimer.current) {
+                  clearTimeout(searchFocusTimer.current);
+                }
+                searchFocusTimer.current = setTimeout(() => {
+                  searchFocusTimer.current = null;
+                  searchInputRef.current?.focus();
+                }, 60);
               }}
               style={({ pressed }) => [
                 styles.hdrCircleBtn,
+                {
+                  backgroundColor: safeContentAlpha(scheme, 0.06),
+                  borderColor: safeContentAlpha(scheme, 0.1),
+                },
                 pressed && styles.pressedScale,
               ]}
             >
@@ -1243,6 +1389,7 @@ export function ModelList({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Done"
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
                 onPress={() => {
                   void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                   (onClose ?? (() => router.back()))();
@@ -1258,12 +1405,17 @@ export function ModelList({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Close"
+                hitSlop={6}
                 onPress={() => {
                   void Haptics.selectionAsync();
                   (onClose ?? (() => router.back()))();
                 }}
                 style={({ pressed }) => [
                   styles.hdrCircleBtn,
+                  {
+                    backgroundColor: safeContentAlpha(scheme, 0.06),
+                    borderColor: safeContentAlpha(scheme, 0.1),
+                  },
                   pressed && styles.pressedScale,
                 ]}
               >
@@ -1288,8 +1440,9 @@ const InlineAccessBar = memo(function InlineAccessBar({
   onChange: (next: RuntimeMode) => void;
 }) {
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
-  const reducedMotion = useReducedMotion();
+  const reducedMotion = useSafeReducedMotion();
 
   const selectedIndex = Math.max(
     0,
@@ -1312,8 +1465,8 @@ const InlineAccessBar = memo(function InlineAccessBar({
       thumbX.set(
         withSpring(target, {
           duration: 240,
-          dampingRatio: 0.9,
-          reduceMotion: ReduceMotion.System,
+          dampingRatio: 1.0,
+          ...REDUCE_MOTION_OPT,
         }),
       );
     }
@@ -1323,6 +1476,8 @@ const InlineAccessBar = memo(function InlineAccessBar({
     transform: [{ translateX: thumbX.get() }],
     opacity: segWidth > 0 ? 1 : 0,
   }));
+
+  const strongInk = colors.inkStrong ?? colors.content;
 
   return (
     <View style={styles.accessSection}>
@@ -1335,17 +1490,34 @@ const InlineAccessBar = memo(function InlineAccessBar({
             thumbX.set(selectedIndex * (sw + 3));
           }
         }}
-        style={styles.accessBar}
+        style={[
+          styles.accessBar,
+          {
+            backgroundColor:
+              scheme === "dark" ? "#0A0C10" : colors.surfaceRaised,
+            borderColor: safeContentAlpha(scheme, 0.1),
+          },
+        ]}
       >
         {segWidth > 0 ? (
           <Animated.View
             pointerEvents="none"
             style={[
               styles.accessThumb,
-              { width: segWidth },
+              {
+                width: segWidth,
+                backgroundColor:
+                  scheme === "dark"
+                    ? "rgba(255, 255, 255, 0.14)"
+                    : colors.surface,
+                borderColor:
+                  scheme === "dark"
+                    ? "rgba(255, 255, 255, 0.2)"
+                    : safeContentAlpha(scheme, 0.14),
+              },
               isFull && {
-                backgroundColor: withAlpha(colors.caution, 0.16),
-                borderColor: withAlpha(colors.caution, 0.42),
+                backgroundColor: withAlpha(colors.caution, 0.18),
+                borderColor: withAlpha(colors.caution, 0.45),
               },
               thumbStyle,
             ]}
@@ -1359,7 +1531,7 @@ const InlineAccessBar = memo(function InlineAccessBar({
             selected && warm
               ? colors.caution
               : selected
-                ? colors.content
+                ? strongInk
                 : colors.muted;
           return (
             <Pressable
@@ -1367,7 +1539,9 @@ const InlineAccessBar = memo(function InlineAccessBar({
               accessibilityRole="button"
               accessibilityLabel={`Access: ${mode.label}`}
               accessibilityState={{ selected }}
-              onPress={() => {
+              hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
+              onPress={(event) => {
+                event?.stopPropagation?.();
                 if (!selected) onChange(mode.id);
               }}
               style={({ pressed }) => [
@@ -1423,6 +1597,7 @@ const ModelRow = memo(function ModelRow({
   onToggleStar: (modelId: string) => void;
 }) {
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
 
   const rowScale = useSharedValue(1);
@@ -1441,10 +1616,19 @@ const ModelRow = memo(function ModelRow({
   if (entry.provider) metaParts.push(entry.provider);
   else if (showLogo && harnessLabel) metaParts.push(harnessLabel);
   if (effort) metaParts.push(`${effort.options.length} effort levels`);
+  const strongInk = colors.inkStrong ?? colors.content;
 
   return (
     <Animated.View style={rowAnim}>
-      <View style={[styles.modelRow, selected && styles.modelRowSelected]}>
+      <View
+        style={[
+          styles.modelRow,
+          selected && {
+            backgroundColor: safeContentAlpha(scheme, 0.08),
+            borderColor: safeContentAlpha(scheme, 0.14),
+          },
+        ]}
+      >
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={entry.name}
@@ -1454,7 +1638,7 @@ const ModelRow = memo(function ModelRow({
               withTiming(0.985, {
                 duration: 100,
                 easing: EASE_OUT,
-                reduceMotion: ReduceMotion.System,
+                ...REDUCE_MOTION_OPT,
               }),
             );
           }}
@@ -1463,7 +1647,7 @@ const ModelRow = memo(function ModelRow({
               withTiming(1, {
                 duration: 140,
                 easing: EASE_OUT,
-                reduceMotion: ReduceMotion.System,
+                ...REDUCE_MOTION_OPT,
               }),
             );
           }}
@@ -1471,7 +1655,12 @@ const ModelRow = memo(function ModelRow({
           style={styles.modelRowMainBtn}
         >
           {showLogo ? (
-            <View style={styles.modelRowLogo}>
+            <View
+              style={[
+                styles.modelRowLogo,
+                { backgroundColor: safeContentAlpha(scheme, 0.06) },
+              ]}
+            >
               <ProviderLogo harness={entry.harness} size={14} />
             </View>
           ) : null}
@@ -1484,7 +1673,12 @@ const ModelRow = memo(function ModelRow({
                 {entry.name}
               </Text>
               {isDefault ? (
-                <View style={styles.badge}>
+                <View
+                  style={[
+                    styles.badge,
+                    { backgroundColor: safeContentAlpha(scheme, 0.08) },
+                  ]}
+                >
                   <Text style={styles.badgeLabel}>Default</Text>
                 </View>
               ) : null}
@@ -1502,9 +1696,7 @@ const ModelRow = memo(function ModelRow({
               </View>
             ) : null}
           </View>
-          {selected ? (
-            <Icon name="check" size={18} color={colors.accent} />
-          ) : null}
+          {selected ? <Icon name="check" size={18} color={strongInk} /> : null}
         </Pressable>
 
         <Pressable
@@ -1525,7 +1717,7 @@ const ModelRow = memo(function ModelRow({
                   withSpring(1, {
                     duration: 240,
                     dampingRatio: 0.65,
-                    reduceMotion: ReduceMotion.System,
+                    ...REDUCE_MOTION_OPT,
                   }),
                 ),
               );
@@ -1715,7 +1907,12 @@ const useStyles = themedStyles((colors) => ({
   },
   sheetRoot: {
     flex: 1,
-    backgroundColor: colors.sheet,
+    backgroundColor: colors.drawer ?? colors.sheet,
+  },
+  wideContent: {
+    maxWidth: WIDE_SHEET_MAX_WIDTH,
+    alignSelf: "center",
+    width: "100%",
   },
   sheetHeader: {
     flexDirection: "row",
@@ -1727,10 +1924,10 @@ const useStyles = themedStyles((colors) => ({
     minHeight: 54,
   },
   sheetTitle: {
-    color: colors.content,
-    fontSize: 20,
-    fontWeight: "600",
-    letterSpacing: -0.4,
+    color: colors.inkStrong ?? colors.content,
+    fontSize: 18,
+    fontWeight: "700",
+    letterSpacing: -0.35,
     marginRight: "auto",
   },
   hdrCircleBtn: {
@@ -1738,32 +1935,28 @@ const useStyles = themedStyles((colors) => ({
     height: 32,
     borderRadius: 16,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
-    backgroundColor: withAlpha(colors.content, 0.065),
     alignItems: "center",
     justifyContent: "center",
   },
   hdrDoneBtn: {
     height: 32,
     paddingHorizontal: 14,
-    borderRadius: 16,
+    borderRadius: radii?.pill ?? 999,
     backgroundColor: colors.accent,
     alignItems: "center",
     justifyContent: "center",
   },
   hdrDoneLabel: {
-    color: "#ffffff",
+    color: colors.inverse,
     fontSize: 13,
     fontWeight: "600",
   },
   searchBar: {
     flex: 1,
     height: 36,
-    borderRadius: 12,
+    borderRadius: radii?.row ?? 12,
     borderCurve: "continuous",
-    backgroundColor: withAlpha(colors.content, 0.065),
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: withAlpha(colors.content, 0.14),
     paddingHorizontal: 11,
     flexDirection: "row",
     alignItems: "center",
@@ -1788,7 +1981,7 @@ const useStyles = themedStyles((colors) => ({
     paddingVertical: 6,
   },
   searchCancelLabel: {
-    color: colors.accent,
+    color: colors.inkStrong ?? colors.content,
     fontSize: 15,
     fontWeight: "500",
   },
@@ -1808,20 +2001,21 @@ const useStyles = themedStyles((colors) => ({
   },
   sectionHeading: {
     color: colors.muted,
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: "600",
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
   },
   usageDeckSlot: {
     paddingBottom: 2,
   },
   activeDeck: {
-    borderRadius: 20,
+    borderRadius: radii?.card ?? 20,
     borderCurve: "continuous",
-    backgroundColor: withAlpha(colors.content, 0.065),
+    backgroundColor: colors.surface,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
     padding: 13,
-    gap: 11,
+    gap: 12,
   },
   deckIdentity: {
     flexDirection: "row",
@@ -1833,9 +2027,7 @@ const useStyles = themedStyles((colors) => ({
     height: 34,
     borderRadius: 10,
     borderCurve: "continuous",
-    backgroundColor: colors.surface,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -1844,10 +2036,10 @@ const useStyles = themedStyles((colors) => ({
     gap: 1,
   },
   deckModelName: {
-    color: colors.content,
-    fontSize: 16,
+    color: colors.inkStrong ?? colors.content,
+    fontSize: 15.5,
     fontWeight: "600",
-    letterSpacing: -0.3,
+    letterSpacing: -0.25,
   },
   deckModelSub: {
     color: colors.muted,
@@ -1856,10 +2048,8 @@ const useStyles = themedStyles((colors) => ({
   fastPill: {
     height: 30,
     paddingHorizontal: 10,
-    borderRadius: 999,
+    borderRadius: radii?.pill ?? 999,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
-    backgroundColor: colors.surface,
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
@@ -1877,27 +2067,23 @@ const useStyles = themedStyles((colors) => ({
     flexDirection: "row",
     gap: 3,
     padding: 3,
-    borderRadius: 11,
+    borderRadius: radii?.row ?? 12,
     borderCurve: "continuous",
-    backgroundColor: colors.surface,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
   },
   accessThumb: {
     position: "absolute",
     top: 3,
     bottom: 3,
     left: 3,
-    borderRadius: 8,
+    borderRadius: 9,
     borderCurve: "continuous",
-    backgroundColor: colors.surfaceRaised,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: withAlpha(colors.content, 0.14),
   },
   accessSeg: {
     flex: 1,
     height: 29,
-    borderRadius: 8,
+    borderRadius: 9,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -1935,15 +2121,15 @@ const useStyles = themedStyles((colors) => ({
     height: 30,
     paddingHorizontal: 11,
     borderRadius: 9,
-    backgroundColor: colors.surface,
+    backgroundColor: colors.fill,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.stroke,
     alignItems: "center",
     justifyContent: "center",
   },
   otherChipSelected: {
-    backgroundColor: withAlpha(colors.accent, 0.15),
-    borderColor: withAlpha(colors.accent, 0.36),
+    backgroundColor: colors.selection,
+    borderColor: withAlpha(colors.content, 0.24),
   },
   otherChipLabel: {
     color: colors.muted,
@@ -1951,7 +2137,7 @@ const useStyles = themedStyles((colors) => ({
     fontWeight: "500",
   },
   otherChipLabelSelected: {
-    color: colors.accent,
+    color: colors.inkStrong ?? colors.content,
     fontWeight: "600",
   },
   providerRail: {
@@ -1961,17 +2147,15 @@ const useStyles = themedStyles((colors) => ({
   providerTab: {
     height: 34,
     paddingHorizontal: 11,
-    borderRadius: 999,
+    borderRadius: radii?.pill ?? 999,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
-    backgroundColor: withAlpha(colors.content, 0.04),
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
   },
   providerTabActive: {
-    backgroundColor: colors.content,
-    borderColor: colors.content,
+    backgroundColor: colors.inkStrong ?? colors.content,
+    borderColor: colors.inkStrong ?? colors.content,
   },
   providerTabLabel: {
     color: colors.muted,
@@ -1986,33 +2170,34 @@ const useStyles = themedStyles((colors) => ({
     width: 5,
     height: 5,
     borderRadius: 3,
-    backgroundColor: colors.accent,
+  },
+  rowHairline: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: 10,
   },
   groupHeading: {
     color: colors.muted,
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: "600",
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
     paddingHorizontal: 6,
-    paddingTop: 6,
-    paddingBottom: 2,
+    paddingTop: 10,
+    paddingBottom: 4,
   },
   modelRow: {
     flexDirection: "row",
     alignItems: "center",
-    borderRadius: 14,
+    borderRadius: radii?.row ?? 12,
     borderCurve: "continuous",
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: "transparent",
     paddingLeft: 10,
     paddingRight: 4,
   },
-  modelRowSelected: {
-    backgroundColor: withAlpha(colors.accent, 0.11),
-    borderColor: withAlpha(colors.accent, 0.24),
-  },
   modelRowMainBtn: {
     flex: 1,
-    minHeight: 52,
+    minHeight: 50,
     paddingVertical: 9,
     flexDirection: "row",
     alignItems: "center",
@@ -2022,7 +2207,6 @@ const useStyles = themedStyles((colors) => ({
     width: 24,
     height: 24,
     borderRadius: 7,
-    backgroundColor: withAlpha(colors.content, 0.06),
     alignItems: "center",
     justifyContent: "center",
   },
@@ -2037,11 +2221,12 @@ const useStyles = themedStyles((colors) => ({
   },
   rowLabel: {
     color: colors.content,
-    fontSize: 15.5,
+    fontSize: 15,
     fontWeight: "500",
     flexShrink: 1,
   },
   rowLabelSelected: {
+    color: colors.inkStrong ?? colors.content,
     fontWeight: "600",
   },
   rowMeta: {
@@ -2057,10 +2242,9 @@ const useStyles = themedStyles((colors) => ({
     paddingHorizontal: 6,
     paddingVertical: 1.5,
     borderRadius: 5,
-    backgroundColor: withAlpha(colors.accent, 0.16),
   },
   badgeLabel: {
-    color: colors.accent,
+    color: colors.muted,
     fontSize: 11,
     fontWeight: "600",
   },
@@ -2078,8 +2262,8 @@ const useStyles = themedStyles((colors) => ({
   clearSearchBtn: {
     paddingHorizontal: 14,
     paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: withAlpha(colors.content, 0.08),
+    borderRadius: radii?.pill ?? 999,
+    backgroundColor: colors.fill,
   },
   clearSearchLabel: {
     color: colors.content,
@@ -2121,9 +2305,11 @@ const useStyles = themedStyles((colors) => ({
   },
   card: {
     paddingHorizontal: 12,
-    borderRadius: 18,
+    borderRadius: radii?.card ?? 20,
     borderCurve: "continuous",
-    backgroundColor: withAlpha(colors.content, 0.07),
+    backgroundColor: colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.stroke,
   },
   control: {
     paddingVertical: 14,
@@ -2146,6 +2332,6 @@ const useStyles = themedStyles((colors) => ({
   divider: {
     height: StyleSheet.hairlineWidth,
     marginHorizontal: 4,
-    backgroundColor: colors.stroke,
+    backgroundColor: colors.hairline ?? colors.stroke,
   },
 }));

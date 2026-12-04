@@ -6,23 +6,32 @@ import { useScenePager } from "@/ui/ScenePager";
 import { useContentWidth } from "@/ui/ContentPane";
 import { SegmentedSwitch } from "@/ui/SegmentedSwitch";
 
-import { PROJECT_VIEWS, projectSegments, type ProjectView } from "./projectHeader";
+import {
+  projectSegments,
+  projectViews,
+  type ProjectView,
+} from "./projectHeader";
 
 /**
- * A project screen's pages, a new session then the project's sessions,
- * reached by the header switch or a swipe left. `key` is the project; another
- * starts back on the first page. Not `active` on a screen without them.
+ * A project screen's swipeable pages: New, Sessions, and (for git projects)
+ * Changes, reached by the icon-only header switch or a horizontal swipe.
+ * `key` is the project; switching to another project starts back on `"chat"`,
+ * and switching to `Chats (~)` clamps cleanly to the 2 available pages.
  */
-export function useProjectPages(key: string, active = true) {
+export function useProjectPages(key: string, active = true, isChats = false) {
+  const views = projectViews(isChats);
   const [viewFor, setViewFor] = useState<{ key: string; view: ProjectView } | null>(null);
-  const view: ProjectView = viewFor?.key === key ? viewFor.view : "chat";
-  const setView = (next: ProjectView) => setViewFor({ key, view: next });
+  const rawView: ProjectView = viewFor?.key === key ? viewFor.view : "chat";
+  const view: ProjectView = views.includes(rawView) ? rawView : "chat";
+  const setView = (next: ProjectView) =>
+    setViewFor({ key, view: views.includes(next) ? next : "chat" });
 
   const width = useContentWidth();
+  const pageIndex = Math.max(0, views.indexOf(view));
   const progress = useScenePager(
-    PROJECT_VIEWS.indexOf(view),
-    (page) => setView(PROJECT_VIEWS[page] ?? "chat"),
-    PROJECT_VIEWS.length,
+    pageIndex,
+    (page) => setView(views[page] ?? "chat"),
+    views.length,
     active,
   );
   const slide = useAnimatedStyle(() => ({
@@ -33,46 +42,84 @@ export function useProjectPages(key: string, active = true) {
 
 export type ProjectPagesState = ReturnType<typeof useProjectPages>;
 
-/** The header's switch between a project screen's pages. */
+/** The header's icon-only Obsidian Liquid Glass switch between a project screen's pages. */
 export function ProjectSwitch({
   pages,
   isChats = false,
+  sessionsBadge,
+  sessionsUrgent,
+  changesCount,
 }: {
   pages: ProjectPagesState;
   isChats?: boolean;
+  /** Compact count badge on the Sessions / Chats segment (e.g. needs-you count). */
+  sessionsBadge?: number;
+  /** Highlights the Sessions badge in amber when approvals or questions await attention. */
+  sessionsUrgent?: boolean;
+  /** Uncommitted changed files count on the Changes segment. */
+  changesCount?: number;
 }) {
   return (
     <SegmentedSwitch<ProjectView>
+      iconOnly
       value={pages.view}
       onChange={pages.setView}
       progress={pages.progress}
-      segments={projectSegments(isChats)}
+      segments={projectSegments(isChats, {
+        sessionsBadge,
+        sessionsUrgent,
+        changesCount,
+      })}
     />
   );
 }
 
-/** The pages themselves, side by side, sliding with the switch. */
+/**
+ * The pages themselves, side by side, sliding with the switch.
+ * Uses `flexDirection: "row-reverse"` so the scrolling list (`changes` or
+ * `sessions`) is the first DOM child (enabling iOS scroll-under-header blur)
+ * while laying out visually left-to-right as:
+ * - 2 pages (`isChats || !changes`): `[chat (x=0), sessions (x=W)]`
+ * - 3 pages (`!isChats && changes`): `[chat (x=0), sessions (x=W), changes (x=2W)]`
+ */
 export function ProjectPages({
   pages,
   chat,
   sessions,
+  changes,
+  isChats = false,
 }: {
   pages: ProjectPagesState;
-  /** The first page. */
+  /** Page 0: Workspace Command Home / new session. */
   chat: ReactNode;
-  /** The second. */
+  /** Page 1: Sessions (or Chats) feed. */
   sessions: ReactNode;
+  /** Page 2 (optional, git projects only): Git Changes & Unified Diff. */
+  changes?: ReactNode;
+  isChats?: boolean;
 }) {
   const width = useContentWidth();
+  const showChanges = !isChats && changes != null;
+  const pageCount = showChanges ? 3 : 2;
   return (
     <Animated.View
-      style={[styles.pages, { width: width * PROJECT_VIEWS.length }, pages.slide]}
+      testID="project-pages"
+      style={[styles.pages, { width: width * pageCount }, pages.slide]}
     >
-      {/* The sessions come first in the view order, but laid out on the
-          right: iOS blurs under the native header the scroll view it finds
-          down each view's first child, and the list is what scrolls there. */}
-      <View style={{ width }}>{sessions}</View>
-      <View style={{ width }}>{chat}</View>
+      {/* In row-reverse, DOM order [changes, sessions, chat] lays out
+          left-to-right as chat (0), sessions (W), changes (2W), keeping a
+          scrollable page first in view order for iOS header scroll-under. */}
+      {showChanges ? (
+        <View testID="project-page-changes" style={{ width }}>
+          {changes}
+        </View>
+      ) : null}
+      <View testID="project-page-sessions" style={{ width }}>
+        {sessions}
+      </View>
+      <View testID="project-page-chat" style={{ width }}>
+        {chat}
+      </View>
     </Animated.View>
   );
 }

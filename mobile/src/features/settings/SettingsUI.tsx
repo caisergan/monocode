@@ -12,7 +12,18 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Icon, type IconName } from "@/ui/Icon";
-import { radii, themedStyles, useColors } from "@/ui/theme";
+import {
+  contentAlpha,
+  radii,
+  TABULAR_NUMS,
+  themedStyles,
+  useColors,
+  useScheme,
+  type Scheme,
+} from "@/ui/theme";
+
+const useSafeScheme: () => Scheme =
+  typeof useScheme === "function" ? useScheme : () => "dark";
 
 /**
  * A settings page's scroll shell. The sheet's transparent native header sits
@@ -39,6 +50,7 @@ export function SettingsPage({
   const contentTop = top ?? (Platform.OS === "android" ? headerHeight + 12 : undefined);
   return (
     <ScrollView
+      style={styles.scroll}
       refreshControl={
         onRefresh ? (
           <RefreshControl
@@ -85,7 +97,7 @@ export function SettingsRow({
 }) {
   const colors = useColors();
   const styles = useStyles();
-  const tint = destructive ? colors.deletions : colors.content;
+  const tint = destructive ? (colors.signalCrimson ?? colors.deletions) : colors.content;
   return (
     <Pressable
       accessibilityRole="button"
@@ -117,10 +129,19 @@ export function SettingsRow({
 /** A hairline between groups of rows. */
 export function SettingsDivider() {
   const styles = useStyles();
-  return <View style={styles.divider} />;
+  const scheme = useSafeScheme();
+  const hairline =
+    typeof contentAlpha === "function" ? contentAlpha(scheme, 0.06) : undefined;
+  return (
+    <View style={[styles.divider, hairline ? { backgroundColor: hairline } : null]} />
+  );
 }
 
 const useStyles = themedStyles((colors) => ({
+  scroll: {
+    flex: 1,
+    backgroundColor: colors.background,
+  },
   page: {
     paddingHorizontal: 20,
     paddingTop: 12,
@@ -130,11 +151,13 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     // As tall without an icon as with one.
     minHeight: 52,
+    paddingHorizontal: 4,
     paddingVertical: 8,
     borderRadius: radii.row,
+    borderCurve: "continuous",
   },
   pressed: {
-    opacity: 0.6,
+    backgroundColor: colors.inkFill06 ?? colors.fill,
   },
   icon: {
     width: 36,
@@ -145,16 +168,18 @@ const useStyles = themedStyles((colors) => ({
   },
   label: {
     flex: 1,
-    fontSize: 17,
+    fontSize: 16,
+    fontWeight: "500",
   },
   value: {
     color: colors.muted,
     fontSize: 14,
     marginRight: 8,
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
   divider: {
     height: StyleSheet.hairlineWidth,
-    backgroundColor: colors.stroke,
+    backgroundColor: colors.hairline ?? colors.stroke,
     marginVertical: 8,
   },
 }));

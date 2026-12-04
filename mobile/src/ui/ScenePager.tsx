@@ -79,9 +79,16 @@ type ScenePager = {
   /** Turns the pan on while a screen with pages is in front, and off
    *  otherwise, so it never holds up the stack's swipe back. */
   setOn: (on: boolean) => void;
+  /** Shared flag set by nested horizontal gestures (e.g. Layer 4 telemetry pill)
+   *  to block the host pager/drawer pan from activating during their drag. */
+  pagerBlocked: SharedValue<boolean>;
 };
 
 const ScenePagerContext = createContext<ScenePager | null>(null);
+
+export function useScenePagerBlock(): SharedValue<boolean> | null {
+  return use(ScenePagerContext)?.pagerBlocked ?? null;
+}
 
 function usePager() {
   const pager = use(ScenePagerContext);
@@ -239,6 +246,7 @@ export function ScenePagerHost({
   const target = useSharedValue(0);
   const enabled = useSharedValue(false);
   const pages = useSharedValue(2);
+  const pagerBlocked = useSharedValue(false);
   const [on, setOn] = useState(false);
   const [pager] = useState<ScenePager>(() => ({
     progress,
@@ -246,6 +254,7 @@ export function ScenePagerHost({
     enabled,
     pages,
     setOn,
+    pagerBlocked,
   }));
   /** How far the scene has moved aside for the drawer. */
   const translateX = useSharedValue(0);
@@ -409,6 +418,10 @@ export function ScenePagerHost({
           // Decided: the moves after are the drag's own, and judging them
           // again would fail the drawer as soon as the scene moved aside.
           if (moving.get() !== NONE) return;
+          if (pagerBlocked.get()) {
+            manager.fail();
+            return;
+          }
           const touch = event.allTouches[0];
           const dx = touch.absoluteX - touchX.get();
           const dy = touch.absoluteY - touchY.get();
@@ -498,6 +511,7 @@ export function ScenePagerHost({
       progress,
       target,
       pages,
+      pagerBlocked,
       touchX,
       touchY,
       isOpen,

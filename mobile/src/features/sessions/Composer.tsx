@@ -1,5 +1,6 @@
 import { ChoiceMenu } from "@/ui/ChoiceMenu";
 import { Button, Host, HStack, Menu, Spacer } from "@expo/ui/swift-ui";
+import * as Haptics from "expo-haptics";
 import { useNavigation } from "expo-router";
 import { accessibilityLabel, contentShape, frame, shapes } from "@expo/ui/swift-ui/modifiers";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -9,8 +10,11 @@ import Animated, {
   FadeIn,
   FadeOut,
   interpolate,
+  ReduceMotion,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
+  withSpring,
   withTiming,
 } from "react-native-reanimated";
 
@@ -20,7 +24,7 @@ import type { Harness, SessionMode } from "@/features/workspace/types";
 import { FileTypeIcon } from "@/features/files/FileTypeIcon";
 import { Icon, type IconName } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
-import { themedStyles, useColors, useScheme } from "@/ui/theme";
+import { contentAlpha, radii, themedStyles, useColors, useScheme, withAlpha } from "@/ui/theme";
 
 import {
   isImage,
@@ -39,7 +43,7 @@ import { TypingPostureFocus } from "./TypingPostureFocus";
 import { ProviderLogo } from "./ProviderLogo";
 import { COMPOSER_INPUT_ID } from "./SessionScreen";
 
-export const COMPOSER_PLACEHOLDER = "Plan, ask, build…";
+export const COMPOSER_PLACEHOLDER = "Ask, build…";
 /** Mid-turn the desktop steers with the message or queues it, as its setting says. */
 export const BUSY_PLACEHOLDER = "Send a follow-up…";
 /** Mid-turn when the backend cannot steer immediately and will queue the message. */
@@ -58,6 +62,8 @@ const BUTTON = 36;
 const EDGE = 7;
 const COLLAPSED = BUTTON + EDGE * 2;
 const RADIUS = COLLAPSED / 2;
+/** Compact inline model selector pill height inside the resting capsule. */
+const INLINE_MODEL_HEIGHT = 30;
 /** Expanded layout: context row on top, buttons and model along the bottom. */
 const TOP_ROW = 46;
 /** The card's top edge above the field when there is no context to show. */
@@ -75,8 +81,24 @@ const INPUT_MAX = 160;
 /** Inset from the screen edges: roomier as a pill, wider as a card. */
 const MARGIN_COLLAPSED = 20;
 const MARGIN_EXPANDED = 12;
-const MORPH = { duration: 280, easing: Easing.out(Easing.cubic) };
+const MORPH_SPRING = {
+  duration: 260,
+  dampingRatio: 1.0,
+  ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+};
+const MORPH_TIMING = { duration: 260, easing: Easing.out(Easing.cubic) };
+const MORPH_REDUCED = { duration: 120, easing: Easing.out(Easing.cubic) };
 const DICTATION_FADE = { duration: 180, easing: Easing.out(Easing.cubic) };
+
+const useSafeReducedMotion: () => boolean =
+  typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
+const safeContentAlpha = (scheme: "light" | "dark", alpha: number): string =>
+  typeof contentAlpha === "function"
+    ? contentAlpha(scheme, alpha)
+    : scheme === "dark"
+      ? `rgba(235, 235, 235, ${alpha})`
+      : `rgba(14, 16, 21, ${alpha})`;
 
 /**
  * The prompt field. At rest it's a single glass pill: add, the field and the
@@ -108,6 +130,10 @@ export function Composer({
   onStop,
   onModelPress,
   onModelLongPress,
+  onSlashPress,
+  slashOpen = false,
+  accessLabel,
+  onAccessPress,
   workspace,
   notice,
   active = true,
@@ -125,7 +151,7 @@ export function Composer({
   effort?: string;
   /** Thermal tier for intense reasoning efforts (amber max, violet ultra). */
   effortWarm?: "max" | "ultra" | null;
-  /** True when fast mode is active on the current model. */
+  /** True when fast mode is active on the current model (announced for accessibility only; Fast toggle lives exclusively in ModelPicker). */
   fast?: boolean;
   /** True when the session runs with full-access permissions. */
   fullAccess?: boolean;
@@ -146,6 +172,14 @@ export function Composer({
   onModelPress?: () => void;
   /** Opens the floating quick model switcher above the composer on long press. */
   onModelLongPress?: () => void;
+  /** Optional slash-command trigger (`[/]`) in the expanded composer bottom controls. */
+  onSlashPress?: () => void;
+  /** Highlights the `[/]` button while the slash command tray is open. */
+  slashOpen?: boolean;
+  /** Optional explicit access mode label shown as an expanded lock pill (e.g. "Auto-edit", "Full"). */
+  accessLabel?: string;
+  /** Optional press handler for the expanded access lock pill (defaults to onModelPress). */
+  onAccessPress?: () => void;
   /** Where it works, shown in place of the context and branch. */
   workspace?: ReactNode;
   /** The session's latest error, in place of the field until tapped away. */
@@ -165,6 +199,7 @@ export function Composer({
   const styles = useStyles();
   const offline = useOffline();
   const noun = useLinkNoun();
+  const reducedMotion = useSafeReducedMotion();
   // Losing the desktop holds back only what needs it, Send and Stop; the
   // person can keep writing. An error waits until it's back.
   const blocked = !offline && !!notice;
@@ -204,11 +239,33 @@ export function Composer({
   // keyboard-controller KeyboardStickyView docs.
   const focused = useSharedValue(false);
   const progress = useSharedValue(0);
-  const morph = (expand: boolean) => progress.set(withTiming(expand ? 1 : 0, MORPH));
+  const morph = (expand: boolean) => {
+    const target = expand ? 1 : 0;
+    if (reducedMotion) {
+      progress.set(withTiming(target, MORPH_REDUCED));
+      return;
+    }
+    progress.set(
+      typeof withSpring === "function"
+        ? withSpring(target, MORPH_SPRING)
+        : withTiming(target, MORPH_TIMING),
+    );
+  };
   useEffect(() => {
-    if (opens) progress.set(withTiming(1, MORPH));
-    else if (compact || !focused.get()) progress.set(withTiming(0, MORPH));
-  }, [opens, compact, focused, progress]);
+    const animateTo = (target: number) => {
+      if (reducedMotion) {
+        progress.set(withTiming(target, MORPH_REDUCED));
+      } else {
+        progress.set(
+          typeof withSpring === "function"
+            ? withSpring(target, MORPH_SPRING)
+            : withTiming(target, MORPH_TIMING),
+        );
+      }
+    };
+    if (opens) animateTo(1);
+    else if (compact || !focused.get()) animateTo(0);
+  }, [opens, compact, focused, progress, reducedMotion]);
 
   // Picking a message to reply to is ready to type the reply.
   useEffect(() => {
@@ -250,35 +307,62 @@ export function Composer({
   const marginExpanded = compact ? MARGIN_COLLAPSED : MARGIN_EXPANDED;
   const expandedHeight = topRow + replyRow + strip + inputHeight + BOTTOM_ROW;
 
+  const showInlineModel = !compact && !!model && !!onModelPress;
+
   const containerStyle = useAnimatedStyle(() => ({
     height: interpolate(progress.get(), [0, 1], [COLLAPSED, expandedHeight]),
     marginHorizontal: interpolate(progress.get(), [0, 1], [MARGIN_COLLAPSED, marginExpanded]),
   }));
+  // Dictation takes over the bottom row: its buttons, and the pill's field.
+  // Keep `dictation` as the 3rd shared value right after `focused` and `progress`.
+  const dictation = useSharedValue(0);
+  const modelPressScale = useSharedValue(1);
+  const inlineModelPressScale = useSharedValue(1);
+  const inlinePillWidth = useSharedValue(108);
+
   // The field slides from between the pill's buttons to its own band in the card.
   const inputStyle = useAnimatedStyle(() => {
     const p = progress.get();
+    const collapsedRight = showInlineModel
+      ? EDGE + BUTTON + 10 + inlinePillWidth.get()
+      : EDGE + BUTTON + 8;
     return {
       left: interpolate(p, [0, 1], [EDGE + BUTTON + 8, 18]),
-      right: interpolate(p, [0, 1], [EDGE + BUTTON + 8, 18]),
+      right: interpolate(p, [0, 1], [collapsedRight, 18]),
       top: interpolate(p, [0, 1], [EDGE - 1, topRow + replyRow + strip]),
       bottom: interpolate(p, [0, 1], [EDGE, BOTTOM_ROW]),
     };
   });
-  // Dictation takes over the bottom row: its buttons, and the pill's field.
-  const dictation = useSharedValue(0);
-  const modelPressScale = useSharedValue(1);
   const modelPillScaleStyle = useAnimatedStyle(() => ({
     transform: [{ scale: modelPressScale.get() }],
   }));
+  const inlineModelScaleStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: inlineModelPressScale.get() }],
+  }));
+  const focusedBorderStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(progress.get(), [0, 1], [0, 1], "clamp"),
+  }));
+  const collapsedOnly = useAnimatedStyle(() => ({
+    opacity:
+      interpolate(progress.get(), [0, 0.35], [1, 0], "clamp") * (1 - dictation.get()),
+    ...(Platform.OS === "android"
+      ? {
+          pointerEvents:
+            progress.get() < 0.05 && dictation.get() < 0.05 && !blocked
+              ? ("box-none" as const)
+              : ("none" as const),
+        }
+      : {}),
+  }));
   // Android still hit-tests transparent views. These absolute rows overlap the
   // collapsed input, so only their children may receive touches once the card
-  // has finished opening. Keep this on the UI thread with the morph (no focus
-  // state/React commit that would interrupt the iOS keyboard animation).
+  // has nearly settled open (spring tail < 5%). Keep this on the UI thread with
+  // the morph (no focus state/React commit that would interrupt iOS keyboard animation).
   const expandedOnly = useAnimatedStyle(() => ({
     opacity:
       interpolate(progress.get(), [0.35, 1], [0, 1], "clamp") * (1 - dictation.get()),
     ...(Platform.OS === "android" ? {
-      pointerEvents: progress.get() === 1 && dictation.get() === 0
+      pointerEvents: progress.get() > 0.95 && dictation.get() < 0.05
         ? "box-none" as const
         : "none" as const,
     } : {}),
@@ -289,7 +373,7 @@ export function Composer({
   const undictated = useAnimatedStyle(() => ({
     opacity: 1 - dictation.get(),
     ...(Platform.OS === "android" ? {
-      pointerEvents: dictation.get() === 0 && !blocked ? "auto" as const : "none" as const,
+      pointerEvents: dictation.get() < 0.05 && !blocked ? "auto" as const : "none" as const,
     } : {}),
   }));
   const fieldShown = useAnimatedStyle(() => ({
@@ -384,18 +468,60 @@ export function Composer({
         onEnterTypingPosture={() => input.current?.focus()}
       />
       <LiquidView fill row={false} borderRadius={RADIUS} style={StyleSheet.absoluteFill}>
-        <View />
+        <View
+          pointerEvents="none"
+          style={[
+            styles.obsidianShellTint,
+            {
+              backgroundColor: colors.inkFill03 ?? safeContentAlpha(scheme, 0.03),
+              borderColor: colors.inkFill10 ?? safeContentAlpha(scheme, 0.10),
+            },
+          ]}
+        />
       </LiquidView>
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          styles.focusedBorder,
+          { borderColor: colors.inkFill20 ?? safeContentAlpha(scheme, 0.20) },
+          focusedBorderStyle,
+        ]}
+      />
 
       {topRow === TOP_ROW ? (
         <Animated.View style={[styles.contextRow, expandedOnly]}>
           <View style={styles.picker}>
             {workspace ?? (
-              <Text style={styles.context} numberOfLines={1}>
-                {context} <Text style={styles.branch}>{branch}</Text>
-              </Text>
+              <View style={styles.contextDefault}>
+                {context ? (
+                  <Text style={styles.context} numberOfLines={1}>
+                    {context}
+                  </Text>
+                ) : null}
+                {branch ? (
+                  <View style={styles.branchGroup}>
+                    <Icon name="branch" size={12} color={colors.muted} />
+                    <Text style={styles.branch} numberOfLines={1}>
+                      {branch}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
             )}
           </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Collapse composer"
+            hitSlop={8}
+            onPress={() => {
+              focused.set(false);
+              input.current?.blur();
+              if (!opens) morph(false);
+            }}
+            style={({ pressed }) => [styles.collapseBtn, pressed && styles.pressed]}
+          >
+            <Icon name="chevronDown" size={16} color={colors.muted} />
+          </Pressable>
         </Animated.View>
       ) : null}
 
@@ -525,10 +651,101 @@ export function Composer({
         </Text>
       ) : null}
 
+      {/* Inline resting Model Selector pill inside the capsule immediately left of Mic/Send */}
+      {showInlineModel ? (
+        <Animated.View
+          onLayout={(event) => {
+            const width = Math.ceil(event.nativeEvent.layout.width);
+            if (width > 0) inlinePillWidth.set(Math.min(140, width));
+          }}
+          style={[styles.inlineModelSlot, collapsedOnly]}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Current model: ${model}${fullAccess ? ", full access" : ""}`}
+            accessibilityHint={
+              onModelLongPress
+                ? "Tap to choose model, or hold for quick switch"
+                : "Choose model"
+            }
+            disabled={blocked}
+            hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
+            onPress={onModelPress}
+            onLongPress={onModelLongPress}
+            delayLongPress={320}
+            onPressIn={() => {
+              if (reducedMotion) return;
+              inlineModelPressScale.set(
+                withTiming(0.97, {
+                  duration: 100,
+                  easing: Easing.out(Easing.cubic),
+                  ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+                }),
+              );
+            }}
+            onPressOut={() => {
+              if (reducedMotion) {
+                inlineModelPressScale.set(1);
+                return;
+              }
+              inlineModelPressScale.set(
+                withTiming(1, {
+                  duration: 160,
+                  easing: Easing.out(Easing.cubic),
+                  ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+                }),
+              );
+            }}
+          >
+            <Animated.View
+              style={[
+                styles.inlineModelPill,
+                {
+                  backgroundColor: colors.inkFill06 ?? safeContentAlpha(scheme, 0.06),
+                  borderColor: fullAccess
+                    ? colors.caution
+                    : (colors.inkFill10 ?? safeContentAlpha(scheme, 0.10)),
+                },
+                inlineModelScaleStyle,
+              ]}
+            >
+              {harness ? (
+                <ProviderLogo harness={harness} size={14} color={colors.content} />
+              ) : null}
+              <Text style={styles.inlineModelText} numberOfLines={1}>
+                {model}
+              </Text>
+            </Animated.View>
+          </Pressable>
+        </Animated.View>
+      ) : null}
+
       {compact ? null : (
       <Animated.View
         style={[styles.modelChip, expandedOnly]}
       >
+        {onSlashPress ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Slash commands"
+            accessibilityState={{ expanded: slashOpen }}
+            onPress={onSlashPress}
+            style={({ pressed }) => [
+              styles.slashBtn,
+              {
+                backgroundColor: slashOpen
+                  ? (colors.inkFill10 ?? safeContentAlpha(scheme, 0.10))
+                  : (colors.inkFill06 ?? safeContentAlpha(scheme, 0.06)),
+                borderColor: slashOpen
+                  ? (colors.inkFill20 ?? safeContentAlpha(scheme, 0.20))
+                  : (colors.inkFill10 ?? safeContentAlpha(scheme, 0.10)),
+              },
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={[styles.slashText, slashOpen && styles.slashTextActive]}>/</Text>
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`Model: ${model || "Desktop default"}${effort ? `, ${effort} effort` : ""}${fast ? ", fast mode" : ""}${fullAccess ? ", full access" : ""}`}
@@ -541,13 +758,26 @@ export function Composer({
           onLongPress={onModelLongPress}
           delayLongPress={320}
           onPressIn={() => {
+            if (reducedMotion) return;
             modelPressScale.set(
-              withTiming(0.965, { duration: 100, easing: Easing.out(Easing.cubic) }),
+              withTiming(0.97, {
+                duration: 100,
+                easing: Easing.out(Easing.cubic),
+                ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+              }),
             );
           }}
           onPressOut={() => {
+            if (reducedMotion) {
+              modelPressScale.set(1);
+              return;
+            }
             modelPressScale.set(
-              withTiming(1, { duration: 180, easing: Easing.out(Easing.cubic) }),
+              withTiming(1, {
+                duration: 160,
+                easing: Easing.out(Easing.cubic),
+                ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+              }),
             );
           }}
           style={styles.modelPillHit}
@@ -555,7 +785,7 @@ export function Composer({
           <Animated.View
             style={[
               styles.modelPill,
-              fullAccess && styles.modelPillFull,
+              fullAccess && !accessLabel && !onAccessPress && styles.modelPillFull,
               modelPillScaleStyle,
             ]}
           >
@@ -575,11 +805,38 @@ export function Composer({
                 </Text>
               ) : null}
             </Text>
-            {fast ? <Icon name="automation" size={12} color={colors.accent} /> : null}
-            {fullAccess ? <View style={styles.accessDot} /> : null}
+            {fullAccess && !accessLabel && !onAccessPress ? (
+              <Icon name="lock" size={12} color={colors.caution} />
+            ) : null}
             <Icon name="chevronDown" size={14} color={colors.muted} />
           </Animated.View>
         </Pressable>
+        {accessLabel || onAccessPress ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Access: ${accessLabel ?? (fullAccess ? "Full access" : "Default")}`}
+            onPress={onAccessPress ?? onModelPress}
+            style={({ pressed }) => [
+              styles.accessPill,
+              fullAccess && styles.accessPillFull,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Icon
+              name="lock"
+              size={12}
+              color={fullAccess ? colors.caution : colors.muted}
+            />
+            {accessLabel ? (
+              <Text
+                style={[styles.accessText, fullAccess && styles.accessTextFull]}
+                numberOfLines={1}
+              >
+                {accessLabel}
+              </Text>
+            ) : null}
+          </Pressable>
+        ) : null}
         {orchestratorActive ? (
           onOrchestratorPress ? (
             <Pressable
@@ -592,7 +849,7 @@ export function Composer({
                 pressed && styles.pressed,
               ]}
             >
-              <Icon name="share" size={14} color={colors.accent} />
+              <Icon name="share" size={14} color={colors.orchFg ?? "#F6CFFF"} />
               <Text style={styles.modeTextOrchestrator} numberOfLines={1}>
                 Orchestrator
               </Text>
@@ -602,7 +859,7 @@ export function Composer({
               accessibilityLabel="Orchestrator active"
               style={[styles.modePill, styles.modePillOrchestrator]}
             >
-              <Icon name="share" size={14} color={colors.accent} />
+              <Icon name="share" size={14} color={colors.orchFg ?? "#F6CFFF"} />
               <Text style={styles.modeTextOrchestrator} numberOfLines={1}>
                 Orchestrator
               </Text>
@@ -633,7 +890,7 @@ export function Composer({
               size={14}
               color={
                 mode === "orchestrator"
-                  ? colors.accent
+                  ? (colors.orchFg ?? "#F6CFFF")
                   : mode === "plan"
                     ? colors.caution
                     : colors.muted
@@ -673,7 +930,17 @@ export function Composer({
             disabled={offline}
           />
         ) : busy && onStop ? (
-          <RoundButton label="Stop" onPress={() => { void onStop().catch(reason => Alert.alert("Could not stop", String(reason))); }} primary disabled={offline}>
+          <RoundButton
+            label="Stop"
+            onPress={() => {
+              if (typeof Haptics?.impactAsync === "function" && Haptics.ImpactFeedbackStyle) {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              }
+              void onStop().catch((reason) => Alert.alert("Could not stop", String(reason)));
+            }}
+            primary
+            disabled={offline}
+          >
             <View style={styles.stop} />
           </RoundButton>
         ) : (
@@ -835,6 +1102,18 @@ function RoundButton({
 }
 
 const useStyles = themedStyles((colors) => ({
+  obsidianShellTint: {
+    ...StyleSheet.absoluteFill,
+    borderRadius: RADIUS,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  focusedBorder: {
+    ...StyleSheet.absoluteFill,
+    borderRadius: RADIUS,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   stop: {
     width: 12,
     height: 12,
@@ -843,28 +1122,54 @@ const useStyles = themedStyles((colors) => ({
   },
   contextRow: {
     position: "absolute",
-    top: 12,
+    top: 10,
     left: 14,
-    right: 14,
+    right: 10,
     flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
   },
   picker: {
-    flexShrink: 1,
+    flex: 1,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     height: 30,
     paddingHorizontal: 6,
   },
+  contextDefault: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
   context: {
     flexShrink: 1,
     color: colors.content,
-    fontSize: 15,
+    fontSize: 14.5,
     fontWeight: "500",
   },
+  branchGroup: {
+    flexShrink: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
   branch: {
+    flexShrink: 1,
     color: colors.muted,
+    fontSize: 13,
     fontWeight: "400",
+  },
+  collapseBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   inputSlot: {
     position: "absolute",
@@ -973,14 +1278,56 @@ const useStyles = themedStyles((colors) => ({
     bottom: EDGE,
     height: BUTTON,
   },
+  inlineModelSlot: {
+    position: "absolute",
+    right: EDGE + BUTTON + 6,
+    bottom: (COLLAPSED - INLINE_MODEL_HEIGHT) / 2,
+    maxWidth: 136,
+  },
+  inlineModelPill: {
+    height: INLINE_MODEL_HEIGHT,
+    maxWidth: 136,
+    paddingHorizontal: 9,
+    borderRadius: radii?.pill ?? 999,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  inlineModelText: {
+    flexShrink: 1,
+    color: colors.content,
+    fontSize: 12.5,
+    fontWeight: "500",
+  },
   modelChip: {
     position: "absolute",
     bottom: EDGE,
-    left: EDGE + BUTTON + 8,
-    right: EDGE + BUTTON + 8,
+    left: EDGE + BUTTON + 6,
+    right: EDGE + BUTTON + 6,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+  },
+  slashBtn: {
+    width: 32,
+    height: BUTTON,
+    borderRadius: BUTTON / 2,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  slashText: {
+    color: colors.muted,
+    fontSize: 14,
+    fontWeight: "600",
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+  },
+  slashTextActive: {
+    color: colors.content,
   },
   modelPillHit: {
     flexShrink: 1,
@@ -992,20 +1339,45 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     gap: 6,
     height: BUTTON,
-    paddingHorizontal: 12,
+    paddingHorizontal: 11,
     borderRadius: BUTTON / 2,
     borderCurve: "continuous",
-    backgroundColor: colors.fill,
+    backgroundColor: colors.inkFill06 ?? colors.fill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
   },
   modelPillFull: {
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.caution,
   },
-  accessDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: colors.caution,
+  accessPill: {
+    flexShrink: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    height: BUTTON,
+    paddingHorizontal: 10,
+    borderRadius: BUTTON / 2,
+    borderCurve: "continuous",
+    backgroundColor: colors.inkFill06 ?? colors.fill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
+  },
+  accessPillFull: {
+    borderColor: colors.caution,
+    backgroundColor:
+      typeof withAlpha === "function" && colors.caution
+        ? withAlpha(colors.caution, 0.12)
+        : colors.selection,
+  },
+  accessText: {
+    color: colors.muted,
+    fontSize: 12.5,
+    fontWeight: "500",
+  },
+  accessTextFull: {
+    color: colors.caution,
+    fontWeight: "600",
   },
   modePill: {
     flexShrink: 0,
@@ -1013,39 +1385,43 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     gap: 5,
     height: BUTTON,
-    paddingHorizontal: 11,
+    paddingHorizontal: 10,
     borderRadius: BUTTON / 2,
-    backgroundColor: colors.fill,
+    borderCurve: "continuous",
+    backgroundColor: colors.inkFill06 ?? colors.fill,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
+    borderColor: colors.inkFill10 ?? colors.stroke,
   },
   modePillOrchestrator: {
-    backgroundColor: colors.selection,
-    borderColor: colors.accent,
+    backgroundColor: colors.orchFill ?? colors.selection,
+    borderColor: colors.orchBorder ?? colors.accent,
   },
   modePillPlan: {
-    backgroundColor: colors.selection,
+    backgroundColor:
+      typeof withAlpha === "function" && colors.caution
+        ? withAlpha(colors.caution, 0.12)
+        : colors.selection,
     borderColor: colors.caution,
   },
   modeText: {
     color: colors.muted,
-    fontSize: 13.5,
+    fontSize: 13,
     fontWeight: "500",
   },
   modeTextOrchestrator: {
-    color: colors.accent,
-    fontSize: 13.5,
+    color: colors.orchFg ?? colors.accent,
+    fontSize: 13,
     fontWeight: "600",
   },
   modeTextPlan: {
     color: colors.caution,
-    fontSize: 13.5,
+    fontSize: 13,
     fontWeight: "600",
   },
   model: {
     flexShrink: 1,
     color: colors.content,
-    fontSize: 15,
+    fontSize: 14.5,
     fontWeight: "500",
   },
   effort: {
@@ -1057,7 +1433,7 @@ const useStyles = themedStyles((colors) => ({
     fontWeight: "500",
   },
   effortUltra: {
-    color: colors.fileRef,
+    color: colors.thermalUltra ?? colors.fileRef,
     fontWeight: "500",
   },
   round: {

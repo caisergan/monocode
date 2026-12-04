@@ -10,7 +10,6 @@ import {
 import { router, useGlobalSearchParams, usePathname } from "expo-router";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useConnection, useMonoTools } from "@/features/connection/ConnectionProvider";
@@ -19,10 +18,15 @@ import { ProjectMascot } from "@/features/mascots/ProjectMascot";
 import {
   filterTopLevelSessions,
   isSessionLive,
+  leadAgentCountLabel,
+  leadBlockedLabel,
+  leadRollup,
   sessionNeedsYou,
+  waitingLabel,
 } from "@/features/sessions/agents";
 import { plainText } from "@/features/sessions/markdownParser";
-import { HEADER_GAP, HEADER_HEIGHT, useKeyboardLift } from "@/features/sessions/SessionScreen";
+import { ProviderLogo } from "@/features/sessions/ProviderLogo";
+import { HEADER_GAP, HEADER_HEIGHT } from "@/features/sessions/SessionScreen";
 import { MONOCODE_MARK } from "@/ui/brand";
 import { ChoiceMenu } from "@/ui/ChoiceMenu";
 import { CircleButton } from "@/ui/CircleButton";
@@ -34,26 +38,37 @@ import { isModalRoute } from "@/ui/SceneFade";
 import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { useDrawerActions, useDrawerOpen } from "@/ui/ScenePager";
 import { Shimmer } from "@/ui/Shimmer";
-import { radii, themedStyles, useColors, useScheme, withAlpha } from "@/ui/theme";
+import {
+  contentAlpha,
+  radii,
+  TABULAR_NUMS,
+  themedStyles,
+  useColors,
+  useScheme,
+  withAlpha,
+} from "@/ui/theme";
 
 import { DrawerHostSelector } from "./DrawerHostSelector";
 import { useUnreadMonos } from "./monoSeen";
 import { onMonoCreated } from "./newMono";
 import { pickProject } from "./projectPick";
-import { projectForRoute } from "./routing";
-import type { Mono, Project } from "./types";
+import { relativeTime } from "./relativeTime";
+import { projectForRoute, sessionRoute } from "./routing";
+import type { Mono, Project, SessionSummary } from "./types";
 import { useWorkspace } from "./WorkspaceProvider";
 
-/** As the composer's pill, so the drawer's foot lines up with a chat's. */
-const FOOTER_HEIGHT = 50;
-/** How far past the header and footer the blur keeps fading. */
+/** How far past the bottom edge the blur keeps fading. */
 const FADE = 16;
-/** The Monocode mark in the header. */
-const MARK = 38;
+/** Compact Liquid Glass header action size so Host Selector keeps room. */
+const HEADER_ACTION_SIZE = 38;
+/** Maximum recent top-level sessions shown in the drawer, matching WorkspaceSidebar. */
+const RECENT_LIMIT = 20;
+/** The Monocode mark in the header when no host name is available. */
+const MARK = 34;
 /** A Mono row's mascot, as a chat list's avatar. */
 const AVATAR = 40;
 /** The rows' inset and their own padding, so a Mono's figure lines up with
- *  the header's buttons. */
+ *  the header's controls. */
 const LIST_INSET = 6;
 const ROW_INSET = 10;
 const ROW_GAP = 14;
@@ -63,12 +78,10 @@ type Filter = "all" | "unread" | "working";
 type Show = "both" | "monos" | "projects";
 
 /**
- * The phone's counterpart of the desktop's rail, laid out as a messaging
- * app's chat list: the Monocode mark, the filter and a new Mono up top, level
- * with a screen's header; the Monos with their latest line and when; and at
- * Projects under their own label, and at the foot settings and search, level
- * with a screen's composer. Picking one switches the screen under it as the
- * drawer shuts.
+ * The phone's counterpart of the desktop's rail and iPad's WorkspaceSidebar.
+ * Shares the exact unified Obsidian section order:
+ * Host Selector -> Inline Search -> Chats (~) -> Monos -> Projects -> Recent sessions.
+ * Picking a destination switches the screen under it as the drawer shuts.
  */
 export function WorkspaceDrawer() {
   const drawer = useDrawerActions();
@@ -77,22 +90,38 @@ export function WorkspaceDrawer() {
   useWarmDitherLoading(open);
   const insets = useSafeAreaInsets();
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
+  const hairline =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.06)
+      : (colors.hairline ?? colors.stroke);
   const { chats, projects, monos: roster, sessions } = useWorkspace();
-  const { pairing } = useConnection();
+  const connection = useConnection();
+  const pairing = connection?.pairing ?? null;
   const tools = useMonoTools();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [show, setShow] = useState<Show>("both");
   const unread = useUnreadMonos(pairing?.desktop.fingerprint, roster);
   const pathname = usePathname();
-  const params = useGlobalSearchParams<{ projectId?: string; monoId?: string }>();
+  const params = useGlobalSearchParams<{
+    projectId?: string;
+    sessionId?: string;
+    monoId?: string;
+  }>();
   const onMono = pathname.startsWith("/mono/");
   const onProject = pathname.startsWith("/project/");
   const activeMono = onMono ? params.monoId : undefined;
   const activeProject = onProject
     ? projectForRoute(projects, params.projectId, chats)?.id
     : undefined;
+  const activeSession = onProject ? params.sessionId : undefined;
+  const hasHost = Boolean(
+    pairing?.desktop.name ||
+      chats?.machine ||
+      connection?.connections?.some((entry) => Boolean(entry.name)),
+  );
 
   // The mono heard from last first, as a messaging app's chat list, narrowed
   // by the search and the filter.
@@ -157,6 +186,36 @@ export function WorkspaceDrawer() {
         (filter === "working" &&
           (project.busy || needsYouProjects.has(project.id)))),
   );
+  const recentSessions = useMemo(() => {
+    if (show === "monos" || filter === "unread") return [];
+    const projectIds = new Set(projects.map((project) => project.id));
+    const includeChats = show === "both" && chats != null;
+    const inWorkspace = topLevelSessions
+      .filter((session) => {
+        const isChatsSession = includeChats && session.projectId === chats.id;
+        const isProjectSession = projectIds.has(session.projectId);
+        if (!isChatsSession && !isProjectSession) return false;
+        if (
+          filter === "working" &&
+          !isSessionLive(session) &&
+          !sessionNeedsYou(session)
+        ) {
+          return false;
+        }
+        if (!needle) return true;
+        const sourceName = isChatsSession
+          ? "Chats"
+          : projects.find((project) => project.id === session.projectId)?.name;
+        return [
+          session.title,
+          sourceName,
+          session.branch,
+          session.modelName,
+        ].some((field) => field?.toLowerCase().includes(needle));
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    return inWorkspace.slice(0, RECENT_LIMIT);
+  }, [show, filter, chats, projects, topLevelSessions, needle]);
 
   // The drawer shuts at once over a loading cover, and the next screen is
   // built only once it is shut, so building it can't hitch the motion. Same
@@ -181,6 +240,12 @@ export function WorkspaceDrawer() {
       router.replace({ pathname: "/mono/[monoId]", params: { monoId: id } }),
     );
   };
+  const openSession = (session: SessionSummary) => {
+    if (session.id === activeSession) return drawer.close();
+    drawer.closeThen(() =>
+      router.push(sessionRoute(session.projectId, session.id)),
+    );
+  };
   // Settings rises over the open drawer, which is still there once it's shut.
   const openSettings = () => {
     if (!isModalRoute(pathname)) router.push("/settings");
@@ -200,123 +265,194 @@ export function WorkspaceDrawer() {
   const listedMonos = show === "projects" ? [] : monos;
   const listedProjects = show === "monos" ? [] : shownProjects;
   const headerTop = insets.top + HEADER_GAP;
-  const headerBottom = headerTop + HEADER_HEIGHT + 12;
-  const footerBottom = Math.max(insets.bottom, 12);
-  const footerTop = footerBottom + FOOTER_HEIGHT + 12;
-  // The search rides the keyboard, resting just above it.
-  const lift = useKeyboardLift(footerBottom - 10);
-  const nothing = !showChats && !listedMonos.length && !listedProjects.length;
+  const bottomPad = Math.max(insets.bottom, 16);
+  const nothing =
+    !showChats &&
+    !listedMonos.length &&
+    !listedProjects.length &&
+    !recentSessions.length;
 
   return (
     // A shut drawer's mascots hold still; they move again as it opens.
     <AnimationsPaused value={!open}>
-      <View style={styles.container}>
-        <ScrollView
-          style={StyleSheet.absoluteFill}
-          contentContainerStyle={{ paddingTop: headerBottom, paddingBottom: footerTop + FADE }}
-          scrollIndicatorInsets={{ top: headerBottom, bottom: footerTop }}
-          showsVerticalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="on-drag"
-        >
-          {showChats && chats ? (
-            <View style={styles.list}>
-              <ChatsRow
-                chats={chats}
-                hostName={hostName}
-                active={chats.id === activeProject}
-                needsYou={chatsNeedsYou}
-                working={chatsWorking}
-                workingCount={chatsSummary.workingCount}
-                latestAt={chatsSummary.latestAt}
-                onPress={openProject}
-              />
-            </View>
-          ) : null}
-          {listedMonos.length ? (
-            <View style={[styles.list, showChats && styles.section]}>
-              <Text style={styles.sectionLabel}>Monos</Text>
-              {listedMonos.map((mono) => (
-                <MonoRow
-                  key={mono.id}
-                  mono={mono}
-                  unread={unread.has(mono.id)}
-                  active={mono.id === activeMono}
-                  onPress={openMono}
-                />
-              ))}
-            </View>
-          ) : null}
-          {listedProjects.length ? (
-            <View
-              style={[
-                styles.list,
-                (showChats || listedMonos.length > 0) && styles.section,
-              ]}
-            >
-              <Text style={styles.sectionLabel}>Projects</Text>
-              {listedProjects.map((project) => (
-                <ProjectRow
-                  key={project.id}
-                  project={project}
-                  active={project.id === activeProject}
-                  needsYou={needsYouProjects.has(project.id)}
-                  onPress={openProject}
-                />
-              ))}
-            </View>
-          ) : null}
-          {nothing ? (
-            <Text style={styles.empty}>
-              {needle || filter !== "all" || show !== "both"
-                ? "Nothing matches."
-                : "No Monos or projects on this phone yet."}
-            </Text>
-          ) : null}
-        </ScrollView>
-
-        <GradualBlur edge="top" height={headerBottom + FADE} color={colors.drawer} />
-        <GradualBlur edge="bottom" height={footerTop + FADE} color={colors.drawer} />
-
-        <View style={[styles.header, { top: headerTop }]}>
-          <Image
-            source={MONOCODE_MARK}
-            style={[styles.mark, { tintColor: colors.content }]}
-            accessibilityIgnoresInvertColors
-          />
+      <View
+        testID="workspace-drawer"
+        style={[styles.container, { paddingTop: headerTop }]}
+      >
+        <View style={styles.header}>
           <View style={styles.headerHost}>
-            <DrawerHostSelector
-              fallbackName={chats?.machine}
-              onManageConnections={openSettings}
-              onSwitchHost={drawer.close}
-            />
+            {hasHost ? (
+              <DrawerHostSelector
+                fallbackName={chats?.machine}
+                onManageConnections={openSettings}
+                onSwitchHost={drawer.close}
+              />
+            ) : (
+              <Image
+                source={MONOCODE_MARK}
+                style={[styles.mark, { tintColor: colors.content }]}
+                accessibilityIgnoresInvertColors
+              />
+            )}
           </View>
           <View style={styles.headerActions}>
             <FilterMenu filter={filter} onFilter={setFilter} show={show} onShow={setShow} />
             {/* The older desktop app can't make a Mono from the phone. */}
-            {tools ? <CircleButton icon="add" label="New Mono" onPress={createMono} /> : null}
+            {tools ? (
+              <CircleButton
+                icon="add"
+                label="New Mono"
+                onPress={createMono}
+                size={HEADER_ACTION_SIZE}
+              />
+            ) : null}
+            <CircleButton
+              icon="settings"
+              label="Settings"
+              onPress={openSettings}
+              size={HEADER_ACTION_SIZE}
+            />
           </View>
         </View>
 
-        <Animated.View style={[styles.foot, { bottom: footerBottom }, lift]}>
-          <View style={styles.footer}>
-          <CircleButton icon="settings" label="Settings" onPress={openSettings} size={FOOTER_HEIGHT} />
-          <LiquidView borderRadius={FOOTER_HEIGHT / 2} style={styles.searchFrame} innerStyle={styles.search}>
-            <Icon name="search" size={18} color={colors.muted} />
+        <View style={styles.searchWrap}>
+          <View style={styles.searchBox}>
+            <Icon name="search" size={15} color={colors.muted} />
             <TextInput
+              testID="drawer-search-input"
               value={query}
               onChangeText={setQuery}
               placeholder="Search"
               placeholderTextColor={colors.muted}
-              keyboardAppearance={useScheme()}
+              keyboardAppearance={scheme}
               returnKeyType="search"
               autoCorrect={false}
               clearButtonMode="while-editing"
+              accessibilityLabel="Search workspace"
               style={styles.searchInput}
             />
-          </LiquidView>
+            {query.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear search"
+                onPress={() => setQuery("")}
+                hitSlop={6}
+                style={styles.searchClear}
+              >
+                <Icon name="close" size={14} color={colors.muted} />
+              </Pressable>
+            ) : null}
           </View>
-        </Animated.View>
+        </View>
+
+        <View style={styles.body}>
+          <ScrollView
+            style={styles.scroll}
+            contentContainerStyle={{ paddingTop: 4, paddingBottom: bottomPad + FADE }}
+            scrollIndicatorInsets={{ bottom: bottomPad }}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
+          >
+            {showChats && chats ? (
+              <View style={styles.list}>
+                <ChatsRow
+                  chats={chats}
+                  hostName={hostName}
+                  active={chats.id === activeProject}
+                  needsYou={chatsNeedsYou}
+                  working={chatsWorking}
+                  workingCount={chatsSummary.workingCount}
+                  latestAt={chatsSummary.latestAt}
+                  onPress={openProject}
+                />
+              </View>
+            ) : null}
+            {listedMonos.length ? (
+              <View style={[styles.list, showChats && styles.section]}>
+                {showChats ? (
+                  <View style={[styles.sectionDivider, { backgroundColor: hairline }]} />
+                ) : null}
+                <Text accessibilityRole="header" style={styles.sectionLabel}>
+                  Monos
+                </Text>
+                {listedMonos.map((mono) => (
+                  <MonoRow
+                    key={mono.id}
+                    mono={mono}
+                    unread={unread.has(mono.id)}
+                    active={mono.id === activeMono}
+                    onPress={openMono}
+                  />
+                ))}
+              </View>
+            ) : null}
+            {listedProjects.length ? (
+              <View
+                style={[
+                  styles.list,
+                  (showChats || listedMonos.length > 0) && styles.section,
+                ]}
+              >
+                {showChats || listedMonos.length > 0 ? (
+                  <View style={[styles.sectionDivider, { backgroundColor: hairline }]} />
+                ) : null}
+                <Text accessibilityRole="header" style={styles.sectionLabel}>
+                  Projects
+                </Text>
+                {listedProjects.map((project) => (
+                  <ProjectRow
+                    key={project.id}
+                    project={project}
+                    active={project.id === activeProject}
+                    needsYou={needsYouProjects.has(project.id)}
+                    onPress={openProject}
+                  />
+                ))}
+              </View>
+            ) : null}
+            {recentSessions.length ? (
+              <View
+                style={[
+                  styles.list,
+                  (showChats || listedMonos.length > 0 || listedProjects.length > 0) &&
+                    styles.section,
+                ]}
+              >
+                {showChats || listedMonos.length > 0 || listedProjects.length > 0 ? (
+                  <View style={[styles.sectionDivider, { backgroundColor: hairline }]} />
+                ) : null}
+                <Text accessibilityRole="header" style={styles.sectionLabel}>
+                  Recent sessions
+                </Text>
+                {recentSessions.map((session) => {
+                  const isChatsSession = Boolean(chats && session.projectId === chats.id);
+                  const sourceName = isChatsSession
+                    ? "Chats"
+                    : projects.find((project) => project.id === session.projectId)?.name;
+                  return (
+                    <RecentSessionRow
+                      key={session.id}
+                      session={session}
+                      sourceName={sourceName}
+                      isChats={isChatsSession}
+                      active={session.id === activeSession}
+                      onPress={openSession}
+                    />
+                  );
+                })}
+              </View>
+            ) : null}
+            {nothing ? (
+              <Text style={styles.empty}>
+                {needle || filter !== "all" || show !== "both"
+                  ? "Nothing matches."
+                  : "No Monos or projects on this phone yet."}
+              </Text>
+            ) : null}
+          </ScrollView>
+          <GradualBlur edge="bottom" height={bottomPad + FADE} color={colors.drawer} />
+        </View>
       </View>
     </AnimationsPaused>
   );
@@ -376,15 +512,15 @@ function FilterMenu({
         onPress: () => onFilter(option.value),
       })),
     ]}>
-      <LiquidView borderRadius={HEADER_HEIGHT / 2} innerStyle={filterStyles.round}>
-        <Icon name="filter" size={20} color={on ? colors.accent : colors.content} />
+      <LiquidView borderRadius={HEADER_ACTION_SIZE / 2} innerStyle={filterStyles.round}>
+        <Icon name="filter" size={18} color={on ? colors.accent : colors.content} />
       </LiquidView>
     </ChoiceMenu>
   );
   return (
     <View>
-      <LiquidView borderRadius={HEADER_HEIGHT / 2} innerStyle={filterStyles.round}>
-        <Icon name="filter" size={20} color={on ? colors.accent : colors.content} />
+      <LiquidView borderRadius={HEADER_ACTION_SIZE / 2} innerStyle={filterStyles.round}>
+        <Icon name="filter" size={18} color={on ? colors.accent : colors.content} />
       </LiquidView>
       {/* The native menu lies over the glass, its label an invisible box of
           the button's size, as in SessionFilterMenu. */}
@@ -392,7 +528,7 @@ function FilterMenu({
         <Menu
           modifiers={[accessibilityLabel(on ? "Filter, on" : "Filter")]}
           label={
-            <HStack modifiers={[frame({ width: HEADER_HEIGHT, height: HEADER_HEIGHT }), contentShape(shapes.circle())]}>
+            <HStack modifiers={[frame({ width: HEADER_ACTION_SIZE, height: HEADER_ACTION_SIZE }), contentShape(shapes.circle())]}>
               <Spacer />
             </HStack>
           }
@@ -423,8 +559,8 @@ function FilterMenu({
 
 const filterStyles = StyleSheet.create({
   round: {
-    width: HEADER_HEIGHT,
-    height: HEADER_HEIGHT,
+    width: HEADER_ACTION_SIZE,
+    height: HEADER_ACTION_SIZE,
   },
 });
 
@@ -477,7 +613,10 @@ const ChatsRow = memo(function ChatsRow({
         </View>
         <View style={styles.rowTop}>
           {!needsYou && working && shown ? (
-            <Shimmer style={[styles.rowDetail, styles.rowDetailFill, styles.chatsWorking]}>
+            <Shimmer
+              duration={2.8}
+              style={[styles.rowDetail, styles.rowDetailFill, styles.chatsWorking]}
+            >
               {detail}
             </Shimmer>
           ) : (
@@ -530,6 +669,7 @@ const MonoRow = memo(function MonoRow({
         : oneLine(mono.lastMessage) || "No messages yet";
   return (
     <Pressable
+      testID={`drawer-mono-${mono.id}`}
       accessibilityRole="button"
       accessibilityLabel={`${mono.name}, ${detail}`}
       accessibilityState={{ selected: active }}
@@ -548,7 +688,9 @@ const MonoRow = memo(function MonoRow({
         </View>
         <View style={styles.rowTop}>
           {mono.status === "working" && shown ? (
-            <Shimmer style={[styles.rowDetail, styles.rowDetailFill]}>{detail}</Shimmer>
+            <Shimmer duration={2.8} style={[styles.rowDetail, styles.rowDetailFill]}>
+              {detail}
+            </Shimmer>
           ) : (
             <Text
               style={[styles.rowDetail, styles.rowDetailFill, mono.status === "needs-you" && styles.rowNeedsYou]}
@@ -602,6 +744,7 @@ const ProjectRow = memo(function ProjectRow({
   const styles = useStyles();
   return (
     <Pressable
+      testID={`drawer-project-${project.id}`}
       accessibilityRole="button"
       accessibilityLabel={needsYou ? `${project.name}, needs attention` : project.name}
       accessibilityState={{ selected: active }}
@@ -630,53 +773,197 @@ const ProjectRow = memo(function ProjectRow({
   );
 });
 
+/** A recent top-level session row at the bottom of the drawer, matching WorkspaceSidebar. */
+const RecentSessionRow = memo(function RecentSessionRow({
+  session,
+  sourceName,
+  isChats,
+  active,
+  onPress,
+}: {
+  session: SessionSummary;
+  sourceName: string | undefined;
+  isChats: boolean;
+  active: boolean;
+  onPress: (session: SessionSummary) => void;
+}) {
+  const colors = useColors();
+  const styles = useStyles();
+  const shown = useDrawerOpen();
+  const live = isSessionLive(session);
+  const needsYou = sessionNeedsYou(session);
+  const rollup = leadRollup(session.orchestration);
+  const waiting = waitingLabel(session.waiting);
+  const blocked = leadBlockedLabel(session.orchestration);
+  const agents = leadAgentCountLabel(session.orchestration);
+  const working = !needsYou && (Boolean(session.busy) || rollup.running > 0);
+  const statusText =
+    waiting ??
+    blocked ??
+    (session.busy
+      ? "Working…"
+      : rollup.running > 0
+        ? `${rollup.running} working`
+        : relativeTime(session.updatedAt));
+  const sourceLabel = [
+    sourceName,
+    !isChats && session.branch ? session.branch : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  return (
+    <Pressable
+      testID={`drawer-session-${session.id}`}
+      accessibilityRole="button"
+      accessibilityLabel={`Open session ${session.title || "Untitled session"}`}
+      accessibilityState={{ selected: active }}
+      onPress={() => onPress(session)}
+      style={({ pressed }) => [styles.sessionRow, (active || pressed) && styles.rowActive]}
+    >
+      <View style={styles.projectIcon}>
+        <ProviderLogo harness={session.harness} size={18} color={colors.muted} />
+      </View>
+      <View style={styles.sessionBody}>
+        <Text numberOfLines={2} style={styles.sessionTitle}>
+          {session.title || "Untitled session"}
+        </Text>
+        {working && shown ? (
+          <View style={styles.sessionMetaRow}>
+            {sourceLabel ? (
+              <Text numberOfLines={1} style={styles.sessionMeta}>
+                {sourceLabel}
+                {" · "}
+              </Text>
+            ) : null}
+            <Shimmer duration={2.8} style={[styles.sessionMeta, styles.rowDetailFill]}>
+              {statusText}
+            </Shimmer>
+          </View>
+        ) : (
+          <Text
+            numberOfLines={1}
+            style={[styles.sessionMeta, needsYou && styles.sessionMetaCaution]}
+          >
+            {sourceLabel ? `${sourceLabel} · ${statusText}` : statusText}
+          </Text>
+        )}
+        {agents || blocked ? (
+          <View style={styles.sessionBadges}>
+            {agents ? (
+              <View style={styles.sessionBadge}>
+                <Icon
+                  name="share"
+                  size={10}
+                  color={colors.orchFg ?? colors.muted}
+                />
+                <Text style={styles.sessionBadgeText} numberOfLines={1}>
+                  {agents}
+                </Text>
+              </View>
+            ) : null}
+            {blocked ? (
+              <View style={styles.sessionCautionBadge}>
+                <Text style={styles.sessionCautionBadgeText} numberOfLines={1}>
+                  {blocked}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+      {live || needsYou ? (
+        <View
+          testID={needsYou ? `drawer-session-caution-${session.id}` : undefined}
+          style={[
+            styles.sessionDot,
+            { backgroundColor: needsYou ? colors.caution : colors.accent },
+          ]}
+        />
+      ) : null}
+    </Pressable>
+  );
+});
+
 const useStyles = themedStyles((colors) => ({
   container: {
     flex: 1,
     backgroundColor: colors.drawer,
   },
   header: {
-    position: "absolute",
-    left: 0,
-    right: 0,
-    height: HEADER_HEIGHT,
+    minHeight: HEADER_HEIGHT,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
+    paddingBottom: 10,
+    gap: 8,
   },
   headerHost: {
     flex: 1,
     minWidth: 0,
-    marginHorizontal: 10,
     alignItems: "flex-start",
   },
   headerActions: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: 6,
   },
-  // The Monocode mark, centred on a row's figure below it.
   mark: {
     width: MARK,
     height: MARK,
-    marginLeft: LIST_INSET + ROW_INSET + (AVATAR - MARK) / 2 - 16,
   },
-  foot: {
-    position: "absolute",
-    left: 0,
-    right: 0,
+  searchWrap: {
+    paddingHorizontal: 14,
+    paddingBottom: 10,
+  },
+  searchBox: {
+    height: 36,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    borderRadius: radii.row,
+    borderCurve: "continuous",
+    backgroundColor: colors.inkFill06 ?? colors.fill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
+  },
+  searchInput: {
+    flex: 1,
+    height: 36,
+    color: colors.content,
+    fontSize: 14,
+  },
+  searchClear: {
+    width: 22,
+    height: 22,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  body: {
+    flex: 1,
+  },
+  scroll: {
+    flex: 1,
   },
   section: {
-    marginTop: 18,
+    marginTop: 14,
+  },
+  sectionDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: ROW_INSET,
+    marginBottom: 12,
   },
   // Dimmed heading over each kind, inset like the rows' text.
   sectionLabel: {
     paddingHorizontal: ROW_INSET,
     marginBottom: 4,
     color: colors.muted,
-    fontSize: 13,
-    fontWeight: "500",
+    fontSize: 11.5,
+    fontWeight: "600",
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
   },
   pressed: {
     opacity: 0.6,
@@ -726,9 +1013,9 @@ const useStyles = themedStyles((colors) => ({
     borderCurve: "continuous",
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: withAlpha(colors.accent, 0.16),
+    backgroundColor: colors.inkFill06 ?? withAlpha(colors.accent, 0.16),
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: withAlpha(colors.accent, 0.28),
+    borderColor: colors.inkFill10 ?? withAlpha(colors.accent, 0.28),
   },
   chatsWorking: {
     color: colors.accent,
@@ -754,8 +1041,8 @@ const useStyles = themedStyles((colors) => ({
   },
   rowTime: {
     color: colors.muted,
-    fontSize: 14,
-    fontVariant: ["tabular-nums"],
+    fontSize: 13,
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
   rowTimeUnread: {
     color: colors.accent,
@@ -782,26 +1069,83 @@ const useStyles = themedStyles((colors) => ({
     color: colors.muted,
     fontSize: 15,
   },
-  footer: {
+  sessionRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 16,
+    gap: ROW_GAP,
+    minHeight: 52,
+    paddingLeft: ROW_INSET,
+    paddingRight: ROW_INSET + 12,
+    paddingVertical: 8,
+    borderRadius: radii.row,
+    borderCurve: "continuous",
   },
-  searchFrame: {
+  sessionBody: {
     flex: 1,
+    minWidth: 0,
+    gap: 3,
   },
-  search: {
-    height: FOOTER_HEIGHT,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 16,
-  },
-  searchInput: {
-    flex: 1,
-    height: FOOTER_HEIGHT,
+  sessionTitle: {
     color: colors.content,
-    fontSize: 17,
+    fontSize: 14.5,
+    lineHeight: 19,
+    fontWeight: "500",
+  },
+  sessionMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    minWidth: 0,
+  },
+  sessionMeta: {
+    color: colors.muted,
+    fontSize: 12,
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
+  },
+  sessionMetaCaution: {
+    color: colors.caution,
+    fontWeight: "600",
+  },
+  sessionBadges: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 4,
+    marginTop: 2,
+  },
+  sessionBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+    backgroundColor: colors.orchFill ?? colors.fill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.orchBorder ?? colors.stroke,
+  },
+  sessionBadgeText: {
+    color: colors.orchFg ?? colors.muted,
+    fontSize: 10.5,
+    fontWeight: "500",
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
+  },
+  sessionCautionBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 999,
+    backgroundColor: colors.selection,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.caution,
+  },
+  sessionCautionBadgeText: {
+    color: colors.caution,
+    fontSize: 10.5,
+    fontWeight: "600",
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
+  },
+  sessionDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
   },
 }));

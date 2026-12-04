@@ -23,7 +23,15 @@ import { SettingsPage, SettingsRow } from "@/features/settings/SettingsUI";
 import { projectForRoute } from "@/features/workspace/routing";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { Icon, type IconName } from "@/ui/Icon";
-import { radii, themedStyles, THEMES, useColors, useTheme } from "@/ui/theme";
+import {
+  contentAlpha,
+  radii,
+  themedStyles,
+  THEMES,
+  useColors,
+  useScheme,
+  useTheme,
+} from "@/ui/theme";
 
 const CATEGORY_ICONS: Record<NotificationCategory, IconName> = {
   agentInput: "lock",
@@ -33,7 +41,16 @@ const CATEGORY_ICONS: Record<NotificationCategory, IconName> = {
 
 export default function SettingsScreen() {
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
+  const rim =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.1)
+      : (colors.inkFill10 ?? colors.stroke);
+  const hairline =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.06)
+      : (colors.hairline ?? colors.stroke);
   // The project open under settings, whose chat background it sets.
   const { projectId } = useLocalSearchParams<{ projectId?: string }>();
   const { projects, chats } = useWorkspace();
@@ -101,16 +118,29 @@ export default function SettingsScreen() {
     );
   return (
     <SettingsPage>
-      <View style={styles.desktop}>
+      <View style={[styles.desktop, { borderColor: rim }]}>
         <Icon
           name={machine ? "globe" : connection.connected ? "computer" : "computerOff"}
           size={22}
           color={connection.connected ? colors.content : colors.muted}
         />
         <View style={styles.desktopText}>
-          <Text style={styles.desktopName} numberOfLines={1}>
-            {connection.pairing?.desktop.name}
-          </Text>
+          <View style={styles.desktopNameRow}>
+            <View
+              testID="settings-host-status-dot"
+              style={[
+                styles.statusDot,
+                {
+                  backgroundColor: connection.connected
+                    ? (colors.signalGreen ?? colors.additions)
+                    : colors.caution,
+                },
+              ]}
+            />
+            <Text style={styles.desktopName} numberOfLines={1}>
+              {connection.pairing?.desktop.name}
+            </Text>
+          </View>
           <Text style={styles.desktopStatus}>
             {machine
               ? connection.connected
@@ -124,7 +154,7 @@ export default function SettingsScreen() {
       </View>
 
       <Text style={styles.heading}>Connections</Text>
-      <View style={styles.card}>
+      <View style={[styles.card, { borderColor: rim }]}>
         {others.map((entry) => (
           <Fragment key={entry.fingerprint}>
             <SettingsRow
@@ -134,7 +164,7 @@ export default function SettingsScreen() {
               showChevron={false}
               onPress={() => switchTo(entry.fingerprint)}
             />
-            <View style={styles.divider} />
+            <View style={[styles.divider, { backgroundColor: hairline }]} />
           </Fragment>
         ))}
         <SettingsRow
@@ -150,32 +180,29 @@ export default function SettingsScreen() {
       {scanner.elements}
 
       <Text style={styles.heading}>Notifications</Text>
-      <View style={styles.card}>
+      <View style={[styles.card, { borderColor: rim }]}>
         {/* A machine has no Monos to hear from. */}
-        {NOTIFICATION_CATEGORIES.filter(({ id }) => !machine || id !== "monoMessages").map((category, index) => (
-          <Fragment key={category.id}>
-            {index > 0 ? <View style={styles.divider} /> : null}
-            <SettingsRow
-              icon={CATEGORY_ICONS[category.id]}
-              label={category.label}
-              onPress={() =>
-                notifications.setEnabled(
-                  category.id,
-                  !notifications.enabled(category.id),
-                )
-              }
-              accessory={
-                <Switch
-                  value={notifications.enabled(category.id)}
-                  onValueChange={(on) =>
-                    notifications.setEnabled(category.id, on)
-                  }
-                  trackColor={{ true: colors.accent }}
-                />
-              }
-            />
-          </Fragment>
-        ))}
+        {NOTIFICATION_CATEGORIES.filter(({ id }) => !machine || id !== "monoMessages").map((category, index) => {
+          const on = notifications.enabled(category.id);
+          return (
+            <Fragment key={category.id}>
+              {index > 0 ? <View style={[styles.divider, { backgroundColor: hairline }]} /> : null}
+              <SettingsRow
+                icon={CATEGORY_ICONS[category.id]}
+                label={category.label}
+                onPress={() => notifications.setEnabled(category.id, !on)}
+                accessory={
+                  <Switch
+                    value={on}
+                    onValueChange={(next) => notifications.setEnabled(category.id, next)}
+                    trackColor={{ false: colors.inkFill10, true: colors.accent }}
+                    thumbColor={on ? colors.inverse : undefined}
+                  />
+                }
+              />
+            </Fragment>
+          );
+        })}
       </View>
       {blocked ? (
         <Text style={styles.note} onPress={() => void Linking.openSettings()}>
@@ -185,7 +212,7 @@ export default function SettingsScreen() {
       ) : null}
 
       <Text style={styles.heading}>Preferences</Text>
-      <View style={styles.card}>
+      <View style={[styles.card, { borderColor: rim }]}>
         <SettingsRow
           icon="appearance"
           label="Appearance"
@@ -194,7 +221,7 @@ export default function SettingsScreen() {
             router.push({ pathname: "/settings/appearance", params })
           }
         />
-        <View style={styles.divider} />
+        <View style={[styles.divider, { backgroundColor: hairline }]} />
         <SettingsRow
           icon="robot"
           label="Providers"
@@ -203,7 +230,7 @@ export default function SettingsScreen() {
             router.push({ pathname: "/settings/providers", params })
           }
         />
-        <View style={styles.divider} />
+        <View style={[styles.divider, { backgroundColor: hairline }]} />
         <SettingsRow
           icon="lock"
           label="Permissions"
@@ -221,7 +248,7 @@ export default function SettingsScreen() {
       </View>
 
       <Text style={styles.heading}>New sessions</Text>
-      <View style={styles.card}>
+      <View style={[styles.card, { borderColor: rim }]}>
         <SettingsRow
           icon="chat"
           label="Open after starting"
@@ -231,7 +258,8 @@ export default function SettingsScreen() {
               accessibilityLabel="Open sessions after starting"
               value={openAfterStarting}
               onValueChange={setOpenAfterStarting}
-              trackColor={{ true: colors.accent }}
+              trackColor={{ false: colors.inkFill10, true: colors.accent }}
+              thumbColor={openAfterStarting ? colors.inverse : undefined}
             />
           }
         />
@@ -243,7 +271,7 @@ export default function SettingsScreen() {
       {MONOS_ENABLED && !machine ? (
         <>
           <Text style={styles.heading}>Layout</Text>
-          <View style={styles.card}>
+          <View style={[styles.card, { borderColor: rim }]}>
             <SettingsRow
               icon="chat"
               label="Monos only"
@@ -253,7 +281,8 @@ export default function SettingsScreen() {
                   accessibilityLabel="Monos only"
                   value={picked ?? monoOnly}
                   onValueChange={changeLayout}
-                  trackColor={{ true: colors.accent }}
+                  trackColor={{ false: colors.inkFill10, true: colors.accent }}
+                  thumbColor={picked ?? monoOnly ? colors.inverse : undefined}
                 />
               }
             />
@@ -265,7 +294,7 @@ export default function SettingsScreen() {
       ) : null}
 
       <Text style={styles.heading}>Workspace</Text>
-      <View style={styles.card}>
+      <View style={[styles.card, { borderColor: rim }]}>
         <SettingsRow
           icon="folder"
           label={MONOS_ENABLED && !machine ? "Projects and monos" : "Projects"}
@@ -275,7 +304,7 @@ export default function SettingsScreen() {
           )}
           onPress={() => router.push("/settings/workspace")}
         />
-        <View style={styles.divider} />
+        <View style={[styles.divider, { backgroundColor: hairline }]} />
         <SettingsRow
           icon="computer"
           label="Reconnect"
@@ -284,7 +313,7 @@ export default function SettingsScreen() {
         />
       </View>
 
-      <View style={[styles.card, styles.lastCard]}>
+      <View style={[styles.card, styles.lastCard, { borderColor: rim }]}>
         <SettingsRow
           icon="computerOff"
           label={machine ? "Disconnect machine" : "Disconnect desktop"}
@@ -308,57 +337,75 @@ const useStyles = themedStyles((colors) => ({
     gap: 14,
     padding: 16,
     borderRadius: radii.card,
+    borderCurve: "continuous",
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
-    backgroundColor: colors.surface,
+    borderColor: colors.inkFill10 ?? colors.stroke,
+    backgroundColor: colors.listCard,
   },
   desktopText: {
     flex: 1,
-    gap: 2,
+    gap: 3,
+  },
+  desktopNameRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  statusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    flexShrink: 0,
   },
   desktopName: {
+    flex: 1,
     color: colors.content,
     fontSize: 17,
     fontWeight: "600",
   },
   desktopStatus: {
     color: colors.muted,
-    fontSize: 14,
-    lineHeight: 20,
+    fontSize: 13.5,
+    lineHeight: 19,
   },
-  // Grouped as iOS settings are: a muted heading over a rounded card.
+  // Grouped Obsidian section label over a rounded inset module.
   heading: {
     color: colors.muted,
-    fontSize: 15,
+    fontSize: 11.5,
+    fontWeight: "600",
+    letterSpacing: 0.4,
+    textTransform: "uppercase",
     marginTop: 24,
     marginBottom: 8,
-    marginLeft: 16,
+    marginLeft: 14,
   },
   card: {
-    backgroundColor: colors.surface,
+    backgroundColor: colors.listCard,
     borderRadius: radii.card,
     borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
     paddingHorizontal: 10,
     paddingVertical: 6,
   },
   // Inset to the rows' labels, past their icons.
   divider: {
     height: StyleSheet.hairlineWidth,
-    marginLeft: 40,
-    backgroundColor: colors.stroke,
+    marginLeft: 44,
+    backgroundColor: colors.hairline ?? colors.stroke,
   },
   note: {
     color: colors.muted,
     fontSize: 13,
     lineHeight: 18,
     marginTop: 8,
-    marginHorizontal: 16,
+    marginHorizontal: 14,
   },
   lastCard: {
     marginTop: 24,
   },
   error: {
-    color: colors.deletions,
+    color: colors.signalCrimson ?? colors.deletions,
     fontSize: 14,
     lineHeight: 21,
     marginTop: 16,

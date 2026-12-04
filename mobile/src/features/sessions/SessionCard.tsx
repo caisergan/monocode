@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import ReanimatedSwipeable, {
   type SwipeableMethods,
 } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -13,6 +13,7 @@ import Animated, {
 import { relativeTime } from "@/features/workspace/relativeTime";
 import { CHATS_PROJECT_ID, type SessionSummary } from "@/features/workspace/types";
 import { Icon, type IconName } from "@/ui/Icon";
+import { Shimmer } from "@/ui/Shimmer";
 import { radii, withAlpha, themedStyles, useColors } from "@/ui/theme";
 
 import {
@@ -29,15 +30,29 @@ import { TerminalSpinner } from "./TerminalSpinner";
 const ACTION_SIZE = 40;
 const ACTION_GAP = 8;
 
+const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
+
+function WorkingShimmer({ children }: { children: string }) {
+  const styles = useStyles();
+  return (
+    <Shimmer style={styles.workingLabel} duration={2.8}>
+      {children}
+    </Shimmer>
+  );
+}
+
+function formatDiffCount(n: number): string {
+  return String(Math.max(0, Math.round(n))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
 /**
- * A session as one line, like a chat in the Claude app's drawer: the
- * provider's mark where that app shows its chat icon, then the title. While
- * it works, the terminal spinner takes the mark's place, as in the desktop
- * sidebar. Laid out like the drawer's nav rows. Swiping it left uncovers
- * rename and delete, as in Mail; a long press offers the same.
+ * A session as one line, like a chat in the drawer: the provider's mark (or
+ * caution dot / terminal spinner while live), then the title, and a trailing
+ * orchestration share glyph when orchestrated. Swiping left uncovers rename
+ * and delete; a long press offers the same.
  *
- * `detailed` lays it out as the desktop's SessionCard instead, for the
- * Sessions screen: see SessionDetails.
+ * `detailed` renders MonoCode Native's frameless 3-line scannable session card
+ * for the Sessions feed: see SessionDetails.
  */
 export function SessionCard({
   session,
@@ -67,7 +82,7 @@ export function SessionCard({
   entering?: EntryOrExitLayoutType;
   /** How the row leaves the list, when it is deleted. */
   exiting?: EntryOrExitLayoutType;
-  /** Two lines with the time, branch and model, as on the desktop. */
+  /** Frameless 3-line MonoCode Native card for the Sessions screen. */
   detailed?: boolean;
   /** Hides git branch metadata (e.g. for project-independent Chats sessions). */
   hideBranch?: boolean;
@@ -98,7 +113,9 @@ export function SessionCard({
       // A tap on a row with its actions out puts them away instead.
       onPress={() => (opened.current ? swipeable.current?.close() : onPress())}
       onLongPress={onLongPress}
-      accessibilityActions={onLongPress ? [{ name: "longpress", label: "Rename or delete" }] : undefined}
+      accessibilityActions={
+        onLongPress ? [{ name: "longpress", label: "Rename or delete" }] : undefined
+      }
       onAccessibilityAction={({ nativeEvent }) => {
         if (nativeEvent.actionName === "longpress") onLongPress?.();
       }}
@@ -128,7 +145,9 @@ export function SessionCard({
           <Text style={styles.title} numberOfLines={1}>
             {session.title}
           </Text>
-          {agentsLabel ? <Icon name="share" size={13} color={colors.faint} /> : null}
+          {agentsLabel ? (
+            <Icon name="share" size={13} color={colors.orchFg ?? colors.faint} />
+          ) : null}
         </>
       )}
     </Pressable>
@@ -169,10 +188,10 @@ export function SessionCard({
 }
 
 /**
- * A session as the desktop's Mono details panel lays out its SessionCard
- * (`modelInFooter`): the title with the time or status on its right, then the
- * branch with the model and its provider's mark on its right. The desktop
- * reveals the model's name on hover; with no hover here it always shows.
+ * MonoCode Native frameless 3-line scannable SessionCard:
+ *   Line 1: Provider emblem + model name | status pill, live shimmer, or tabular age
+ *   Line 2: Bold single-line session title
+ *   Line 3: Monospace branch (or child agent lineage) | tabular +add -del + orchestration chip
  */
 function SessionDetails({
   session,
@@ -197,99 +216,133 @@ function SessionDetails({
       ? `Agent ${session.agentOf.name} · ${session.agentOf.title}`
       : `Agent ${session.agentOf.name}`
     : null;
+  const diffTotals = session.sessionDiffTotals;
+  const showDiffTotals =
+    !!diffTotals && (diffTotals.additions > 0 || diffTotals.deletions > 0);
+  const showLine3 = !!parentLabel || showBranch || showDiffTotals || !!agentsLabel;
 
   return (
     <>
-      <View style={styles.line}>
-        <Text style={styles.cardTitle} numberOfLines={1}>
-          {session.title}
-        </Text>
-        {waiting ? (
-          <View style={styles.status}>
-            <View style={styles.statusDot} />
-            <Text style={styles.cautionLabel}>{waiting}</Text>
-          </View>
-        ) : blockedLabel ? (
-          <View style={styles.status}>
-            <View style={styles.statusDot} />
-            <Text style={styles.cautionLabel}>{blockedLabel}</Text>
-          </View>
-        ) : session.busy ? (
-          <View style={styles.status}>
-            <TerminalSpinner style={styles.statusLabel} />
-            <Text style={styles.statusLabel}>Working...</Text>
-          </View>
-        ) : workingAgentsLabel ? (
-          <View style={styles.status}>
-            <TerminalSpinner style={styles.statusLabel} />
-            <Text style={styles.statusLabel}>{workingAgentsLabel}</Text>
-          </View>
-        ) : (
-          <Text style={styles.time}>{relativeTime(session.updatedAt)}</Text>
-        )}
+      {/* Line 1: Harness + Model | Status / Age */}
+      <View style={styles.line1}>
+        <View style={styles.providerMeta}>
+          <ProviderLogo harness={session.harness} size={14} color={colors.muted} />
+          {model ? (
+            <Text style={styles.modelName} numberOfLines={1}>
+              {model}
+            </Text>
+          ) : null}
+        </View>
+        <View style={styles.line1Right}>
+          {waiting ? (
+            <View style={styles.cautionPill}>
+              <View style={styles.statusDot} />
+              <Text style={styles.cautionLabel} numberOfLines={1}>
+                {waiting}
+              </Text>
+            </View>
+          ) : blockedLabel ? (
+            <View style={styles.cautionPill}>
+              <View style={styles.statusDot} />
+              <Text style={styles.cautionLabel} numberOfLines={1}>
+                {blockedLabel}
+              </Text>
+            </View>
+          ) : session.busy ? (
+            <View style={styles.status}>
+              <TerminalSpinner style={styles.workingSpinner} />
+              <WorkingShimmer>Working...</WorkingShimmer>
+            </View>
+          ) : workingAgentsLabel ? (
+            <View style={styles.status}>
+              <TerminalSpinner style={styles.workingSpinner} />
+              <WorkingShimmer>{workingAgentsLabel}</WorkingShimmer>
+            </View>
+          ) : (
+            <Text style={styles.time}>{relativeTime(session.updatedAt)}</Text>
+          )}
+        </View>
       </View>
-      <View style={styles.line}>
-        {showBranch || agentsLabel ? (
-          <View style={styles.branchGroup}>
-            {showBranch ? (
+
+      {/* Line 2: Bold Headline */}
+      <Text style={styles.cardTitle} numberOfLines={1}>
+        {session.title}
+      </Text>
+
+      {/* Line 3: Branch / Parent Context | Diffstat + Orchestration Chip */}
+      {showLine3 ? (
+        <View style={styles.line3}>
+          <View style={styles.metaLeft}>
+            {parentLabel ? (
+              <View style={styles.parentContext}>
+                <Icon name="share" size={12} color={colors.orchFg ?? colors.muted} />
+                <Text style={styles.parentLabel} numberOfLines={1}>
+                  {parentLabel}
+                </Text>
+              </View>
+            ) : showBranch ? (
               <View style={styles.branch}>
-                <Icon name="branch" size={13} color={colors.faint} />
-                <Text style={[styles.meta, !session.branch && styles.noBranch]} numberOfLines={1}>
+                <Icon name="branch" size={12.5} color={colors.faint} />
+                <Text
+                  style={[styles.branchText, !session.branch && styles.noBranch]}
+                  numberOfLines={1}
+                >
                   {session.branch || "No branch"}
                 </Text>
               </View>
             ) : null}
-            {agentsLabel ? (
-              <>
-                {showBranch ? <Text style={styles.metaDot}>·</Text> : null}
-                {onOpenAgents ? (
+          </View>
+          {showDiffTotals || agentsLabel ? (
+            <View style={styles.metaRight}>
+              {showDiffTotals && diffTotals ? (
+                <View style={styles.diffstat}>
+                  <Text style={styles.diffAdd}>
+                    +{formatDiffCount(diffTotals.additions)}
+                  </Text>
+                  <Text style={styles.diffDel}>
+                    -{formatDiffCount(diffTotals.deletions)}
+                  </Text>
+                </View>
+              ) : null}
+              {agentsLabel ? (
+                onOpenAgents ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`Open agents for ${session.title}, ${agentsLabel}${blockedLabel ? `, ${blockedLabel}` : ""}`}
-                    hitSlop={6}
+                    hitSlop={{ top: 11, bottom: 11, left: 8, right: 8 }}
                     onPress={(event) => {
                       event?.stopPropagation?.();
                       onOpenAgents();
                     }}
-                    style={({ pressed }) => [styles.orchInline, pressed && styles.actionPressed]}
+                    style={({ pressed }) => [
+                      styles.orchChip,
+                      pressed && styles.actionPressed,
+                    ]}
                   >
-                    <Icon name="share" size={13} color={colors.faint} />
-                    <Text style={styles.orchInlineLabel} numberOfLines={1}>
+                    <Icon
+                      name="share"
+                      size={12}
+                      color={colors.orchFg ?? colors.muted}
+                    />
+                    <Text style={styles.orchChipLabel} numberOfLines={1}>
                       {agentsLabel}
                     </Text>
                   </Pressable>
                 ) : (
-                  <View style={styles.orchInline}>
-                    <Icon name="share" size={13} color={colors.faint} />
-                    <Text style={styles.orchInlineLabel} numberOfLines={1}>
+                  <View style={styles.orchChip}>
+                    <Icon
+                      name="share"
+                      size={12}
+                      color={colors.orchFg ?? colors.muted}
+                    />
+                    <Text style={styles.orchChipLabel} numberOfLines={1}>
                       {agentsLabel}
                     </Text>
                   </View>
-                )}
-              </>
-            ) : null}
-          </View>
-        ) : null}
-        <View style={[styles.model, !showBranch && !agentsLabel && styles.modelFull]}>
-          {!showBranch && !agentsLabel ? (
-            <ProviderLogo harness={session.harness} size={14} color={colors.muted} />
+                )
+              ) : null}
+            </View>
           ) : null}
-          {model ? (
-            <Text style={styles.meta} numberOfLines={1}>
-              {model}
-            </Text>
-          ) : null}
-          {showBranch || agentsLabel ? (
-            <ProviderLogo harness={session.harness} size={14} color={colors.muted} />
-          ) : null}
-        </View>
-      </View>
-      {parentLabel ? (
-        <View style={styles.parentRow}>
-          <Icon name="share" size={12} color={colors.muted} />
-          <Text style={styles.parentLabel} numberOfLines={1}>
-            {parentLabel}
-          </Text>
         </View>
       ) : null}
     </>
@@ -384,6 +437,7 @@ const useStyles = themedStyles((colors) => ({
     minHeight: 44,
     paddingHorizontal: 14,
     borderRadius: radii.row,
+    borderCurve: "continuous",
   },
   // As wide as the nav rows' icons, so titles start level with their labels.
   mark: {
@@ -394,7 +448,7 @@ const useStyles = themedStyles((colors) => ({
     backgroundColor: colors.selection,
   },
   pressed: {
-    backgroundColor: withAlpha(colors.content, 0.05),
+    backgroundColor: colors.inkFill06 ?? withAlpha(colors.content, 0.06),
   },
   title: {
     flex: 1,
@@ -403,32 +457,53 @@ const useStyles = themedStyles((colors) => ({
   },
   // About the logo's size, on a fixed line so the frames don't shift the row.
   working: {
-    color: colors.accent,
+    color: colors.inkStrong ?? colors.content,
     fontSize: 18,
     lineHeight: 22,
     textAlign: "center",
   },
   card: {
-    gap: 6,
+    gap: 5,
     paddingHorizontal: 14,
-    paddingVertical: 14,
+    paddingVertical: 12,
     borderRadius: radii.row,
     borderCurve: "continuous",
   },
-  line: {
+  line1: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "space-between",
     gap: 8,
   },
-  cardTitle: {
+  providerMeta: {
     flex: 1,
-    color: colors.content,
-    fontSize: 16,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  modelName: {
+    flexShrink: 1,
+    color: withAlpha(colors.content, 0.55),
+    fontSize: 12.5,
+    fontWeight: "500",
+    lineHeight: 16,
+  },
+  line1Right: {
+    flexShrink: 0,
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  cardTitle: {
+    color: colors.inkStrong ?? colors.content,
+    fontSize: 15,
     fontWeight: "600",
+    letterSpacing: -0.15,
+    lineHeight: 20,
   },
   time: {
     color: colors.faint,
-    fontSize: 13,
+    fontSize: 12.5,
     fontVariant: ["tabular-nums"],
   },
   status: {
@@ -436,10 +511,21 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     gap: 5,
   },
+  cautionPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: radii.pill,
+    backgroundColor: withAlpha(colors.caution, 0.14),
+    borderWidth: 1,
+    borderColor: withAlpha(colors.caution, 0.32),
+  },
   statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 3.5,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
     backgroundColor: colors.caution,
   },
   cautionDot: {
@@ -448,71 +534,109 @@ const useStyles = themedStyles((colors) => ({
     borderRadius: 4.5,
     backgroundColor: colors.caution,
   },
-  statusLabel: {
-    color: colors.accent,
-    fontSize: 13,
+  workingSpinner: {
+    color: withAlpha(colors.content, 0.7),
+    fontSize: 12.5,
+    lineHeight: 16,
+  },
+  workingLabel: {
+    color: withAlpha(colors.content, 0.55),
+    fontSize: 12.5,
+    fontWeight: "500",
+    lineHeight: 16,
   },
   cautionLabel: {
     color: colors.caution,
-    fontSize: 13,
+    fontSize: 11.5,
     fontWeight: "600",
+    lineHeight: 15,
   },
-  branchGroup: {
+  line3: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  metaLeft: {
     flex: 1,
     minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+  },
+  metaRight: {
+    flexShrink: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   branch: {
     flexShrink: 1,
     minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-  },
-  metaDot: {
-    flexShrink: 0,
-    color: colors.faint,
-    fontSize: 13,
-  },
-  orchInline: {
-    flexShrink: 0,
-    flexDirection: "row",
-    alignItems: "center",
     gap: 4,
   },
-  orchInlineLabel: {
+  branchText: {
+    flexShrink: 1,
     color: colors.muted,
-    fontSize: 13,
+    fontFamily: MONO_FONT,
+    fontSize: 12,
+    lineHeight: 16,
   },
-  parentRow: {
+  noBranch: {
+    color: colors.faint,
+  },
+  parentContext: {
+    flexShrink: 1,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: 5,
   },
   parentLabel: {
     flexShrink: 1,
     color: colors.muted,
-    fontSize: 12,
+    fontSize: 12.5,
+    lineHeight: 16,
   },
-  model: {
-    flexShrink: 1,
-    maxWidth: "50%",
+  diffstat: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 4,
+    flexShrink: 0,
   },
-  modelFull: {
-    maxWidth: "100%",
+  diffAdd: {
+    color: colors.additions ?? "#00D492",
+    fontFamily: MONO_FONT,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
   },
-  meta: {
-    flexShrink: 1,
-    color: colors.muted,
-    fontSize: 13,
+  diffDel: {
+    color: colors.deletions ?? "#FF6467",
+    fontFamily: MONO_FONT,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
   },
-  noBranch: {
-    color: colors.faint,
+  orchChip: {
+    flexShrink: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radii.pill,
+    backgroundColor: colors.orchFill ?? withAlpha(colors.content, 0.06),
+    borderWidth: 1,
+    borderColor: colors.orchBorder ?? colors.stroke,
+  },
+  orchChipLabel: {
+    color: colors.orchFg ?? colors.muted,
+    fontSize: 11.5,
+    fontWeight: "600",
+    lineHeight: 15,
+    fontVariant: ["tabular-nums"],
   },
   actions: {
     flexDirection: "row",

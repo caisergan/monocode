@@ -63,8 +63,10 @@ pub(crate) struct ProjectRailGroup {
     pub mascot: Option<String>,
 }
 
-/// How many finished turns the activity card remembers.
-pub(crate) const DONE_KEEP: usize = 20;
+/// How far back the activity card's Done list looks (24 hours).
+pub(crate) const DONE_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
+/// Safety cap on persisted finished turns inside the 24-hour window.
+pub(crate) const DONE_KEEP: usize = 200;
 
 /// A session's latest finished turn, for the activity card's Done list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,9 +78,12 @@ pub(crate) struct DoneTurn {
 }
 
 impl Workspace {
-    /// Moves a session's finished turn to the top of the Done list.
+    /// Moves a session's finished turn to the top of the Done list, dropping
+    /// entries older than the 24-hour window.
     pub(crate) fn record_done(&mut self, turn: DoneTurn) {
-        self.recent_done.retain(|done| done.id != turn.id);
+        let cutoff = turn.finished_at.saturating_sub(DONE_WINDOW_MS);
+        self.recent_done
+            .retain(|done| done.id != turn.id && done.finished_at >= cutoff);
         self.recent_done.insert(0, turn);
         self.recent_done.truncate(DONE_KEEP);
     }
@@ -126,6 +131,9 @@ pub(crate) struct Workspace {
     pub sidebar_done_open: bool,
     /// Finished turns for the activity card's Done list, newest first.
     pub recent_done: Vec<DoneTurn>,
+    /// Unix milliseconds when the user last cleared the Done list; backfilled
+    /// sessions older than or equal to this timestamp stay hidden.
+    pub done_cleared_at: u64,
     /// The inset right panel: open state, tab, width and tab order.
     pub right_panel_open: bool,
     pub right_panel_tab: crate::right_panel::RightTab,
@@ -360,6 +368,7 @@ impl Default for Workspace {
             sidebar_activity_visible: true,
             sidebar_done_open: false,
             recent_done: Vec::new(),
+            done_cleared_at: 0,
             right_panel_open: false,
             right_panel_tab: Default::default(),
             right_panel_width: crate::right_panel::WIDTH_DEFAULT,
@@ -502,7 +511,10 @@ impl Workspace {
             appearance.normalize();
         }
         let mut known: HashSet<_> = sessions.iter().map(|s| s.0).collect();
-        state.recent_done.retain(|turn| known.contains(&turn.id));
+        let done_cutoff = monocode_core::time::now_ms().saturating_sub(DONE_WINDOW_MS);
+        state
+            .recent_done
+            .retain(|turn| known.contains(&turn.id) && turn.finished_at >= done_cutoff);
         state.recent_done.truncate(DONE_KEEP);
         state.review_owners.retain(|id, owner| {
             *id < 0

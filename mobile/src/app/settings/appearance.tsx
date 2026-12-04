@@ -26,6 +26,7 @@ import {
 } from "@/features/background/useEmptyBackground";
 import {
   useAppearancePreference,
+  useAsciiMonochrome,
   type AppearancePreference,
 } from "@/features/settings/appearance";
 import { SettingsPage, SettingsRow } from "@/features/settings/SettingsUI";
@@ -35,6 +36,7 @@ import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { Icon } from "@/ui/Icon";
 import {
   ACCENTS,
+  contentAlpha,
   paletteFor,
   radii,
   setAccent,
@@ -74,6 +76,7 @@ export default function AppearanceScreen() {
       <SchemeControl />
       <ThemeList />
       <AccentPicker />
+      <WaveFieldSection />
       <TranscriptSection />
     </SettingsPage>
   );
@@ -89,10 +92,15 @@ const SCHEMES = [
 function SchemeControl() {
   const [preference, setPreference] = useAppearancePreference();
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
+  const rim =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.1)
+      : (colors.inkFill10 ?? colors.stroke);
   // SwiftUI's segmented picker has no Android view; a row of buttons stands in.
   if (Platform.OS === "android") return (
-    <View style={styles.segments}>
+    <View style={[styles.segments, { borderColor: rim }]}>
       {SCHEMES.map((option) => {
         const selected = preference === option.value;
         return (
@@ -104,7 +112,7 @@ function SchemeControl() {
               void Haptics.selectionAsync();
               setPreference(option.value);
             }}
-            style={[styles.segment, selected && { backgroundColor: colors.surfaceRaised }]}
+            style={[styles.segment, selected && { backgroundColor: colors.thumb }]}
           >
             <Text style={styles.segmentLabel}>
               {option.label}
@@ -138,8 +146,17 @@ const THEME_NAMES = Object.keys(THEMES) as ThemeName[];
 
 function ThemeList() {
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
   const theme = useTheme();
+  const rim =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.1)
+      : (colors.inkFill10 ?? colors.stroke);
+  const hairline =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.06)
+      : (colors.hairline ?? colors.stroke);
   // The tapped row checks at once; the app redraws in its theme a frame
   // later, so the tap answers before that work starts.
   const [tapped, setTapped] = useState<ThemeName | null>(null);
@@ -158,13 +175,14 @@ function ThemeList() {
   return (
     <>
       <Text style={styles.heading}>Theme</Text>
-      <View style={styles.card}>
+      <View style={[styles.card, { borderColor: rim }]}>
         {THEME_NAMES.map((name, index) => (
           <Fragment key={name}>
-            {index > 0 ? <View style={styles.divider} /> : null}
+            {index > 0 ? <View style={[styles.divider, { backgroundColor: hairline }]} /> : null}
             <SettingsRow
               icon={<Swatch name={name} />}
               label={THEMES[name].label}
+              value={name === "mono" ? "Default" : undefined}
               showChevron={false}
               accessory={
                 name === shown ? (
@@ -185,10 +203,16 @@ const ACCENT_NAMES: AccentName[] = ["theme", ...(Object.keys(ACCENTS) as AccentN
 /** The accent over whatever theme is picked: the theme's own first, then a
  *  row of colours, each in the scheme in use. */
 function AccentPicker() {
+  const colors = useColors();
   const styles = useStyles();
   const scheme = useScheme();
   const theme = useTheme();
   const accent = useAccent();
+  const rim =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.1)
+      : (colors.inkFill10 ?? colors.stroke);
+  const themePalette = paletteFor(scheme, theme, "theme");
   // As the theme list: the tap answers before the app redraws.
   const [tapped, setTapped] = useState<AccentName | null>(null);
   const shown = tapped ?? accent;
@@ -206,11 +230,11 @@ function AccentPicker() {
   return (
     <>
       <Text style={styles.heading}>Accent color</Text>
-      <View style={[styles.card, styles.accents]}>
+      <View style={[styles.card, styles.accents, { borderColor: rim }]}>
         {ACCENT_NAMES.map((name) => {
           const fill =
             name === "theme"
-              ? paletteFor(scheme, theme, "theme").accent
+              ? themePalette.accent
               : ACCENTS[name][scheme];
           const label = name === "theme" ? `${THEMES[theme].label} (theme)` : ACCENTS[name].label;
           const selected = name === shown;
@@ -226,7 +250,12 @@ function AccentPicker() {
             >
               <View style={[styles.accentDot, { backgroundColor: fill }]}>
                 {name === "theme" ? (
-                  <View style={styles.accentThemeMark} />
+                  <View
+                    style={[
+                      styles.accentThemeMark,
+                      { borderColor: themePalette.inverse },
+                    ]}
+                  />
                 ) : selected ? (
                   <Icon name="check" size={14} color="#ffffff" />
                 ) : null}
@@ -245,15 +274,56 @@ function AccentPicker() {
   );
 }
 
+/** Ambient ASCII wave field behind empty sessions: tinted by default, or monochrome ink. */
+function WaveFieldSection() {
+  const colors = useColors();
+  const scheme = useScheme();
+  const styles = useStyles();
+  const [monochrome, setMonochrome] = useAsciiMonochrome();
+  const rim =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.1)
+      : (colors.inkFill10 ?? colors.stroke);
+  return (
+    <>
+      <Text style={styles.heading}>Empty screen</Text>
+      <View style={[styles.card, { borderColor: rim }]}>
+        <SettingsRow
+          icon="sparkle"
+          label="Monochrome wave field"
+          onPress={() => setMonochrome(!monochrome)}
+          accessory={
+            <Switch
+              value={monochrome}
+              onValueChange={setMonochrome}
+              trackColor={{ false: colors.inkFill10, true: colors.accent }}
+              thumbColor={monochrome ? colors.inverse : undefined}
+            />
+          }
+        />
+      </View>
+      <Text style={styles.note}>
+        Draw the ambient ASCII wave field in neutral ink instead of the cool
+        atmospheric sweep.
+      </Text>
+    </>
+  );
+}
+
 /** Tool calls folded to their phase's label until tapped, on by default. */
 function TranscriptSection() {
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
   const [collapsed, setCollapsed] = useCollapsedToolCalls();
+  const rim =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.1)
+      : (colors.inkFill10 ?? colors.stroke);
   return (
     <>
       <Text style={styles.heading}>Transcript</Text>
-      <View style={styles.card}>
+      <View style={[styles.card, { borderColor: rim }]}>
         <SettingsRow
           icon="wrench"
           label="Collapse tool calls"
@@ -262,7 +332,8 @@ function TranscriptSection() {
             <Switch
               value={collapsed}
               onValueChange={setCollapsed}
-              trackColor={{ true: colors.accent }}
+              trackColor={{ false: colors.inkFill10, true: colors.accent }}
+              thumbColor={collapsed ? colors.inverse : undefined}
             />
           }
         />
@@ -378,23 +449,28 @@ function BackgroundSection({ projectId }: { projectId: string }) {
 const useStyles = themedStyles((colors) => ({
   heading: {
     color: colors.muted,
-    fontSize: 15,
+    fontSize: 11.5,
+    fontWeight: "600",
+    letterSpacing: 0.4,
+    textTransform: "uppercase",
     marginTop: 24,
     marginBottom: 8,
-    marginLeft: 16,
+    marginLeft: 14,
   },
   card: {
-    backgroundColor: colors.surface,
+    backgroundColor: colors.listCard,
     borderRadius: radii.card,
     borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
     paddingHorizontal: 10,
     paddingVertical: 6,
   },
   // Inset to the rows' labels, past their icons.
   divider: {
     height: StyleSheet.hairlineWidth,
-    marginLeft: 40,
-    backgroundColor: colors.stroke,
+    marginLeft: 44,
+    backgroundColor: colors.hairline ?? colors.stroke,
   },
   note: {
     color: colors.muted,
@@ -456,6 +532,8 @@ const useStyles = themedStyles((colors) => ({
     width: 10,
     height: 10,
     borderRadius: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "rgba(14, 16, 21, 0.22)",
   },
   accents: {
     flexDirection: "row",
@@ -500,8 +578,11 @@ const useStyles = themedStyles((colors) => ({
   segments: {
     flexDirection: "row",
     padding: 3,
-    borderRadius: 10,
-    backgroundColor: colors.surface,
+    borderRadius: 12,
+    borderCurve: "continuous",
+    backgroundColor: colors.listCard,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
   },
   segment: {
     flex: 1,

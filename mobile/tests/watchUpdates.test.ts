@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { Turn } from "@/features/workspace/types";
+import type {
+  CacheHitInfo,
+  ChangedFile,
+  ContextUsage,
+  LiveSpeedInfo,
+  SessionReview,
+  Turn,
+} from "@/features/workspace/types";
 import { applyFrames } from "@/features/workspace/watchUpdates";
 
 const turn = (id: string, text: string): Turn => ({
@@ -123,6 +130,77 @@ describe("watch frames", () => {
     expect(plain).not.toHaveProperty("agentRequests");
     expect(plain).not.toHaveProperty("canSteer");
     expect(plain).not.toHaveProperty("mode");
+  });
+
+  it("propagates contextUsage, cacheHit, liveSpeed, and sessionReview updates and null clears without recreating turns", () => {
+    const file: ChangedFile = {
+      relative: "src/app.ts",
+      status: "modified",
+      additions: 12,
+      deletions: 3,
+      lines: [
+        { kind: "hunk", text: "@@ -1,3 +1,4 @@", oldNumber: null, newNumber: null },
+        { kind: "add", text: "export const ready = true;", oldNumber: null, newNumber: 1 },
+      ],
+    };
+    const start: Turn[] = [
+      {
+        id: "a",
+        items: [
+          { type: "text", id: "a:text", text: "Updated file." },
+          { type: "fileDiff", id: "a:diff", file, previewLines: 4 },
+        ],
+      },
+    ];
+    const contextUsage: ContextUsage = { used: 292_000, window: 1_000_000 };
+    const cacheHit: CacheHitInfo = {
+      latestPct: 94,
+      sessionPct: 68,
+      ttlSeconds: 300,
+      expiresAt: 1_800_000_000_000,
+    };
+    const liveSpeed: LiveSpeedInfo = { rate: 84.2, average: 76.5, state: "writing" };
+    const sessionReview: SessionReview = {
+      files: [file],
+      additions: 12,
+      deletions: 3,
+      canKeepAll: true,
+      canUndoAll: true,
+    };
+
+    const updated = applyFrames(start, [
+      { contextUsage, cacheHit, liveSpeed, sessionReview },
+    ])!;
+    expect(updated.turns).toBe(start);
+    expect(updated.contextUsage).toEqual(contextUsage);
+    expect(updated.cacheHit).toEqual(cacheHit);
+    expect(updated.liveSpeed).toEqual(liveSpeed);
+    expect(updated.sessionReview).toEqual(sessionReview);
+
+    const settledSpeed: LiveSpeedInfo = { rate: 0, average: 79.1, state: "finished" };
+    const transitioned = applyFrames(start, [
+      { order: ["a"], turns: [], liveSpeed: settledSpeed },
+      { contextUsage: null, cacheHit: null, sessionReview: null },
+    ])!;
+    expect(transitioned.turns).toBe(start);
+    expect(transitioned.contextUsage).toBeNull();
+    expect(transitioned.cacheHit).toBeNull();
+    expect(transitioned.liveSpeed).toEqual(settledSpeed);
+    expect(transitioned.sessionReview).toBeNull();
+
+    const clearedSpeed = applyFrames(start, [{ liveSpeed: null }])!;
+    expect(clearedSpeed.turns).toBe(start);
+    expect(clearedSpeed.liveSpeed).toBeNull();
+  });
+
+  it("leaves new telemetry keys absent on older-host frames", () => {
+    const start = [turn("a", "done")];
+    const plain = applyFrames(start, [{ busy: false, order: ["a"], turns: [] }])!;
+    expect(plain.turns).toBe(start);
+    expect(plain).not.toHaveProperty("contextUsage");
+    expect(plain).not.toHaveProperty("cacheHit");
+    expect(plain).not.toHaveProperty("liveSpeed");
+    expect(plain).not.toHaveProperty("sessionReview");
   });
 
 });

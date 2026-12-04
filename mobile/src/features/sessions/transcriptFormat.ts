@@ -1,3 +1,5 @@
+import type { LiveSpeedInfo } from "@/features/workspace/types";
+
 // Labels as AgentTranscript writes them, so a turn reads the same on both.
 
 /** "Claude Opus worked for 2m 4s", or "Working…" while the clock starts. */
@@ -60,6 +62,7 @@ type Metrics = {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   cacheHitPercent?: number;
+  cacheTtlSeconds?: number;
   costUsd?: number;
 };
 
@@ -83,12 +86,36 @@ export function formatTokenRateNumber(rate: number): string | undefined {
   return rounded < 10_000 ? String(rounded) : formatMetricCount(rounded);
 }
 
+/**
+ * Formats a `LiveSpeedInfo` telemetry sample into a compact `tok/s` readout.
+ * Uses the active streaming `rate` while `"writing"` and the settled `average`
+ * (falling back to `rate`) while `"paused"` or `"finished"`.
+ */
+export function formatLiveSpeed(info: LiveSpeedInfo): string | undefined {
+  const chosen =
+    info.state === "writing"
+      ? validTokenRate(info.rate) ?? validTokenRate(info.average)
+      : validTokenRate(info.average) ?? validTokenRate(info.rate);
+  if (chosen === undefined) return undefined;
+  const formatted = formatTokenRateNumber(chosen);
+  return formatted != null ? `${formatted} tok/s` : undefined;
+}
+
+/** Formats prompt cache TTL seconds for TurnMetricsSheet ("5m", "4m 12s", "Expired"). */
+export function formatCacheTtl(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "Expired";
+  return formatElapsed(seconds * 1000) ?? "Expired";
+}
+
 /** As the desktop's TurnMetricsBadge: whether there is anything to show. */
 export function hasTurnMetrics(metrics: Metrics | undefined, outputRate?: number): boolean {
   if (validTokenRate(outputRate) != null) return true;
   return (
     !!metrics &&
     ((metrics.cacheHitPercent != null && Number.isFinite(metrics.cacheHitPercent)) ||
+      (metrics.cacheTtlSeconds != null &&
+        Number.isFinite(metrics.cacheTtlSeconds) &&
+        metrics.cacheTtlSeconds >= 0) ||
       (metrics.inputTokens ?? 0) > 0 ||
       (metrics.outputTokens ?? 0) > 0 ||
       (metrics.reasoningTokens ?? 0) > 0 ||
@@ -109,8 +136,8 @@ export function formatTurnCost(dollars: number): string {
 export type MetricStat = { label: string; value: string; unit?: string };
 
 /**
- * The metrics sheet: the turn's rates up top (cache hit, output speed, how
- * long it took, list cost), then each token count in full.
+ * The metrics sheet: the turn's rates up top (cache hit, cache TTL, output
+ * speed, how long it took, list cost), then each token count in full.
  */
 export function turnMetricsSheet(
   metrics: Metrics | undefined,
@@ -131,6 +158,16 @@ export function turnMetricsSheet(
       label: "Cache hit",
       value: String(Math.round(metrics.cacheHitPercent)),
       unit: "%",
+    });
+  }
+  if (
+    metrics?.cacheTtlSeconds != null &&
+    Number.isFinite(metrics.cacheTtlSeconds) &&
+    metrics.cacheTtlSeconds >= 0
+  ) {
+    highlights.push({
+      label: "Cache TTL",
+      value: formatCacheTtl(metrics.cacheTtlSeconds),
     });
   }
   if (formattedRate != null) {

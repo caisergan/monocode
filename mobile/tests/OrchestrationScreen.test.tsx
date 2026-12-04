@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AgentsDockProps } from "@/features/sessions/AgentsDock";
+import type { ComposerLedgeProps } from "@/features/sessions/ComposerLedge";
 import type { DelegatedBriefContext } from "@/features/sessions/DelegatedBriefCard";
 import type {
   ChildAgentActions,
@@ -14,9 +15,13 @@ import type {
   AgentParentRef,
   AgentRequest,
   ApprovalPrompt,
+  CacheHitInfo,
+  ContextUsage,
+  LiveSpeedInfo,
   OrchestrationInfo,
   Project,
   SessionMode,
+  SessionReview,
   SessionSummary,
 } from "@/features/workspace/types";
 
@@ -39,13 +44,13 @@ const state = vi.hoisted(() => ({
   replace: vi.fn(),
   navigate: vi.fn(),
   alert: vi.fn(),
-  changesFiles: [] as Array<{
+  changesFiles: [] as {
     relative: string;
     status: "modified";
     additions: number;
     deletions: number;
     lines: never[];
-  }>,
+  }[],
   session: undefined as SessionSummary | undefined,
   leadSession: {
     id: "lead-1",
@@ -94,6 +99,10 @@ const state = vi.hoisted(() => ({
     agentRequests: [] as AgentRequest[],
     canSteer: undefined as boolean | undefined,
     mode: undefined as SessionMode | undefined,
+    contextUsage: null as ContextUsage | null,
+    cacheHit: null as CacheHitInfo | null,
+    liveSpeed: null as LiveSpeedInfo | null,
+    sessionReview: null as SessionReview | null,
   },
   pickedMode: null as SessionMode | null,
   pickMode: vi.fn(),
@@ -105,9 +114,12 @@ const state = vi.hoisted(() => ({
     lineage?: SessionLineage;
   } | null,
   dockProps: null as AgentsDockProps | null,
+  ledgeProps: null as ComposerLedgeProps | null,
+  quickTrayProps: null as { visible: boolean; onClose: () => void; onOpenAll: () => void } | null,
   switcherProps: null as SiblingSwitcherMenuProps | null,
   transcriptProps: null as {
     delegatedFrom?: DelegatedBriefContext;
+    liveSpeed?: LiveSpeedInfo | null;
   } | null,
 }));
 
@@ -194,7 +206,20 @@ vi.mock("@/features/connection/useProjectChanges", () => ({
   useProjectChanges: () => ({
     result: { branch: "main", files: state.changesFiles },
     error: null,
+    reload: vi.fn(),
   }),
+}));
+vi.mock("@/features/changes/ChangesView", () => ({
+  ChangesView: () => null,
+}));
+vi.mock("@/features/models/FloatingTelemetryPill", () => ({
+  FloatingTelemetryPill: () => null,
+}));
+vi.mock("@/features/sessions/ComposerLedge", () => ({
+  ComposerLedge: (props: ComposerLedgeProps) => {
+    state.ledgeProps = props;
+    return <div data-composer-ledge data-active-ledge={props.activeLedge ?? "none"} />;
+  },
 }));
 vi.mock("@/features/connection/useProjectWorktrees", () => ({
   useProjectWorktrees: () => ({ worktrees: [], loaded: true }),
@@ -217,7 +242,14 @@ vi.mock("@/features/models/useModelCatalog", () => ({
   useModelCatalog: () => ({ catalog: null }),
 }));
 vi.mock("@/features/models/QuickModelTray", () => ({
-  QuickModelTray: () => null,
+  QuickModelTray: (props: {
+    visible: boolean;
+    onClose: () => void;
+    onOpenAll: () => void;
+  }) => {
+    state.quickTrayProps = props;
+    return props.visible ? <div data-quick-tray /> : null;
+  },
 }));
 vi.mock("@/features/settings/newSessions", () => ({
   useOpenSessionAfterStarting: () => [false],
@@ -335,7 +367,10 @@ vi.mock("@/features/sessions/SessionToolbar", () => ({
   },
 }));
 vi.mock("@/features/sessions/Transcript", () => ({
-  Transcript: (props: { delegatedFrom?: DelegatedBriefContext }) => {
+  Transcript: (props: {
+    delegatedFrom?: DelegatedBriefContext;
+    liveSpeed?: LiveSpeedInfo | null;
+  }) => {
     state.transcriptProps = props;
     return null;
   },
@@ -387,9 +422,13 @@ vi.mock("@/ui/LiquidView", async () => {
     ),
   };
 });
+vi.mock("@/features/workspace/WorkspaceLayout", () => ({
+  useSidebarExpanded: () => false,
+}));
 vi.mock("@/ui/ScenePager", () => ({
   useDrawerActions: () => ({ open: vi.fn() }),
   useDrawerSwipe: () => {},
+  useScenePagerBlock: () => null,
 }));
 vi.mock("@/ui/Timed", () => ({
   Timed: ({ children }: { children?: ReactNode }) => children,
@@ -453,6 +492,8 @@ describe("ProjectScreen orchestration AgentsDock, toolbar swap, child lineage & 
     state.toolbarProps = null;
     state.titleProps = null;
     state.dockProps = null;
+    state.ledgeProps = null;
+    state.quickTrayProps = null;
     state.switcherProps = null;
     state.transcriptProps = null;
     state.conversation = {
@@ -466,6 +507,10 @@ describe("ProjectScreen orchestration AgentsDock, toolbar swap, child lineage & 
       agentRequests: [],
       canSteer: undefined,
       mode: undefined,
+      contextUsage: null,
+      cacheHit: null,
+      liveSpeed: null,
+      sessionReview: null,
     };
     host = document.createElement("div");
     document.body.append(host);
@@ -520,8 +565,11 @@ describe("ProjectScreen orchestration AgentsDock, toolbar swap, child lineage & 
 
     expect(state.dockProps).toBeTruthy();
     expect(state.dockProps?.leadId).toBe("lead-1");
+    expect(state.dockProps?.hideDeckTrigger).toBe(true);
     expect(state.dockProps?.open).toBe(false);
     expect(state.dockProps?.hasLeadBlockingCard).toBe(true);
+    expect(state.ledgeProps?.orchestration).toBe(state.conversation.orchestration);
+    expect(state.ledgeProps?.hasBlockingCard).toBe(true);
     expect(state.toolbarProps?.diffSummary).toBe("2 files · +16 -4");
     expect(state.toolbarProps?.agentsPanelOpen).toBe(false);
     expect(state.composerProps?.orchestratorActive).toBe(true);
@@ -675,5 +723,116 @@ describe("ProjectScreen orchestration AgentsDock, toolbar swap, child lineage & 
     );
     expect(state.composerProps?.mode).toBeUndefined();
     expect(state.composerProps?.onModeChange).toBeUndefined();
+  });
+
+  it("enforces strict One Open Ledge at a Time across changes, agents, context, and quickModels and forwards liveSpeed", () => {
+    state.conversation.orchestration = {
+      enabled: true,
+      live: true,
+      driver: "host",
+      agents: state.leadSession.orchestration!.agents,
+      runningCount: 1,
+      blockedCount: 1,
+      failedCount: 0,
+    };
+    state.conversation.contextUsage = { used: 320_000, window: 1_000_000 };
+    state.conversation.cacheHit = { latestPct: 91, sessionPct: 72 };
+    state.conversation.liveSpeed = { rate: 61.5, average: 58.0, state: "writing" };
+
+    act(() =>
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="lead-1"
+          initialOpenAgents={false}
+        />,
+      ),
+    );
+
+    expect(state.dockProps?.hideDeckTrigger).toBe(true);
+    expect(state.ledgeProps?.activeLedge).toBe("none");
+    expect(state.dockProps?.open).toBe(false);
+    expect(state.quickTrayProps?.visible).toBe(false);
+    expect(state.transcriptProps?.liveSpeed).toEqual({
+      rate: 61.5,
+      average: 58.0,
+      state: "writing",
+    });
+
+    // 1) Open Changes ledge -> activeLedge="changes", agents & quickTray closed.
+    act(() => state.ledgeProps?.onActiveLedgeChange?.("changes"));
+    expect(state.ledgeProps?.activeLedge).toBe("changes");
+    expect(state.dockProps?.open).toBe(false);
+    expect(state.quickTrayProps?.visible).toBe(false);
+
+    // 2) Open Agents via ComposerLedge -> folds Changes cleanly.
+    act(() => state.ledgeProps?.onOpenAgents?.());
+    expect(state.ledgeProps?.activeLedge).toBe("agents");
+    expect(state.dockProps?.open).toBe(true);
+    expect(state.quickTrayProps?.visible).toBe(false);
+
+    // 3) Open Context popover -> folds Agents cleanly.
+    act(() => state.ledgeProps?.onActiveLedgeChange?.("context"));
+    expect(state.ledgeProps?.activeLedge).toBe("context");
+    expect(state.dockProps?.open).toBe(false);
+    expect(state.quickTrayProps?.visible).toBe(false);
+
+    // Late close callback from AgentsDock while context is active must NOT clobber context.
+    act(() => state.dockProps?.onOpenChange(false));
+    expect(state.ledgeProps?.activeLedge).toBe("context");
+
+    // 4) Long-press Composer model pill -> opens QuickModelTray and folds Context.
+    act(() => (state.composerProps?.onModelLongPress as () => void)());
+    expect(state.ledgeProps?.activeLedge).toBe("quickModels");
+    expect(state.quickTrayProps?.visible).toBe(true);
+    expect(state.dockProps?.open).toBe(false);
+
+    // 5) Closing QuickModelTray returns activeLedge to "none".
+    act(() => state.quickTrayProps?.onClose());
+    expect(state.ledgeProps?.activeLedge).toBe("none");
+    expect(state.quickTrayProps?.visible).toBe(false);
+
+    // 6) Blocking card appearing preempts open quickModels/agents ledges cleanly.
+    act(() => (state.composerProps?.onModelLongPress as () => void)());
+    expect(state.ledgeProps?.activeLedge).toBe("quickModels");
+    expect(state.quickTrayProps?.visible).toBe(true);
+    state.conversation.approval = { requestId: 9, title: "Approve deploy" };
+    act(() =>
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="lead-1"
+          initialOpenAgents={false}
+        />,
+      ),
+    );
+    expect(state.ledgeProps?.activeLedge).toBe("none");
+    expect(state.quickTrayProps?.visible).toBe(false);
+    act(() => (state.composerProps?.onModelLongPress as () => void)());
+    expect(state.quickTrayProps?.visible).toBe(false);
+    state.conversation.approval = null;
+
+    // 7) Navigating to another session resets activeLedge cleanly.
+    act(() =>
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="lead-1"
+          initialOpenAgents={false}
+        />,
+      ),
+    );
+    act(() => state.ledgeProps?.onActiveLedgeChange?.("changes"));
+    expect(state.ledgeProps?.activeLedge).toBe("changes");
+    act(() =>
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="lead-2"
+          initialOpenAgents={false}
+        />,
+      ),
+    );
+    expect(state.ledgeProps?.activeLedge).toBe("none");
   });
 });

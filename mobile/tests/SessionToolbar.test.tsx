@@ -266,17 +266,23 @@ vi.mock("react-native", () => ({
 }));
 vi.mock("@/ui/theme", () => {
   const colors = {
-    content: "#ebebeb",
-    muted: "#8c8c8c",
-    faint: "#5c5c5c",
+    content: "#EBEBEB",
+    inkStrong: "#F4F5F7",
+    muted: "#A1A6B2",
+    faint: "#737782",
     accent: "#4c9ef5",
-    caution: "#fbbf24",
-    deletions: "#f87171",
-    fill: "rgba(255, 255, 255, 0.08)",
+    caution: "#F5A524",
+    additions: "#00D492",
+    deletions: "#FF6467",
+    signalCrimson: "#FF5454",
+    orchFg: "rgba(246, 207, 255, 0.92)",
+    orchFill: "rgba(246, 207, 255, 0.11)",
+    orchBorder: "rgba(246, 207, 255, 0.28)",
+    fill: "rgba(235, 235, 235, 0.06)",
     selection: "rgba(235, 235, 235, 0.10)",
     stroke: "rgba(235, 235, 235, 0.08)",
-    sheet: "#181818",
-    surfaceRaised: "#2a2a2a",
+    sheet: "#121318",
+    surfaceRaised: "#1A1C22",
   };
   return {
     useColors: () => colors,
@@ -532,11 +538,14 @@ it("swaps Changes in place on Android lead chats (strictly 2 buttons) with seman
   expect(agentsBtn).toBeDefined();
   expect(agentsBtn.getAttribute("aria-expanded")).toBe("true");
   expect(agentsBtn.querySelector("[data-icon='share']")).not.toBeNull();
+  expect(
+    agentsBtn.querySelector("[data-icon='share']")?.getAttribute("data-color"),
+  ).toBe("rgba(246, 207, 255, 0.92)");
   const blockedBadgeSpan = [...container.querySelectorAll("span")].find(
     (el) => el.textContent === "1",
   )!;
   expect(blockedBadgeSpan.style.color).toBe("#000000");
-  expect(blockedBadgeSpan.parentElement!.style.backgroundColor).toBe("#fbbf24");
+  expect(blockedBadgeSpan.parentElement!.style.backgroundColor).toBe("#F5A524");
 
   await act(async () => agentsBtn.click());
   expect(onOpenAgents).toHaveBeenCalledOnce();
@@ -641,6 +650,9 @@ it("renders Android child agent lineage pill with blocked sibling dot and child 
   const lineageBtn = button("Switch agent or return to Auth refactor")!;
   expect(lineageBtn).toBeDefined();
   expect(lineageBtn.querySelector("[data-icon='share']")).not.toBeNull();
+  expect(
+    lineageBtn.querySelector("[data-icon='share']")?.getAttribute("data-color"),
+  ).toBe("rgba(246, 207, 255, 0.92)");
   expect(lineageBtn.querySelector("[data-icon='chevronDown']")).not.toBeNull();
   expect(
     lineageBtn.querySelector("[data-testid='lineage-blocked-dot']"),
@@ -745,12 +757,12 @@ it("swaps Changes in place on iOS lead chats (strictly 2 right-side items), badg
   ) as HTMLButtonElement;
   expect(orchBtn.dataset.iconProp).toContain("orchestrator-mark.png");
   expect(orchBtn.dataset.renderingMode).toBe("template");
-  expect(orchBtn.dataset.tint).toBe("#ebebeb");
+  expect(orchBtn.dataset.tint).toBe("rgba(246, 207, 255, 0.92)");
   expect(orchBtn.getAttribute("aria-pressed")).toBe("true");
 
   const badge = orchBtn.querySelector("[data-ios-badge]") as HTMLElement;
   expect(badge.textContent).toBe("1");
-  expect(badge.dataset.bg).toBe("#fbbf24");
+  expect(badge.dataset.bg).toBe("#F5A524");
   expect(badge.dataset.color).toBe("#000000");
 
   await act(async () => orchBtn.click());
@@ -964,4 +976,25 @@ it("hides Changes button, badge, and menu item when hideChanges is true on iOS a
     ...container.querySelectorAll("[data-ios-menu-action]"),
   ].map((node) => node.textContent);
   expect(iosLeadActions).not.toContain("Changes");
+});
+
+it("renders tabular #00D492 / #FF6467 diff counters on SessionTitle when diffTotals are provided", () => {
+  app.os = "android";
+  act(() =>
+    root.render(
+      <SessionTitle
+        title="Refactor transcript"
+        subtitle="monocode · main"
+        diffTotals={{ additions: 100, deletions: 217 }}
+      />,
+    ),
+  );
+  const addSpan = [...container.querySelectorAll("span")].find(
+    (item) => item.textContent === "+100",
+  )!;
+  const delSpan = [...container.querySelectorAll("span")].find(
+    (item) => item.textContent === "-217",
+  )!;
+  expect(addSpan.style.color).toBe("#00D492");
+  expect(delSpan.style.color).toBe("#FF6467");
 });

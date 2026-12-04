@@ -21,9 +21,9 @@ const ROWS = {
 };
 const DIFF_THEMES = {
   dark: {
-    status: { modified: "#fbbf24", added: "#6ee7b7", deleted: "#fda4af", untracked: "#38bdf8" },
-    add: { ...ROWS.add, fg: "#6ee7b7" },
-    del: { ...ROWS.del, fg: "#fda4af" },
+    status: { modified: "#FBBF24", added: "#00D492", deleted: "#FF6467", untracked: "#38BDF8" },
+    add: { ...ROWS.add, fg: "#00D492" },
+    del: { ...ROWS.del, fg: "#FF6467" },
   },
   light: {
     status: { modified: "#b45309", added: "#047857", deleted: "#be123c", untracked: "#0284c7" },
