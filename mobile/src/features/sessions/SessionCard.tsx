@@ -32,23 +32,18 @@ const ACTION_GAP = 8;
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
 
 type ShimmerComponent = typeof import("@/ui/Shimmer").Shimmer;
-let loadedShimmer: ShimmerComponent | null | undefined;
 
-function getShimmer(): ShimmerComponent | null {
-  if (loadedShimmer === undefined) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      loadedShimmer = (require("../../ui/Shimmer") as typeof import("@/ui/Shimmer")).Shimmer;
-    } catch {
-      loadedShimmer = null;
-    }
+const ShimmerView: ShimmerComponent | null = (() => {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return (require("../../ui/Shimmer") as typeof import("@/ui/Shimmer")).Shimmer;
+  } catch {
+    return null;
   }
-  return loadedShimmer;
-}
+})();
 
 function WorkingShimmer({ children }: { children: string }) {
   const styles = useStyles();
-  const ShimmerView = getShimmer();
   if (ShimmerView) {
     return (
       <ShimmerView style={styles.workingLabel} duration={2.8}>
