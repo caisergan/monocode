@@ -1,28 +1,108 @@
-import { act, useState, type ReactNode } from "react";
+import { act, use, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { shownDiff } from "@/features/changes/shownDiffs";
+import type { FloatingTelemetryPillProps } from "@/features/models/FloatingTelemetryPill";
+import type { ComposerLedgeProps } from "@/features/sessions/ComposerLedge";
 import { ProjectScreen } from "@/features/workspace/ProjectScreen";
 import MonoScreen from "@/app/mono/[monoId]";
-import type { UsageLimitState, Project } from "@/features/workspace/types";
+import type { ModelCatalog, ModelPick, RuntimeMode } from "@/features/models/types";
+import type {
+  ApprovalPrompt,
+  CacheHitInfo,
+  ChangedFile,
+  ContextUsage,
+  Harness,
+  LiveSpeedInfo,
+  Project,
+  QuestionPrompt,
+  SessionReview,
+  SessionSummary,
+  UsageLimitState,
+} from "@/features/workspace/types";
 import type { Workspace } from "@/features/workspace/WorkspaceMenu";
 import { GlassBlurTarget } from "@/ui/LiquidView";
 
 const desktop = vi.hoisted(() => ({
   startSession: vi.fn(),
   sendMessage: vi.fn(),
+  keepReviewAll: vi.fn(async () => {}),
+  undoReviewAll: vi.fn(async () => {}),
+  reloadChanges: vi.fn(),
+  push: vi.fn(),
+  alert: vi.fn(),
+  setView: vi.fn(),
   useProjectChanges: vi.fn(),
   useProjectWorktrees: vi.fn(),
-  lastTitle: null as { title?: string; subtitle?: string } | null,
-  lastToolbar: null as { hideChanges?: boolean } | null,
-  lastSwitch: null as { isChats?: boolean } | null,
+  useProjectPages: vi.fn(),
+  useDrawerSwipe: vi.fn(),
+  sidebarExpanded: false,
+  pagerBlocked: null as { get: () => boolean; set: (next: boolean) => void } | null,
+  sessions: [] as SessionSummary[],
+  agentSessions: [] as SessionSummary[],
+  changesFiles: [] as ChangedFile[],
+  catalogHarnesses: [] as { id: Harness; label: string }[],
+  catalogOverride: undefined as Partial<ModelCatalog> | null | undefined,
+  chosen: null as { pick: ModelPick; name: string } | null,
+  access: undefined as RuntimeMode | undefined,
+  accounts: {} as Partial<Record<Harness, string>>,
+  approval: undefined as ApprovalPrompt | undefined,
+  question: undefined as QuestionPrompt | undefined,
+  lastSessionScreen: null as { telemetryVisible?: boolean; hasTelemetry: boolean } | null,
+  lastTitle: null as {
+    title?: string;
+    subtitle?: string;
+    diffTotals?: { additions: number; deletions: number } | null;
+  } | null,
+  lastToolbar: null as {
+    hideChanges?: boolean;
+    additions?: number;
+    deletions?: number;
+    diffSummary?: string;
+  } | null,
+  lastSwitch: null as {
+    isChats?: boolean;
+    sessionsBadge?: number;
+    sessionsUrgent?: boolean;
+    changesCount?: number;
+  } | null,
+  lastPages: null as {
+    isChats?: boolean;
+    hasChanges?: boolean;
+  } | null,
+  lastChangesView: null as {
+    projectId?: string;
+    worktreePath?: string;
+    active?: boolean;
+    fresh?: boolean;
+    files?: ChangedFile[];
+    harness?: string;
+  } | null,
+  lastEmptySession: null as { inView?: boolean } | null,
   lastSessionsPage: null as { isChats?: boolean; worktree?: unknown } | null,
+  lastTelemetry: null as FloatingTelemetryPillProps | null,
+  lastLedge: null as ComposerLedgeProps | null,
+  lastTranscript: null as { liveSpeed?: LiveSpeedInfo | null } | null,
+  lastQuickTray: null as { visible?: boolean; onClose?: () => void } | null,
+  lastComposer: null as {
+    onModelLongPress?: () => void;
+    accessLabel?: string;
+    onAccessPress?: () => void;
+    fullAccess?: boolean;
+  } | null,
+  headerTitleTarget: undefined as unknown,
   pairing: null as { desktop: { name: string; fingerprint: string } } | null,
   offline: false,
   page: "chat",
   focused: true,
   os: "ios",
   usageLimit: undefined as UsageLimitState | undefined,
+  sessionReview: null as SessionReview | null,
+  contextUsage: null as ContextUsage | null,
+  cacheHit: null as CacheHitInfo | null,
+  liveSpeed: null as LiveSpeedInfo | null,
+  busy: false,
   cardMounts: 0,
   monoId: "first",
   watched: null as string | null,
@@ -68,8 +148,43 @@ vi.mock("react-native", () => ({
       return desktop.os;
     },
   },
-  View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+  Alert: { alert: desktop.alert },
+  View: ({
+    children,
+    testID,
+    style,
+  }: {
+    children?: ReactNode;
+    testID?: string;
+    style?: unknown;
+  }) => {
+    const flatStyle = Array.isArray(style)
+      ? Object.assign({}, ...style.filter(Boolean))
+      : style && typeof style === "object"
+        ? style
+        : undefined;
+    return (
+      <div data-testid={testID} style={flatStyle as CSSProperties | undefined}>
+        {children}
+      </div>
+    );
+  },
+  Text: ({
+    children,
+    maxFontSizeMultiplier,
+    numberOfLines,
+  }: {
+    children?: ReactNode;
+    maxFontSizeMultiplier?: number;
+    numberOfLines?: number;
+  }) => (
+    <span
+      data-max-font={maxFontSizeMultiplier}
+      data-lines={numberOfLines}
+    >
+      {children}
+    </span>
+  ),
   Pressable: ({
     children,
     onPress,
@@ -98,11 +213,31 @@ vi.mock("react-native", () => ({
       {children}
     </button>
   ),
-  StyleSheet: { create: (styles: unknown) => styles },
+  StyleSheet: { create: (styles: unknown) => styles, hairlineWidth: 1 },
 }));
 vi.mock("react-native-reanimated", () => ({
   default: {
-    View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+    Alert: { alert: desktop.alert },
+  View: ({
+    children,
+    testID,
+    style,
+  }: {
+    children?: ReactNode;
+    testID?: string;
+    style?: unknown;
+  }) => {
+    const flatStyle = Array.isArray(style)
+      ? Object.assign({}, ...style.filter(Boolean))
+      : style && typeof style === "object"
+        ? style
+        : undefined;
+    return (
+      <div data-testid={testID} style={flatStyle as CSSProperties | undefined}>
+        {children}
+      </div>
+    );
+  },
   },
   Easing: { out: () => {}, cubic: () => {} },
   useAnimatedStyle: () => ({}),
@@ -121,7 +256,7 @@ vi.mock("react-native-reanimated", () => ({
 }));
 vi.mock("react-native-worklets", () => ({ scheduleOnRN: vi.fn() }));
 vi.mock("expo-router", () => ({
-  router: { push: vi.fn() },
+  router: { push: desktop.push },
   Redirect: () => null,
   useLocalSearchParams: () => ({ monoId: desktop.monoId }),
   Stack: {
@@ -142,7 +277,10 @@ vi.mock("expo-router", () => ({
         </>
       );
     },
-    Toolbar: Object.assign(() => null, { View: () => null }),
+    Toolbar: Object.assign(
+      ({ children }: { children?: ReactNode }) => <>{children}</>,
+      { View: ({ children }: { children?: ReactNode }) => <>{children}</> },
+    ),
   },
   useIsFocused: () => desktop.focused,
 }));
@@ -158,8 +296,14 @@ vi.mock("@/features/connection/useProjectChanges", () => ({
   useProjectChanges: (project: string, enabled: boolean, path?: string) => {
     desktop.useProjectChanges(project, enabled, path);
     return {
-      result: enabled ? { branch: path ? desktop.existing.name : "main", files: [] } : null,
+      result: enabled
+        ? {
+            branch: path ? desktop.existing.name : "main",
+            files: desktop.changesFiles,
+          }
+        : null,
       error: null,
+      reload: desktop.reloadChanges,
     };
   },
 }));
@@ -178,15 +322,52 @@ vi.mock("@/features/mascots/ProjectMascot", () => ({
 vi.mock("@/features/models/sessionChoice", () => ({
   useSessionChoice: (_project: Project, sessionId?: string) => ({
     session: sessionId ? { id: sessionId, branch: "main" } : undefined,
-    accounts: {},
+    chosen: desktop.chosen,
+    access: desktop.access,
+    accounts: desktop.accounts,
   }),
   useForgetChoiceOnLeave: () => {},
 }));
+vi.mock("@/features/changes/ChangesView", () => ({
+  ChangesView: (props: {
+    projectId: string;
+    worktreePath?: string;
+    active: boolean;
+    fresh?: boolean;
+    files: ChangedFile[];
+    harness?: string;
+  }) => {
+    desktop.lastChangesView = props;
+    return <div data-changes-view data-active={String(props.active)} />;
+  },
+}));
+vi.mock("@/features/models/FloatingTelemetryPill", () => ({
+  FloatingTelemetryPill: (props: FloatingTelemetryPillProps) => {
+    desktop.lastTelemetry = props;
+    return <div data-telemetry-pill />;
+  },
+}));
+vi.mock("@/features/sessions/ComposerLedge", () => ({
+  ComposerLedge: (props: ComposerLedgeProps) => {
+    desktop.lastLedge = props;
+    return <div data-composer-ledge data-active-ledge={props.activeLedge ?? "none"} />;
+  },
+}));
 vi.mock("@/features/models/useModelCatalog", () => ({
-  useModelCatalog: () => ({}),
+  useModelCatalog: () => ({
+    catalog:
+      desktop.catalogOverride !== undefined
+        ? desktop.catalogOverride
+        : desktop.catalogHarnesses.length
+          ? { harnesses: desktop.catalogHarnesses, models: [], runtimeModes: [] }
+          : null,
+  }),
 }));
 vi.mock("@/features/models/QuickModelTray", () => ({
-  QuickModelTray: () => null,
+  QuickModelTray: (props: { visible: boolean; onClose: () => void }) => {
+    desktop.lastQuickTray = props;
+    return props.visible ? <div data-quick-tray /> : null;
+  },
 }));
 vi.mock("@/features/settings/newSessions", () => ({
   useOpenSessionAfterStarting: () => [false],
@@ -198,26 +379,45 @@ vi.mock("@/features/sessions/Composer", () => ({
     branch,
     active,
     onSend,
+    onModelLongPress,
+    accessLabel,
+    onAccessPress,
+    fullAccess,
   }: {
     workspace?: ReactNode;
     context?: string;
     branch?: string;
     active?: boolean;
     onSend: (text: string, attachments: never[]) => Promise<void>;
-  }) => (
-    <section
-      data-composer
-      data-active={String(active)}
-      data-context={context ?? ""}
-      data-branch={branch ?? ""}
-    >
-      {workspace}
-      <button onClick={() => void onSend("Build the app", [])}>Send</button>
-    </section>
-  ),
+    onModelLongPress?: () => void;
+    accessLabel?: string;
+    onAccessPress?: () => void;
+    fullAccess?: boolean;
+  }) => {
+    desktop.lastComposer = {
+      onModelLongPress,
+      accessLabel,
+      onAccessPress,
+      fullAccess,
+    };
+    return (
+      <section
+        data-composer
+        data-active={String(active)}
+        data-context={context ?? ""}
+        data-branch={branch ?? ""}
+      >
+        {workspace}
+        <button onClick={() => void onSend("Build the app", [])}>Send</button>
+      </section>
+    );
+  },
 }));
 vi.mock("@/features/sessions/EmptySession", () => ({
-  EmptySession: () => null,
+  EmptySession: (props: { inView?: boolean }) => {
+    desktop.lastEmptySession = props;
+    return null;
+  },
 }));
 vi.mock("@/features/sessions/sessionError", () => ({
   useSessionErrorNotice: () => null,
@@ -226,6 +426,12 @@ vi.mock("@/features/sessions/sessionError", () => ({
 }));
 vi.mock("@/features/sessions/LiveSessions", () => ({
   LiveSessions: () => null,
+}));
+vi.mock("@/features/sessions/ApprovalCard", () => ({
+  ApprovalCard: () => <div data-approval-card />,
+}));
+vi.mock("@/features/sessions/QuestionCard", () => ({
+  QuestionCard: () => <div data-question-card />,
 }));
 vi.mock("@/features/sessions/AgentsDock", () => ({
   AgentsDock: () => null,
@@ -236,7 +442,9 @@ vi.mock("@/features/sessions/SiblingSwitcherMenu", () => ({
 vi.mock("@/features/sessions/NativeTranscript", () => ({
   NativeTranscript: () => null,
 }));
-vi.mock("@/features/sessions/Markdown", () => ({ FileOpener: () => null }));
+vi.mock("@/features/sessions/Markdown", () => ({
+  FileOpener: ({ children }: { children?: ReactNode }) => <>{children}</>,
+}));
 vi.mock("@/features/sessions/activityStore", () => ({
   markStartedHere: () => {},
   markViewing: () => () => {},
@@ -246,18 +454,29 @@ vi.mock("@/features/sessions/SessionScreen", () => ({
   SessionScreen: ({
     below,
     composer,
+    telemetry,
+    telemetryVisible,
     children,
   }: {
     below?: ReactNode;
     composer?: ReactNode;
+    telemetry?: ReactNode;
+    telemetryVisible?: boolean;
     children?: ReactNode;
-  }) => (
-    <>
-      <header>{below}</header>
-      {composer}
-      {children}
-    </>
-  ),
+  }) => {
+    desktop.lastSessionScreen = {
+      telemetryVisible,
+      hasTelemetry: telemetry != null,
+    };
+    return (
+      <>
+        <header>{below}</header>
+        {composer}
+        {telemetry}
+        {children}
+      </>
+    );
+  },
 }));
 vi.mock("@/features/sessions/SessionsPage", () => ({
   SessionsPage: (props: { isChats?: boolean; worktree?: unknown }) => {
@@ -266,37 +485,98 @@ vi.mock("@/features/sessions/SessionsPage", () => ({
   },
 }));
 vi.mock("@/features/sessions/SessionToolbar", () => ({
-  SessionTitle: (props: { title?: string; subtitle?: string }) => {
+  SessionTitle: (props: {
+    title?: string;
+    subtitle?: string;
+    diffTotals?: { additions: number; deletions: number } | null;
+  }) => {
     desktop.lastTitle = props;
     return null;
   },
-  SessionToolbar: (props: { hideChanges?: boolean }) => {
+  SessionToolbar: (props: {
+    hideChanges?: boolean;
+    additions?: number;
+    deletions?: number;
+    diffSummary?: string;
+  }) => {
     desktop.lastToolbar = props;
     return null;
   },
 }));
 vi.mock("@/features/sessions/Transcript", () => ({
-  Transcript: () => null,
+  Transcript: (props: { liveSpeed?: LiveSpeedInfo | null }) => {
+    desktop.lastTranscript = props;
+    return null;
+  },
   TranscriptLoading: () => null,
 }));
 vi.mock("@/features/workspace/ProjectPages", () => ({
-  useProjectPages: () => ({ progress: { get: () => 0 }, view: desktop.page }),
-  ProjectPages: ({ chat, sessions }: { chat?: ReactNode; sessions?: ReactNode }) => (
-    <>{chat}{sessions}</>
-  ),
-  ProjectSwitch: (props: { isChats?: boolean }) => {
+  useProjectPages: (key: string, active?: boolean, isChats?: boolean) => {
+    desktop.useProjectPages(key, active, isChats);
+    return {
+      progress: { get: () => 0 },
+      view: desktop.page,
+      setView: desktop.setView,
+    };
+  },
+  ProjectPages: ({
+    chat,
+    sessions,
+    changes,
+    isChats,
+  }: {
+    chat?: ReactNode;
+    sessions?: ReactNode;
+    changes?: ReactNode;
+    isChats?: boolean;
+  }) => {
+    desktop.lastPages = { isChats, hasChanges: changes != null };
+    return (
+      <>
+        {chat}
+        {sessions}
+        {changes}
+      </>
+    );
+  },
+  ProjectSwitch: (props: {
+    isChats?: boolean;
+    sessionsBadge?: number;
+    sessionsUrgent?: boolean;
+    changesCount?: number;
+  }) => {
     desktop.lastSwitch = props;
-    return null;
+    return <ProjectSwitchTargetProbe />;
   },
 }));
+function ProjectSwitchTargetProbe() {
+  desktop.headerTitleTarget = use(GlassBlurTarget);
+  return null;
+}
 vi.mock("@/features/workspace/WorkspaceProvider", () => ({
   useWorkspace: () => ({
+    sessions: desktop.sessions,
+    agentSessions: desktop.agentSessions,
     startSession: desktop.startSession,
     sendMessage: desktop.sendMessage,
+    keepReviewAll: desktop.keepReviewAll,
+    undoReviewAll: desktop.undoReviewAll,
     monos: ["first", "second"].map(id => ({ id, name: id, mascot: "cat", color: "blue", status: "idle" })),
   }),
   monoConversationId: (id: string) => `mono:${id}`,
-  useConversation: (id: string | null) => { desktop.watched = id; return { usageLimit: desktop.usageLimit }; },
+  useConversation: (id: string | null) => {
+    desktop.watched = id;
+    return {
+      busy: desktop.busy,
+      approval: desktop.approval,
+      question: desktop.question,
+      usageLimit: desktop.usageLimit,
+      sessionReview: desktop.sessionReview,
+      contextUsage: desktop.contextUsage,
+      cacheHit: desktop.cacheHit,
+      liveSpeed: desktop.liveSpeed,
+    };
+  },
   useConversationTurns: () => ({ turns: [], hasOlder: false }),
 }));
 vi.mock("@/features/workspace/WorkspaceMenu", () => ({
@@ -326,6 +606,9 @@ vi.mock("@/features/workspace/WorkspaceMenu", () => ({
   ),
   WorkspaceLine: ({ branch }: { branch: string }) => <span>{branch}</span>,
 }));
+vi.mock("@/features/workspace/WorkspaceLayout", () => ({
+  useSidebarExpanded: () => desktop.sidebarExpanded,
+}));
 // The drawer's pager and its loading cover reach native modules; here the
 // drawer is shut and no screen switch is under way.
 vi.mock("@/ui/ScenePager", () => ({
@@ -335,7 +618,8 @@ vi.mock("@/ui/ScenePager", () => ({
     closeThen: (change: () => void) => change(),
     allowSwipe: () => () => {},
   }),
-  useDrawerSwipe: vi.fn(),
+  useDrawerSwipe: (active?: boolean) => desktop.useDrawerSwipe(active),
+  useScenePagerBlock: () => desktop.pagerBlocked,
   useSceneSwapping: () => false,
   useSceneSwitching: () => false,
 }));
@@ -380,7 +664,16 @@ vi.mock("@/ui/LiquidView", async () => {
   };
 });
 vi.mock("@/ui/theme", () => {
-  const colors = { content: "white", muted: "gray", fill: "gray" };
+  const colors = {
+    background: "#07080A",
+    content: "white",
+    muted: "gray",
+    fill: "gray",
+    caution: "#F5A524",
+    signalGreen: "#18E642",
+    signalCrimson: "#FF5454",
+    deletions: "#FF6467",
+  };
   return {
     useColors: () => colors,
     useScheme: () => "dark",
@@ -436,18 +729,53 @@ describe("new session composer workspace", () => {
   beforeEach(() => {
     desktop.startSession.mockReset().mockResolvedValue("started-session");
     desktop.sendMessage.mockReset().mockResolvedValue(undefined);
+    desktop.keepReviewAll.mockReset().mockResolvedValue(undefined);
+    desktop.undoReviewAll.mockReset().mockResolvedValue(undefined);
+    desktop.reloadChanges.mockReset();
+    desktop.push.mockReset();
+    desktop.alert.mockReset();
+    desktop.setView.mockReset();
     desktop.useProjectChanges.mockReset();
     desktop.useProjectWorktrees.mockReset();
+    desktop.useProjectPages.mockReset();
+    desktop.useDrawerSwipe.mockReset();
+    desktop.sidebarExpanded = false;
+    desktop.pagerBlocked = null;
+    desktop.sessions = [];
+    desktop.agentSessions = [];
+    desktop.changesFiles = [];
+    desktop.catalogHarnesses = [];
+    desktop.catalogOverride = undefined;
+    desktop.chosen = null;
+    desktop.access = undefined;
+    desktop.accounts = {};
+    desktop.approval = undefined;
+    desktop.question = undefined;
+    desktop.lastSessionScreen = null;
+    desktop.headerTitleTarget = undefined;
     desktop.lastTitle = null;
     desktop.lastToolbar = null;
     desktop.lastSwitch = null;
+    desktop.lastPages = null;
+    desktop.lastChangesView = null;
+    desktop.lastEmptySession = null;
     desktop.lastSessionsPage = null;
+    desktop.lastTelemetry = null;
+    desktop.lastLedge = null;
+    desktop.lastTranscript = null;
+    desktop.lastQuickTray = null;
+    desktop.lastComposer = null;
     desktop.pairing = null;
     desktop.offline = false;
     desktop.page = "chat";
     desktop.focused = true;
     desktop.os = "ios";
     desktop.usageLimit = undefined;
+    desktop.sessionReview = null;
+    desktop.contextUsage = null;
+    desktop.cacheHit = null;
+    desktop.liveSpeed = null;
+    desktop.busy = false;
     desktop.cardMounts = 0;
     desktop.monoId = "first";
     container = document.createElement("div");
@@ -636,8 +964,9 @@ describe("new session composer workspace", () => {
       root.render(<ProjectScreen project={chatsProject} sessionId={undefined} />),
     );
 
-    // Header: chat icon button on left, ProjectSwitch receives isChats=true, sub-header is empty (no WorkspaceMenu or host selector).
-    expect(button("Projects and monos").querySelector('[data-icon="chat"]')).not.toBeNull();
+    // Header: consistent sidebar icon button on left, ProjectSwitch receives isChats=true, sub-header is empty (no WorkspaceMenu or host selector).
+    expect(button("Projects and monos").querySelector('[data-icon="sidebar"]')).not.toBeNull();
+    expect(button("Projects and monos").querySelector('[data-icon="chat"]')).toBeNull();
     expect(desktop.lastSwitch?.isChats).toBe(true);
     expect(desktop.lastSessionsPage?.isChats).toBe(true);
     expect(desktop.lastSessionsPage?.worktree).toBeUndefined();
@@ -671,5 +1000,500 @@ describe("new session composer workspace", () => {
     expect(desktop.lastTitle?.subtitle).toBe("Chats · devbox");
     expect(desktop.useProjectWorktrees).toHaveBeenLastCalledWith("~", false);
     expect(desktop.useProjectChanges).toHaveBeenLastCalledWith("~", false, undefined);
+  });
+
+  it("mounts 3-page ChangesView with ProjectSwitch badges, drawer status dot states, and EmptySession inView for git projects while keeping Chats 2-page", () => {
+    desktop.os = "android";
+    desktop.changesFiles = [
+      { relative: "src/app.ts", status: "modified", additions: 24, deletions: 6, lines: [] },
+      { relative: "src/ui.ts", status: "added", additions: 10, deletions: 0, lines: [] },
+    ];
+    desktop.sessions = [
+      {
+        id: "s-blocked",
+        projectId: project.id,
+        title: "Fix auth",
+        harness: "claude",
+        model: "claude:opus",
+        branch: "main",
+        updatedAt: 200,
+        waiting: "approval",
+      },
+      {
+        id: "s-other",
+        projectId: "other-project",
+        title: "Other repo",
+        harness: "codex",
+        model: "codex:gpt",
+        branch: "main",
+        updatedAt: 300,
+        waiting: "question",
+      },
+    ];
+
+    // Page 0 (Home): 3-page git project, amber drawer status dot, urgent Sessions badge, Changes count, EmptySession inView=true.
+    render();
+    expect(desktop.useProjectPages).toHaveBeenLastCalledWith(project.id, true, false);
+    expect(desktop.lastPages).toEqual({ isChats: false, hasChanges: true });
+    expect(desktop.lastSwitch?.isChats).toBe(false);
+    expect(desktop.lastSwitch?.sessionsBadge).toBe(1);
+    expect(desktop.lastSwitch?.sessionsUrgent).toBe(true);
+    expect(desktop.lastSwitch?.changesCount).toBe(2);
+    expect(desktop.lastEmptySession?.inView).toBe(true);
+    expect(desktop.lastChangesView?.active).toBe(false);
+    expect(desktop.lastChangesView?.files).toHaveLength(2);
+    const dot = container.querySelector<HTMLElement>('[data-testid="drawer-status-dot"]');
+    expect(dot).not.toBeNull();
+    expect(dot?.style.backgroundColor).toBe("#F5A524");
+
+    // Page 2 (Changes): ChangesView becomes active, EmptySession pauses AsciiField (inView=false).
+    desktop.page = "changes";
+    render();
+    expect(desktop.lastChangesView?.active).toBe(true);
+    expect(desktop.lastEmptySession?.inView).toBe(false);
+
+    // Healthy connected state turns drawer status dot emerald.
+    desktop.sessions = [];
+    render();
+    expect(
+      container.querySelector<HTMLElement>('[data-testid="drawer-status-dot"]')?.style
+        .backgroundColor,
+    ).toBe("#18E642");
+    expect(desktop.lastSwitch?.sessionsBadge).toBeUndefined();
+    expect(desktop.lastSwitch?.sessionsUrgent).toBe(false);
+
+    // Offline state turns drawer status dot crimson.
+    desktop.offline = true;
+    render();
+    expect(
+      container.querySelector<HTMLElement>('[data-testid="drawer-status-dot"]')?.style
+        .backgroundColor,
+    ).toBe("#FF5454");
+
+    // Chats (~) stays strictly 2-page with no ChangesView and no changesCount.
+    desktop.offline = false;
+    desktop.page = "chat";
+    const chatsProject: Project = {
+      id: "~",
+      name: "Chats",
+      path: "~",
+      machine: "devbox",
+      branch: "",
+      color: "#4c9ef5",
+      isChats: true,
+      additions: 0,
+      deletions: 0,
+    };
+    act(() => root.render(<ProjectScreen project={chatsProject} sessionId={undefined} />));
+    expect(desktop.useProjectPages).toHaveBeenLastCalledWith("~", true, true);
+    expect(desktop.lastPages).toEqual({ isChats: true, hasChanges: false });
+    expect(desktop.lastSwitch?.changesCount).toBeUndefined();
+    expect(container.querySelector("[data-changes-view]")).toBeNull();
+  });
+
+  it("mounts Layer 4 FloatingTelemetryPill on workspace screens, routes 1-tap usage portal and blocked triage, and unmounts in sessions", () => {
+    desktop.catalogHarnesses = [
+      { id: "codex", label: "Codex" },
+      { id: "claude", label: "Claude" },
+      { id: "cursor", label: "Cursor" },
+      { id: "antigravity", label: "Antigravity" },
+      { id: "fx", label: "FX" },
+    ];
+    desktop.sessions = [
+      {
+        id: "sess-question",
+        projectId: project.id,
+        title: "Migrate schema",
+        harness: "claude",
+        model: "claude:opus",
+        branch: "main",
+        updatedAt: 500,
+        waiting: "question",
+      },
+      {
+        id: "lead-1",
+        projectId: project.id,
+        title: "Ship billing",
+        harness: "codex",
+        model: "codex:gpt",
+        branch: "main",
+        updatedAt: 400,
+        orchestration: {
+          enabled: true,
+          live: true,
+          runningCount: 1,
+          blockedCount: 2,
+          failedCount: 0,
+          agents: [
+            {
+              sessionId: "agent-1",
+              name: "builder-agent",
+              title: "Builder",
+              harness: "codex",
+              status: "blocked",
+              waiting: "approval",
+              updatedAt: 600,
+            },
+            {
+              name: "pending-agent",
+              title: "Pending",
+              harness: "claude",
+              status: "blocked",
+              waiting: "question",
+              updatedAt: 300,
+            },
+          ],
+        },
+      },
+      {
+        id: "sess-live",
+        projectId: project.id,
+        title: "Refactor API",
+        harness: "codex",
+        model: "codex:gpt",
+        branch: "main",
+        updatedAt: 450,
+        busy: true,
+      },
+    ];
+
+    render();
+    expect(container.querySelector("[data-telemetry-pill]")).not.toBeNull();
+    expect(desktop.lastTelemetry?.projectId).toBe(project.id);
+    expect(desktop.lastTelemetry?.providers).toEqual(["codex", "claude", "antigravity"]);
+    expect(desktop.lastTelemetry?.activeRunsCount).toBe(1);
+    expect(desktop.lastTelemetry?.showActiveRunSlide).toBe(false);
+
+    // Blocked items sorted urgently: approval before question (newest first).
+    expect(desktop.lastTelemetry?.blockedItems?.map((item) => item.name)).toEqual([
+      "builder-agent",
+      "Migrate schema",
+      "pending-agent",
+    ]);
+
+    // 1-tap usage portal routes to /models with expandUsage="1" and usageProvider.
+    act(() => desktop.lastTelemetry?.onOpenUsageDeck?.("codex"));
+    expect(desktop.push).toHaveBeenCalledWith({
+      pathname: "/models",
+      params: {
+        projectId: project.id,
+        expandUsage: "1",
+        usageProvider: "codex",
+      },
+    });
+
+    // Tapping blocked child agent with sessionId + leadId opens child route with leadId.
+    const [blockedChild, blockedDirect, blockedLeadOnly] =
+      desktop.lastTelemetry!.blockedItems!;
+    act(() => desktop.lastTelemetry?.onPressBlocked?.(blockedChild));
+    expect(desktop.push).toHaveBeenCalledWith({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: { projectId: project.id, sessionId: "agent-1", leadId: "lead-1" },
+    });
+
+    // Tapping directly blocked session jumps straight to session route.
+    act(() => desktop.lastTelemetry?.onPressBlocked?.(blockedDirect));
+    expect(desktop.push).toHaveBeenCalledWith({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: { projectId: project.id, sessionId: "sess-question" },
+    });
+
+    // Tapping blocked child agent without direct sessionId opens lead with openAgents="1".
+    act(() => desktop.lastTelemetry?.onPressBlocked?.(blockedLeadOnly));
+    expect(desktop.push).toHaveBeenCalledWith({
+      pathname: "/project/[projectId]/session/[sessionId]",
+      params: { projectId: project.id, sessionId: "lead-1", openAgents: "1" },
+    });
+
+    // On Sessions/Changes pages, Priority 2 active run slide activates and navigates to Sessions.
+    desktop.page = "changes";
+    render();
+    expect(desktop.lastTelemetry?.showActiveRunSlide).toBe(true);
+    act(() => desktop.lastTelemetry?.onPressActiveRuns?.());
+    expect(desktop.setView).toHaveBeenCalledWith("sessions");
+
+    // Offline tap opens Settings diagnostics.
+    act(() => desktop.lastTelemetry?.onPressOffline?.());
+    expect(desktop.push).toHaveBeenCalledWith({
+      pathname: "/settings",
+      params: { projectId: project.id },
+    });
+
+    // Active sessions unmount Layer 4 FloatingTelemetryPill.
+    render("sess-live");
+    expect(container.querySelector("[data-telemetry-pill]")).toBeNull();
+  });
+
+  it("wires active session diffTotals, ComposerLedge (sessionReview + older-host fallback + review actions), and Transcript liveSpeed", async () => {
+    const fileA: ChangedFile = {
+      relative: "src/foo.ts",
+      status: "modified",
+      additions: 14,
+      deletions: 4,
+      lines: [],
+    };
+    desktop.changesFiles = [fileA];
+    desktop.contextUsage = { used: 292_000, window: 1_000_000 };
+    desktop.cacheHit = { latestPct: 94, sessionPct: 68, ttlSeconds: 240 };
+    desktop.liveSpeed = { rate: 84.2, state: "writing" };
+
+    // Older host (no conversation.sessionReview): falls back to read-only project changes.
+    render("sess-1");
+    expect(desktop.lastTitle?.diffTotals).toEqual({ additions: 14, deletions: 4 });
+    expect(desktop.lastToolbar?.additions).toBe(14);
+    expect(desktop.lastToolbar?.deletions).toBe(4);
+    expect(desktop.lastTranscript?.liveSpeed).toEqual({ rate: 84.2, state: "writing" });
+    expect(desktop.lastLedge?.contextUsage).toEqual({ used: 292_000, window: 1_000_000 });
+    expect(desktop.lastLedge?.cacheHit).toEqual({ latestPct: 94, sessionPct: 68, ttlSeconds: 240 });
+    expect(desktop.lastLedge?.review).toEqual({
+      files: [fileA],
+      additions: 14,
+      deletions: 4,
+      canKeepAll: false,
+      canUndoAll: false,
+    });
+    expect(desktop.lastLedge?.onKeepAllChanges).toBeUndefined();
+    expect(desktop.lastLedge?.onUndoAllChanges).toBeUndefined();
+
+    // Tapping a file in ChangesShelf stores diff and routes to /diff.
+    act(() => desktop.lastLedge?.onOpenChangedFile?.(fileA));
+    const diffCall = desktop.push.mock.calls.at(-1)?.[0] as {
+      pathname: string;
+      params: { id: string };
+    };
+    expect(diffCall.pathname).toBe("/diff");
+    expect(shownDiff(diffCall.params.id)).toBe(fileA);
+
+    // Tapping Review navigates to /changes.
+    act(() => desktop.lastLedge?.onReviewChanges?.());
+    expect(desktop.push).toHaveBeenLastCalledWith({
+      pathname: "/changes",
+      params: { projectId: project.id },
+    });
+
+    // Newer host (with conversation.sessionReview): enables Keep All & Undo All with error handling.
+    desktop.sessionReview = {
+      files: [fileA],
+      additions: 14,
+      deletions: 4,
+      canKeepAll: true,
+      canUndoAll: true,
+    };
+    render("sess-1");
+    expect(desktop.lastLedge?.review).toBe(desktop.sessionReview);
+    expect(desktop.lastLedge?.onKeepAllChanges).toBeTypeOf("function");
+    expect(desktop.lastLedge?.onUndoAllChanges).toBeTypeOf("function");
+
+    await act(async () => {
+      await desktop.lastLedge?.onKeepAllChanges?.();
+    });
+    expect(desktop.keepReviewAll).toHaveBeenCalledWith("sess-1");
+    expect(desktop.reloadChanges).toHaveBeenCalledTimes(1);
+
+    desktop.undoReviewAll.mockRejectedValueOnce(new Error("dirty index"));
+    await act(async () => {
+      await desktop.lastLedge?.onUndoAllChanges?.();
+    });
+    expect(desktop.undoReviewAll).toHaveBeenCalledWith("sess-1");
+    expect(desktop.alert).toHaveBeenCalledWith("Could not undo changes", "dirty index");
+  });
+
+  it("coordinates dynamic telemetryVisible clearance, usageSupported gating, selectedAccounts, providerModels, and pagerBlocked", () => {
+    const pagerBlock = { get: () => false, set: vi.fn() };
+    desktop.pagerBlocked = pagerBlock;
+
+    // 1) Loading catalog (null): usageSupported=false, telemetryVisible starts false.
+    render();
+    expect(desktop.lastTelemetry?.usageSupported).toBe(false);
+    expect(desktop.lastTelemetry?.pagerBlocked).toBe(pagerBlock);
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(false);
+
+    // FloatingTelemetryPill visibility reports propagate to SessionScreen.
+    act(() => desktop.lastTelemetry?.onVisibleChange?.(true));
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(true);
+    act(() => desktop.lastTelemetry?.onVisibleChange?.(false));
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(false);
+
+    // 2) Older host catalog without accounts or usage: true -> usageSupported stays false.
+    desktop.catalogOverride = {
+      harnesses: [{ id: "codex", label: "Codex" }],
+      models: [],
+      runtimeModes: [],
+    };
+    render();
+    expect(desktop.lastTelemetry?.usageSupported).toBe(false);
+
+    // 3) Modern host with accounts/usage + selectedAccounts merge + providerModels.
+    desktop.catalogOverride = {
+      harnesses: [
+        { id: "codex", label: "Codex" },
+        { id: "pi", label: "Pi" },
+      ],
+      models: [],
+      runtimeModes: [],
+      usage: true,
+      selectedAccounts: { claude: "acct-cat-claude", codex: "acct-cat-codex" },
+      current: {
+        harness: "codex",
+        model: "gpt-5.4",
+        modelSettings: {},
+        runtimeMode: "supervised",
+      },
+    };
+    desktop.accounts = { codex: "acct-picked-codex" };
+    desktop.chosen = {
+      pick: { harness: "pi", model: "pi/openai/gpt-5", modelSettings: {} },
+      name: "Pi GPT-5",
+    };
+    render();
+    expect(desktop.lastTelemetry?.usageSupported).toBe(true);
+    expect(desktop.lastTelemetry?.selectedAccounts).toEqual({
+      claude: "acct-cat-claude",
+      codex: "acct-picked-codex",
+    });
+    expect(desktop.lastTelemetry?.providerModels).toEqual({
+      codex: "gpt-5.4",
+      pi: "pi/openai/gpt-5",
+    });
+
+    // Entering a session resets telemetryVisible to false cleanly.
+    act(() => desktop.lastTelemetry?.onVisibleChange?.(true));
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(true);
+    render("sess-reset");
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(false);
+    expect(desktop.lastSessionScreen?.hasTelemetry).toBe(false);
+  });
+
+  it("replaces phone drawer button with Obsidian project status chip and disables drawer swipe when iPad sidebar is expanded", () => {
+    desktop.sidebarExpanded = true;
+    desktop.os = "ios";
+    render();
+    expect(desktop.useDrawerSwipe).toHaveBeenLastCalledWith(false);
+    expect(container.querySelector('[aria-label="Projects and monos"]')).toBeNull();
+    const iosChip = container.querySelector<HTMLElement>('[data-testid="project-status-chip"]');
+    expect(iosChip).not.toBeNull();
+    expect(iosChip?.textContent).toBe("Monocode");
+    const iosLabel = iosChip?.querySelector("span");
+    expect(iosLabel?.getAttribute("data-max-font")).toBe("1.35");
+    expect(iosLabel?.getAttribute("data-lines")).toBe("1");
+    expect(
+      iosChip?.querySelector<HTMLElement>('[data-testid="project-status-dot"]')?.style
+        .backgroundColor,
+    ).toBe("#18E642");
+
+    // Android renders the same project status chip in headerLeft and uses "Chats (~)" for Chats.
+    desktop.os = "android";
+    desktop.offline = true;
+    const chatsProject: Project = {
+      id: "~",
+      name: "Chats",
+      path: "~",
+      machine: "devbox",
+      branch: "",
+      color: "#4c9ef5",
+      isChats: true,
+      additions: 0,
+      deletions: 0,
+    };
+    act(() => root.render(<ProjectScreen project={chatsProject} sessionId={undefined} />));
+    expect(container.querySelector('[aria-label="Projects and monos"]')).toBeNull();
+    const androidChip = container.querySelector<HTMLElement>('[data-testid="project-status-chip"]');
+    expect(androidChip?.textContent).toBe("Chats (~)");
+    expect(
+      androidChip?.querySelector<HTMLElement>('[data-testid="project-status-dot"]')?.style
+        .backgroundColor,
+    ).toBe("#FF5454");
+  });
+
+  it("preempts quickModels and slash ledges when a blocking card appears and guards long-press", () => {
+    render("sess-1");
+    act(() => desktop.lastComposer?.onModelLongPress?.());
+    expect(desktop.lastQuickTray?.visible).toBe(true);
+    expect(desktop.lastLedge?.activeLedge).toBe("quickModels");
+
+    // Approval card arrives -> immediately preempts quickModels.
+    desktop.approval = { requestId: 1, title: "Approve tool" };
+    render("sess-1");
+    expect(desktop.lastQuickTray?.visible).toBe(false);
+    expect(desktop.lastLedge?.activeLedge).toBe("none");
+
+    // Long-press while blocked is ignored.
+    act(() => desktop.lastComposer?.onModelLongPress?.());
+    expect(desktop.lastQuickTray?.visible).toBe(false);
+    expect(desktop.lastLedge?.activeLedge).toBe("none");
+
+    // Blocking card clears -> slash ledge can open, then question card preempts it.
+    desktop.approval = undefined;
+    render("sess-1");
+    act(() => desktop.lastLedge?.onActiveLedgeChange?.("slash"));
+    expect(desktop.lastLedge?.activeLedge).toBe("slash");
+
+    desktop.question = {
+      requestId: 2,
+      questions: [
+        {
+          id: "q1",
+          prompt: "Continue?",
+          options: [],
+          multiSelect: false,
+          allowCustom: false,
+        },
+      ],
+    };
+    render("sess-1");
+    expect(desktop.lastLedge?.activeLedge).toBe("none");
+  });
+
+  it("wires compact accessLabel and onAccessPress into Composer and omits them for fx", () => {
+    const cases: [RuntimeMode, string, boolean][] = [
+      ["supervised", "Supervised", false],
+      ["auto-accept-edits", "Auto-edit", false],
+      ["auto", "Auto", false],
+      ["full-access", "Full", true],
+    ];
+    for (const [mode, expectedLabel, expectedFull] of cases) {
+      desktop.access = mode;
+      desktop.chosen = {
+        pick: { harness: "claude", model: "claude:opus", modelSettings: {} },
+        name: "Opus",
+      };
+      render();
+      expect(desktop.lastComposer?.accessLabel).toBe(expectedLabel);
+      expect(desktop.lastComposer?.fullAccess).toBe(expectedFull);
+      expect(desktop.lastComposer?.onAccessPress).toBeTypeOf("function");
+    }
+
+    act(() => desktop.lastComposer?.onAccessPress?.());
+    expect(desktop.push).toHaveBeenCalledWith({
+      pathname: "/models",
+      params: { projectId: project.id },
+    });
+
+    // FX harness omits accessLabel and onAccessPress.
+    desktop.access = "full-access";
+    desktop.chosen = {
+      pick: { harness: "fx", model: "fx:default", modelSettings: {} },
+      name: "FX",
+    };
+    render();
+    expect(desktop.lastComposer?.accessLabel).toBeUndefined();
+    expect(desktop.lastComposer?.onAccessPress).toBeUndefined();
+    expect(desktop.lastComposer?.fullAccess).toBe(false);
+  });
+
+  it("wraps Android headerTitle ProjectSwitch in GlassBlurTarget", () => {
+    desktop.os = "android";
+    const target = { current: null };
+    act(() =>
+      root.render(
+        <GlassBlurTarget value={target}>
+          <ProjectScreen project={project} sessionId={undefined} />
+        </GlassBlurTarget>,
+      ),
+    );
+    const renderTitle = desktop.header.headerTitle as () => ReactNode;
+    desktop.headerTitleTarget = undefined;
+    act(() => root.render(<>{renderTitle()}</>));
+    expect(desktop.headerTitleTarget).toBe(target);
   });
 });

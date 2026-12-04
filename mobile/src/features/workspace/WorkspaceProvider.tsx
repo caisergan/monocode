@@ -37,7 +37,10 @@ import {
   type AgentRequest,
   type ApprovalDecision,
   type ApprovalPrompt,
+  type CacheHitInfo,
+  type ContextUsage,
   type DisplayedQuestionPrompt,
+  type LiveSpeedInfo,
   type Message,
   type UsageLimitState,
   type Mono,
@@ -47,6 +50,7 @@ import {
   type QuestionPrompt,
   type QuestionReply,
   type SessionMode,
+  type SessionReview,
   type SessionSummary,
   type Turn,
   type TurnItem,
@@ -113,6 +117,10 @@ type Workspace = {
   closeAgent: (conversationId: string, name: string) => Promise<void>;
   /** Enables or disables orchestration on a lead conversation. */
   enableOrchestrator: (conversationId: string, enabled: boolean) => Promise<void>;
+  /** Accepts all pending turn-scoped file review changes for a conversation. */
+  keepReviewAll?: (conversationId: string) => Promise<void>;
+  /** Reverts all pending turn-scoped file review changes for a conversation. */
+  undoReviewAll?: (conversationId: string) => Promise<void>;
   recoverUsage: (conversationId: string, state: UsageLimitState, automatic?: boolean) => Promise<void>;
   /** Answers, or skips, the question an agent waits on, as the desktop's card does. */
   answerQuestion: (
@@ -191,6 +199,14 @@ type Status = {
   canSteer: Record<string, boolean>;
   /** Active composer/session mode reported by the backend. */
   modes: Record<string, SessionMode>;
+  /** Context window fill telemetry for watched conversations. */
+  contextUsage: Record<string, ContextUsage | null>;
+  /** Prompt cache hit telemetry for watched conversations. */
+  cacheHit: Record<string, CacheHitInfo | null>;
+  /** Live streaming throughput telemetry for watched conversations. */
+  liveSpeed: Record<string, LiveSpeedInfo | null>;
+  /** Turn-scoped file review summary for watched conversations. */
+  sessionReview: Record<string, SessionReview | null>;
 };
 export type SessionPage = {
   sessions: SessionSummary[];
@@ -232,6 +248,16 @@ export type NativeTranscriptStatus = {
   agentRequests?: AgentRequest[] | null;
   canSteer?: boolean | null;
   mode?: SessionMode | null;
+  contextUsage?: ContextUsage | null;
+  cacheHit?: CacheHitInfo | null;
+  liveSpeed?: LiveSpeedInfo | null;
+  sessionReview?: SessionReview | null;
+};
+type ConversationReadResult = Conversation & {
+  contextUsage?: ContextUsage | null;
+  cacheHit?: CacheHitInfo | null;
+  liveSpeed?: LiveSpeedInfo | null;
+  sessionReview?: SessionReview | null;
 };
 const EMPTY_AGENT_REQUESTS: AgentRequest[] = [];
 const WorkspaceContext = createContext<Workspace | null>(null);
@@ -299,6 +325,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [agentRequests, setAgentRequests] = useState<Record<string, AgentRequest[]>>({});
   const [canSteer, setCanSteer] = useState<Record<string, boolean>>({});
   const [modes, setModes] = useState<Record<string, SessionMode>>({});
+  const desktop = connection.pairing?.desktop.fingerprint;
+  const [telemetryDesktop, setTelemetryDesktop] = useState(desktop);
+  const [contextUsage, setContextUsage] = useState<Record<string, ContextUsage | null>>({});
+  const [cacheHit, setCacheHit] = useState<Record<string, CacheHitInfo | null>>({});
+  const [liveSpeed, setLiveSpeed] = useState<Record<string, LiveSpeedInfo | null>>({});
+  const [sessionReview, setSessionReview] = useState<Record<string, SessionReview | null>>({});
+  if (telemetryDesktop !== desktop) {
+    setTelemetryDesktop(desktop);
+    setContextUsage({});
+    setCacheHit({});
+    setLiveSpeed({});
+    setSessionReview({});
+  }
   // The request each conversation allowed or denied here last: a frame sent
   // before the backend took the answer must not bring its card back.
   const decided = useRef(new Map<string, number>());
@@ -373,6 +412,58 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       value === null ? withoutKey(previous, id) : withValue(previous, id, value),
     );
   }, []);
+  const showContextUsage = useCallback(
+    (id: string, value: ContextUsage | null | undefined) => {
+      if (value === undefined) return;
+      setContextUsage((previous) =>
+        value
+          ? JSON.stringify(previous[id]) === JSON.stringify(value)
+            ? previous
+            : withValue(previous, id, value)
+          : withoutKey(previous, id),
+      );
+    },
+    [],
+  );
+  const showCacheHit = useCallback(
+    (id: string, value: CacheHitInfo | null | undefined) => {
+      if (value === undefined) return;
+      setCacheHit((previous) =>
+        value
+          ? JSON.stringify(previous[id]) === JSON.stringify(value)
+            ? previous
+            : withValue(previous, id, value)
+          : withoutKey(previous, id),
+      );
+    },
+    [],
+  );
+  const showLiveSpeed = useCallback(
+    (id: string, value: LiveSpeedInfo | null | undefined) => {
+      if (value === undefined) return;
+      setLiveSpeed((previous) =>
+        value
+          ? JSON.stringify(previous[id]) === JSON.stringify(value)
+            ? previous
+            : withValue(previous, id, value)
+          : withoutKey(previous, id),
+      );
+    },
+    [],
+  );
+  const showSessionReview = useCallback(
+    (id: string, value: SessionReview | null | undefined) => {
+      if (value === undefined) return;
+      setSessionReview((previous) =>
+        value
+          ? JSON.stringify(previous[id]) === JSON.stringify(value)
+            ? previous
+            : withValue(previous, id, value)
+          : withoutKey(previous, id),
+      );
+    },
+    [],
+  );
   const [questions, setQuestions] = useState<Record<string, DisplayedQuestionPrompt>>({});
   // The question each conversation answered here last. A frame sent before
   // the desktop took the answer must not bring its card back.
@@ -428,11 +519,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // They may be long out of date, so a watch opens on the latest turns rather
   // than carrying on from them.
   const cachedOnly = useRef(new Set<string>());
-  const desktop = connection.pairing?.desktop.fingerprint;
   const read = useCallback(async (id: string) => {
     const paired = current.current.pairing;
     try {
-      const result = await current.current.command<Conversation>(
+      const result = await current.current.command<ConversationReadResult>(
         "conversation.read",
         { conversationId: id },
       );
@@ -455,6 +545,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       showAgentRequests(id, result.agentRequests ?? null);
       showCanSteer(id, result.canSteer);
       showMode(id, result.mode);
+      showContextUsage(id, result.contextUsage);
+      showCacheHit(id, result.cacheHit);
+      showLiveSpeed(id, result.liveSpeed);
+      showSessionReview(id, result.sessionReview);
       // A read carries the whole conversation.
       setWindowOlder((previous) => withValue(previous, id, false));
       setErrors((previous) => withoutKey(previous, id));
@@ -472,6 +566,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     showAgentRequests,
     showCanSteer,
     showMode,
+    showContextUsage,
+    showCacheHit,
+    showLiveSpeed,
+    showSessionReview,
   ]);
   // The open conversation streams from the desktop: one watch, whose frames
   // land as the desktop sends them. A desktop that cannot watch, or a dropped
@@ -517,6 +615,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       showAgentRequests(id, applied.agentRequests);
       showCanSteer(id, applied.canSteer);
       showMode(id, applied.mode);
+      showContextUsage(id, applied.contextUsage);
+      showCacheHit(id, applied.cacheHit);
+      showLiveSpeed(id, applied.liveSpeed);
+      showSessionReview(id, applied.sessionReview);
       for (const question of applied.questions) showQuestion(id, question);
       if (applied.older !== undefined)
         setWindowOlder((previous) => withValue(previous, id, applied.older!));
@@ -604,6 +706,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     showAgentRequests,
     showCanSteer,
     showMode,
+    showContextUsage,
+    showCacheHit,
+    showLiveSpeed,
+    showSessionReview,
   ]);
   const mutationIds = useRef(new Map<string, string>());
   const { command, refresh } = connection;
@@ -796,6 +902,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     },
     [mutate, read, refresh],
   );
+  const keepReviewAll = useCallback(
+    async (conversationId: string) => {
+      await mutate("review.keepAll", { conversationId });
+      setSessionReview((previous) => withoutKey(previous, conversationId));
+      void refresh();
+    },
+    [mutate, refresh],
+  );
+  const undoReviewAll = useCallback(
+    async (conversationId: string) => {
+      await mutate("review.undoAll", { conversationId });
+      setSessionReview((previous) => withoutKey(previous, conversationId));
+      void refresh();
+    },
+    [mutate, refresh],
+  );
   const recoverUsage = useCallback(async (conversationId: string, state: UsageLimitState, automatic?: boolean) => {
     if (usagePending.current.has(conversationId)) return;
     usagePending.current.add(conversationId);
@@ -979,6 +1101,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     showAgentRequests(id, status.agentRequests);
     showCanSteer(id, status.canSteer);
     showMode(id, status.mode);
+    showContextUsage(id, status.contextUsage);
+    showCacheHit(id, status.cacheHit);
+    showLiveSpeed(id, status.liveSpeed);
+    showSessionReview(id, status.sessionReview);
     if (status.userCount > 0) starting.current.delete(id);
     if (!status.pendingId) {
       setPending((previous) => {
@@ -998,6 +1124,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     showAgentRequests,
     showCanSteer,
     showMode,
+    showContextUsage,
+    showCacheHit,
+    showLiveSpeed,
+    showSessionReview,
   ]);
   const workspace = useMemo<Workspace>(() => {
     const selected = selectedWorkspace(catalog, selection);
@@ -1046,6 +1176,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       stopAgent,
       closeAgent,
       enableOrchestrator,
+      keepReviewAll,
+      undoReviewAll,
       answerQuestion,
       keepQuestionOpen,
       approve,
@@ -1077,6 +1209,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     stopAgent,
     closeAgent,
     enableOrchestrator,
+    keepReviewAll,
+    undoReviewAll,
     answerQuestion,
     keepQuestionOpen,
     approve,
@@ -1107,6 +1241,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       agentRequests,
       canSteer,
       modes,
+      contextUsage,
+      cacheHit,
+      liveSpeed,
+      sessionReview,
     }),
     [
       busy,
@@ -1119,6 +1257,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       agentRequests,
       canSteer,
       modes,
+      contextUsage,
+      cacheHit,
+      liveSpeed,
+      sessionReview,
     ],
   );
   return (
@@ -1167,6 +1309,10 @@ export function useConversation(id: string | null, watching = true) {
     agentRequests: id ? (status.agentRequests[id] ?? EMPTY_AGENT_REQUESTS) : EMPTY_AGENT_REQUESTS,
     canSteer: id ? status.canSteer[id] : undefined,
     mode: id ? status.modes[id] : undefined,
+    contextUsage: id ? (status.contextUsage[id] ?? null) : null,
+    cacheHit: id ? (status.cacheHit[id] ?? null) : null,
+    liveSpeed: id ? (status.liveSpeed[id] ?? null) : null,
+    sessionReview: id ? (status.sessionReview[id] ?? null) : null,
   };
 }
 /** A conversation's turns as they stream in. Re-renders with every frame. */

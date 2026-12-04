@@ -13,6 +13,9 @@ import {
 const layout = vi.hoisted(() => ({
   OS: "ios",
   windowHeight: 1000,
+  sidebarExpanded: false,
+  anyUnread: false,
+  lastLiquidPressedScale: undefined as number | undefined,
   frameHandler: undefined as undefined | ((event: { endCoordinates: { screenY: number; height: number } }) => void),
   keyboardHandler: undefined as undefined | {
     onStart: (event: { height: number; progress: number; target?: number }) => void;
@@ -23,22 +26,30 @@ const layout = vi.hoisted(() => ({
 }));
 vi.mock("expo-sqlite/kv-store", () => ({ default: { getItemSync: () => null } }));
 vi.mock("expo-blur", () => ({
-  BlurTargetView: forwardRef<HTMLDivElement, { children?: ReactNode; onLayout?: () => void }>(({ children, onLayout }, ref) => {
-    layout.onTargetLayout = onLayout;
-    return <div ref={ref} data-blur-target>{children}</div>;
-  }),
+  BlurTargetView: forwardRef<HTMLDivElement, { children?: ReactNode; onLayout?: () => void }>(
+    function MockBlurTargetView({ children, onLayout }, ref) {
+      layout.onTargetLayout = onLayout;
+      return <div ref={ref} data-blur-target>{children}</div>;
+    },
+  ),
 }));
 
 vi.mock("react-native", () => {
-  const View = ({ children, onLayout, style }: {
+  const View = ({ children, onLayout, style, testID }: {
     children?: ReactNode;
     onLayout?: typeof layout.onBelowLayout;
     style?: unknown;
+    testID?: string;
   }) => {
     if (onLayout && Array.isArray(style) && style.some((entry) => entry?.minHeight === 22)) {
       layout.onBelowLayout = onLayout;
     }
-    return <div>{children}</div>;
+    const flatStyle = Array.isArray(style)
+      ? Object.assign({}, ...style.filter(Boolean))
+      : style && typeof style === "object"
+        ? style
+        : undefined;
+    return <div data-testid={testID} style={flatStyle as React.CSSProperties | undefined}>{children}</div>;
   };
   return {
     Platform: { get OS() { return layout.OS; } },
@@ -73,8 +84,15 @@ vi.mock("react-native-reanimated", () => ({
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 20, bottom: 0, left: 0, right: 0 }),
 }));
-vi.mock("@/ui/CircleButton", () => ({ CircleButton: () => null }));
+vi.mock("@/ui/CircleButton", () => ({
+  CircleButton: ({ icon, label, onPress }: { icon: string; label: string; onPress?: () => void }) => (
+    <button data-circle-button={icon} aria-label={label} onClick={onPress} />
+  ),
+}));
 vi.mock("@/ui/GradualBlur", () => ({ GradualBlur: () => null }));
+vi.mock("@/features/workspace/WorkspaceLayout", () => ({
+  useSidebarExpanded: () => layout.sidebarExpanded,
+}));
 // The drawer's pager and its loading cover reach native modules; here the
 // drawer is shut and no screen switch is under way.
 vi.mock("@/ui/ScenePager", () => ({
@@ -90,13 +108,22 @@ vi.mock("@/ui/ScenePager", () => ({
 }));
 vi.mock("@/ui/DitherLoading", () => ({ DitherLoading: () => null }));
 vi.mock("@/features/workspace/UnreadDot", () => ({
-  UnreadDot: () => null,
-  useAnyUnreadMono: () => false,
+  UnreadDot: () => <span data-unread-dot />,
+  useAnyUnreadMono: () => layout.anyUnread,
 }));
 vi.mock("@/ui/Icon", () => ({ Icon: () => null }));
 vi.mock("@/ui/LiquidView", async () => ({
   GlassBlurTarget: (await import("react")).createContext<unknown>(undefined),
-  LiquidView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  LiquidView: ({
+    children,
+    pressedScale,
+  }: {
+    children?: ReactNode;
+    pressedScale?: number;
+  }) => {
+    layout.lastLiquidPressedScale = pressedScale;
+    return <div>{children}</div>;
+  },
   GlassPresence: ({ children }: { children?: ReactNode }) => children,
 }));
 vi.mock("@/ui/SceneFade", () => ({
@@ -225,6 +252,154 @@ describe("persistent session frame", () => {
       expect(container.querySelector("output")?.textContent).toBe("108:12");
       expect(renders).toBeLessThan(20);
     } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("mounts Layer 4 telemetry slot with +44pt resting clearance and matching keyboard offset, leaving callers without telemetry unchanged", () => {
+    function Screen({ withTelemetry }: { withTelemetry: boolean }) {
+      const { bottom, dockBottom, bareBottom, keyboardOffset } = useSessionLayout();
+      return (
+        <SessionScreen
+          composer={<span>Composer</span>}
+          telemetry={withTelemetry ? <span data-pill>Codex 97%</span> : undefined}
+        >
+          <output>{`${bottom}:${dockBottom}:${bareBottom}:${keyboardOffset}`}</output>
+        </SessionScreen>
+      );
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const render = (withTelemetry: boolean) =>
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <Screen withTelemetry={withTelemetry} />
+          </SessionFrame>,
+        ),
+      );
+    try {
+      // Without telemetry: base insets (12 bottom, 28 contentBottom, 52 bareBottom, 4 keyboardOffset).
+      render(false);
+      expect(container.querySelector('[data-testid="session-telemetry-slot"]')).toBeNull();
+      expect(container.querySelector("output")?.textContent).toBe("28:12:52:4");
+
+      // With telemetry: +44pt resting clearance across bottom, dockBottom, bareBottom, and keyboardOffset.
+      render(true);
+      const slot = container.querySelector<HTMLElement>('[data-testid="session-telemetry-slot"]');
+      expect(slot).not.toBeNull();
+      expect(slot?.textContent).toContain("Codex 97%");
+      expect(slot?.style.paddingBottom).toBe("8px");
+      expect(container.querySelector("output")?.textContent).toBe("72:56:96:48");
+
+      // Removing telemetry restores base clearance immediately.
+      render(false);
+      expect(container.querySelector('[data-testid="session-telemetry-slot"]')).toBeNull();
+      expect(container.querySelector("output")?.textContent).toBe("28:12:52:4");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("passes the Android page blur target to the Layer 4 telemetry slot without placing it inside BlurTargetView", () => {
+    layout.OS = "android";
+    let telemetryTarget: unknown;
+    function TelemetryProbe() {
+      telemetryTarget = use(GlassBlurTarget);
+      return <span data-telemetry-probe>Usage</span>;
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() =>
+        root.render(
+          <SessionFrame nativeHeaderHeight={80}>
+            <SessionScreen composer={<span>Composer</span>} telemetry={<TelemetryProbe />}>
+              <SessionContent><span>PageBody</span></SessionContent>
+            </SessionScreen>
+          </SessionFrame>,
+        ),
+      );
+      const background = container.querySelector("[data-blur-target]")!;
+      expect(background.querySelector("[data-telemetry-probe]")).toBeNull();
+      act(() => layout.onTargetLayout!());
+      expect((telemetryTarget as { current: unknown }).current).toBe(background);
+    } finally {
+      act(() => root.unmount());
+      layout.OS = "ios";
+    }
+  });
+
+  it("omits +44pt TELEMETRY_CLEARANCE when telemetryVisible is false while keeping the telemetry slot mounted", () => {
+    function Screen({ telemetryVisible }: { telemetryVisible?: boolean }) {
+      const { bottom, dockBottom, bareBottom, keyboardOffset } = useSessionLayout();
+      return (
+        <SessionScreen
+          composer={<span>Composer</span>}
+          telemetry={<span data-pill>Probe</span>}
+          telemetryVisible={telemetryVisible}
+        >
+          <output>{`${bottom}:${dockBottom}:${bareBottom}:${keyboardOffset}`}</output>
+        </SessionScreen>
+      );
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const render = (telemetryVisible?: boolean) =>
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <Screen telemetryVisible={telemetryVisible} />
+          </SessionFrame>,
+        ),
+      );
+    try {
+      // telemetryVisible={false}: slot stays mounted so probes run, zero +44pt phantom gap.
+      render(false);
+      expect(container.querySelector('[data-testid="session-telemetry-slot"]')).not.toBeNull();
+      expect(container.querySelector("output")?.textContent).toBe("28:12:52:4");
+
+      // telemetryVisible={true}: applies +44pt resting clearance.
+      render(true);
+      expect(container.querySelector('[data-testid="session-telemetry-slot"]')).not.toBeNull();
+      expect(container.querySelector("output")?.textContent).toBe("72:56:96:48");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("omits the non-native sidebar CircleButton and UnreadDot when iPad sidebar is expanded and uses default pill press compression", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const render = () =>
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <SessionScreen
+              pill={{ label: "Luna", onPress: () => {} }}
+            >
+              <span>Body</span>
+            </SessionScreen>
+          </SessionFrame>,
+        ),
+      );
+    try {
+      layout.sidebarExpanded = false;
+      layout.anyUnread = true;
+      layout.lastLiquidPressedScale = 999;
+      render();
+      expect(container.querySelector('[data-circle-button="sidebar"]')).not.toBeNull();
+      expect(container.querySelector("[data-unread-dot]")).not.toBeNull();
+      // HeaderTitle pill must not pass pressedScale=1.04 (uses LiquidView Obsidian default 0.97).
+      expect(layout.lastLiquidPressedScale).toBeUndefined();
+
+      layout.sidebarExpanded = true;
+      render();
+      expect(container.querySelector('[data-circle-button="sidebar"]')).toBeNull();
+      expect(container.querySelector("[data-unread-dot]")).toBeNull();
+    } finally {
+      layout.sidebarExpanded = false;
+      layout.anyUnread = false;
       act(() => root.unmount());
     }
   });

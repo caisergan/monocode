@@ -91,7 +91,7 @@ export function SiblingSwitcherMenu({
               ]}
             >
               <View style={styles.leadDisk}>
-                <Icon name="share" size={16} color={colors.accent} />
+                <Icon name="share" size={16} color={colors.orchFg ?? colors.accent} />
               </View>
               <View style={styles.rowText}>
                 <Text style={styles.rowTitle} numberOfLines={1}>

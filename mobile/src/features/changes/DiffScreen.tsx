@@ -11,16 +11,14 @@ import {
   useWrapPreference,
 } from "@/features/files/codeScreen";
 import type { ChangedFile } from "@/features/workspace/types";
-import { themedStyles, useColors } from "@/ui/theme";
+import { TABULAR_NUMS, themedStyles, useColors } from "@/ui/theme";
 
-import { formatCount, splitPath, STATUS_LETTER, useDiffTheme } from "./diffTheme";
+import { formatCount, MONO, splitPath, STATUS_LETTER, useDiffTheme } from "./diffTheme";
 
 /**
- * One file's unified diff, styled after the desktop UnifiedDiffView, in the
- * desktop's syntax colours when it could highlight the file: a native modal
- * whose transparent header the diff scrolls under. As in the file screen, the
- * line numbers and signs stay put while the code pans sideways, or long lines
- * wrap. It shows the diff as it was when opened.
+ * One file's unified diff, rendered on MonoCode Native's `nativePlane`
+ * (`#141414` dark / `#FAFAFB` light) with 15% row wash, 25% gutter wash,
+ * Dark+ syntax runs, and tabular line numbers & header diffstats.
  */
 export function DiffScreen({ file }: { file: ChangedFile | undefined }) {
   const colors = useColors();
@@ -45,25 +43,32 @@ export function DiffScreen({ file }: { file: ChangedFile | undefined }) {
     [file, diff],
   );
 
+  const plane = colors.nativePlane ?? colors.sheet;
+
   return (
     // A modal is its own native view hierarchy, so its gestures need their own root.
-    <GestureHandlerRootView style={styles.root}>
+    <GestureHandlerRootView testID="diff-screen-root" style={[styles.root, { backgroundColor: plane }]}>
       <Stack.Screen
         options={{
+          contentStyle: { backgroundColor: plane },
           headerTitle: () => (
             <CodeHeaderTitle name={name}>
               {file ? (
-                <Text style={{ color: diff.status[file.status] }}>
+                <Text style={[styles.statusLetter, { color: diff.status[file.status] }]}>
                   {STATUS_LETTER[file.status]}{" "}
                 </Text>
               ) : null}
               {dir || "/"}
               {"  "}
               {file?.additions ? (
-                <Text style={{ color: diff.add.fg }}>+{formatCount(file.additions)} </Text>
+                <Text style={[styles.diffStat, { color: diff.add.fg }]}>
+                  +{formatCount(file.additions)}{" "}
+                </Text>
               ) : null}
               {file?.deletions ? (
-                <Text style={{ color: diff.del.fg }}>-{formatCount(file.deletions)}</Text>
+                <Text style={[styles.diffStat, { color: diff.del.fg }]}>
+                  -{formatCount(file.deletions)}
+                </Text>
               ) : null}
             </CodeHeaderTitle>
           ),
@@ -84,11 +89,11 @@ export function DiffScreen({ file }: { file: ChangedFile | undefined }) {
         <CodeView rows={rows} palette={file.palette} wrap={wrap} resetKey={file.relative} />
       ) : (
         // Opened again after the app restarted, say, with the diff gone.
-        <ScrollView style={styles.root} contentInsetAdjustmentBehavior="automatic">
+        <ScrollView style={[styles.root, { backgroundColor: plane }]} contentInsetAdjustmentBehavior="automatic">
           <Text style={styles.note}>This diff is no longer available. Open it again from Changes.</Text>
         </ScrollView>
       )}
-      <HeaderBlur color={colors.sheet} />
+      <HeaderBlur color={plane} />
     </GestureHandlerRootView>
   );
 }
@@ -96,6 +101,17 @@ export function DiffScreen({ file }: { file: ChangedFile | undefined }) {
 const useStyles = themedStyles((colors) => ({
   root: {
     flex: 1,
+    backgroundColor: colors.nativePlane ?? colors.sheet,
+  },
+  statusLetter: {
+    fontFamily: MONO,
+    fontWeight: "600",
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
+  },
+  diffStat: {
+    fontFamily: MONO,
+    fontWeight: "600",
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
   note: {
     paddingHorizontal: 20,

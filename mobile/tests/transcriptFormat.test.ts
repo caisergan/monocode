@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  formatCacheTtl,
+  formatLiveSpeed,
   formatTokenRateNumber,
   hasTurnMetrics,
   turnMetricsSheet,
@@ -96,5 +98,36 @@ describe("mobile transcriptFormat token rate parity", () => {
 
     const freeTurn = turnMetricsSheet({ costUsd: 0 }, null);
     expect(freeTurn.highlights).toEqual([{ label: "Cost", value: "free" }]);
+  });
+
+  it("formats LiveSpeedInfo readouts for writing, paused, and finished states", () => {
+    expect(formatLiveSpeed({ rate: 84.2, average: 60.5, state: "writing" })).toBe("84 tok/s");
+    expect(formatLiveSpeed({ rate: 8.44, state: "writing" })).toBe("8.4 tok/s");
+    expect(formatLiveSpeed({ rate: 84.2, average: 60.5, state: "paused" })).toBe("61 tok/s");
+    expect(formatLiveSpeed({ rate: 84.2, average: 72.1, state: "finished" })).toBe("72 tok/s");
+    expect(formatLiveSpeed({ rate: 41.2, state: "finished" })).toBe("41 tok/s");
+    expect(formatLiveSpeed({ rate: 0, state: "writing" })).toBeUndefined();
+    expect(formatLiveSpeed({ rate: Number.NaN, state: "paused" })).toBeUndefined();
+  });
+
+  it("surfaces cacheTtlSeconds in hasTurnMetrics and turnMetricsSheet", () => {
+    expect(formatCacheTtl(0)).toBe("Expired");
+    expect(formatCacheTtl(-5)).toBe("Expired");
+    expect(formatCacheTtl(45)).toBe("45s");
+    expect(formatCacheTtl(252)).toBe("4m 12s");
+    expect(formatCacheTtl(300)).toBe("5m");
+
+    expect(hasTurnMetrics({ cacheTtlSeconds: 252 })).toBe(true);
+    const sheet = turnMetricsSheet(
+      { cacheHitPercent: 94, cacheTtlSeconds: 252 },
+      159_000,
+      84.2,
+    );
+    expect(sheet.highlights).toEqual([
+      { label: "Cache hit", value: "94", unit: "%" },
+      { label: "Cache TTL", value: "4m 12s" },
+      { label: "Output speed", value: "84", unit: "tok/s" },
+      { label: "Duration", value: "2m 39s" },
+    ]);
   });
 });

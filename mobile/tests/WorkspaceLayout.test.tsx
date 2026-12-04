@@ -3,9 +3,9 @@ import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { WorkspaceDrawer } from "@/features/workspace/WorkspaceDrawer";
-import { WorkspaceLayout } from "@/features/workspace/WorkspaceLayout";
+import { useSidebarExpanded, WorkspaceLayout } from "@/features/workspace/WorkspaceLayout";
 import { ProjectPages, useProjectPages } from "@/features/workspace/ProjectPages";
-import type { Project, SessionSummary } from "@/features/workspace/types";
+import type { Mono, Project, SessionSummary } from "@/features/workspace/types";
 import { useContentWidth } from "@/ui/ContentPane";
 
 const defaultProjects: Project[] = [
@@ -69,6 +69,7 @@ const app = vi.hoisted(() => ({
   pathname: "/project/encoded-project",
   chats: null as Project | null,
   projects: [] as Project[],
+  monos: [] as Mono[],
   sessions: [] as SessionSummary[],
   pairing: null as {
     desktop: {
@@ -106,10 +107,11 @@ vi.mock("react-native", () => {
     ScrollView: View,
     Text: View,
     Image: () => null,
-    TextInput: ({ value, onChangeText, placeholder }: {
-      value?: string; onChangeText?: (v: string) => void; placeholder?: string;
+    TextInput: ({ value, onChangeText, placeholder, testID }: {
+      value?: string; onChangeText?: (v: string) => void; placeholder?: string; testID?: string;
     }) => (
       <input
+        data-testid={testID}
         value={value}
         placeholder={placeholder}
         onChange={(event) => onChangeText?.(event.target.value)}
@@ -193,19 +195,27 @@ vi.mock("@expo/ui/swift-ui/modifiers", () => ({
 }));
 vi.mock("@/ui/theme", () => {
   const colors = {
-    content: "#fff",
-    muted: "#888",
-    faint: "#555",
-    accent: "#4c9ef5",
-    additions: "#6ee7b7",
-    caution: "#fbbf24",
-    drawer: "#131313",
-    fill: "#222",
-    selection: "#333",
-    stroke: "#444",
+    content: "#EBEBEB",
+    muted: "#A1A6B2",
+    faint: "#737782",
+    accent: "#F4F5F7",
+    additions: "#00D492",
+    caution: "#F5A524",
+    drawer: "#0C0D10",
+    fill: "rgba(235, 235, 235, 0.06)",
+    selection: "rgba(235, 235, 235, 0.10)",
+    stroke: "rgba(235, 235, 235, 0.08)",
+    hairline: "rgba(235, 235, 235, 0.06)",
+    orchFg: "rgba(246, 207, 255, 0.92)",
+    orchFill: "rgba(246, 207, 255, 0.11)",
+    orchBorder: "rgba(246, 207, 255, 0.28)",
+    inkFill06: "rgba(235, 235, 235, 0.06)",
+    inkFill10: "rgba(235, 235, 235, 0.10)",
   };
   return {
-    radii: { card: 22, row: 12, pill: 999 },
+    radii: { card: 20, row: 12, pill: 999 },
+    TABULAR_NUMS: { fontVariant: ["tabular-nums"] },
+    contentAlpha: (_scheme: string, alpha: number) => `rgba(235, 235, 235, ${alpha})`,
     useColors: () => colors,
     useScheme: () => "dark",
     withAlpha: (hex: string, alpha: number) => `rgba(${hex},${alpha})`,
@@ -213,7 +223,9 @@ vi.mock("@/ui/theme", () => {
   };
 });
 vi.mock("@/ui/Icon", () => ({
-  Icon: ({ name }: { name: string }) => <span data-icon={name} />,
+  Icon: ({ name, color }: { name: string; color?: string }) => (
+    <span data-icon={name} data-color={color} />
+  ),
 }));
 vi.mock("@/ui/brand", () => ({ MONOCODE_MARK: 0 }));
 vi.mock("@/ui/ChoiceMenu", () => ({
@@ -291,7 +303,7 @@ vi.mock("@/features/workspace/WorkspaceProvider", () => ({
   useWorkspace: () => ({
     chats: app.chats,
     projects: app.projects,
-    monos: [],
+    monos: app.monos,
     sessions: app.sessions,
   }),
 }));
@@ -326,6 +338,7 @@ afterEach(() => {
   app.pathname = "/project/encoded-project";
   app.chats = null;
   app.projects = defaultProjects;
+  app.monos = [];
   app.sessions = defaultSessions;
   app.pairing = null;
   app.connections = [];
@@ -345,7 +358,7 @@ it("preserves React child identity and draft state across compact/expanded trans
     useEffect(() => { mounted(); return disposed; }, []);
     return <>
       <button onClick={() => setDraft("Keep my draft")}>Draft</button>
-      <input readOnly value={draft} />
+      <input data-draft readOnly value={draft} />
       <div data-transcript data-width={width}>Conversation</div>
     </>;
   }
@@ -358,7 +371,7 @@ it("preserves React child identity and draft state across compact/expanded trans
     resize(width, pane);
     expect(container.querySelector("[data-transcript]")).toBe(transcript);
     expect(transcript.dataset.width).toBe(String(pane));
-    expect(container.querySelector("input")!.value).toBe("Keep my draft");
+    expect(container.querySelector<HTMLInputElement>("[data-draft]")!.value).toBe("Keep my draft");
   }
   expect(mounted).toHaveBeenCalledTimes(1);
   expect(disposed).not.toHaveBeenCalled();
@@ -416,13 +429,13 @@ it("uses window width before measurement, then the local pane width", () => {
 });
 
 it("hides the workspace sidebar for Mono-only mode without replacing the conversation", () => {
-  act(() => root.render(<WorkspaceLayout><input defaultValue="Keep my draft" /></WorkspaceLayout>));
+  act(() => root.render(<WorkspaceLayout><input data-draft defaultValue="Keep my draft" /></WorkspaceLayout>));
   resize(1000, 740);
   expect(container.querySelector('[data-testid="workspace-sidebar"]')).not.toBeNull();
-  const composer = container.querySelector("input");
-  act(() => root.render(<WorkspaceLayout sidebar={false}><input defaultValue="Keep my draft" /></WorkspaceLayout>));
+  const composer = container.querySelector<HTMLInputElement>("[data-draft]");
+  act(() => root.render(<WorkspaceLayout sidebar={false}><input data-draft defaultValue="Keep my draft" /></WorkspaceLayout>));
   expect(container.querySelector('[data-testid="workspace-sidebar"]')).toBeNull();
-  expect(container.querySelector("input")).toBe(composer);
+  expect(container.querySelector("[data-draft]")).toBe(composer);
   expect(composer!.value).toBe("Keep my draft");
 });
 
@@ -834,4 +847,251 @@ it("pins Chats at the top of WorkspaceSidebar and includes Chats in Recent sessi
   });
   expect(sidebar.textContent).toContain("Home folder script");
   expect(sidebar.textContent).toContain("Chats · Needs approval");
+});
+
+it("unifies WorkspaceSidebar section order (Chats -> Monos -> Projects -> Recent) and filters live via search", () => {
+  app.chats = chatsProject;
+  app.monos = [
+    {
+      id: "mono-1",
+      name: "Luna",
+      mascot: "cat",
+      color: "#F5A524",
+      projectIds: [],
+      unread: 0,
+      status: "working",
+      lastMessage: "Checking logs",
+      lastActiveAt: 500,
+    },
+  ];
+  app.projects = [
+    ...defaultProjects,
+    {
+      id: "proj-api",
+      path: "/work/api",
+      name: "Gateway API",
+      machine: "local",
+      branch: "main",
+      color: "#00D492",
+      additions: 0,
+      deletions: 0,
+    },
+  ];
+  app.sessions = [
+    ...defaultSessions,
+    {
+      id: "sess-orch",
+      projectId: "proj-api",
+      title: "Refactor auth middleware",
+      harness: "claude",
+      model: "claude:opus",
+      branch: "feat/auth",
+      updatedAt: 999,
+      orchestration: {
+        enabled: true,
+        live: true,
+        agents: [{ sessionId: "a1", name: "sec", title: "Sec", harness: "claude", status: "running" }],
+        runningCount: 1,
+        blockedCount: 0,
+        failedCount: 0,
+      },
+    },
+  ];
+
+  act(() => root.render(<WorkspaceLayout><span>Chat</span></WorkspaceLayout>));
+  resize(1000, 740);
+
+  const sidebar = container.querySelector('[data-testid="workspace-sidebar"]')!;
+  // Unified order: Chats -> Monos -> Projects -> Recent sessions (zero Telemetry/Usage section).
+  const chatsEl = sidebar.querySelector('[data-testid="sidebar-chats-row"]')!;
+  const monoEl = sidebar.querySelector('[data-testid="sidebar-mono-mono-1"]')!;
+  const projEl = sidebar.querySelector('[data-testid="sidebar-project-encoded-project"]')!;
+  const recentEl = sidebar.querySelector('[aria-label="Open session Refactor auth middleware"]')!;
+  expect(chatsEl.compareDocumentPosition(monoEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(monoEl.compareDocumentPosition(projEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(projEl.compareDocumentPosition(recentEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(sidebar.textContent).not.toContain("Telemetry");
+  expect(sidebar.textContent).not.toContain("Usage");
+
+  // Orchestrated session share icon uses colors.orchFg.
+  const shareIcon = sidebar.querySelector('[data-icon="share"]');
+  expect(shareIcon?.getAttribute("data-color")).toBe("rgba(246, 207, 255, 0.92)");
+
+  // Inline search filters across Chats, Monos, Projects, and Recent sessions.
+  const search = sidebar.querySelector<HTMLInputElement>('[data-testid="sidebar-search-input"]')!;
+  const setSearch = (val: string) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(search, val);
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  setSearch("luna");
+  expect(sidebar.querySelector('[data-testid="sidebar-mono-mono-1"]')).not.toBeNull();
+  expect(sidebar.querySelector('[data-testid="sidebar-project-encoded-project"]')).toBeNull();
+  expect(sidebar.querySelector('[data-testid="sidebar-chats-row"]')).toBeNull();
+
+  setSearch("gateway");
+  expect(sidebar.querySelector('[data-testid="sidebar-project-proj-api"]')).not.toBeNull();
+  expect(sidebar.querySelector('[aria-label="Open session Refactor auth middleware"]')).not.toBeNull();
+  expect(sidebar.querySelector('[data-testid="sidebar-mono-mono-1"]')).toBeNull();
+
+  setSearch("nonexistent-xyz");
+  expect(sidebar.textContent).toContain("Nothing matches.");
+
+  const clear = sidebar.querySelector<HTMLButtonElement>('[aria-label="Clear search"]')!;
+  act(() => clear.click());
+  expect(sidebar.querySelector('[data-testid="sidebar-chats-row"]')).not.toBeNull();
+  expect(sidebar.querySelector('[data-testid="sidebar-mono-mono-1"]')).not.toBeNull();
+});
+
+it("exposes useSidebarExpanded() reflecting expanded state across resize and sidebar prop changes", () => {
+  function Probe() {
+    return <span data-expanded={String(useSidebarExpanded())} />;
+  }
+  act(() => root.render(<WorkspaceLayout><Probe /></WorkspaceLayout>));
+  resize(400, 400);
+  expect(container.querySelector("[data-expanded]")?.getAttribute("data-expanded")).toBe("false");
+
+  resize(1000, 740);
+  expect(container.querySelector("[data-expanded]")?.getAttribute("data-expanded")).toBe("true");
+
+  act(() => root.render(<WorkspaceLayout sidebar={false}><Probe /></WorkspaceLayout>));
+  expect(container.querySelector("[data-expanded]")?.getAttribute("data-expanded")).toBe("false");
+
+  act(() => root.render(<WorkspaceLayout sidebar><Probe /></WorkspaceLayout>));
+  expect(container.querySelector("[data-expanded]")?.getAttribute("data-expanded")).toBe("true");
+
+  resize(600, 600);
+  expect(container.querySelector("[data-expanded]")?.getAttribute("data-expanded")).toBe("false");
+});
+
+it("unifies WorkspaceDrawer section order (Host Selector -> Search -> Chats -> Monos -> Projects -> Recent Sessions) and filters/routes cleanly", () => {
+  app.os = "android";
+  app.chats = chatsProject;
+  app.pairing = {
+    desktop: {
+      name: "Studio Mac",
+      fingerprint: "fp-desktop",
+      addresses: [],
+      deviceId: "d1",
+    },
+  };
+  app.monos = [
+    {
+      id: "mono-1",
+      name: "Luna",
+      mascot: "cat",
+      color: "#F5A524",
+      projectIds: [],
+      unread: 0,
+      status: "working",
+      lastMessage: "Checking logs",
+      lastActiveAt: 500,
+    },
+  ];
+  app.projects = [
+    ...defaultProjects,
+    {
+      id: "proj-api",
+      path: "/work/api",
+      name: "Gateway API",
+      machine: "local",
+      branch: "main",
+      color: "#00D492",
+      additions: 0,
+      deletions: 0,
+    },
+  ];
+  app.sessions = [
+    ...defaultSessions,
+    {
+      id: "sess-orch",
+      projectId: "proj-api",
+      title: "Refactor auth middleware",
+      harness: "claude",
+      model: "claude:opus",
+      branch: "feat/auth",
+      updatedAt: 999,
+      waiting: "approval",
+    },
+    {
+      id: "chat-recent",
+      projectId: "~",
+      title: "Shell alias helper",
+      harness: "codex",
+      model: "codex:gpt",
+      branch: "",
+      updatedAt: 888,
+      busy: true,
+    },
+  ];
+
+  act(() => root.render(<WorkspaceDrawer />));
+
+  const drawer = container.querySelector('[data-testid="workspace-drawer"]')!;
+  const hostEl = drawer.querySelector('[data-choice-menu="Host: Studio Mac"]')!;
+  const searchEl = drawer.querySelector<HTMLInputElement>('[data-testid="drawer-search-input"]')!;
+  const chatsEl = drawer.querySelector('[data-testid="drawer-chats-row"]')!;
+  const monoEl = drawer.querySelector('[data-testid="drawer-mono-mono-1"]')!;
+  const projEl = drawer.querySelector('[data-testid="drawer-project-encoded-project"]')!;
+  const recentEl = drawer.querySelector<HTMLButtonElement>('[data-testid="drawer-session-sess-orch"]')!;
+
+  // Exact unified DOM order: Host Selector -> Inline Search -> Chats (~) -> Monos -> Projects -> Recent Sessions.
+  expect(hostEl.compareDocumentPosition(searchEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(searchEl.compareDocumentPosition(chatsEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(chatsEl.compareDocumentPosition(monoEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(monoEl.compareDocumentPosition(projEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(projEl.compareDocumentPosition(recentEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  // Settings remains accessible in the drawer header.
+  const settingsBtn = drawer.querySelector<HTMLButtonElement>('[aria-label="Settings"]')!;
+  act(() => settingsBtn.click());
+  expect(app.push).toHaveBeenLastCalledWith("/settings");
+
+  // Recent session displays source/branch, caution dot, and navigates via sessionRoute on press.
+  expect(recentEl.textContent).toContain("Refactor auth middleware");
+  expect(recentEl.textContent).toContain("Gateway API · feat/auth · Needs approval");
+  expect(drawer.querySelector('[data-testid="drawer-session-caution-sess-orch"]')).not.toBeNull();
+  act(() => recentEl.click());
+  expect(app.push).toHaveBeenLastCalledWith({
+    pathname: "/project/[projectId]/session/[sessionId]",
+    params: { projectId: "proj-api", sessionId: "sess-orch" },
+  });
+
+  // Inline search + clear button filters across all sections including Recent Sessions.
+  const setSearch = (val: string) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(searchEl, val);
+      searchEl.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  setSearch("middleware");
+  expect(drawer.querySelector('[data-testid="drawer-session-sess-orch"]')).not.toBeNull();
+  expect(drawer.querySelector('[data-testid="drawer-chats-row"]')).toBeNull();
+  expect(drawer.querySelector('[data-testid="drawer-mono-mono-1"]')).toBeNull();
+
+  const clearBtn = drawer.querySelector<HTMLButtonElement>('[aria-label="Clear search"]')!;
+  act(() => clearBtn.click());
+  expect(drawer.querySelector('[data-testid="drawer-chats-row"]')).not.toBeNull();
+
+  // "Working now" keeps live and needs-you recent sessions while hiding idle ones.
+  const workingBtn = [...drawer.querySelectorAll("button")].find(
+    (b) => b.textContent === "Working now",
+  )!;
+  act(() => workingBtn.click());
+  expect(drawer.querySelector('[data-testid="drawer-session-sess-orch"]')).not.toBeNull();
+  expect(drawer.querySelector('[data-testid="drawer-session-chat-recent"]')).not.toBeNull();
+  expect(drawer.querySelector('[data-testid="drawer-session-session-2"]')).toBeNull();
+
+  // "Monos" show filter hides Chats, Projects, and Recent Sessions.
+  const monosOnlyBtn = [...drawer.querySelectorAll("button")].find(
+    (b) => b.textContent === "Monos",
+  )!;
+  act(() => monosOnlyBtn.click());
+  expect(drawer.querySelector('[data-testid="drawer-mono-mono-1"]')).not.toBeNull();
+  expect(drawer.querySelector('[data-testid="drawer-session-sess-orch"]')).toBeNull();
+  expect(drawer.querySelector('[data-testid="drawer-chats-row"]')).toBeNull();
 });

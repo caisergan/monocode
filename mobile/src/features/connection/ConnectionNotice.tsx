@@ -58,7 +58,6 @@ export function ReconnectingStatus() {
       accessibilityLabel={`Reconnecting to your ${noun}. Tap to try again now.`}
       // A failed try shows as staying offline.
       onPress={() => void connection.refresh().catch(() => {})}
-      pressedScale={1.04}
       tintColor={withAlpha(colors.deletions, 0.12)}
       innerStyle={styles.status}
     >

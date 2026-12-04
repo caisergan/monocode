@@ -20,6 +20,8 @@ const state = vi.hoisted(() => ({
   filterMenuIsChats: undefined as boolean | undefined,
   monoOnly: false,
   isMachine: false,
+  asciiMonochrome: false,
+  lastAsciiProps: null as { monochrome?: boolean; still?: boolean } | null,
   push: vi.fn(),
 }));
 
@@ -95,6 +97,14 @@ vi.mock("@/ui/brand", () => ({ MONOCODE_MARK: "monocode-mark" }));
 vi.mock("@/ui/Icon", () => ({
   Icon: ({ name }: { name: string }) => <span data-icon={name} />,
 }));
+vi.mock("@/ui/Shimmer", () => ({
+  Shimmer: ({ children }: { children?: ReactNode }) => (
+    <span data-shimmer>{children}</span>
+  ),
+}));
+vi.mock("@/features/settings/appearance", () => ({
+  useAsciiMonochrome: () => [state.asciiMonochrome, vi.fn()] as const,
+}));
 vi.mock("@/ui/AnimationsPaused", () => ({
   AnimationsPaused: ({ children }: { children?: ReactNode }) => children,
 }));
@@ -120,7 +130,12 @@ vi.mock("@/ui/theme", () => {
     themedStyles: (factory: (c: typeof colors) => object) => () => factory(colors),
   };
 });
-vi.mock("@/features/background/AsciiField", () => ({ AsciiField: () => null }));
+vi.mock("@/features/background/AsciiField", () => ({
+  AsciiField: (props: { monochrome?: boolean; still?: boolean }) => {
+    state.lastAsciiProps = props;
+    return null;
+  },
+}));
 vi.mock("@/features/background/FadingBackground", () => ({ FadingBackground: () => null }));
 vi.mock("@/features/mascots/PixelMascot", () => ({ PixelMascot: () => null }));
 vi.mock("@/features/sessions/ProviderLogo", () => ({
@@ -277,6 +292,8 @@ describe("Chats screen components and WorkspaceIndex fallback", () => {
     state.filterMenuIsChats = undefined;
     state.monoOnly = false;
     state.isMachine = false;
+    state.asciiMonochrome = false;
+    state.lastAsciiProps = null;
     state.push.mockClear();
     container = document.createElement("div");
     root = createRoot(container);
@@ -286,8 +303,8 @@ describe("Chats screen components and WorkspaceIndex fallback", () => {
     act(() => root.unmount());
   });
 
-  it("labels the second header segment Chats when isChats is true", () => {
-    expect(projectSegments().map((s) => s.label)).toEqual(["New", "Sessions"]);
+  it("returns 3 segments for git projects and omits Changes when isChats is true", () => {
+    expect(projectSegments().map((s) => s.label)).toEqual(["New", "Sessions", "Changes"]);
     expect(projectSegments(true).map((s) => s.label)).toEqual(["New", "Chats"]);
   });
 
@@ -304,11 +321,13 @@ describe("Chats screen components and WorkspaceIndex fallback", () => {
     );
     expect(container.textContent).toContain("Chats · ~");
 
-    // Regular project preserves original headline and mark
-    act(() => root.render(<EmptySession project={regularProject} />));
+    // Regular project preserves original headline and mark, and forwards asciiMonochrome to AsciiField.
+    state.asciiMonochrome = true;
+    act(() => root.render(<EmptySession project={regularProject} inView={false} />));
     expect(container.querySelector("[data-brand-image]")).not.toBeNull();
     expect(container.textContent).toContain("What should we work on?");
     expect(container.textContent).toContain("MonoCode");
+    expect(state.lastAsciiProps).toEqual({ monochrome: true, still: true });
   });
 
   it("renders SessionsPage with Chats wording and omits branch metadata on Chats SessionCards", () => {

@@ -68,7 +68,7 @@ export function DelegatedBriefCard({
           ]}
         >
           <View style={styles.mark}>
-            <Icon name="share" size={12} color={colors.accent} />
+            <Icon name="share" size={12} color={colors.orchFg ?? colors.accent} />
           </View>
           <Text numberOfLines={1} style={styles.fromText}>
             {"From "}

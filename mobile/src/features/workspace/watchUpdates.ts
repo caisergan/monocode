@@ -2,9 +2,13 @@ import type {
   AgentParentRef,
   AgentRequest,
   ApprovalPrompt,
+  CacheHitInfo,
+  ContextUsage,
+  LiveSpeedInfo,
   OrchestrationInfo,
   QuestionPrompt,
   SessionMode,
+  SessionReview,
   Turn,
   UsageLimitState,
 } from "./types";
@@ -32,6 +36,14 @@ export type WatchFrame = {
   canSteer?: boolean | null;
   /** Active composer mode reported by the backend. */
   mode?: SessionMode | null;
+  /** Context window consumption telemetry when it changes; null clears. */
+  contextUsage?: ContextUsage | null;
+  /** Prompt cache hit telemetry when it changes; null clears. */
+  cacheHit?: CacheHitInfo | null;
+  /** Live streaming throughput telemetry when it changes; null clears. */
+  liveSpeed?: LiveSpeedInfo | null;
+  /** Turn-scoped file review summary when it changes; null clears. */
+  sessionReview?: SessionReview | null;
   error?: string;
 };
 
@@ -107,6 +119,10 @@ export function applyFrames(
   agentRequests?: AgentRequest[] | null;
   canSteer?: boolean | null;
   mode?: SessionMode | null;
+  contextUsage?: ContextUsage | null;
+  cacheHit?: CacheHitInfo | null;
+  liveSpeed?: LiveSpeedInfo | null;
+  sessionReview?: SessionReview | null;
   busy?: boolean;
   older?: boolean;
   /** Ordered transitions: a clear allows a later question to reuse its ID. */
@@ -122,6 +138,10 @@ export function applyFrames(
   let agentRequests: AgentRequest[] | null | undefined;
   let canSteer: boolean | null | undefined;
   let mode: SessionMode | null | undefined;
+  let contextUsage: ContextUsage | null | undefined;
+  let cacheHit: CacheHitInfo | null | undefined;
+  let liveSpeed: LiveSpeedInfo | null | undefined;
+  let sessionReview: SessionReview | null | undefined;
   const questions: (QuestionPrompt | null)[] = [];
   let older: boolean | undefined;
   let error: string | undefined;
@@ -138,6 +158,10 @@ export function applyFrames(
     if (frame.agentRequests !== undefined) agentRequests = frame.agentRequests;
     if (frame.canSteer !== undefined) canSteer = frame.canSteer;
     if (frame.mode !== undefined) mode = frame.mode;
+    if (frame.contextUsage !== undefined) contextUsage = frame.contextUsage;
+    if (frame.cacheHit !== undefined) cacheHit = frame.cacheHit;
+    if (frame.liveSpeed !== undefined) liveSpeed = frame.liveSpeed;
+    if (frame.sessionReview !== undefined) sessionReview = frame.sessionReview;
     if (frame.busy !== undefined) busy = frame.busy;
     if (frame.older !== undefined) older = frame.older;
     if (frame.question !== undefined) questions.push(frame.question);
@@ -180,5 +204,9 @@ export function applyFrames(
     ...(agentRequests !== undefined ? { agentRequests } : {}),
     ...(canSteer !== undefined ? { canSteer } : {}),
     ...(mode !== undefined ? { mode } : {}),
+    ...(contextUsage !== undefined ? { contextUsage } : {}),
+    ...(cacheHit !== undefined ? { cacheHit } : {}),
+    ...(liveSpeed !== undefined ? { liveSpeed } : {}),
+    ...(sessionReview !== undefined ? { sessionReview } : {}),
   };
 }

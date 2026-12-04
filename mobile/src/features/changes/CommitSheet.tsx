@@ -1,5 +1,6 @@
 import { BottomSheet, RNHostView } from "@expo/ui";
 import { frame } from "@expo/ui/swift-ui/modifiers";
+import * as Haptics from "expo-haptics";
 import { useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
@@ -7,6 +8,7 @@ import {
   type LayoutChangeEvent,
   Linking,
   Pressable,
+  StyleSheet,
   Text,
   TextInput,
   View,
@@ -16,9 +18,17 @@ import { Icon, type IconName } from "@/ui/Icon";
 
 import { useLinkNoun } from "@/features/connection/ConnectionProvider";
 import type { GitAction, GitStatus } from "@/features/connection/useProjectGit";
-import { withAlpha, themedStyles, useColors, useScheme } from "@/ui/theme";
+import {
+  contentAlpha,
+  radii,
+  TABULAR_NUMS,
+  themedStyles,
+  useColors,
+  useScheme,
+  withAlpha,
+} from "@/ui/theme";
 
-import { formatCount } from "./diffTheme";
+import { formatCount, useDiffTheme } from "./diffTheme";
 
 /** Cards over the translucent sheet: a light wash, so the glass shows through. */
 const BUTTON = 50;
@@ -66,7 +76,12 @@ export function CommitSheet({
 }) {
   const scheme = useScheme();
   const colors = useColors();
+  const diff = useDiffTheme();
   const styles = useStyles();
+  const rim =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.1)
+      : (colors.inkFill10 ?? colors.stroke);
   const noun = useLinkNoun();
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState<Busy | null>(null);
@@ -152,6 +167,7 @@ export function CommitSheet({
     setBusy("commit");
     try {
       await run({ action: "commit", message });
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setText("");
     } catch (reason) {
       fail("Commit failed", reason);
@@ -267,8 +283,12 @@ export function CommitSheet({
                     : "No uncommitted changes"}
                 {hasFiles ? (
                   <>
-                    <Text style={{ color: colors.additions }}>+{formatCount(additions)}</Text>{" "}
-                    <Text style={{ color: colors.deletions }}>-{formatCount(deletions)}</Text>
+                    <Text style={[styles.diffStat, { color: diff.add.fg }]}>
+                      +{formatCount(additions)}
+                    </Text>{" "}
+                    <Text style={[styles.diffStat, { color: diff.del.fg }]}>
+                      -{formatCount(deletions)}
+                    </Text>
                   </>
                 ) : null}
               </Text>
@@ -284,7 +304,7 @@ export function CommitSheet({
             </View>
           ) : (
             <>
-              <View style={[styles.message, !hasFiles && styles.dimmed]}>
+              <View style={[styles.message, { borderColor: rim }, !hasFiles && styles.dimmed]}>
                 <TextInput
                   value={message}
                   onChangeText={setMessage}
@@ -443,12 +463,16 @@ const useStyles = themedStyles((colors) => ({
     color: colors.muted,
     fontSize: 15,
     fontWeight: "400",
-    fontVariant: ["tabular-nums"],
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
   summary: {
     color: colors.muted,
     fontSize: 13,
-    fontVariant: ["tabular-nums"],
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
+  },
+  diffStat: {
+    fontWeight: "600",
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
   loading: {
     flexDirection: "row",
@@ -464,9 +488,11 @@ const useStyles = themedStyles((colors) => ({
     minHeight: MESSAGE,
     flexDirection: "row",
     alignItems: "flex-start",
-    borderRadius: 20,
+    borderRadius: radii.card,
     borderCurve: "continuous",
-    backgroundColor: withAlpha(colors.content, 0.07),
+    backgroundColor: colors.inkFill04 ?? withAlpha(colors.content, 0.04),
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
   },
   input: {
     flex: 1,
@@ -486,7 +512,9 @@ const useStyles = themedStyles((colors) => ({
     borderRadius: 18,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: withAlpha(colors.content, 0.07),
+    backgroundColor: colors.inkFill06 ?? withAlpha(colors.content, 0.06),
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
   },
   row: {
     flexDirection: "row",
@@ -509,13 +537,16 @@ const useStyles = themedStyles((colors) => ({
     backgroundColor: colors.inverseSurface,
   },
   secondary: {
-    backgroundColor: withAlpha(colors.content, 0.07),
+    backgroundColor: colors.inkFill06 ?? withAlpha(colors.content, 0.06),
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
   },
   label: {
     flexShrink: 1,
     color: colors.content,
     fontSize: 16,
     fontWeight: "600",
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
   primaryLabel: {
     color: colors.inverse,

@@ -1,12 +1,13 @@
 import * as Haptics from "expo-haptics";
-import { useEffect, useMemo } from "react";
+import { Fragment, useEffect, useMemo, useRef } from "react";
 import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import Animated, {
-  Easing,
   ReduceMotion,
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
+  withSpring,
   withTiming,
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -15,39 +16,50 @@ import { ProviderLogo } from "@/features/sessions/ProviderLogo";
 import { projectForRoute } from "@/features/workspace/routing";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { Icon } from "@/ui/Icon";
-import { themedStyles, useColors, withAlpha } from "@/ui/theme";
-
+import { LiquidView } from "@/ui/LiquidView";
 import {
-  effortSetting,
-  effortWarmTone,
-  settingValue,
-  withModel,
-} from "./modelChoice";
+  contentAlpha,
+  radii,
+  themedStyles,
+  useColors,
+  useScheme,
+  type Scheme,
+} from "@/ui/theme";
+
+import { EffortScrubber } from "./EffortScrubber";
+import { effortSetting, settingValue, withModel } from "./modelChoice";
 import { useModelBookmarks } from "./modelFavorites";
 import { useSessionChoice } from "./sessionChoice";
 import type { CatalogModel, ModelPick } from "./types";
 import { useModelCatalog } from "./useModelCatalog";
 
-const EASE_POPOVER = Easing.bezier(0.23, 1, 0.32, 1);
+const REDUCE_MOTION_OPT =
+  ReduceMotion?.System !== undefined
+    ? { reduceMotion: ReduceMotion.System }
+    : {};
 
-function shortEffortStop(value: string, label: string): string {
-  const key = value.toLowerCase();
-  if (key === "none") return "Off";
-  if (key === "minimal") return "Min";
-  if (key === "low") return "Low";
-  if (key === "medium") return "Med";
-  if (key === "high") return "High";
-  if (key === "xhigh") return "XH";
-  if (key === "max") return "Max";
-  if (key === "ultracode") return "UCode";
-  if (key === "ultrathink" || key === "ultra") return "Ultra";
-  return label.length > 6 ? label.slice(0, 5) : label;
-}
+const ENTRANCE_SPRING = {
+  duration: 240,
+  dampingRatio: 1.0,
+  ...REDUCE_MOTION_OPT,
+};
+
+const REDUCED_MOTION_FADE_MS = 120;
+
+const useSafeReducedMotion: () => boolean =
+  typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
+const safeContentAlpha = (scheme: Scheme, alpha: number): string =>
+  typeof contentAlpha === "function"
+    ? contentAlpha(scheme, alpha)
+    : scheme === "dark"
+      ? `rgba(235, 235, 235, ${alpha})`
+      : `rgba(14, 16, 21, ${alpha})`;
 
 /**
  * Origin-anchored quick model switcher popped up by long-pressing the
  * composer's model pill. Surfaces pinned & recent models plus an inline
- * effort strip without leaving the chat.
+ * non-dismissing thermal EffortScrubber without leaving the chat.
  */
 export function QuickModelTray({
   visible,
@@ -93,9 +105,11 @@ function QuickModelTraySheet({
   onOpenAll: () => void;
 }) {
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
   const insets = useSafeAreaInsets();
-  const reducedMotion = useReducedMotion();
+  const reducedMotion = useSafeReducedMotion();
+  const backdropPressedRef = useRef(false);
 
   const { projects, chats } = useWorkspace();
   const project = projectForRoute(projects, projectId, chats);
@@ -103,21 +117,15 @@ function QuickModelTraySheet({
   const { chosen, pickModel } = useSessionChoice(project, sessionId);
   const { favorites, recents, isFavorite, recordRecent } = useModelBookmarks();
 
-  const progress = useSharedValue(reducedMotion ? 1 : 0);
+  const progress = useSharedValue(0);
   useEffect(() => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
   }, []);
   useEffect(() => {
     if (reducedMotion) {
-      progress.set(1);
+      progress.set(withTiming(1, { duration: REDUCED_MOTION_FADE_MS }));
     } else {
-      progress.set(
-        withTiming(1, {
-          duration: 190,
-          easing: EASE_POPOVER,
-          reduceMotion: ReduceMotion.System,
-        }),
-      );
+      progress.set(withSpring(1, ENTRANCE_SPRING));
     }
   }, [reducedMotion, progress]);
 
@@ -130,7 +138,7 @@ function QuickModelTraySheet({
     if (reducedMotion) return { opacity: p };
     return {
       opacity: p,
-      transform: [{ translateY: (1 - p) * 14 }, { scale: 0.94 + p * 0.06 }],
+      transform: [{ translateY: (1 - p) * 14 }, { scale: 0.95 + p * 0.05 }],
     };
   });
 
@@ -164,25 +172,20 @@ function QuickModelTraySheet({
   const harnessLabel = (harnessId: string) =>
     catalog?.harnesses.find((h) => h.id === harnessId)?.label ?? harnessId;
 
+  // Selecting a DIFFERENT model commits and closes the tray; tapping the active
+  // model stays open so the user can adjust effort without accidental dismissal.
   const selectModel = (entry: CatalogModel) => {
-    if (!choice) return;
-    if (entry.id !== choice.model) {
-      void Haptics.selectionAsync();
-      pickModel(withModel(choice, entry), entry.name);
-      recordRecent(entry.id);
-    }
+    if (!choice || entry.id === choice.model) return;
+    void Haptics.selectionAsync();
+    pickModel(withModel(choice, entry), entry.name);
+    recordRecent(entry.id);
     onClose();
   };
 
+  // Effort updates strictly in-place and never dismisses the tray.
   const selectEffort = (value: string) => {
     if (!choice || !activeModel || !effort || value === currentEffortValue) {
       return;
-    }
-    const warm = effortWarmTone(value);
-    if (warm) {
-      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    } else {
-      void Haptics.selectionAsync();
     }
     pickModel(
       {
@@ -193,13 +196,29 @@ function QuickModelTraySheet({
     );
   };
 
+  const strongInk = colors.inkStrong ?? colors.content;
+  const glassTint =
+    scheme === "dark"
+      ? "rgba(18, 19, 24, 0.92)"
+      : "rgba(255, 255, 255, 0.94)";
+
   return (
-    <View style={styles.root}>
+    <GestureHandlerRootView style={styles.modalRoot}>
       <Animated.View style={[styles.scrim, scrimStyle]}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Close quick model switcher"
-          onPress={onClose}
+          onPressIn={() => {
+            backdropPressedRef.current = true;
+          }}
+          onPressOut={() => {
+            // Keep flag alive strictly until onPress fires for a genuine backdrop tap.
+          }}
+          onPress={() => {
+            if (!backdropPressedRef.current) return;
+            backdropPressedRef.current = false;
+            onClose();
+          }}
           style={styles.fill}
         />
       </Animated.View>
@@ -213,133 +232,145 @@ function QuickModelTraySheet({
       >
         <Animated.View
           accessibilityViewIsModal
-          style={[styles.card, cardStyle]}
+          onStartShouldSetResponder={() => true}
+          onTouchStart={() => {
+            backdropPressedRef.current = false;
+          }}
+          style={[styles.cardWrap, cardStyle]}
         >
-          <View style={styles.header}>
-            <Text style={styles.eyebrow}>Quick switch</Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="All models"
-              hitSlop={8}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onOpenAll();
-              }}
-              style={({ pressed }) => [
-                styles.allBtn,
-                pressed && styles.pressed,
-              ]}
-            >
-              <Text style={styles.allBtnLabel}>All models</Text>
-              <Icon name="chevronRight" size={13} color={colors.accent} />
-            </Pressable>
-          </View>
+          <LiquidView
+            borderRadius={radii?.card ?? 24}
+            row={false}
+            tintColor={glassTint}
+            style={styles.cardGlass}
+            innerStyle={[
+              styles.cardInner,
+              {
+                borderColor: safeContentAlpha(scheme, 0.12),
+              },
+            ]}
+          >
+            <View style={styles.header}>
+              <Text style={styles.eyebrow}>Quick switch</Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="All models"
+                hitSlop={8}
+                onPress={(event) => {
+                  event?.stopPropagation?.();
+                  void Haptics.selectionAsync();
+                  onOpenAll();
+                }}
+                style={({ pressed }) => [
+                  styles.allBtn,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={[styles.allBtnLabel, { color: strongInk }]}>
+                  All models
+                </Text>
+                <Icon name="chevronRight" size={13} color={strongInk} />
+              </Pressable>
+            </View>
 
-          <View style={styles.list}>
-            {quickModels.map((entry) => {
-              const selected = entry.id === choice?.model;
-              const starred = isFavorite(entry.id);
-              return (
-                <Pressable
-                  key={entry.id}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Quick switch to ${entry.name}`}
-                  accessibilityState={{ selected }}
-                  onPress={() => selectModel(entry)}
-                  style={({ pressed }) => [
-                    styles.row,
-                    selected && styles.rowSelected,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <View style={styles.logoBox}>
-                    <ProviderLogo harness={entry.harness} size={16} />
-                  </View>
-                  <View style={styles.rowText}>
-                    <View style={styles.rowTitle}>
-                      <Text
-                        numberOfLines={1}
+            <View style={styles.list}>
+              {quickModels.map((entry, idx) => {
+                const selected = entry.id === choice?.model;
+                const starred = isFavorite(entry.id);
+                return (
+                  <Fragment key={entry.id}>
+                    {idx > 0 ? (
+                      <View
                         style={[
-                          styles.rowName,
-                          selected && styles.rowNameSelected,
+                          styles.divider,
+                          { backgroundColor: safeContentAlpha(scheme, 0.06) },
                         ]}
-                      >
-                        {entry.name}
-                      </Text>
-                      {starred ? (
-                        <Icon name="star" size={11} color={colors.caution} />
-                      ) : null}
-                    </View>
-                    <Text numberOfLines={1} style={styles.rowSub}>
-                      {entry.provider || harnessLabel(entry.harness)}
-                    </Text>
-                  </View>
-                  {selected ? (
-                    <Icon name="check" size={16} color={colors.accent} />
-                  ) : null}
-                </Pressable>
-              );
-            })}
-            {quickModels.length === 0 ? (
-              <Text style={styles.empty}>Loading models…</Text>
-            ) : null}
-          </View>
-
-          {effort ? (
-            <View style={styles.effortSection}>
-              <Text style={styles.effortLabel}>{effort.label}</Text>
-              <View style={styles.effortRow}>
-                {effort.options.map((option) => {
-                  const selected = option.value === currentEffortValue;
-                  const warm = effortWarmTone(option.value);
-                  const activeTint =
-                    warm === "ultra"
-                      ? colors.fileRef
-                      : warm === "max"
-                        ? colors.caution
-                        : colors.accent;
-                  return (
+                      />
+                    ) : null}
                     <Pressable
-                      key={option.value}
                       accessibilityRole="button"
-                      accessibilityLabel={`${effort.label}: ${option.label}`}
+                      accessibilityLabel={`Quick switch to ${entry.name}`}
                       accessibilityState={{ selected }}
-                      onPress={() => selectEffort(option.value)}
+                      onPress={(event) => {
+                        event?.stopPropagation?.();
+                        selectModel(entry);
+                      }}
                       style={({ pressed }) => [
-                        styles.effortChip,
+                        styles.row,
                         selected && {
-                          backgroundColor: withAlpha(activeTint, 0.16),
-                          borderColor: withAlpha(activeTint, 0.45),
+                          backgroundColor: safeContentAlpha(scheme, 0.08),
+                          borderColor: safeContentAlpha(scheme, 0.14),
                         },
                         pressed && styles.pressed,
                       ]}
                     >
-                      <Text
-                        numberOfLines={1}
+                      <View
                         style={[
-                          styles.effortChipText,
-                          selected && {
-                            color: activeTint,
-                            fontWeight: "600",
+                          styles.logoBox,
+                          {
+                            backgroundColor: safeContentAlpha(scheme, 0.06),
+                            borderColor: safeContentAlpha(scheme, 0.1),
                           },
                         ]}
                       >
-                        {shortEffortStop(option.value, option.label)}
-                      </Text>
+                        <ProviderLogo harness={entry.harness} size={16} />
+                      </View>
+                      <View style={styles.rowText}>
+                        <View style={styles.rowTitle}>
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.rowName,
+                              selected && styles.rowNameSelected,
+                            ]}
+                          >
+                            {entry.name}
+                          </Text>
+                          {starred ? (
+                            <Icon name="star" size={11} color={colors.caution} />
+                          ) : null}
+                        </View>
+                        <Text numberOfLines={1} style={styles.rowSub}>
+                          {entry.provider || harnessLabel(entry.harness)}
+                        </Text>
+                      </View>
+                      {selected ? (
+                        <Icon name="check" size={16} color={strongInk} />
+                      ) : null}
                     </Pressable>
-                  );
-                })}
-              </View>
+                  </Fragment>
+                );
+              })}
+              {quickModels.length === 0 ? (
+                <Text style={styles.empty}>Loading models…</Text>
+              ) : null}
             </View>
-          ) : null}
+
+            {effort ? (
+              <View
+                style={[
+                  styles.effortSection,
+                  { borderTopColor: safeContentAlpha(scheme, 0.08) },
+                ]}
+              >
+                <EffortScrubber
+                  compact
+                  label={effort.label}
+                  options={effort.options}
+                  value={currentEffortValue ?? effort.value}
+                  onChange={selectEffort}
+                />
+              </View>
+            ) : null}
+          </LiquidView>
         </Animated.View>
       </View>
-    </View>
+    </GestureHandlerRootView>
   );
 }
 
 const useStyles = themedStyles((colors) => ({
-  root: {
+  modalRoot: {
     flex: 1,
   },
   fill: {
@@ -347,7 +378,7 @@ const useStyles = themedStyles((colors) => ({
   },
   scrim: {
     ...StyleSheet.absoluteFill,
-    backgroundColor: "rgba(0, 0, 0, 0.36)",
+    backgroundColor: "rgba(0, 0, 0, 0.44)",
   },
   anchorWrap: {
     flex: 1,
@@ -355,31 +386,35 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     paddingHorizontal: 14,
   },
-  card: {
+  cardWrap: {
     width: "100%",
-    maxWidth: 390,
-    borderRadius: 24,
-    borderCurve: "continuous",
-    backgroundColor: colors.sheet,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: withAlpha(colors.content, 0.14),
-    padding: 14,
-    gap: 10,
+    maxWidth: 400,
+  },
+  cardGlass: {
+    width: "100%",
     shadowColor: "#000",
-    shadowOpacity: 0.28,
-    shadowRadius: 24,
-    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.36,
+    shadowRadius: 28,
+    shadowOffset: { width: 0, height: 12 },
     elevation: 16,
+  },
+  cardInner: {
+    width: "100%",
+    alignItems: "stretch",
+    justifyContent: "flex-start",
+    padding: 13,
+    gap: 10,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   header: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 4,
+    paddingHorizontal: 3,
   },
   eyebrow: {
     color: colors.muted,
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: "600",
     letterSpacing: 0.4,
     textTransform: "uppercase",
@@ -390,37 +425,34 @@ const useStyles = themedStyles((colors) => ({
     gap: 2,
   },
   allBtnLabel: {
-    color: colors.accent,
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: "600",
   },
   list: {
-    gap: 4,
+    gap: 2,
+  },
+  divider: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: 8,
   },
   row: {
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
     minHeight: 46,
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 7,
-    borderRadius: 14,
+    borderRadius: radii?.row ?? 12,
     borderCurve: "continuous",
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: "transparent",
-  },
-  rowSelected: {
-    backgroundColor: withAlpha(colors.accent, 0.12),
-    borderColor: withAlpha(colors.accent, 0.3),
   },
   logoBox: {
     width: 30,
     height: 30,
     borderRadius: 9,
     borderCurve: "continuous",
-    backgroundColor: colors.surface,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -436,10 +468,11 @@ const useStyles = themedStyles((colors) => ({
   rowName: {
     flexShrink: 1,
     color: colors.content,
-    fontSize: 15,
+    fontSize: 14.5,
     fontWeight: "500",
   },
   rowNameSelected: {
+    color: colors.inkStrong ?? colors.content,
     fontWeight: "600",
   },
   rowSub: {
@@ -454,36 +487,7 @@ const useStyles = themedStyles((colors) => ({
   },
   effortSection: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.stroke,
     paddingTop: 10,
-    gap: 7,
-  },
-  effortLabel: {
-    color: colors.muted,
-    fontSize: 12,
-    fontWeight: "600",
-    paddingHorizontal: 4,
-  },
-  effortRow: {
-    flexDirection: "row",
-    gap: 5,
-  },
-  effortChip: {
-    flex: 1,
-    height: 30,
-    borderRadius: 9,
-    borderCurve: "continuous",
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.stroke,
-    backgroundColor: colors.surface,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 4,
-  },
-  effortChipText: {
-    color: colors.muted,
-    fontSize: 12,
-    fontWeight: "500",
   },
   pressed: {
     opacity: 0.72,
