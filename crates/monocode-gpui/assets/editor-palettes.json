@@ -251,6 +251,34 @@
       "heading": "#44598f"
     }
   },
+  "winter": {
+    "dark": {
+      "keyword": "#9cc4ff",
+      "callable": "#b8dcff",
+      "string": "#a6d9c7",
+      "type": "#89d6e8",
+      "tag": "#c7b8ff",
+      "number": "#f2cf9b",
+      "comment": "#74839c",
+      "property": "#cde3ff",
+      "meta": "#8ea2be",
+      "invalid": "#f0808c",
+      "heading": "#d5e4ff"
+    },
+    "light": {
+      "keyword": "#2d64b8",
+      "callable": "#1d7496",
+      "string": "#2b7a62",
+      "type": "#246e87",
+      "tag": "#684cb5",
+      "number": "#9c6317",
+      "comment": "#69778c",
+      "property": "#345791",
+      "meta": "#566882",
+      "invalid": "#b83244",
+      "heading": "#2c4e8a"
+    }
+  },
   "arcade": {
     "dark": {
       "keyword": "#ff5fd2",

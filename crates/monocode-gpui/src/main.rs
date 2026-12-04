@@ -14,6 +14,7 @@ mod changes;
 mod composer_completion;
 mod composer_motion;
 mod composer_runner;
+mod composer_snow;
 mod context_meter;
 mod conversation;
 #[cfg(debug_assertions)]

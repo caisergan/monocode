@@ -149,7 +149,7 @@ impl DesktopPreferences {
                 "workspaceTheme",
                 &[
                     "default", "harbor", "moss", "ember", "orchid", "tidepool", "dune", "rosewood",
-                    "glacier", "arcade", "ink",
+                    "glacier", "winter", "arcade", "ink",
                 ][..],
                 "default",
             ),

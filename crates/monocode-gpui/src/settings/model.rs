@@ -136,7 +136,7 @@ impl Section {
             Section::General => "version update sounds notifications notes rail",
             Section::Connections => "ssh remote host machine server environment always on",
             Section::Appearance => {
-                "theme dark light color accent glass blur zoom scale wallpaper rail sidebar"
+                "theme dark light color accent glass blur zoom scale wallpaper rail sidebar winter holiday snow frost"
             }
             Section::Keybindings => "shortcut hotkey keyboard binding",
             Section::Chat => {
@@ -340,7 +340,13 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "workspace-theme",
         Section::Appearance,
         "Workspace theme",
-        "workspace theme color colour text accent syntax scheme preset harbor moss ember orchid",
+        "workspace theme color colour text accent syntax scheme preset harbor moss ember orchid glacier winter holiday",
+    ),
+    (
+        "composer-snow",
+        Section::Appearance,
+        "Composer snow",
+        "snow snowfall snowdrift winter holiday christmas frost ice composer seasonal animation",
     ),
     (
         "accent-color",

@@ -1006,6 +1006,9 @@ impl Conversation {
             || self.menu_is(ComposerMenu::Recent)
             || self.mono_ui.models.is_some();
         let kind = Kind::from_id(&self.summary.provider);
+        let snow = self.composer_snow(cx);
+        let snow_frost = snow.as_ref().map(|s| s.read(cx).frost_handle());
+        let hide_snow = snow.as_ref().and_then(|_| self.hide_snow_pill(cx));
         div()
             .id("mono-composer")
             .debug_selector(|| "mono-composer".into())
@@ -1029,8 +1032,17 @@ impl Conversation {
                     window.prevent_default();
                 }),
             )
+            .when(snow.is_some(), |d| {
+                d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if this.composer_hovered != *hovered {
+                        this.composer_hovered = *hovered;
+                        cx.notify();
+                    }
+                }))
+            })
             .child(self.composer_anchor.probe())
             .child(composer_surface(radius))
+            .children(snow_frost.map(|frost| crate::composer_snow::frost_overlay(radius, frost)))
             .children(self.attachment_chips(cx))
             .child(
                 div()
@@ -1140,6 +1152,10 @@ impl Conversation {
                     ),
             )
             .children(self.attachment_drop_overlay(12.))
+            .children(snow.map(|snow| {
+                snow.cached(crate::composer_snow::ComposerSnow::placement())
+            }))
+            .children(hide_snow)
             .into_any_element()
     }
     pub(super) fn model_controls(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
