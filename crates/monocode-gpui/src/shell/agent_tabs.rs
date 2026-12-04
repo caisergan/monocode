@@ -20,7 +20,7 @@ const FRAME_HEIGHT: f32 = 31.;
 const FRAME_PAD: f32 = 2.;
 const FRAME_INK: f32 = 0.24;
 /// The room between a frame and the tabs beside it, past the strip's own gap.
-const FRAME_MARGIN: f32 = 6.;
+const FRAME_MARGIN: f32 = 4.;
 pub(super) const GROUP_PLATE_HEIGHT: f32 = 25.;
 const OUTER_RADIUS: f32 = 6.;
 const INNER_RADIUS: f32 = 3.;
@@ -87,7 +87,11 @@ impl GroupTab {
             .top(px((TITLE_BAR_HEIGHT - FRAME_HEIGHT) / 2.))
             .h(px(FRAME_HEIGHT))
             .left(px(if self.first { -FRAME_PAD } else { 0. }))
-            .right(px(if self.last { -FRAME_PAD } else { -2. }))
+            .right(px(if self.last {
+                -FRAME_PAD
+            } else {
+                -TITLE_TAB_GAP
+            }))
             .border_t_1()
             .border_b_1()
             .border_color(content(FRAME_INK))
