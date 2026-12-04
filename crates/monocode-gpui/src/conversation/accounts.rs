@@ -20,7 +20,9 @@ impl Conversation {
     pub(super) fn auth_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let kind = Kind::from_id(&self.summary.provider);
         let action = monocode_core::accounts::AuthAction::SignIn;
-        if self.busy || monocode_core::accounts::login_arguments(kind, action).is_none() {
+        if self.busy
+            || !monocode_core::accounts::supports_auth(kind, &self.settings.account, action)
+        {
             return None;
         }
         let status = self.status.to_ascii_lowercase();
@@ -917,5 +919,23 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(resumed.get(), 1);
+    }
+
+    #[gpui::test]
+    fn antigravity_auth_notice_only_shows_for_default_profile(cx: &mut gpui::TestAppContext) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store)
+            .unwrap()
+            .create("antigravity", "/fixture")
+            .unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store, cx));
+        view.update(cx, |view, cx| {
+            view.status = "Not signed in".into();
+            assert!(view.auth_notice(cx).is_some());
+            view.settings.account = Profile::new("api-key-1", Path::new("/fixture"));
+            assert!(view.auth_notice(cx).is_none());
+        });
     }
 }

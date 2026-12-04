@@ -290,13 +290,41 @@ impl UsageFooter {
         window.focus(self.previous_focus.as_ref().unwrap_or(&self.trigger), cx);
         cx.notify();
     }
+    fn isolated_antigravity_plan(&self, cx: &App) -> Option<String> {
+        if self.kind != Kind::Antigravity
+            || self.key.profile.id == monocode_core::accounts::DEFAULT
+        {
+            return None;
+        }
+        crate::accounts::get(cx).and_then(|center| {
+            center
+                .read(cx)
+                .identities
+                .get(&(Kind::Antigravity, self.key.profile.id.clone()))
+                .and_then(|identity| identity.plan.clone())
+                .filter(|plan| matches!(plan.as_str(), "Gemini API Key" | "Google Cloud ADC"))
+        })
+    }
+    fn empty_state_heading(&self, loading: bool, state: &CachedUsage, cx: &App) -> &'static str {
+        if loading {
+            "Loading usage…"
+        } else if state.error.as_ref().is_some_and(|e| e.unavailable) {
+            match self.isolated_antigravity_plan(cx).as_deref() {
+                Some("Gemini API Key") => "Billed via Google AI Studio",
+                Some("Google Cloud ADC") => "Billed via Google Cloud ADC",
+                _ => "Not connected",
+            }
+        } else {
+            "Usage unavailable"
+        }
+    }
     fn login_view(&self, cx: &App) -> bool {
         let state = &self.cache[index(self.kind)];
-        monocode_core::accounts::login_arguments(
+        monocode_core::accounts::supports_auth(
             self.kind,
+            &self.key.profile,
             monocode_core::accounts::AuthAction::SignIn,
         )
-        .is_some()
             && state.snapshot.as_ref().is_none_or(|s| s.windows.is_empty())
             && (state.error.as_ref().is_some_and(|e| e.unavailable)
                 || crate::accounts::get(cx).is_some_and(|center| {
@@ -520,6 +548,7 @@ impl UsageFooter {
             )
             .when(!has_windows && !self.has_banked_resets(), |d| {
                 let loading = state.fetching || (state.snapshot.is_none() && state.error.is_none());
+                let heading = self.empty_state_heading(loading, state, cx);
                 d.child(
                     div()
                         .rounded_lg()
@@ -535,13 +564,7 @@ impl UsageFooter {
                             div()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(content(0.65))
-                                .child(if loading {
-                                    "Loading usage…"
-                                } else if state.error.as_ref().is_some_and(|e| e.unavailable) {
-                                    "Not connected"
-                                } else {
-                                    "Usage unavailable"
-                                }),
+                                .child(heading),
                         )
                         .children(state.error.as_ref().map(|error| {
                             div()
@@ -873,7 +896,11 @@ impl Render for UsageFooter {
         } else if state.fetching || state.error.is_none() {
             "···".into()
         } else if state.error.as_ref().is_some_and(|e| e.unavailable) {
-            "not connected".into()
+            match self.isolated_antigravity_plan(cx).as_deref() {
+                Some("Gemini API Key") => "AI Studio".into(),
+                Some("Google Cloud ADC") => "Google Cloud".into(),
+                _ => "not connected".into(),
+            }
         } else {
             "usage unavailable".into()
         };
@@ -1062,5 +1089,118 @@ mod tests {
         assert!(state.snapshot.is_none());
         state.complete(Ok(Snapshot::default()));
         assert!(state.error.is_none());
+    }
+
+    #[gpui::test]
+    fn antigravity_login_view_and_empty_state_distinguish_default_from_isolated_profiles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let (api_profile, adc_profile) = center.update(cx, |center, _| {
+            let api = center.book.add(Kind::Antigravity, "AI Studio").unwrap();
+            let adc = center.book.add(Kind::Antigravity, "Work GCP").unwrap();
+            center.identities.insert(
+                (Kind::Antigravity, api.id.clone()),
+                monocode_core::accounts::Identity {
+                    plan: Some("Gemini API Key".into()),
+                    name: Some("Google AI Studio".into()),
+                    ..Default::default()
+                },
+            );
+            center.identities.insert(
+                (Kind::Antigravity, adc.id.clone()),
+                monocode_core::accounts::Identity {
+                    plan: Some("Google Cloud ADC".into()),
+                    name: Some("my-proj · global".into()),
+                    organization: Some("my-proj".into()),
+                    ..Default::default()
+                },
+            );
+            (center.profile(&api.id), center.profile(&adc.id))
+        });
+
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Antigravity, cx))
+            })
+            .unwrap()
+        });
+
+        // Default Antigravity unavailable -> login_view() is true and heading is "Not connected".
+        window
+            .update(cx, |footer, _, cx| {
+                footer.cache[index(Kind::Antigravity)].complete(Err(FetchError {
+                    message: "Not signed in".into(),
+                    unavailable: true,
+                }));
+                assert!(footer.login_view(cx));
+                assert_eq!(
+                    footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
+                    "Not connected"
+                );
+                footer.open = true;
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+
+        // Isolated Gemini API Key profile -> login_view() is false and non-error billing heading.
+        window
+            .update(cx, |footer, _, cx| {
+                footer.context(
+                    Kind::Antigravity,
+                    api_profile.clone(),
+                    None,
+                    "/fixture".into(),
+                    None,
+                    cx,
+                );
+                footer.cache[index(Kind::Antigravity)].complete(Err(FetchError {
+                    message: "Gemini API key profiles bill through Google AI Studio.".into(),
+                    unavailable: true,
+                }));
+                assert!(!footer.login_view(cx));
+                assert_eq!(
+                    footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
+                    "Billed via Google AI Studio"
+                );
+                footer.open = true;
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+
+        // Isolated Google Cloud ADC profile -> login_view() is false and ADC billing heading.
+        window
+            .update(cx, |footer, _, cx| {
+                footer.context(
+                    Kind::Antigravity,
+                    adc_profile.clone(),
+                    None,
+                    "/fixture".into(),
+                    None,
+                    cx,
+                );
+                footer.cache[index(Kind::Antigravity)].complete(Err(FetchError {
+                    message: "No Antigravity quota.".into(),
+                    unavailable: true,
+                }));
+                assert!(!footer.login_view(cx));
+                assert_eq!(
+                    footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
+                    "Billed via Google Cloud ADC"
+                );
+                footer.open = true;
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
     }
 }

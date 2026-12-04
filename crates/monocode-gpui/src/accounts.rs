@@ -147,12 +147,33 @@ pub(crate) enum Surface {
     InlineSettings,
     Footer,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AntigravityEditorMode {
+    Adc,
+    GeminiApiKey,
+}
+struct AntigravityEditor {
+    mode: AntigravityEditorMode,
+    pending_id: Option<String>,
+    has_existing_api_key: bool,
+    loading_profile: bool,
+    load_generation: u64,
+    initial_config: Option<accounts::antigravity::AntigravityProfileConfig>,
+    adc_path: Entity<Input>,
+    adc_project: Entity<Input>,
+    adc_location: Entity<Input>,
+    api_key: Entity<Input>,
+    base_url: Entity<Input>,
+    gcloud_cancel: Option<Arc<AtomicBool>>,
+    _subscriptions: Vec<Subscription>,
+}
 struct Editor {
     kind: Kind,
     id: Option<String>,
     input: Entity<Input>,
     surface: Surface,
     previous_focus: Option<gpui::FocusHandle>,
+    antigravity: Option<AntigravityEditor>,
     _submit: Subscription,
     _changed: Subscription,
 }
@@ -160,6 +181,7 @@ struct SignIn {
     kind: Kind,
     profile: Profile,
     action: AuthAction,
+    antigravity_switch: Option<accounts::antigravity::AntigravityOAuthKind>,
     surface: Surface,
     cancel: Arc<AtomicBool>,
     complete: bool,
@@ -183,6 +205,7 @@ pub(crate) struct Accounts {
     identity_generation: HashMap<(Kind, String), u64>,
     store: Database,
     editor: Option<Editor>,
+    editor_generation: u64,
     signin: Option<SignIn>,
     pub error: Option<String>,
     working: bool,
@@ -228,6 +251,7 @@ impl Accounts {
             identity_loading: Default::default(),
             identity_generation: Default::default(),
             editor: None,
+            editor_generation: 0,
             signin: None,
             error: None,
             working: false,
@@ -297,6 +321,11 @@ impl Accounts {
         cx.notify();
     }
     pub(crate) fn suggestion(&self, kind: Kind, selected: &str) -> Option<Account> {
+        // ToS guardrail: never suggest automated or proactive quota-hopping
+        // across Antigravity accounts.
+        if kind == Kind::Antigravity {
+            return None;
+        }
         let now = usage::now_ms();
         let room = |id: &str| {
             self.usage
@@ -365,6 +394,32 @@ impl Accounts {
         if state.fetching || (state.snapshot.is_none() && state.error.is_none()) {
             return checking;
         }
+        if key.kind == Kind::Antigravity
+            && key.profile.id != accounts::DEFAULT
+            && state.snapshot.is_none()
+            && state.error.as_ref().is_some_and(|e| e.unavailable)
+            && let Some(identity) = self
+                .identities
+                .get(&(Kind::Antigravity, key.profile.id.clone()))
+        {
+            match identity.plan.as_deref() {
+                Some("Gemini API Key") => {
+                    return Status {
+                        tone: Tone::Ready,
+                        label: "Ready".into(),
+                        detail: Some("AI Studio billing".into()),
+                    };
+                }
+                Some("Google Cloud ADC") => {
+                    return Status {
+                        tone: Tone::Ready,
+                        label: "Ready".into(),
+                        detail: Some("Google Cloud ADC".into()),
+                    };
+                }
+                _ => {}
+            }
+        }
         Status {
             tone: Tone::Unknown,
             label: state
@@ -378,6 +433,9 @@ impl Accounts {
     pub(crate) fn refresh(&mut self, key: Key, force: bool, cx: &mut Context<Self>) {
         if cfg!(test) {
             return;
+        }
+        if key.kind == Kind::Antigravity && key.profile.id != accounts::DEFAULT {
+            self.identity(key.kind, &key.profile.id, cx);
         }
         let state = self.usage.entry(key.clone()).or_default();
         if state.fetching {
@@ -487,13 +545,171 @@ impl Accounts {
         })
         .detach();
     }
-    fn persist(&mut self, book: Book, cx: &mut Context<Self>) {
-        self.working = true;
+    fn set_editor_read_only(&self, read_only: bool, cx: &mut Context<Self>) {
         if let Some(editor) = &self.editor {
             editor
                 .input
-                .update(cx, |input, _| input.set_read_only(true));
+                .update(cx, |input, _| input.set_read_only(read_only));
+            if let Some(ag) = &editor.antigravity {
+                for field in [
+                    &ag.adc_path,
+                    &ag.adc_project,
+                    &ag.adc_location,
+                    &ag.api_key,
+                    &ag.base_url,
+                ] {
+                    field.update(cx, |input, _| input.set_read_only(read_only));
+                }
+            }
         }
+    }
+    fn cleanup_antigravity_editor(&self, editor: Editor, cx: &Context<Self>) {
+        if let Some(ag) = editor.antigravity {
+            if let Some(cancel) = ag.gcloud_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(pending_id) = ag.pending_id {
+                let profile = self.profile(&pending_id);
+                cx.background_executor()
+                    .spawn(async move {
+                        accounts::stop_processes(Kind::Antigravity, &profile);
+                        let _ = profile.remove_credentials(Kind::Antigravity);
+                    })
+                    .detach();
+            }
+        }
+    }
+    pub(crate) fn cancel_editor(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.working && self.signin.is_some() {
+            self.cancel_auth(cx);
+        }
+        if let Some(editor) = self.editor.take() {
+            let focus = editor.previous_focus.clone();
+            self.cleanup_antigravity_editor(editor, cx);
+            if let (Some(window), Some(focus)) = (window, focus) {
+                window.focus(&focus, cx);
+            }
+        }
+        self.error = None;
+        if self
+            .signin
+            .as_ref()
+            .is_some_and(|s| s.surface == Surface::InlineSettings)
+        {
+            self.signin = None;
+        }
+        cx.notify();
+    }
+    pub(crate) fn set_antigravity_mode(
+        &mut self,
+        mode: AntigravityEditorMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working {
+            return;
+        }
+        if let Some(editor) = &mut self.editor
+            && let Some(ag) = &mut editor.antigravity
+            && !ag.loading_profile
+            && ag.gcloud_cancel.is_none()
+            && ag.mode != mode
+        {
+            ag.mode = mode;
+            self.error = None;
+            cx.notify();
+        }
+    }
+    pub(crate) fn start_gcloud_adc(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let target_id = {
+            let Some(editor) = &mut self.editor else {
+                return;
+            };
+            let Some(ag) = &mut editor.antigravity else {
+                return;
+            };
+            if ag.loading_profile || ag.gcloud_cancel.is_some() {
+                return;
+            }
+            match editor.id.as_deref().or(ag.pending_id.as_deref()) {
+                Some(id) => id.to_owned(),
+                None => return,
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = cancel.clone();
+        if let Some(ag) = self.editor.as_mut().and_then(|e| e.antigravity.as_mut()) {
+            ag.gcloud_cancel = Some(cancel.clone());
+        }
+        let profile = self.profile(&target_id);
+        self.error = None;
+        self.set_editor_read_only(true, cx);
+        let work = cx.background_executor().spawn(async move {
+            accounts::antigravity::authenticate_gcloud_adc(&profile, cancel).map(|path| {
+                let quota_project = accounts::antigravity::adc_quota_project_from_file(&path);
+                (path, quota_project)
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let matching = this
+                    .editor
+                    .as_ref()
+                    .and_then(|e| e.antigravity.as_ref())
+                    .and_then(|ag| ag.gcloud_cancel.as_ref())
+                    .is_some_and(|c| Arc::ptr_eq(c, &request) && !c.load(Ordering::Relaxed));
+                if !matching {
+                    return;
+                }
+                let (adc_path, adc_project) = {
+                    let ag = this.editor.as_mut().unwrap().antigravity.as_mut().unwrap();
+                    ag.gcloud_cancel = None;
+                    (ag.adc_path.clone(), ag.adc_project.clone())
+                };
+                if !this.working {
+                    this.set_editor_read_only(false, cx);
+                }
+                match result {
+                    Ok((path, quota_project)) => {
+                        adc_path.update(cx, |input, cx| {
+                            input.set_text(path.to_string_lossy().into_owned(), cx);
+                        });
+                        if adc_project.read(cx).content.trim().is_empty()
+                            && let Some(project) = quota_project
+                        {
+                            adc_project.update(cx, |input, cx| input.set_text(project, cx));
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    pub(crate) fn cancel_gcloud_adc(&mut self, cx: &mut Context<Self>) {
+        let cancelled = self
+            .editor
+            .as_mut()
+            .and_then(|e| e.antigravity.as_mut())
+            .and_then(|ag| ag.gcloud_cancel.take());
+        if let Some(cancel) = cancelled {
+            cancel.store(true, Ordering::Relaxed);
+            if !self.working {
+                self.set_editor_read_only(false, cx);
+            }
+            cx.notify();
+        }
+    }
+    fn persist(&mut self, book: Book, cx: &mut Context<Self>) {
+        self.working = true;
+        self.set_editor_read_only(true, cx);
         self.error = None;
         let store = self.store.clone();
         let saved = book.clone();
@@ -504,11 +720,7 @@ impl Accounts {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.working = false;
-                if let Some(editor) = &this.editor {
-                    editor
-                        .input
-                        .update(cx, |input, _| input.set_read_only(false));
-                }
+                this.set_editor_read_only(false, cx);
                 match result {
                     Ok(()) => {
                         let added: Vec<_> = book
@@ -567,19 +779,36 @@ impl Accounts {
         if self.working {
             return;
         }
+        if let Some(previous) = self.editor.take() {
+            self.cleanup_antigravity_editor(previous, cx);
+        }
+        let isolated_antigravity = is_isolated_antigravity_edit(kind, id.as_deref());
         let value = id
             .as_ref()
             .and_then(|id| self.book.list(kind).into_iter().find(|a| a.id == *id))
             .map(|a| a.label)
             .unwrap_or_default();
+        let placeholder = if isolated_antigravity {
+            "Work GCP or AI Studio"
+        } else {
+            "Work or Personal"
+        };
         let input = cx.new(|cx| {
             let mut input = Input::field(
                 format!(
                     "{} {} account",
-                    if id.is_some() { "Rename" } else { "New" },
+                    if id.is_some() {
+                        if isolated_antigravity {
+                            "Edit"
+                        } else {
+                            "Rename"
+                        }
+                    } else {
+                        "New"
+                    },
                     kind.label()
                 ),
-                "Work or Personal",
+                placeholder,
                 crate::theme::content(0.25),
                 cx,
             );
@@ -594,19 +823,355 @@ impl Accounts {
         let changed = cx.subscribe(&input, |_, _, _: &input::Changed, cx| cx.notify());
         let previous_focus = window.focused(cx);
         window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.editor_generation += 1;
+        let load_generation = self.editor_generation;
+        let antigravity = isolated_antigravity.then(|| {
+            let existing_plan = id
+                .as_ref()
+                .and_then(|id| self.identities.get(&(Kind::Antigravity, id.clone())))
+                .and_then(|identity| identity.plan.as_deref());
+            let initial_is_api_key = existing_plan == Some("Gemini API Key");
+            let mode = if initial_is_api_key {
+                AntigravityEditorMode::GeminiApiKey
+            } else {
+                AntigravityEditorMode::Adc
+            };
+            let pending_id = id.is_none().then(|| {
+                self.book
+                    .clone()
+                    .add(Kind::Antigravity, "Account")
+                    .map(|account| account.id)
+                    .unwrap_or_else(|_| format!("account-{}", monocode_core::mono::new_id()))
+            });
+            let field = |label: &'static str,
+                         placeholder: &'static str,
+                         secret: bool,
+                         cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    let mut input =
+                        Input::field(label, placeholder, crate::theme::content(0.25), cx);
+                    input.set_font_size(12.);
+                    if secret {
+                        input.set_secret(true);
+                    }
+                    input
+                })
+            };
+            let adc_path = field(
+                "Google Cloud ADC credentials path",
+                "/path/to/application_default_credentials.json",
+                false,
+                cx,
+            );
+            let adc_project = field(
+                "GCP quota project",
+                "GCP quota project (optional)",
+                false,
+                cx,
+            );
+            let adc_location = field(
+                "Google Cloud location",
+                "Location (default: global)",
+                false,
+                cx,
+            );
+            let api_key = field(
+                "Gemini API key",
+                if initial_is_api_key {
+                    "Leave blank to keep existing key"
+                } else {
+                    "Gemini API key (AIza…)"
+                },
+                true,
+                cx,
+            );
+            let base_url = field(
+                "Custom Gemini API base URL",
+                "Custom base URL (optional)",
+                false,
+                cx,
+            );
+            let mut subscriptions = Vec::with_capacity(10);
+            for entity in [&adc_path, &adc_project, &adc_location, &api_key, &base_url] {
+                subscriptions.push(cx.subscribe_in(
+                    entity,
+                    window,
+                    |this, _, _: &input::Submitted, _, cx| this.submit_editor(cx),
+                ));
+                subscriptions.push(cx.subscribe(
+                    entity,
+                    |_, _, _: &input::Changed, cx| cx.notify(),
+                ));
+            }
+            AntigravityEditor {
+                mode,
+                pending_id,
+                has_existing_api_key: initial_is_api_key,
+                loading_profile: id.is_some(),
+                load_generation,
+                initial_config: None,
+                adc_path,
+                adc_project,
+                adc_location,
+                api_key,
+                base_url,
+                gcloud_cancel: None,
+                _subscriptions: subscriptions,
+            }
+        });
         self.editor = Some(Editor {
             kind,
-            id,
+            id: id.clone(),
             input,
             surface,
             previous_focus,
+            antigravity,
             _submit: submit,
             _changed: changed,
         });
+        if isolated_antigravity && let Some(edit_id) = id {
+            self.set_editor_read_only(true, cx);
+            let profile = self.profile(&edit_id);
+            let work = cx
+                .background_executor()
+                .spawn(async move { accounts::antigravity::load_profile(&profile) });
+            cx.spawn(async move |this, cx| {
+                let loaded = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    let matches = this
+                        .editor
+                        .as_ref()
+                        .and_then(|e| e.antigravity.as_ref())
+                        .is_some_and(|ag| ag.load_generation == load_generation);
+                    if !matches {
+                        return;
+                    }
+                    let (adc_path, adc_project, adc_location, api_key, base_url) = {
+                        let ag = this.editor.as_mut().unwrap().antigravity.as_mut().unwrap();
+                        ag.loading_profile = false;
+                        (
+                            ag.adc_path.clone(),
+                            ag.adc_project.clone(),
+                            ag.adc_location.clone(),
+                            ag.api_key.clone(),
+                            ag.base_url.clone(),
+                        )
+                    };
+                    if !this.working {
+                        this.set_editor_read_only(false, cx);
+                    }
+                    match loaded {
+                        Ok(Some(config)) => {
+                            let ag = this.editor.as_mut().unwrap().antigravity.as_mut().unwrap();
+                            ag.initial_config = Some(config.clone());
+                            match config {
+                                accounts::antigravity::AntigravityProfileConfig::Adc {
+                                    credentials_path,
+                                    quota_project,
+                                    location,
+                                } => {
+                                    ag.mode = AntigravityEditorMode::Adc;
+                                    ag.has_existing_api_key = false;
+                                    adc_path.update(cx, |i, cx| i.set_text(credentials_path, cx));
+                                    adc_project.update(cx, |i, cx| {
+                                        i.set_text(quota_project.unwrap_or_default(), cx)
+                                    });
+                                    adc_location.update(cx, |i, cx| {
+                                        i.set_text(location.unwrap_or_default(), cx)
+                                    });
+                                    api_key.update(cx, |i, cx| {
+                                        i.set_placeholder("Gemini API key (AIza…)", cx)
+                                    });
+                                }
+                                accounts::antigravity::AntigravityProfileConfig::GeminiApiKey {
+                                    base_url: saved_base_url,
+                                } => {
+                                    ag.mode = AntigravityEditorMode::GeminiApiKey;
+                                    ag.has_existing_api_key = true;
+                                    base_url.update(cx, |i, cx| {
+                                        i.set_text(saved_base_url.unwrap_or_default(), cx)
+                                    });
+                                    api_key.update(cx, |i, cx| {
+                                        i.set_placeholder("Leave blank to keep existing key", cx)
+                                    });
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            this.error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         self.error = None;
         cx.notify();
     }
+    fn submit_antigravity_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let Some(ag) = &editor.antigravity else {
+            return;
+        };
+        if self.working || ag.loading_profile || ag.gcloud_cancel.is_some() {
+            return;
+        }
+        let label = clean_label(editor.input.read(cx).content.as_ref());
+        if label.is_empty() {
+            self.error = Some("Account name is required.".into());
+            cx.notify();
+            return;
+        }
+        let editing_id = editor.id.clone();
+        let is_edit = editing_id.is_some();
+        let target_id = match editing_id.clone().or_else(|| ag.pending_id.clone()) {
+            Some(id) => id,
+            None => match self.book.clone().add(Kind::Antigravity, &label) {
+                Ok(account) => account.id,
+                Err(error) => {
+                    self.error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        if let Err(error) = accounts::validate_id(&target_id) {
+            self.error = Some(error);
+            cx.notify();
+            return;
+        }
+        enum SaveOp {
+            Save(accounts::antigravity::AntigravityProfileInput),
+            UpdateGeminiBaseUrl(Option<String>),
+        }
+        let save_op = match ag.mode {
+            AntigravityEditorMode::Adc => {
+                SaveOp::Save(accounts::antigravity::AntigravityProfileInput::Adc {
+                    credentials_path: ag.adc_path.read(cx).content.to_string(),
+                    quota_project: trim_optional(ag.adc_project.read(cx).content.as_ref()),
+                    location: trim_optional(ag.adc_location.read(cx).content.as_ref()),
+                })
+            }
+            AntigravityEditorMode::GeminiApiKey => {
+                let api_key = ag.api_key.read(cx).content.to_string();
+                let base_url = trim_optional(ag.base_url.read(cx).content.as_ref());
+                if is_edit && ag.has_existing_api_key && api_key.trim().is_empty() {
+                    SaveOp::UpdateGeminiBaseUrl(base_url)
+                } else {
+                    SaveOp::Save(
+                        accounts::antigravity::AntigravityProfileInput::GeminiApiKey {
+                            api_key,
+                            base_url,
+                        },
+                    )
+                }
+            }
+        };
+        let credentials_changed = is_edit
+            && match (&save_op, &ag.initial_config) {
+                (
+                    SaveOp::UpdateGeminiBaseUrl(new_url),
+                    Some(accounts::antigravity::AntigravityProfileConfig::GeminiApiKey {
+                        base_url,
+                    }),
+                ) => new_url != base_url,
+                (
+                    SaveOp::Save(accounts::antigravity::AntigravityProfileInput::Adc {
+                        credentials_path,
+                        quota_project,
+                        location,
+                    }),
+                    Some(accounts::antigravity::AntigravityProfileConfig::Adc {
+                        credentials_path: old_path,
+                        quota_project: old_project,
+                        location: old_location,
+                    }),
+                ) => {
+                    credentials_path.trim() != old_path
+                        || quota_project != old_project
+                        || location != old_location
+                }
+                _ => true,
+            };
+
+        let mut book = self.book.clone();
+        if is_edit {
+            if let Err(error) = book.rename(Kind::Antigravity, &target_id, &label) {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        } else {
+            book.accounts.push(Account {
+                id: target_id.clone(),
+                provider: Kind::Antigravity.id().into(),
+                label,
+            });
+        }
+
+        self.working = true;
+        self.error = None;
+        self.set_editor_read_only(true, cx);
+        let profile = self.profile(&target_id);
+        let store = self.store.clone();
+        let saved_book = book.clone();
+        let work = cx.background_executor().spawn(async move {
+            match save_op {
+                SaveOp::Save(input) => {
+                    accounts::antigravity::save_profile(&profile, &input)?;
+                }
+                SaveOp::UpdateGeminiBaseUrl(base_url) => {
+                    accounts::antigravity::update_gemini_base_url(&profile, base_url)?;
+                }
+            }
+            if is_edit {
+                accounts::stop_processes(Kind::Antigravity, &profile);
+                monocode_core::catalog::invalidate(Kind::Antigravity, &profile);
+            }
+            locked(&store)?.save_provider_accounts(&saved_book)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.working = false;
+                match result {
+                    Ok(()) => {
+                        this.book = book;
+                        this.editor = None;
+                        if is_edit && credentials_changed {
+                            cx.emit(AccountEvent::Removing(Kind::Antigravity, target_id.clone()));
+                            cx.emit(AccountEvent::Authenticated(
+                                Kind::Antigravity,
+                                target_id.clone(),
+                            ));
+                        }
+                        this.invalidate(Kind::Antigravity, &target_id, cx);
+                        cx.emit(AccountEvent::Updated);
+                    }
+                    Err(error) => {
+                        this.set_editor_read_only(false, cx);
+                        this.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     fn submit_editor(&mut self, cx: &mut Context<Self>) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.antigravity.is_some())
+        {
+            self.submit_antigravity_editor(cx);
+            return;
+        }
         let Some(editor) = &self.editor else {
             return;
         };
@@ -643,6 +1208,116 @@ impl Accounts {
                 }
             }
         }
+    }
+    pub(crate) fn prompt_switch_antigravity_account(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working
+            || self
+                .signin
+                .as_ref()
+                .is_some_and(|s| !s.complete && s.error.is_none())
+        {
+            return;
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Switch Antigravity Google account?",
+            Some("Antigravity shares its Google OAuth sign-in across Antigravity App, IDE, and CLI. Switching will stop any running Default Antigravity turns and open Google sign-in in your browser."),
+            &[
+                "Personal Google account",
+                "Business / Enterprise account",
+                "Cancel",
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let oauth_kind = match answer.await {
+                Ok(0) => accounts::antigravity::AntigravityOAuthKind::Personal,
+                Ok(1) => accounts::antigravity::AntigravityOAuthKind::Business,
+                _ => return,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.begin_antigravity_switch(oauth_kind, cx);
+            });
+        })
+        .detach();
+    }
+    pub(crate) fn begin_antigravity_switch(
+        &mut self,
+        oauth_kind: accounts::antigravity::AntigravityOAuthKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working
+            || self
+                .signin
+                .as_ref()
+                .is_some_and(|s| !s.complete && s.error.is_none())
+        {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = cancel.clone();
+        self.working = true;
+        self.error = None;
+        if self.signin.is_none() {
+            self.dialog_presented = false;
+        }
+        cx.emit(AccountEvent::Removing(
+            Kind::Antigravity,
+            accounts::DEFAULT.into(),
+        ));
+        self.signin = Some(SignIn {
+            kind: Kind::Antigravity,
+            profile: Profile::default(),
+            action: AuthAction::SignIn,
+            antigravity_switch: Some(oauth_kind),
+            surface: Surface::Settings,
+            cancel: cancel.clone(),
+            complete: false,
+            error: None,
+            adding: None,
+            started: Instant::now(),
+        });
+        if self.has_modal_auth() {
+            cx.emit(AccountEvent::AuthStarted);
+        }
+        self.set_editor_read_only(true, cx);
+        let work = cx
+            .background_executor()
+            .spawn(async move { accounts::antigravity::switch_account(oauth_kind, cancel) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(signin) = &mut this.signin else {
+                    return;
+                };
+                if !Arc::ptr_eq(&signin.cancel, &request) || signin.cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                this.working = false;
+                match result {
+                    Err(error) => {
+                        signin.error = Some(error.clone());
+                        this.error = Some(error);
+                    }
+                    Ok(()) => {
+                        signin.complete = true;
+                        this.invalidate(Kind::Antigravity, accounts::DEFAULT, cx);
+                        cx.emit(AccountEvent::Authenticated(
+                            Kind::Antigravity,
+                            accounts::DEFAULT.into(),
+                        ));
+                    }
+                }
+                this.set_editor_read_only(false, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
     pub(crate) fn begin_auth(
         &mut self,
@@ -701,6 +1376,7 @@ impl Accounts {
             kind,
             profile: profile.clone(),
             action,
+            antigravity_switch: None,
             surface,
             cancel: cancel.clone(),
             complete: false,
@@ -711,11 +1387,7 @@ impl Accounts {
         if self.has_modal_auth() {
             cx.emit(AccountEvent::AuthStarted);
         }
-        if let Some(editor) = &self.editor {
-            editor
-                .input
-                .update(cx, |input, _| input.set_read_only(true));
-        }
+        self.set_editor_read_only(true, cx);
         let work = cx.background_executor().spawn(async move {
             if action == AuthAction::SignOut {
                 accounts::stop_processes(kind, &profile);
@@ -738,11 +1410,6 @@ impl Accounts {
                 if signin.surface != Surface::Footer || signin.adding.is_some() {
                     this.working = false;
                 }
-                if let Some(editor) = &this.editor {
-                    editor
-                        .input
-                        .update(cx, |input, _| input.set_read_only(false));
-                }
                 match result {
                     Err(error) => {
                         signin.error = Some(error.clone());
@@ -761,6 +1428,9 @@ impl Accounts {
                         this.invalidate(kind, &id, cx);
                         cx.emit(AccountEvent::Authenticated(kind, id));
                     }
+                }
+                if !this.working {
+                    this.set_editor_read_only(false, cx);
                 }
                 cx.notify();
             });
@@ -877,7 +1547,34 @@ impl Drop for Accounts {
         if let Some(signin) = &self.signin {
             signin.cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.antigravity.as_ref())
+            .and_then(|ag| ag.gcloud_cancel.as_ref())
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
+}
+
+fn clean_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(48)
+        .collect()
+}
+
+fn trim_optional(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn is_isolated_antigravity_edit(kind: Kind, id: Option<&str>) -> bool {
+    kind == Kind::Antigravity && id != Some(accounts::DEFAULT)
 }
 
 #[cfg(test)]
@@ -963,5 +1660,556 @@ mod tests {
                 ""
             );
         }
+    }
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "monocode-gpui-accounts-test-{}",
+                monocode_core::mono::new_id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unavailable_error(message: &str) -> FetchError {
+        FetchError {
+            message: message.into(),
+            unavailable: true,
+        }
+    }
+
+    fn test_accounts(root: PathBuf, cx: &mut gpui::TestAppContext) -> (Entity<Accounts>, Database) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let store_ref = store.clone();
+        let entity = cx.new(|cx| Accounts::new(root, Book::default(), store, cx));
+        (entity, store_ref)
+    }
+
+    fn snapshot_with_used(used_percent: f64) -> Snapshot {
+        Snapshot {
+            windows: vec![usage::Window {
+                used_percent,
+                minutes: 300,
+                resets_at: Some(usage::now_ms() + 3_600_000),
+            }],
+            updated_at: usage::now_ms(),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn antigravity_suggestion_always_returns_none_even_when_default_is_exhausted(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let (accounts, _) = test_accounts(dir.path().to_path_buf(), cx);
+        accounts.update(cx, |accounts, _| {
+            let ag_other = accounts.book.add(Kind::Antigravity, "Work GCP").unwrap();
+            let claude_other = accounts.book.add(Kind::Claude, "Claude Backup").unwrap();
+
+            for (kind, id, used) in [
+                (Kind::Antigravity, accounts::DEFAULT, 100.),
+                (Kind::Antigravity, ag_other.id.as_str(), 10.),
+                (Kind::Claude, accounts::DEFAULT, 100.),
+                (Kind::Claude, claude_other.id.as_str(), 10.),
+            ] {
+                let key = Key::new(kind, accounts.profile(id), None);
+                let mut cached = Cached::default();
+                cached.complete(Ok(snapshot_with_used(used)));
+                accounts.usage.insert(key, cached);
+            }
+
+            // Hard ToS guardrail: never proactively suggest quota rotation across Antigravity accounts.
+            assert!(
+                accounts
+                    .suggestion(Kind::Antigravity, accounts::DEFAULT)
+                    .is_none()
+            );
+            // Control check: non-Antigravity providers still surface suggestions.
+            assert_eq!(
+                accounts
+                    .suggestion(Kind::Claude, accounts::DEFAULT)
+                    .map(|a| a.id),
+                Some(claude_other.id)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn antigravity_status_for_handles_isolated_profiles_and_default_account(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let (accounts, _) = test_accounts(dir.path().to_path_buf(), cx);
+        accounts.update(cx, |accounts, _| {
+            let api_key = accounts.book.add(Kind::Antigravity, "AI Studio").unwrap();
+            let adc = accounts.book.add(Kind::Antigravity, "Work GCP").unwrap();
+            let adc_quota = accounts.book.add(Kind::Antigravity, "Quota GCP").unwrap();
+            let unconfigured = accounts.book.add(Kind::Antigravity, "Empty").unwrap();
+
+            accounts.identities.insert(
+                (Kind::Antigravity, api_key.id.clone()),
+                accounts::Identity {
+                    plan: Some("Gemini API Key".into()),
+                    name: Some("Google AI Studio".into()),
+                    ..Default::default()
+                },
+            );
+            accounts.identities.insert(
+                (Kind::Antigravity, adc.id.clone()),
+                accounts::Identity {
+                    plan: Some("Google Cloud ADC".into()),
+                    name: Some("my-proj · global".into()),
+                    organization: Some("my-proj".into()),
+                    ..Default::default()
+                },
+            );
+            accounts.identities.insert(
+                (Kind::Antigravity, adc_quota.id.clone()),
+                accounts::Identity {
+                    plan: Some("Google Cloud ADC".into()),
+                    ..Default::default()
+                },
+            );
+
+            for (id, message) in [
+                (accounts::DEFAULT, "Sign in to Antigravity"),
+                (
+                    api_key.id.as_str(),
+                    "Gemini API key profiles bill through Google AI Studio.",
+                ),
+                (adc.id.as_str(), "No subscription quota reported."),
+                (
+                    unconfigured.id.as_str(),
+                    "Antigravity profile is not configured.",
+                ),
+            ] {
+                let key = Key::new(Kind::Antigravity, accounts.profile(id), None);
+                let mut cached = Cached::default();
+                cached.complete(Err(unavailable_error(message)));
+                accounts.usage.insert(key, cached);
+            }
+            let adc_quota_key = Key::new(Kind::Antigravity, accounts.profile(&adc_quota.id), None);
+            let mut adc_quota_cached = Cached::default();
+            adc_quota_cached.complete(Ok(snapshot_with_used(85.)));
+            accounts.usage.insert(adc_quota_key, adc_quota_cached);
+
+            let api_status = accounts.status(Kind::Antigravity, &api_key.id);
+            assert!(api_status.tone == Tone::Ready);
+            assert_eq!(api_status.label, "Ready");
+            assert_eq!(api_status.detail.as_deref(), Some("AI Studio billing"));
+
+            let adc_status = accounts.status(Kind::Antigravity, &adc.id);
+            assert!(adc_status.tone == Tone::Ready);
+            assert_eq!(adc_status.label, "Ready");
+            assert_eq!(adc_status.detail.as_deref(), Some("Google Cloud ADC"));
+
+            // Isolated ADC profile with valid quota windows uses normal quota status.
+            let adc_quota_status = accounts.status(Kind::Antigravity, &adc_quota.id);
+            assert!(adc_quota_status.tone == Tone::Low);
+            assert_eq!(adc_quota_status.label, "Running low");
+            assert_eq!(adc_quota_status.detail.as_deref(), Some("15% left"));
+
+            // Unconfigured isolated profile stays unknown.
+            let unconfigured_status = accounts.status(Kind::Antigravity, &unconfigured.id);
+            assert!(unconfigured_status.tone == Tone::Unknown);
+
+            // Default Antigravity shows unavailable error when disconnected and Ready with quota.
+            let default_disconnected = accounts.status(Kind::Antigravity, accounts::DEFAULT);
+            assert!(default_disconnected.tone == Tone::Unknown);
+            assert_eq!(default_disconnected.label, "Sign in to Antigravity");
+
+            let default_key = Key::new(Kind::Antigravity, Profile::default(), None);
+            accounts
+                .usage
+                .get_mut(&default_key)
+                .unwrap()
+                .complete(Ok(snapshot_with_used(30.)));
+            let default_ready = accounts.status(Kind::Antigravity, accounts::DEFAULT);
+            assert!(default_ready.tone == Tone::Ready);
+            assert_eq!(default_ready.label, "Ready");
+            assert_eq!(default_ready.detail, None);
+        });
+    }
+
+    #[gpui::test]
+    fn antigravity_editor_adds_edits_preserves_key_and_cleans_up_on_cancel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        accounts::antigravity::use_memory_secret_store_for_tests();
+        let dir = TestDir::new();
+        let adc_file = dir.path().join("adc.json");
+        std::fs::write(
+            &adc_file,
+            r#"{"type":"authorized_user","quota_project_id":"demo-gcp-proj"}"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let root = dir.path().to_path_buf();
+        let store_for_view = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Accounts::new(root.clone(), Book::default(), store_for_view, cx))
+            })
+            .unwrap()
+        });
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = events.clone();
+        window
+            .update(cx, |_, _, cx| {
+                let entity = cx.entity();
+                cx.subscribe(&entity, move |_, _, event: &AccountEvent, _| {
+                    let tag = match event {
+                        AccountEvent::Removing(kind, id) => format!("removing:{}:{id}", kind.id()),
+                        AccountEvent::Authenticated(kind, id) => {
+                            format!("authenticated:{}:{id}", kind.id())
+                        }
+                        AccountEvent::Updated => "updated".into(),
+                        _ => return,
+                    };
+                    recorded.lock().unwrap().push(tag);
+                })
+                .detach();
+            })
+            .unwrap();
+
+        // 1. Add an isolated Google Cloud ADC profile.
+        let adc_id = window
+            .update(cx, |accounts, window, cx| {
+                accounts.start_edit(Kind::Antigravity, None, Surface::Settings, window, cx);
+                let editor = accounts.editor.as_ref().unwrap();
+                let ag = editor.antigravity.as_ref().unwrap();
+                assert_eq!(ag.mode, AntigravityEditorMode::Adc);
+                assert!(ag.api_key.read(cx).is_secret());
+                let pending_id = ag.pending_id.clone().unwrap();
+                let input = editor.input.clone();
+                let adc_path = ag.adc_path.clone();
+                let adc_location = ag.adc_location.clone();
+                input.update(cx, |i, cx| i.set_text("Work GCP".into(), cx));
+                adc_path.update(cx, |i, cx| {
+                    i.set_text(adc_file.to_string_lossy().into_owned(), cx)
+                });
+                adc_location.update(cx, |i, cx| i.set_text("us-central1".into(), cx));
+                accounts.submit_editor(cx);
+                pending_id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |accounts, _, _| {
+                assert!(accounts.editor.is_none());
+                assert!(accounts.error.is_none());
+                assert!(accounts.book.exists(Kind::Antigravity, &adc_id));
+                let profile = accounts.profile(&adc_id);
+                assert_eq!(
+                    accounts::antigravity::load_profile(&profile).unwrap(),
+                    Some(accounts::antigravity::AntigravityProfileConfig::Adc {
+                        credentials_path: adc_file.to_string_lossy().into_owned(),
+                        quota_project: None,
+                        location: Some("us-central1".into()),
+                    })
+                );
+                let persisted = locked(&store).unwrap().provider_accounts().unwrap();
+                assert!(persisted.exists(Kind::Antigravity, &adc_id));
+            })
+            .unwrap();
+
+        // 2. Add a Gemini API Key profile (including validation error preserving fields).
+        let api_key_id = window
+            .update(cx, |accounts, window, cx| {
+                accounts.start_edit(Kind::Antigravity, None, Surface::Footer, window, cx);
+                accounts.set_antigravity_mode(AntigravityEditorMode::GeminiApiKey, cx);
+                let editor = accounts.editor.as_ref().unwrap();
+                let ag = editor.antigravity.as_ref().unwrap();
+                assert_eq!(ag.mode, AntigravityEditorMode::GeminiApiKey);
+                assert!(ag.api_key.read(cx).is_secret());
+                let pending_id = ag.pending_id.clone().unwrap();
+                let input = editor.input.clone();
+                let base_url = ag.base_url.clone();
+                input.update(cx, |i, cx| i.set_text("AI Studio".into(), cx));
+                base_url.update(cx, |i, cx| {
+                    i.set_text("https://proxy.example.com/v1".into(), cx)
+                });
+                // Empty API key triggers validation error without dropping typed inputs.
+                accounts.submit_editor(cx);
+                pending_id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |accounts, _, cx| {
+                assert!(accounts.editor.is_some());
+                assert!(
+                    accounts
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("API key"))
+                );
+                let editor = accounts.editor.as_ref().unwrap();
+                assert_eq!(editor.input.read(cx).content.as_ref(), "AI Studio");
+                let api_key = editor.antigravity.as_ref().unwrap().api_key.clone();
+                assert!(api_key.read(cx).is_secret());
+                api_key.update(cx, |i, cx| i.set_text("AIza-test-secret-999".into(), cx));
+                accounts.submit_editor(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |accounts, _, _| {
+                assert!(accounts.editor.is_none());
+                assert!(accounts.error.is_none());
+                let profile = accounts.profile(&api_key_id);
+                assert_eq!(
+                    accounts::antigravity::load_profile(&profile).unwrap(),
+                    Some(
+                        accounts::antigravity::AntigravityProfileConfig::GeminiApiKey {
+                            base_url: Some("https://proxy.example.com/v1".into()),
+                        }
+                    )
+                );
+                assert_eq!(
+                    accounts::antigravity::load_api_key(&profile)
+                        .unwrap()
+                        .as_deref(),
+                    Some("AIza-test-secret-999")
+                );
+                let profile_json = std::fs::read_to_string(
+                    profile
+                        .directory(Kind::Antigravity)
+                        .unwrap()
+                        .unwrap()
+                        .join("profile.json"),
+                )
+                .unwrap();
+                assert!(!profile_json.contains("AIza-test-secret-999"));
+            })
+            .unwrap();
+
+        // 3. Edit existing Gemini API Key profile's base_url while leaving api_key blank.
+        events.lock().unwrap().clear();
+        window
+            .update(cx, |accounts, window, cx| {
+                accounts.start_edit(
+                    Kind::Antigravity,
+                    Some(api_key_id.clone()),
+                    Surface::Settings,
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |accounts, _, cx| {
+                let editor = accounts.editor.as_ref().unwrap();
+                let ag = editor.antigravity.as_ref().unwrap();
+                assert_eq!(ag.mode, AntigravityEditorMode::GeminiApiKey);
+                assert!(ag.has_existing_api_key);
+                assert!(!ag.loading_profile);
+                assert!(ag.api_key.read(cx).is_secret());
+                assert_eq!(ag.api_key.read(cx).content.as_ref(), "");
+                assert_eq!(
+                    ag.api_key.read(cx).placeholder_text(),
+                    "Leave blank to keep existing key"
+                );
+                assert_eq!(
+                    ag.base_url.read(cx).content.as_ref(),
+                    "https://proxy.example.com/v1"
+                );
+                let input = editor.input.clone();
+                let base_url = ag.base_url.clone();
+                input.update(cx, |i, cx| i.set_text("AI Studio Proxy".into(), cx));
+                base_url.update(cx, |i, cx| {
+                    i.set_text("https://proxy2.example.com/v1".into(), cx)
+                });
+                accounts.submit_editor(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |accounts, _, _| {
+                assert!(accounts.editor.is_none());
+                assert!(accounts.error.is_none());
+                let profile = accounts.profile(&api_key_id);
+                assert_eq!(
+                    accounts::antigravity::load_profile(&profile).unwrap(),
+                    Some(
+                        accounts::antigravity::AntigravityProfileConfig::GeminiApiKey {
+                            base_url: Some("https://proxy2.example.com/v1".into()),
+                        }
+                    )
+                );
+                assert_eq!(
+                    accounts::antigravity::load_api_key(&profile)
+                        .unwrap()
+                        .as_deref(),
+                    Some("AIza-test-secret-999")
+                );
+                let label = accounts
+                    .book
+                    .list(Kind::Antigravity)
+                    .into_iter()
+                    .find(|a| a.id == api_key_id)
+                    .unwrap()
+                    .label;
+                assert_eq!(label, "AI Studio Proxy");
+                let log = events.lock().unwrap();
+                assert!(log.contains(&format!("removing:antigravity:{api_key_id}")));
+                assert!(log.contains(&format!("authenticated:antigravity:{api_key_id}")));
+                assert!(log.contains(&"updated".to_string()));
+            })
+            .unwrap();
+
+        // 4. Mode switch + cancel removes any temporary pending directory.
+        let temp_dir_path = window
+            .update(cx, |accounts, window, cx| {
+                accounts.start_edit(Kind::Antigravity, None, Surface::Settings, window, cx);
+                accounts.set_antigravity_mode(AntigravityEditorMode::GeminiApiKey, cx);
+                assert_eq!(
+                    accounts.editor.as_ref().unwrap().antigravity.as_ref().unwrap().mode,
+                    AntigravityEditorMode::GeminiApiKey
+                );
+                accounts.set_antigravity_mode(AntigravityEditorMode::Adc, cx);
+                assert_eq!(
+                    accounts.editor.as_ref().unwrap().antigravity.as_ref().unwrap().mode,
+                    AntigravityEditorMode::Adc
+                );
+                let pending_id = accounts
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .antigravity
+                    .as_ref()
+                    .unwrap()
+                    .pending_id
+                    .clone()
+                    .unwrap();
+                let profile_dir = accounts
+                    .profile(&pending_id)
+                    .directory(Kind::Antigravity)
+                    .unwrap()
+                    .unwrap();
+                std::fs::create_dir_all(profile_dir.join("gcloud")).unwrap();
+                std::fs::write(profile_dir.join("gcloud/tmp.json"), "{}").unwrap();
+                assert!(profile_dir.exists());
+                accounts.cancel_editor(Some(window), cx);
+                profile_dir
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!temp_dir_path.exists());
+
+        // 5. Renaming Default Antigravity stays a simple label rename editor.
+        window
+            .update(cx, |accounts, window, cx| {
+                accounts.start_edit(
+                    Kind::Antigravity,
+                    Some(accounts::DEFAULT.into()),
+                    Surface::Settings,
+                    window,
+                    cx,
+                );
+                assert!(accounts.editor.as_ref().unwrap().antigravity.is_none());
+                accounts.cancel_editor(Some(window), cx);
+            })
+            .unwrap();
+    }
+
+    struct SettingsRowsHarness(Entity<Accounts>);
+    impl Render for SettingsRowsHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let rows = self.0.update(cx, |accounts, cx| accounts.settings_rows(cx));
+            gpui::div().size_full().children(rows)
+        }
+    }
+
+    #[gpui::test]
+    fn settings_rows_renders_antigravity_alongside_claude_codex_and_devin(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        accounts::antigravity::use_memory_secret_store_for_tests();
+        let dir = TestDir::new();
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let root = dir.path().to_path_buf();
+        let mut entity = None;
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                let accounts = cx.new(|cx| Accounts::new(root.clone(), Book::default(), store, cx));
+                entity = Some(accounts.clone());
+                cx.new(|_| SettingsRowsHarness(accounts))
+            })
+            .unwrap()
+        });
+        let accounts = entity.unwrap();
+        assert_eq!(
+            accounts::PROVIDERS,
+            [Kind::Claude, Kind::Codex, Kind::Devin, Kind::Antigravity]
+        );
+        accounts.update(cx, |accounts, cx| {
+            let api = accounts.book.add(Kind::Antigravity, "AI Studio").unwrap();
+            accounts.identities.insert(
+                (Kind::Antigravity, accounts::DEFAULT.into()),
+                accounts::Identity {
+                    plan: Some("Google Account".into()),
+                    ..Default::default()
+                },
+            );
+            accounts.identities.insert(
+                (Kind::Antigravity, api.id.clone()),
+                accounts::Identity {
+                    plan: Some("Gemini API Key".into()),
+                    name: Some("Google AI Studio".into()),
+                    ..Default::default()
+                },
+            );
+            let rows = accounts.settings_rows(cx);
+            assert_eq!(rows.len(), accounts::PROVIDERS.len());
+            cx.notify();
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+
+        // Also smoke-render the Antigravity add editor in Settings and the switch modal.
+        window
+            .update(cx, |_, window, cx| {
+                accounts.update(cx, |accounts, cx| {
+                    accounts.start_edit(Kind::Antigravity, None, Surface::Settings, window, cx);
+                    let rows = accounts.settings_rows(cx);
+                    assert_eq!(rows.len(), accounts::PROVIDERS.len());
+                });
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+
+        window
+            .update(cx, |_, window, cx| {
+                accounts.update(cx, |accounts, cx| {
+                    accounts.set_antigravity_mode(AntigravityEditorMode::GeminiApiKey, cx);
+                    let rows = accounts.settings_rows(cx);
+                    assert_eq!(rows.len(), accounts::PROVIDERS.len());
+                    accounts.cancel_editor(Some(window), cx);
+                });
+            })
+            .unwrap();
+        visual.refresh().unwrap();
     }
 }
