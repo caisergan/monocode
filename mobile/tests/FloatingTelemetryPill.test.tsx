@@ -194,11 +194,20 @@ vi.mock("react-native-worklets", () => ({
     fn(...args),
 }));
 
-vi.mock("react-native-svg", () => ({
-  default: ({ children }: { children?: ReactNode }) => <svg>{children}</svg>,
-  Circle: ({ stroke }: { stroke?: string }) => (
-    <circle data-stroke={stroke} />
-  ),
+vi.mock("react-native-svg", () => {
+  const Svg = ({ children }: { children?: ReactNode }) => <svg>{children}</svg>;
+  return {
+    default: Svg,
+    Svg,
+    Path: () => <path />,
+    Circle: ({ stroke }: { stroke?: string }) => (
+      <circle data-stroke={stroke} />
+    ),
+  };
+});
+
+vi.mock("@/ui/Icon", () => ({
+  Icon: ({ name }: { name: string }) => <span data-icon={name} />,
 }));
 
 vi.mock("@/ui/OrbitalRing", () => ({
