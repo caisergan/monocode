@@ -12,16 +12,19 @@ import {
   type RefObject,
 } from "react";
 import {
-  Pressable,
+  AccessibilityInfo,
   Platform,
+  Pressable,
   StyleSheet,
-  type View,
+  View,
   type StyleProp,
   type ViewStyle,
 } from "react-native";
 import Animated, {
   Easing,
+  ReduceMotion,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withSpring,
   withTiming,
@@ -29,16 +32,80 @@ import Animated, {
 
 import { themedStyles, useScheme, withAlpha } from "./theme";
 
-// Bouncy iOS-style press spring.
-const SPRING = { damping: 15, stiffness: 100, mass: 0.8 };
+// Critically damped press-in spring (no overshoot bounce).
+const PRESS_SPRING = {
+  duration: 140,
+  dampingRatio: 1.0,
+  ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+};
 
-// Hairline border that catches light on the top-left and bottom-right.
-const BORDER_GRADIENT = [
-  "rgba(255, 255, 255, 0.1)",
-  "rgba(255, 255, 255, 0)",
-  "rgba(255, 255, 255, 0)",
-  "rgba(255, 255, 255, 0.09)",
+const REDUCED_MOTION_FADE_MS = 120;
+
+const useSafeReducedMotion: () => boolean =
+  typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
+// Specular rim border gradients (--rim-specular): catches light on top-left and bottom-right.
+const BORDER_GRADIENT_DARK = [
+  "rgba(255, 255, 255, 0.16)",
+  "rgba(255, 255, 255, 0.03)",
+  "rgba(255, 255, 255, 0.02)",
+  "rgba(255, 255, 255, 0.10)",
 ] as const;
+
+const BORDER_GRADIENT_LIGHT = [
+  "rgba(255, 255, 255, 0.9)",
+  "rgba(14, 16, 21, 0.06)",
+  "rgba(14, 16, 21, 0.12)",
+] as const;
+
+const DEFAULT_GLASS_TINT = {
+  dark: "rgba(12, 13, 18, 0.52)",
+  light: "rgba(255, 255, 255, 0.68)",
+} as const;
+
+const FALLBACK_GLASS_TINT = {
+  dark: "rgba(18, 19, 24, 0.74)",
+  light: "rgba(255, 255, 255, 0.82)",
+} as const;
+
+const REDUCED_TRANSPARENCY_SURFACE = {
+  dark: {
+    backgroundColor: "#121318",
+    borderColor: "rgba(235, 235, 235, 0.12)",
+    borderWidth: 1,
+  },
+  light: {
+    backgroundColor: "#FFFFFF",
+    borderColor: "rgba(14, 16, 21, 0.12)",
+    borderWidth: 1,
+  },
+} as const;
+
+function useReduceTransparency(): boolean {
+  const [enabled, setEnabled] = useState(false);
+  useEffect(() => {
+    if (typeof AccessibilityInfo?.isReduceTransparencyEnabled !== "function") {
+      return;
+    }
+    let active = true;
+    void AccessibilityInfo.isReduceTransparencyEnabled()
+      .then((value) => {
+        if (active) setEnabled(Boolean(value));
+      })
+      .catch(() => {});
+    const sub =
+      typeof AccessibilityInfo.addEventListener === "function"
+        ? AccessibilityInfo.addEventListener("reduceTransparencyChanged", (value) => {
+            setEnabled(Boolean(value));
+          })
+        : null;
+    return () => {
+      active = false;
+      sub?.remove();
+    };
+  }, []);
+  return enabled;
+}
 
 /**
  * Set where glass should come and go with the screen, say the header's: true
@@ -65,23 +132,35 @@ export const POP_SCALE = 0.85;
 /**
  * Pops a view up from below into place while `visible`, overshooting a
  * little, and drops it back as it goes. Never quite clear, or its glass comes
- * up without its effect (see GLASS_MIN_OPACITY in SceneFade).
+ * up without its effect (see GLASS_MIN_OPACITY in SceneFade). Under reduced
+ * motion, degrades to a 120ms cross-fade with zero travel or scale bounce.
  */
 export function usePopStyle(
   visible: boolean,
   duration: number,
   { shrinkOnExit = true }: { shrinkOnExit?: boolean } = {},
 ) {
+  const reducedMotion = useSafeReducedMotion();
   const pop = useSharedValue(0);
   useEffect(() => {
+    if (reducedMotion) {
+      pop.set(withTiming(visible ? 1 : 0, { duration: REDUCED_MOTION_FADE_MS }));
+      return;
+    }
     pop.set(
       visible
         ? withSpring(1, POP_SPRING)
         : withTiming(0, { duration, easing: Easing.in(Easing.cubic) }),
     );
-  }, [visible, duration, pop]);
+  }, [visible, duration, pop, reducedMotion]);
   return useAnimatedStyle(() => {
     const t = pop.get();
+    if (reducedMotion) {
+      return {
+        opacity: Math.max(0.03, Math.min(1, t)),
+        transform: [],
+      };
+    }
     return {
       opacity: Math.max(0.03, Math.min(1, t / 0.4)),
       transform: [
@@ -125,16 +204,16 @@ export function useGlassEntrance(shown: boolean, duration: number) {
 
 /**
  * Liquid Glass surface for buttons, inputs and pills. Uses the native glass
- * effect on iOS 26+, and a blurred surface with a gradient hairline border
- * everywhere else. Interactive when `onPress` is set: springs on press and
- * gives light haptic feedback.
+ * effect on iOS 26+, and a blurred surface with a specular gradient hairline
+ * border everywhere else. Interactive when `onPress` is set: depresses with a
+ * critically damped spring and gives light haptic feedback.
  */
 export function LiquidView({
   children,
   onPress,
   onPressIn,
   accessibilityLabel,
-  pressedScale = 1.05,
+  pressedScale = 0.97,
   haptics = true,
   borderRadius = 999,
   row = true,
@@ -166,8 +245,12 @@ export function LiquidView({
   fill?: boolean;
 }) {
   const styles = useStyles();
+  const reducedMotion = useSafeReducedMotion();
+  const reduceTransparency = useReduceTransparency();
   const scale = useSharedValue(1);
+  const pressOpacity = useSharedValue(1);
   const animatedStyle = useAnimatedStyle(() => ({
+    opacity: pressOpacity.get(),
     transform: [{ scale: scale.get() }],
   }));
   const interactive = !!onPress && !disabled;
@@ -183,7 +266,20 @@ export function LiquidView({
     innerStyle,
   ];
 
-  const content = isLiquidGlassAvailable() ? (
+  const resolvedGlassTint = tintColor ?? DEFAULT_GLASS_TINT[scheme];
+  const borderColors = scheme === "dark" ? BORDER_GRADIENT_DARK : BORDER_GRADIENT_LIGHT;
+
+  const content = reduceTransparency ? (
+    <View
+      style={[
+        surface,
+        REDUCED_TRANSPARENCY_SURFACE[scheme],
+        tintColor ? { backgroundColor: tintColor } : null,
+      ]}
+    >
+      {children}
+    </View>
+  ) : isLiquidGlassAvailable() ? (
     <GlassView
       glassEffectStyle={
         presence
@@ -195,24 +291,26 @@ export function LiquidView({
           : "regular"
       }
       isInteractive={interactive}
-      tintColor={tintColor}
+      tintColor={resolvedGlassTint}
       style={surface}
     >
       {children}
     </GlassView>
   ) : (
     <LinearGradient
-      colors={BORDER_GRADIENT}
+      colors={borderColors}
+      start={{ x: 0, y: 0 }}
+      end={{ x: 1, y: 1 }}
       style={[styles.border, { borderRadius }, fill && styles.fill]}
     >
       <BlurView
         blurTarget={androidBlur ? blurTarget : undefined}
         blurMethod={androidBlur ? "dimezisBlurViewSdk31Plus" : undefined}
-        intensity={30}
+        intensity={34}
         tint={scheme}
         style={[
           surface,
-          styles.fallback,
+          { backgroundColor: FALLBACK_GLASS_TINT[scheme] },
           androidBlur && styles.androidBlur,
           tintColor ? { backgroundColor: tintColor } : null,
         ]}
@@ -235,12 +333,20 @@ export function LiquidView({
       hitSlop={4}
       onPressIn={() => {
         onPressIn?.();
-        scale.set(withSpring(pressedScale, SPRING));
+        if (reducedMotion) {
+          pressOpacity.set(withTiming(0.78, { duration: REDUCED_MOTION_FADE_MS }));
+        } else {
+          scale.set(withSpring(pressedScale, PRESS_SPRING));
+        }
         if (haptics)
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       }}
       onPressOut={() => {
-        scale.set(withSpring(1, SPRING));
+        if (reducedMotion) {
+          pressOpacity.set(withTiming(1, { duration: REDUCED_MOTION_FADE_MS }));
+        } else {
+          scale.set(withSpring(1, PRESS_SPRING));
+        }
       }}
       onPress={onPress}
     >
@@ -261,9 +367,6 @@ const useStyles = themedStyles((colors) => ({
   },
   border: {
     padding: StyleSheet.hairlineWidth * 2,
-  },
-  fallback: {
-    backgroundColor: withAlpha(colors.surface, 0.92),
   },
   androidBlur: {
     backgroundColor: withAlpha(colors.surface, 0.45),

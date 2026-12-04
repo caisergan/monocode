@@ -26,7 +26,6 @@ import Image01Icon from "@hugeicons/core-free-icons/Image01Icon";
 import InboxIcon from "@hugeicons/core-free-icons/InboxIcon";
 import InformationCircleIcon from "@hugeicons/core-free-icons/InformationCircleIcon";
 import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
-import LayoutAlignRightIcon from "@hugeicons/core-free-icons/LayoutAlignRightIcon";
 import Globe02Icon from "@hugeicons/core-free-icons/Globe02Icon";
 import LockIcon from "@hugeicons/core-free-icons/LockIcon";
 import LeftToRightListBulletIcon from "@hugeicons/core-free-icons/LeftToRightListBulletIcon";
@@ -56,14 +55,34 @@ import ViewIcon from "@hugeicons/core-free-icons/ViewIcon";
 import Wrench01Icon from "@hugeicons/core-free-icons/Wrench01Icon";
 import { HugeiconsIcon } from "@hugeicons/react-native";
 import type { ColorValue } from "react-native";
+import Svg, { Path } from "react-native-svg";
 
 import { useColors } from "./theme";
+
+// Exact MonoCode Native SVGs where Hugeicons free set lacks the glyph or orientation.
+const CUSTOM_SVG_PATHS = {
+  /** Rounded squircle with left sidebar bar at x=8.5 (DESIGN.md Section 4.2). */
+  sidebar: [
+    "M11 3H13C16.7712 3 18.6569 3 19.8284 4.17157C21 5.34315 21 7.22876 21 11V13C21 16.7712 21 18.6569 19.8284 19.8284C18.6569 21 16.7712 21 13 21H11C7.22876 21 5.34315 21 4.17157 19.8284C3 18.6569 3 16.7712 3 13V11C3 7.22876 3 5.34315 4.17157 4.17157C5.34315 3 7.22876 3 11 3Z",
+    "M8.5 8L8.5 16",
+  ],
+  /** Document with + and - diff marks at bottom-left (crates/monocode-gpui/assets/hugeicons/file-diff.svg). */
+  fileDiff: [
+    "M5.9925 12V18M9 14.9925L3 14.9925",
+    "M3 22H9",
+    "M13 22C16.7712 22 18.6569 22 19.8284 20.8284C21 19.6569 21 17.7712 21 14V10.6569C21 9.83935 21 9.4306 20.8478 9.06306C20.6955 8.69552 20.4065 8.40649 19.8284 7.82843L15.0919 3.09188C14.593 2.593 14.3436 2.34355 14.0345 2.19575C13.9702 2.165 13.9044 2.13772 13.8372 2.11401C13.5141 2 13.1614 2 12.4558 2C9.21082 2 7.58831 2 6.48933 2.88607C6.26732 3.06508 6.06508 3.26731 5.88608 3.48933C5.14374 4.41003 5.02332 5.69818 5.00378 8M14 2.5V3C14 5.82843 14 7.24264 14.8787 8.12132C15.7574 9 17.1716 9 20 9H20.5",
+  ],
+} as const;
+
+type CustomIconName = keyof typeof CUSTOM_SVG_PATHS;
+
+function isCustomIcon(name: IconName): name is CustomIconName {
+  return name in CUSTOM_SVG_PATHS;
+}
 
 // Hugeicons, the same set as the desktop chrome (src/shared/ui/icons.tsx).
 // Deep imports keep the full catalog out of the bundle.
 const icons = {
-  // The desktop title bar's sidebar toggle (PanelLeft in src/shared/ui/icons.tsx).
-  sidebar: LayoutAlignRightIcon,
   more: MoreHorizontalIcon,
   search: Search01Icon,
   close: Cancel01Icon,
@@ -123,7 +142,7 @@ const icons = {
   circle: CircleIcon,
 };
 
-export type IconName = keyof typeof icons;
+export type IconName = keyof typeof icons | CustomIconName;
 
 export function Icon({
   name,
@@ -138,5 +157,21 @@ export function Icon({
 }) {
   const colors = useColors();
   const color = givenColor ?? colors.content;
+  if (isCustomIcon(name)) {
+    return (
+      <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+        {CUSTOM_SVG_PATHS[name].map((d, index) => (
+          <Path
+            key={index}
+            d={d}
+            stroke={color}
+            strokeWidth={strokeWidth}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ))}
+      </Svg>
+    );
+  }
   return <HugeiconsIcon icon={icons[name]} size={size} color={color} strokeWidth={strokeWidth} />;
 }

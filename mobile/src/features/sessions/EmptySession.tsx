@@ -34,7 +34,7 @@ const BACKGROUND_ENTER = FadeIn.duration(520).easing(Easing.out(Easing.quad));
 
 // Empty conversation: a dimmed Monocode logo above the prompt, and the
 // project's name under it, over the background set for it on this phone, or
-// a still frame of the connect screen's ASCII field where no photo is set.
+// an animated top-fading ASCII field where no photo is set.
 // A Mono's chat greets with its own mascot instead, on a plain background.
 export function EmptySession({
   project,
@@ -42,6 +42,7 @@ export function EmptySession({
   background,
   hasPhoto = false,
   accessory,
+  inView = true,
 }: {
   project?: Project;
   /** A Mono's chat that has nothing in it yet. */
@@ -52,6 +53,8 @@ export function EmptySession({
   hasPhoto?: boolean;
   /** Rests on top of the composer, as the working sessions' pill. */
   accessory?: ReactNode;
+  /** Whether Home is currently visible; freezes the ambient AsciiField when false. */
+  inView?: boolean;
 }) {
   const colors = useColors();
   const styles = useStyles();
@@ -85,7 +88,7 @@ export function EmptySession({
           style={StyleSheet.absoluteFill}
           entering={BACKGROUND_ENTER}
         >
-          <AsciiField still />
+          <AsciiField still={!inView} />
         </Animated.View>
       )}
       {/* A scroll view with nothing to scroll, as in the transcript: it bounces,
