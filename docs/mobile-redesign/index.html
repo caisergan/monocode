@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-surface="frameless" data-heatmap="platinum" data-viewport="iphone">
+<html lang="en" data-surface="frameless" data-viewport="iphone">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
@@ -7,7 +7,7 @@
 <style>
 /* ==========================================================================
    OBSIDIAN INSTRUMENT · DESIGN TOKENS & A/B REFERENCE THEMING
-   Ref 2 (Frameless Obsidian) is default; Ref 1 (Bento Cards) & Cobalt toggle live.
+   Ref 2 (Frameless Obsidian) is default; Ref 1 (Bento Cards) toggles live.
    ========================================================================== */
 :root {
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
@@ -78,14 +78,6 @@
   --section-radius: 0px;
   --token-divider: transparent;
 
-  /* Heatmap ramp (default: Platinum Ref 2) */
-  --hm-0: rgba(255, 255, 255, 0.045);
-  --hm-1: rgba(255, 255, 255, 0.14);
-  --hm-2: rgba(255, 255, 255, 0.28);
-  --hm-3: rgba(255, 255, 255, 0.48);
-  --hm-4: rgba(255, 255, 255, 0.74);
-  --hm-5: #F8FAFC;
-
   /* Curves */
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-snappy: cubic-bezier(0.2, 0.9, 0.3, 1);
@@ -105,16 +97,6 @@ html[data-surface="bento"] {
 html[data-surface="bento"][data-viewport="iphone"] {
   --section-pad-x: 13px;
   --section-pad-y: 10px;
-}
-
-/* Reference 1: Cobalt Heatmap Ramp */
-html[data-heatmap="cobalt"] {
-  --hm-0: rgba(255, 255, 255, 0.05);
-  --hm-1: #0D274A;
-  --hm-2: #124485;
-  --hm-3: #1467C7;
-  --hm-4: #1B97FF;
-  --hm-5: #9ED8FF;
 }
 
 * {
@@ -580,25 +562,6 @@ html[data-viewport="ipad"] .device-screen {
   border-radius: 24px;
 }
 
-/* Subtle bottom glass refraction sheen mirroring Reference 1 & 2 */
-.screen-refraction {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 110px;
-  pointer-events: none;
-  z-index: 2;
-  opacity: 0;
-  transition: opacity 0.3s ease;
-  background:
-    radial-gradient(ellipse 90% 70% at 62% 110%, rgba(164, 178, 232, 0.22) 0%, rgba(74, 86, 138, 0.08) 42%, transparent 72%),
-    linear-gradient(180deg, transparent 0%, rgba(128, 142, 200, 0.04) 100%);
-}
-.device-screen.show-refraction .screen-refraction {
-  opacity: 1;
-}
-
 /* ==========================================================================
    SYSTEM STATUS BAR + DYNAMIC ISLAND + HOME INDICATOR
    ========================================================================== */
@@ -793,11 +756,6 @@ html[data-viewport="ipad"] .ipad-sidebar {
 .circle-btn.sm {
   width: 30px;
   height: 30px;
-}
-.circle-btn.active-pin {
-  background: rgba(255, 255, 255, 0.16);
-  border-color: rgba(255, 255, 255, 0.30);
-  color: #FFFFFF;
 }
 
 .circle-badge {
@@ -3461,98 +3419,9 @@ html[data-surface="bento"] .session-item.is-selected {
 }
 
 /* ==========================================================================
-   SCREEN 4: USAGE & QUOTA TELEMETRY DECK (SIGNATURE REFERENCE SHOWCASE!)
+   COMPACT EMBEDDED OBSIDIAN USAGE & ACCOUNTS DECK (INSIDE MODEL SHEET)
+   Matches mobile/src/features/models/ModelPicker.tsx + UsageDeck.tsx
    ========================================================================== */
-.usage-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 14px 5px;
-  flex-shrink: 0;
-}
-.usage-header-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.usage-quiet-title {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-secondary);
-}
-.usage-header-right {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.usage-nav-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 7px;
-  padding: 0 14px 6px;
-  flex-shrink: 0;
-}
-.usage-provider-rail {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  overflow-x: auto;
-  min-width: 0;
-  flex: 1;
-  justify-content: flex-end;
-  padding-right: 22px;
-  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
-  mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
-}
-html[data-viewport="iphone"] .usage-provider-rail {
-  justify-content: flex-start;
-}
-html[data-viewport="ipad"] .usage-provider-rail {
-  padding-right: 0;
-  -webkit-mask-image: none;
-  mask-image: none;
-}
-html[data-surface="bento"] .usage-overview-slot {
-  display: inline-flex;
-}
-
-.usage-provider-title-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 0 4px 6px;
-}
-html[data-surface="bento"] .usage-provider-title-row {
-  padding: 0 2px 6px;
-}
-.usage-provider-identity {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-.provider-sq-badge {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  background: #F4F6FA;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: 0 2px 8px rgba(0,0,0,0.35);
-}
-.provider-sq-badge.claude-bg {
-  background: #2C1B17;
-  border: 1px solid rgba(217, 119, 87, 0.4);
-}
-.usage-provider-name {
-  font-size: 16px;
-  font-weight: 650;
-  letter-spacing: -0.015em;
-  color: var(--text-primary);
-}
 .account-switch-chip {
   height: 26px;
   padding: 0 10px;
@@ -3566,24 +3435,6 @@ html[data-surface="bento"] .usage-provider-title-row {
   align-items: center;
   gap: 5px;
 }
-.account-switch-chip:hover {
-  background: rgba(255,255,255,0.10);
-  color: var(--text-primary);
-}
-
-/* Top Telemetry Grid: Stacked on iPhone (393px), Side-by-Side 2-Col on iPad (Ref 1 & 2 Exact!) */
-.usage-top-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 12px;
-}
-html[data-viewport="ipad"] .usage-top-grid {
-  grid-template-columns: 1.52fr 1fr;
-  gap: 14px;
-  align-items: stretch;
-}
-
-/* Section wrapper that breathes framelessly in Ref 2 and becomes Bento card in Ref 1 */
 .telemetry-section {
   background: var(--section-bg);
   border: 1px solid var(--section-border);
@@ -3593,524 +3444,432 @@ html[data-viewport="ipad"] .usage-top-grid {
   transition: background-color 0.24s ease, border-color 0.24s ease, padding 0.24s ease, border-radius 0.24s ease;
 }
 
-/* Inset Account Hardware Card: ALWAYS subtly elevated in BOTH Ref 1 and Ref 2 */
-.account-hardware-card {
-  background: rgba(21, 23, 29, 0.86);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 22px rgba(0, 0, 0, 0.34);
-  border-radius: 17px;
-  padding: 12px 14px;
+/* Header radial-ring quota toggle pill (UsageHeaderPill) */
+.ud-header-pill {
+  height: 30px;
+  padding: 0 9px 0 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.065);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  transition: background-color 0.18s ease, border-color 0.18s ease, transform 0.14s var(--ease-spring);
+}
+.ud-header-pill:hover {
+  background: rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.17);
+}
+.ud-header-pill.open {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.ud-header-pill.low {
+  background: rgba(245, 165, 36, 0.12);
+  border-color: rgba(245, 165, 36, 0.36);
+}
+.ud-header-pill.low .ud-header-pct {
+  color: var(--amber);
+}
+.ud-header-chev {
+  display: inline-flex;
+  color: var(--text-muted);
+  transition: transform 0.22s var(--ease-spring);
+}
+.ud-header-pill.open .ud-header-chev {
+  transform: rotate(180deg);
+  color: var(--text-primary);
+}
+
+/* Collapsible wrapper directly above Active Model Configuration Deck */
+.ud-collapsible {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin-bottom: -12px;
+  pointer-events: none;
+  transition: grid-template-rows 0.28s var(--ease-spring), opacity 0.2s ease, margin-bottom 0.28s var(--ease-spring);
+}
+.ud-collapsible.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  margin-bottom: 0;
+  pointer-events: auto;
+}
+.ud-collapsible-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Embedded Obsidian Usage & Accounts Deck Card */
+.ud-card {
+  border-radius: 18px;
+  background: rgba(20, 22, 29, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.085), 0 8px 22px rgba(0, 0, 0, 0.32);
+  padding: 10px;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
   gap: 8px;
 }
 
-.quota-top-labels {
+.ud-top-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.ud-tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 11px;
+  background: #0A0C10;
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  overflow-x: auto;
+}
+.ud-tab {
+  flex: 1 0 auto;
+  height: 26px;
+  padding: 0 4.5px;
+  border-radius: 8.5px;
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3.5px;
+  font-size: 9.8px;
+  letter-spacing: -0.01em;
+  font-weight: 560;
+  color: var(--text-muted);
+  white-space: nowrap;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+}
+.ud-tab:hover {
+  color: var(--text-primary);
+}
+.ud-tab.active {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.17);
+  color: #FFFFFF;
+  font-weight: 640;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+.ud-tab-dot {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 50%;
+  background: var(--emerald);
+  flex-shrink: 0;
+  box-shadow: 0 0 6px rgba(24, 230, 66, 0.45);
+}
+.ud-tab-dot.amber {
+  background: var(--amber);
+  box-shadow: 0 0 6px rgba(245, 165, 36, 0.45);
+}
+.ud-refresh-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ud-refresh-btn:hover {
+  background: rgba(255, 255, 255, 0.10);
+  color: var(--text-primary);
+}
+
+.ud-subhead {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12px;
-  color: var(--text-secondary);
-  margin-bottom: 6px;
-}
-.quota-reset-txt {
-  color: var(--text-muted);
-  font-size: 11.5px;
-}
-.quota-hero-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin-bottom: 10px;
-}
-.quota-hero-left {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-}
-.quota-pct-num {
-  font-size: 29px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  color: #FFFFFF;
-  line-height: 1;
-}
-.quota-pct-sub {
-  font-size: 12px;
-  color: var(--text-muted);
-  font-weight: 500;
-}
-.quota-used-right {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-/* Iconic Neon Emerald Quota Bar (shifts to Signal Amber when low) */
-.quota-track {
-  width: 100%;
-  height: 8px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.13);
-  overflow: visible;
-  position: relative;
-  margin-bottom: 12px;
-}
-.quota-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #13D63A 0%, #18E642 65%, #34F85E 100%);
-  box-shadow: var(--emerald-glow);
-  transition: width 0.45s var(--ease-spring), background 0.25s ease, box-shadow 0.25s ease;
-}
-.quota-fill.amber {
-  background: linear-gradient(90deg, #E28F14 0%, #F5A524 68%, #FFBE4F 100%);
-  box-shadow: 0 0 16px rgba(245, 165, 36, 0.36);
-}
-
-/* 3-col Token Strip (hairlines appear in Bento Ref 1, open breathing space in Frameless Ref 2) */
-.token-strip {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-}
-.token-col {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding-right: 10px;
-}
-.token-col + .token-col {
-  padding-left: 12px;
-  border-left: 1px solid var(--token-divider);
-}
-html[data-surface="frameless"] .token-col + .token-col {
-  padding-left: 6px;
-}
-.token-lbl {
+  gap: 8px;
+  padding: 1px 3px 0;
   font-size: 11px;
   color: var(--text-muted);
 }
-.token-val {
-  font-size: 19px;
-  font-weight: 680;
-  letter-spacing: -0.02em;
-  color: var(--text-primary);
-}
-
-/* Account Card internals */
-.acct-label {
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-.acct-tier {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: #FFFFFF;
-  margin-top: 2px;
-}
-.acct-credits-row {
-  display: flex;
+.ud-subhead-left {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--text-muted);
+  gap: 6px;
+  min-width: 0;
 }
-.acct-credits-val {
+.ud-subhead-name {
   font-weight: 650;
   color: var(--text-primary);
 }
-.acct-bottom-row {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 2px;
+.ud-subhead-right {
+  font-size: 10.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
 }
-/* Iconic Brushed-Silver Metallic Provider Card */
-.silver-hardware-card {
-  width: 62px;
-  height: 38px;
-  border-radius: 7px;
-  background: var(--silver-plate);
-  box-shadow: var(--silver-plate-shadow);
+
+.ud-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ud-account-row {
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.14s var(--ease-spring);
+}
+.ud-account-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+.ud-account-row.active {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+.ud-account-row.active.low {
+  border-color: rgba(245, 165, 36, 0.32);
+}
+
+.ud-account-head {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ud-account-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.ud-account-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ud-account-row.active .ud-account-name {
+  color: #FFFFFF;
+}
+
+/* Compact Brushed-Silver Metallic Tier Badge (Signature Obsidian Reference Motif) */
+.ud-silver-badge {
   position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 5.5px;
+  background: var(--silver-plate);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 0 -1px 0 rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.42);
+  color: #141820;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: -0.01em;
+  line-height: 1;
   overflow: hidden;
   flex-shrink: 0;
 }
-.silver-hardware-card::before {
+.ud-silver-badge::before {
   content: "";
   position: absolute;
   inset: 0;
   background:
     repeating-linear-gradient(
       180deg,
-      rgba(255, 255, 255, 0.08) 0px,
-      rgba(255, 255, 255, 0.08) 1px,
-      rgba(0, 0, 0, 0.02) 1px,
-      rgba(0, 0, 0, 0.02) 2px
+      rgba(255, 255, 255, 0.10) 0px,
+      rgba(255, 255, 255, 0.10) 1px,
+      rgba(0, 0, 0, 0.03) 1px,
+      rgba(0, 0, 0, 0.03) 2px
     ),
-    linear-gradient(125deg, rgba(255,255,255,0.48) 0%, transparent 45%, rgba(255,255,255,0.20) 100%);
+    linear-gradient(125deg, rgba(255, 255, 255, 0.44) 0%, transparent 48%, rgba(255, 255, 255, 0.18) 100%);
   pointer-events: none;
 }
-.silver-engraved {
-  opacity: 0.42;
-  color: #424954;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.ud-silver-badge.muted {
+  background: rgba(255, 255, 255, 0.075);
+  box-shadow: none;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  color: var(--text-secondary);
+  font-weight: 600;
 }
-.acct-resets {
-  text-align: right;
-}
-.acct-resets-lbl {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-.acct-resets-val {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--text-primary);
-  margin-top: 2px;
-}
-
-/* Cost Estimate + Monochrome Vertical Pill Sparkline */
-.cost-section {
-  margin-top: 8px;
-}
-.cost-grid {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 9px;
-}
-html[data-viewport="ipad"] .cost-grid {
-  gap: 16px;
-}
-.cost-col-left {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.cost-col-right {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  text-align: right;
-}
-.cost-kicker {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-.cost-amount {
-  font-size: 17.5px;
-  font-weight: 700;
-  letter-spacing: -0.025em;
-  color: #FFFFFF;
-}
-html[data-viewport="ipad"] .cost-amount {
-  font-size: 21px;
-}
-.cost-sub {
-  font-size: 10px;
-  color: var(--text-faint);
-  white-space: nowrap;
-}
-
-.sparkline-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  position: relative;
-}
-.sparkline-bars {
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  gap: 2px;
-  height: 44px;
-  width: 100%;
-  padding: 0;
-  overflow: hidden;
-}
-html[data-viewport="ipad"] .sparkline-bars {
-  gap: 3px;
-}
-.spark-bar {
-  flex: 1 1 0;
-  max-width: 7px;
-  min-width: 2px;
-  border-radius: 999px;
-  background: linear-gradient(180deg, rgba(242, 245, 250, 0.92) 0%, rgba(190, 198, 212, 0.45) 100%);
-  transition: transform 0.16s var(--ease-spring), opacity 0.16s ease, background 0.16s ease;
-  cursor: pointer;
-}
-.spark-bar.dim {
-  background: rgba(255, 255, 255, 0.20);
-}
-.spark-bar:hover, .spark-bar.active {
-  background: #FFFFFF;
-  transform: scaleY(1.06);
-  box-shadow: 0 0 10px rgba(255,255,255,0.35);
-}
-.spark-track {
-  width: 72%;
-  height: 3.5px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.24);
+.ud-silver-badge.muted::before {
   display: none;
 }
-html[data-surface="bento"] .spark-track {
-  display: block;
-}
-.spark-tooltip {
-  position: absolute;
-  top: -22px;
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: rgba(14, 16, 22, 0.96);
-  border: 1px solid rgba(255,255,255,0.16);
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #FFFFFF;
-  white-space: nowrap;
-  pointer-events: none;
-}
 
-/* Token Activity 7-Row Heatmap */
-.heatmap-section {
-  margin-top: 8px;
-}
-.heatmap-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.heatmap-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-.hm-seg {
+.ud-account-right {
   display: inline-flex;
-  padding: 2px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  gap: 1px;
-}
-.hm-seg button {
-  height: 22px;
-  padding: 0 9px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 550;
-  color: var(--text-muted);
-}
-.hm-seg button.active {
-  background: rgba(255, 255, 255, 0.16);
-  color: #FFFFFF;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.15);
-}
-
-.heatmap-viewport {
-  position: relative;
-  width: 100%;
-  overflow: hidden;
-  -webkit-mask-image: linear-gradient(90deg, rgba(0,0,0,0.18) 0%, #000000 16%, #000000 100%);
-  mask-image: linear-gradient(90deg, rgba(0,0,0,0.18) 0%, #000000 16%, #000000 100%);
-}
-.heatmap-grid {
-  display: grid;
-  grid-template-rows: repeat(7, 1fr);
-  grid-auto-flow: column;
-  gap: 3px;
-  width: 100%;
-}
-.hm-cell {
-  aspect-ratio: 1 / 1;
-  min-width: 7px;
-  max-height: 12px;
-  border-radius: 2.5px;
-  background: var(--hm-0);
-  cursor: pointer;
-  transition: transform 0.12s var(--ease-spring), outline-color 0.12s ease;
-}
-.hm-cell[data-lvl="1"] { background: var(--hm-1); }
-.hm-cell[data-lvl="2"] { background: var(--hm-2); }
-.hm-cell[data-lvl="3"] { background: var(--hm-3); }
-.hm-cell[data-lvl="4"] { background: var(--hm-4); }
-.hm-cell[data-lvl="5"] { background: var(--hm-5); }
-.hm-cell:hover, .hm-cell.selected {
-  transform: scale(1.25);
-  outline: 1.5px solid #FFFFFF;
-  z-index: 2;
-}
-
-.heatmap-months {
-  display: flex;
-  justify-content: space-between;
-  padding: 7px 6px 0 12px;
-  font-size: 10.5px;
-  color: var(--text-muted);
-}
-
-.heatmap-inspector {
-  margin-top: 8px;
-  display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--text-secondary);
-  min-height: 18px;
+  gap: 6px;
+  flex-shrink: 0;
 }
-.hm-scrubber-track {
-  margin-top: 8px;
-  width: 100%;
-  height: 4px;
+.ud-low-badge {
+  height: 18px;
+  padding: 0 6px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  position: relative;
-  cursor: pointer;
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  color: var(--amber);
+  font-size: 9.5px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
 }
-.hm-scrubber-thumb {
-  position: absolute;
-  top: 0;
-  height: 100%;
-  width: 64%;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.34);
-  transition: left 0.25s var(--ease-spring);
+.ud-check {
+  color: var(--emerald);
+  display: inline-flex;
+}
+.ud-check.amber {
+  color: var(--amber);
 }
 
-/* Overview Rollup Mini Bars */
-.overview-bars {
-  display: flex;
-  flex-direction: column;
+/* Real MonoCode 5-hour & Weekly Usage Window Meters */
+.ud-meters-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 10px;
 }
-.ov-provider-row {
+.ud-meter {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  cursor: pointer;
-  transition: background-color 0.16s ease;
+  gap: 4px;
+  min-width: 0;
 }
-.ov-provider-row:hover {
-  background: rgba(255, 255, 255, 0.075);
-}
-.ov-row-top {
+.ud-meter-top {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  font-size: 12.5px;
+  gap: 4px;
+  font-size: 10.5px;
 }
-.ov-row-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-.ov-row-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
+.ud-meter-label {
   color: var(--text-secondary);
+  font-weight: 560;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.ov-mini-track {
+.ud-meter-reset {
+  color: var(--text-faint);
+  font-weight: 480;
+}
+.ud-meter-pct {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--emerald);
+  flex-shrink: 0;
+}
+.ud-meter-pct.amber {
+  color: var(--amber);
+}
+.ud-meter-track {
   width: 100%;
   height: 5px;
   border-radius: 999px;
-  background: rgba(255,255,255,0.11);
+  background: rgba(255, 255, 255, 0.11);
   overflow: hidden;
 }
-.ov-mini-fill {
+.ud-meter-fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--emerald);
+  background: linear-gradient(90deg, #13D63A 0%, #18E642 65%, #34F85E 100%);
+  box-shadow: 0 0 10px rgba(24, 230, 66, 0.30);
+  transition: width 0.35s var(--ease-spring);
 }
-.ov-mini-fill.amber {
-  background: var(--amber);
+.ud-meter-fill.amber {
+  background: linear-gradient(90deg, #E28F14 0%, #F5A524 68%, #FFBE4F 100%);
+  box-shadow: 0 0 10px rgba(245, 165, 36, 0.32);
 }
-
-.usage-footer {
+.ud-meter-sub {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 4px 4px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-.usage-footer-actions {
-  display: flex;
-  align-items: center;
-  gap: 7px;
+  font-size: 9.5px;
+  color: var(--text-faint);
 }
 
-/* Tighter Ref 1 Bento vertical cadence on 393px iPhone so .usage-footer sits cleanly above .floating-quota-pill */
-html[data-surface="bento"][data-viewport="iphone"] .usage-provider-title-row {
-  padding: 0 2px 4px;
-}
-html[data-surface="bento"][data-viewport="iphone"] .usage-top-grid {
+/* Pagination Dots + Provider Nudge Footer */
+.ud-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  padding: 2px 2px 0;
 }
-html[data-surface="bento"][data-viewport="iphone"] .quota-top-labels {
-  margin-bottom: 4px;
-}
-html[data-surface="bento"][data-viewport="iphone"] .quota-hero-row {
-  margin-bottom: 7px;
-}
-html[data-surface="bento"][data-viewport="iphone"] .quota-track {
-  margin-bottom: 9px;
-}
-html[data-surface="bento"][data-viewport="iphone"] .account-hardware-card {
-  padding: 10px 13px;
-  gap: 5px;
-}
-html[data-surface="bento"][data-viewport="iphone"] .silver-hardware-card {
-  height: 34px;
-}
-html[data-surface="bento"][data-viewport="iphone"] .cost-section,
-html[data-surface="bento"][data-viewport="iphone"] .heatmap-section {
-  margin-top: 7px;
-}
-html[data-surface="bento"][data-viewport="iphone"] .sparkline-wrap {
+.ud-dots {
+  display: inline-flex;
+  align-items: center;
   gap: 4px;
 }
-html[data-surface="bento"][data-viewport="iphone"] .sparkline-bars {
-  height: 36px;
+.ud-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  transition: width 0.22s var(--ease-spring), background-color 0.2s ease;
 }
-html[data-surface="bento"][data-viewport="iphone"] .heatmap-head {
-  margin-bottom: 6px;
+.ud-dot.active {
+  width: 15px;
+  background: var(--emerald);
 }
-html[data-surface="bento"][data-viewport="iphone"] .heatmap-months {
-  padding-top: 4px;
+.ud-dot.active.amber {
+  background: var(--amber);
 }
-html[data-surface="bento"][data-viewport="iphone"] .heatmap-inspector {
-  margin-top: 4px;
-  min-height: 15px;
+.ud-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
 }
-html[data-surface="bento"][data-viewport="iphone"] .hm-scrubber-track {
-  margin-top: 4px;
+.ud-browse-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  font-size: 10.5px;
+  font-weight: 560;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
-html[data-surface="bento"][data-viewport="iphone"] .usage-footer {
-  padding: 7px 4px 2px;
+.ud-browse-btn:hover {
+  background: rgba(255, 255, 255, 0.10);
+  color: var(--text-primary);
+}
+.ud-nudge-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ud-nudge-btn:hover {
+  background: rgba(255, 255, 255, 0.11);
+  color: var(--text-primary);
+}
+.ud-nudge-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
 }
 
 /* ==========================================================================
@@ -5502,13 +5261,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
               </div>
             </div>
             <div class="wb-control-row">
-              <div class="wb-control-title">Heatmap Luminance</div>
-              <div class="wb-seg" id="wbHeatmapSeg">
-                <button type="button" data-val="platinum" class="active">Platinum (Ref 2)</button>
-                <button type="button" data-val="cobalt">Cobalt (Ref 1)</button>
-              </div>
-            </div>
-            <div class="wb-control-row">
               <div class="wb-control-title">Device Breakpoint</div>
               <div class="wb-seg" id="wbViewportSeg">
                 <button type="button" data-val="iphone" class="active">iPhone 16 Pro</button>
@@ -5574,9 +5326,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   <main class="device-stage">
     <div class="device-frame">
       <div id="deviceScreen" class="device-screen">
-        <!-- Ambient glass refraction glow at bottom rim (active on Usage Deck) -->
-        <div class="screen-refraction" aria-hidden="true"></div>
-
         <!-- Live in-device toast -->
         <div id="phoneToast" class="phone-toast" role="status" aria-live="polite"></div>
 
@@ -5686,9 +5435,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     agents: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="4" cy="4.2" r="1.8" stroke="currentColor" stroke-width="1.35"/><circle cx="12" cy="4.2" r="1.8" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35"/><path d="M5.4 5.6L7.1 10.4M10.6 5.6L8.9 10.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
     changes: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4.5 2.5h5.2L13 5.8v7.7a1 1 0 0 1-1 1H4.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.35"/><path d="M6.2 8.2h3.6M8 6.4V10M6.2 11.7h3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
     dots: `<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.5" cy="8" r="1.25"/></svg>`,
-    pin: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M5.5 2.8h5l-.8 3.7 1.8 1.8v1.2H8.6v3.7L8 14l-.6-.8V9.5H4.5V8.3l1.8-1.8-.8-3.7Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`,
     chevUp: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 10l4-4 4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     chevDown: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    chevLeft: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M10 4L6 8l4 4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     chevRight: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M6 4l4 4-4 4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     refresh: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M13 8a5 5 0 1 1-1.3-3.4M13 2.8v2.9h-2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     search: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.45"/><path d="M10.7 10.7L13.8 13.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
@@ -5705,7 +5454,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     doc: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 2.5h5.2L12.5 5.8v7.7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.35"/><path d="M5.5 8h5M5.5 10.7h3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
     edit: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M11 2.8l2.2 2.2-7.3 7.3-2.7.5.5-2.7L11 2.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`,
     trash: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3.2 4.5h9.6M6 4.5V3.2h4v1.3M4.8 4.5l.6 8.3h5.2l.6-8.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-    overview: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.2h11M2.5 8h7.5M2.5 11.8h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
     gauge: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M2.6 11.2a5.8 5.8 0 1 1 10.8 0" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><path d="M8 9.2L10.9 6.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="9.4" r="1.2" fill="currentColor"/></svg>`,
     lock: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><rect x="3.4" y="7.2" width="9.2" height="6.4" rx="1.7" stroke="currentColor" stroke-width="1.35"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
     alert: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.35"/><path d="M8 5v3.4M8 10.8v.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
@@ -5920,98 +5668,125 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   /* ========================================================================
      2. DETERMINISTIC TELEMETRY & REALISTIC MONOCODE DATA MODEL
      ======================================================================== */
-  function buildHeatmapMatrix(seed, mode, densityBoost = 1, cols = 26) {
-    // 26 columns on iPhone, 36 columns on iPad x 7 rows (Apr..Nov)
-    const rows = 7;
-    const cells = [];
-    const months = ["Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov"];
-    const modeShift = mode === "daily" ? 0 : mode === "weekly" ? 17 : 39;
-    for (let c = 0; c < cols; c++) {
-      for (let r = 0; r < rows; r++) {
-        // Ramp up from quieter spring to denser autumn matching Ref 1 & 2
-        const recency = c / (cols - 1);
-        const h = Math.abs(Math.sin((c + 1) * 12.9898 + (r + 1) * 78.233 + (seed + modeShift) * 37.719) * 43758.5453);
-        const frac = h - Math.floor(h);
-        let lvl = 0;
-        if (mode === "total") {
-          const score = recency * 0.72 + frac * 0.42 * densityBoost;
-          if (score > 0.96) lvl = 5;
-          else if (score > 0.78) lvl = 4;
-          else if (score > 0.58) lvl = 3;
-          else if (score > 0.38) lvl = 2;
-          else if (score > 0.22) lvl = 1;
-        } else if (mode === "weekly") {
-          const colWave = Math.abs(Math.sin(c * 0.55 + seed));
-          const score = (colWave * 0.52 + recency * 0.44 + frac * 0.28) * densityBoost;
-          if (score > 1.02) lvl = 5;
-          else if (score > 0.84) lvl = 4;
-          else if (score > 0.64) lvl = 3;
-          else if (score > 0.42) lvl = 2;
-          else if (score > 0.26) lvl = 1;
-        } else {
-          if (c < 5 && frac < 0.74) {
-            lvl = 0;
-          } else {
-            const score = (recency * 0.55 + frac * 0.65) * densityBoost;
-            if (score > 1.08) lvl = 5;
-            else if (score > 0.88) lvl = 4;
-            else if (score > 0.68) lvl = 3;
-            else if (score > 0.48) lvl = 2;
-            else if (score > 0.30) lvl = 1;
-          }
-        }
-        const mIdx = Math.min(months.length - 1, Math.floor((c / cols) * months.length));
-        const day = ((c * 7 + r) % 28) + 1;
-        const tokM = lvl === 0 ? 0.4 : +(lvl * 9.6 * densityBoost + frac * 7.2).toFixed(1);
-        const cost = +(tokM * 0.29).toFixed(2);
-        cells.push({ col: c, row: r, lvl, dateLabel: `${months[mIdx]} ${day}`, tokens: `${tokM}M`, cost: `$${cost.toFixed(2)}` });
-      }
-    }
-    return cells;
-  }
-
   const USAGE_PROVIDERS = {
     codex: {
       id: "codex",
       name: "Codex",
+      shortLabel: "Codex",
       accounts: [
-        { id: "work", label: "Work · Pro 5x", tier: "Pro 5x", remaining: 97, used: 3, resetsIn: "6d 23h", shortReset: "6d reset", tok24h: "16.9M", tok30d: "2.6B", tokTotal: "14.3B", credits: "0", resetCount: "2 resets", cost30dFrameless: "$1,301", cost30dBento: "$1,300.68", cost24h: "$8.45" },
-        { id: "personal", label: "Personal · Plus", tier: "Plus", remaining: 64, used: 36, resetsIn: "2d 14h", shortReset: "2d reset", tok24h: "6.2M", tok30d: "740M", tokTotal: "3.1B", credits: "0", resetCount: "1 reset", cost30dFrameless: "$218", cost30dBento: "$218.40", cost24h: "$3.12" },
+        {
+          id: "work",
+          name: "Work",
+          label: "Work · Pro 5x",
+          tier: "Pro 5x",
+          remaining: 97,
+          used: 3,
+          shortReset: "6d reset",
+          windows: [
+            { label: "5-hour", remaining: 94, used: 6, reset: "3h 42m" },
+            { label: "Weekly", remaining: 97, used: 3, reset: "6d 23h" },
+          ],
+        },
+        {
+          id: "personal",
+          name: "Personal",
+          label: "Personal · Plus",
+          tier: "Plus",
+          remaining: 64,
+          used: 36,
+          shortReset: "2d reset",
+          windows: [
+            { label: "5-hour", remaining: 78, used: 22, reset: "1h 18m" },
+            { label: "Weekly", remaining: 64, used: 36, reset: "2d 14h" },
+          ],
+        },
       ],
-      spark: [14, 38, 22, 16, 46, 15, 58, 62, 20, 42, 18, 72, 56, 58, 86, 22, 68, 100, 96, 44, 14],
-      seed: 11,
-      density: 1.0,
     },
     claude: {
       id: "claude",
       name: "Claude Code",
+      shortLabel: "Claude",
       accounts: [
-        { id: "work", label: "Work · Max 20x", tier: "Max 20x", remaining: 72, used: 28, resetsIn: "3d 11h", shortReset: "3d reset", tok24h: "42.1M", tok30d: "1.9B", tokTotal: "9.4B", credits: "0", resetCount: "1 reset", cost30dFrameless: "$842", cost30dBento: "$842.15", cost24h: "$19.80" },
-        { id: "side", label: "Side · Pro", tier: "Pro", remaining: 48, used: 52, resetsIn: "1d 08h", shortReset: "1d reset", tok24h: "9.4M", tok30d: "310M", tokTotal: "1.8B", credits: "0", resetCount: "0 resets", cost30dFrameless: "$126", cost30dBento: "$126.00", cost24h: "$2.90" },
+        {
+          id: "work",
+          name: "Work",
+          label: "Work · Max 20x",
+          tier: "Max 20x",
+          remaining: 72,
+          used: 28,
+          shortReset: "3d reset",
+          windows: [
+            { label: "5-hour", remaining: 84, used: 16, reset: "2h 15m" },
+            { label: "Weekly", remaining: 72, used: 28, reset: "3d 11h" },
+          ],
+        },
+        {
+          id: "personal",
+          name: "Personal",
+          label: "Personal · Plus",
+          tier: "Plus",
+          remaining: 48,
+          used: 52,
+          shortReset: "1d reset",
+          windows: [
+            { label: "5-hour", remaining: 61, used: 39, reset: "4h 05m" },
+            { label: "Weekly", remaining: 48, used: 52, reset: "1d 08h" },
+          ],
+        },
       ],
-      spark: [28, 52, 48, 66, 38, 74, 88, 54, 42, 78, 92, 64, 58, 46, 82, 95, 72, 61, 84, 70, 52],
-      seed: 29,
-      density: 1.08,
     },
     antigravity: {
       id: "antigravity",
       name: "Antigravity",
+      shortLabel: "Antigravity",
       accounts: [
-        { id: "ultra", label: "Studio · Ultra", tier: "Ultra", remaining: 16, used: 84, resetsIn: "14h 22m", shortReset: "14h reset", tok24h: "8.4M", tok30d: "620M", tokTotal: "3.1B", credits: "420", resetCount: "3 resets", cost30dFrameless: "$214", cost30dBento: "$214.12", cost24h: "$4.10" },
+        {
+          id: "studio",
+          name: "Studio",
+          label: "Studio · Ultra",
+          tier: "Ultra",
+          remaining: 16,
+          used: 84,
+          shortReset: "14h reset",
+          windows: [
+            { label: "5-hour", remaining: 16, used: 84, reset: "2h 10m" },
+            { label: "Weekly", remaining: 24, used: 76, reset: "14h 22m" },
+          ],
+        },
+        {
+          id: "personal",
+          name: "Personal",
+          label: "Personal · Pro",
+          tier: "Pro",
+          remaining: 82,
+          used: 18,
+          shortReset: "4d reset",
+          windows: [
+            { label: "5-hour", remaining: 88, used: 12, reset: "4h 30m" },
+            { label: "Weekly", remaining: 82, used: 18, reset: "4d 06h" },
+          ],
+        },
       ],
-      spark: [18, 22, 34, 28, 42, 56, 48, 30, 62, 74, 58, 44, 68, 90, 82, 96, 88, 66, 52, 38, 24],
-      seed: 47,
-      density: 0.92,
     },
     deepseek: {
       id: "deepseek",
       name: "DeepSeek",
+      shortLabel: "DeepSeek",
       accounts: [
-        { id: "api", label: "API Direct", tier: "API Direct", remaining: 89, used: 11, resetsIn: "5d 04h", shortReset: "5d reset", tok24h: "11.2M", tok30d: "940M", tokTotal: "5.8B", credits: "$38.40", resetCount: "0 resets", cost30dFrameless: "$96", cost30dBento: "$96.40", cost24h: "$1.85" },
+        {
+          id: "api",
+          name: "API Direct",
+          label: "API Direct",
+          tier: "API",
+          remaining: 89,
+          used: 11,
+          shortReset: "5d reset",
+          windows: [
+            { label: "5-hour", remaining: 92, used: 8, reset: "3h 50m" },
+            { label: "Weekly", remaining: 89, used: 11, reset: "5d 04h" },
+          ],
+        },
       ],
-      spark: [12, 18, 16, 26, 32, 22, 44, 38, 50, 34, 28, 56, 62, 42, 48, 66, 52, 36, 40, 28, 18],
-      seed: 63,
-      density: 0.86,
     },
   };
 
@@ -6039,7 +5814,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   function createInitialState() {
     return {
       // Navigation & overlays
-      screen: "home", // home | sessions | transcript | usage | changes | mono
+      screen: "home", // home | sessions | transcript | changes | mono
       prevScreen: "home",
       drawerOpen: false,
       activeSheet: null, // null | agents | models | diff | commit | settings | monoProfile | monoDoc
@@ -6064,18 +5839,17 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       btwThreads: [
         {
           id: "btw-1",
-          title: "Why 7-row heatmap?",
+          title: "Why inline UsageDeck?",
           status: "completed",
           messages: [
-            { role: "user", text: "Does the 7-row token heatmap need horizontal scroll on 393px iPhone?" },
-            { role: "assistant", text: "No. Packing 26 columns across 365px gives ~11px squares with 3px gaps, keeping Ref 2 proportions while guaranteeing scrollWidth <= clientWidth on 393px iPhone." },
+            { role: "user", text: "Why embed UsageDeck inside the Model Command Deck instead of a separate page?" },
+            { role: "assistant", text: "Accounts and 5-hour/Weekly quotas sit right next to model selection and reasoning effort, so switching providers or accounts takes one tap without leaving the sheet." },
           ],
         },
       ],
 
       // Reference A/B toggles
       surface: "frameless", // frameless | bento
-      heatmapTone: "platinum", // platinum | cobalt
       viewport: "iphone", // iphone | ipad
       workbenchCollapsed: false,
 
@@ -6155,7 +5929,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
               bodyHtml: `Updated the mobile telemetry surface to breathe directly on <strong>#07080A</strong> obsidian canvas while calibrating translucent content-ink ledges and brushed-silver plates.
               <ul>
                 <li>Calibrated neutral translucent ink tokens and Dark+ diff surfaces in <button class="file-ref-chip" data-open-diff="mobile/src/ui/theme.ts">theme.ts</button>.</li>
-                <li>Preserved the Weekly Quota bar and 7-row platinum matrix inside <button class="file-ref-chip" data-open-diff="mobile/src/features/models/UsageDeck.tsx">UsageDeck.tsx</button>.</li>
+                <li>Preserved the 5-hour and Weekly quota meters inside <button class="file-ref-chip" data-open-diff="mobile/src/features/models/UsageDeck.tsx">UsageDeck.tsx</button>.</li>
                 <li>Delegated verification and token sweeps to <strong>api-refactor</strong> and <strong>ui-tokens</strong>.</li>
               </ul>`,
               inlineDiff: {
@@ -6174,7 +5948,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
               },
               agentUpdate: {
                 summary: "ui-tokens completed · committed 4a9e12b",
-                detail: "Aligned 7-row platinum luminance stops, verified tabular-nums across UsageDeck and SessionCard, and checked iPad Split 740pt breakpoint padding.",
+                detail: "Aligned compact UsageDeck meters and brushed-silver tier badges, verified tabular-nums across ModelPicker and SessionCard, and checked iPad Split 740pt breakpoint padding.",
               },
               workDuration: "2m 39s",
               liveSpeed: "84.2 tok/s",
@@ -6360,11 +6134,11 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           model: "Gemini 4 Neon",
           status: "working",
           archived: false,
-          step: "Refining UsageDeck platinum ramp",
+          step: "Refining UsageDeck tier badges",
           command: null,
           updated: "Now",
           messages: [
-            { role: "user", text: "Audit contrast of the 7-row platinum heatmap against #06070A canvas." },
+            { role: "user", text: "Audit contrast of the compact UsageDeck meters against #07080A canvas." },
             { role: "assistant", toolSummary: "Running contrast pass on 6 luminance stops", toolSteps: [{ verb: "read", detail: "mobile/src/ui/theme.ts" }], bodyHtml: `Calibrating levels 1 through 5 so peak days pop cleanly without introducing chromatic noise alongside the emerald quota bar.`, metrics: "4.1k tok · running" },
           ],
         },
@@ -6416,16 +6190,12 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       ],
       doneAgentsExpanded: false,
 
-      // Usage & Quota state
-      usageTab: "codex", // overview | codex | claude | antigravity | deepseek
+      // Embedded Usage & Accounts Deck state
+      usageTab: "codex", // codex | claude | antigravity | deepseek
       usageAccountIdx: { codex: 0, claude: 0, antigravity: 0, deepseek: 0 },
-      usageHeatmapMode: "daily", // daily | weekly | total
-      usagePinned: false,
+      usageDeckOpen: false,
       usageUpdatedAt: "18:09",
       usageRefreshing: false,
-      selectedSparkIdx: null,
-      selectedHeatmapCell: null,
-      heatmapScrollPos: 36,
 
       // Changes & Diff state
       changesCollapsed: { staged: false, unstaged: false },
@@ -6452,7 +6222,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
             { type: "add", ln: 117, text: "    <View style={[styles.telemetrySurface, { backgroundColor: canvasBg }]}>" },
             { type: "add", ln: 118, text: "      <QuotaProgressBar percent={remaining} glowColor={quotaColor} />" },
             { type: "add", ln: 119, text: "      <AccountSilverPlate tier={account.tier} resets={account.resets} />" },
-            { type: "ctx", ln: 120, text: "      <TokenActivityMatrix tone={heatmapTone} mode={granularity} />" },
+            { type: "ctx", ln: 120, text: "      <WindowMeterRow windows={account.windows} />" },
           ],
         },
         {
@@ -6537,7 +6307,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           habits: ["Morning PR design audit · 09:00", "Weekly token drift check · Fri"],
           messages: [
             { role: "mono", text: "Comparing Frameless Obsidian vs Bento Cards across iPhone 16 Pro and iPad Split right now." },
-            { role: "mono", text: "Want me to lock the Usage Deck heatmap to Monochrome Platinum by default?", choices: ["Yes, default to Platinum (Ref 2)", "Keep Cobalt (Ref 1) as default", "Expose both in Appearance"], chosen: null },
+            { role: "mono", text: "Want me to keep the compact UsageDeck collapsed by default inside Model Command Deck?", choices: ["Yes, expand from quota pill", "Auto-expand when quota is low", "Keep Frameless as default"], chosen: null },
           ],
         },
         {
@@ -6664,8 +6434,8 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   }
 
   function activeUsageSnapshot() {
-    const provId = state.usageTab === "overview" ? "codex" : state.usageTab;
-    const prov = USAGE_PROVIDERS[provId] || USAGE_PROVIDERS.codex;
+    const provId = USAGE_PROVIDERS[state.usageTab] ? state.usageTab : "codex";
+    const prov = USAGE_PROVIDERS[provId];
     const accIdx = state.usageAccountIdx[provId] || 0;
     const acc = prov.accounts[accIdx] || prov.accounts[0];
     return { prov, acc, isLow: acc.remaining <= 20 };
@@ -7354,15 +7124,12 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   function renderFloatingQuotaPill({ compact = false } = {}) {
     const snap = activeUsageSnapshot();
     const activeProvId = snap.prov.id;
-    const isOverviewUsage = state.usageTab === "overview" && state.screen === "usage";
-    const shortName = snap.prov.id === "claude" ? "Claude" : snap.prov.name;
-    const label = isOverviewUsage
-      ? `<span>All Providers</span><span class="fq-pct tabular">4 active</span><span class="fq-reset">· $2,453</span>`
-      : `<span>${escapeHtml(shortName)}</span><span class="fq-pct tabular" style="${snap.isLow ? "color:var(--amber)" : ""}">${snap.acc.remaining}%</span><span class="fq-reset">· ${snap.acc.shortReset}</span>`;
+    const shortName = snap.prov.shortLabel || snap.prov.name;
+    const label = `<span>${escapeHtml(shortName)}</span><span class="fq-pct tabular" style="${snap.isLow ? "color:var(--amber)" : ""}">${snap.acc.remaining}%</span><span class="fq-reset">· ${snap.acc.shortReset}</span>`;
     return `
       <div class="floating-quota-wrap ${compact ? "hidden-smooth" : ""}">
         <div class="floating-quota-pill">
-          <button class="fq-main-btn pressable" type="button" data-action="open-usage" aria-label="Open Usage and Quota">
+          <button class="fq-main-btn pressable" type="button" data-action="open-models-usage" aria-label="Open Accounts and Usage in Model Command Deck">
             ${quotaRingSvg(snap.acc.remaining, 15, snap.isLow)}
             ${label}
           </button>
@@ -7370,8 +7137,10 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           <button class="fq-cycle-btn pressable" type="button" data-action="cycle-usage-strip" title="Peek next provider quota" aria-label="Cycle provider quota">
             <span class="fq-dots" aria-hidden="true">
               ${USAGE_STRIP_ORDER.map((pid) => {
+                const p = USAGE_PROVIDERS[pid];
+                const a = p.accounts[state.usageAccountIdx[pid] || 0] || p.accounts[0];
                 const isAct = pid === activeProvId;
-                const isLowDot = pid === "antigravity";
+                const isLowDot = a.remaining <= 20;
                 return `<span class="fq-dot ${isAct ? "active" : ""} ${isAct && isLowDot ? "amber" : ""}"></span>`;
               }).join("")}
             </span>
@@ -7760,14 +7529,14 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
 
         ${state.popover === "txMore" ? `
           <div class="popover-menu align-right" style="width:214px">
-            <button class="pop-item" type="button" data-action="open-usage">
-              <span class="pop-item-left">${quotaRingSvg(activeUsageSnapshot().acc.remaining, 14, activeUsageSnapshot().isLow)}<span>Usage & Quota</span></span>
+            <button class="pop-item" type="button" data-action="open-models-usage">
+              <span class="pop-item-left">${quotaRingSvg(activeUsageSnapshot().acc.remaining, 14, activeUsageSnapshot().isLow)}<span>Accounts &amp; Usage</span></span>
             </button>
             <button class="pop-item" type="button" data-action="open-child-agent" data-id="ag-api">
               <span class="pop-item-left">${ICONS.agents}<span>Inspect api-refactor</span></span>
             </button>
             <button class="pop-item" type="button" data-action="open-models">
-              <span class="pop-item-left">${ICONS.bolt}<span>Model & Effort Deck</span></span>
+              <span class="pop-item-left">${ICONS.bolt}<span>Model &amp; Effort Deck</span></span>
             </button>
           </div>
         ` : ""}
@@ -8124,301 +7893,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     return html;
   }
 
-  /* --- SCREEN 4: USAGE & QUOTA TELEMETRY DECK (SIGNATURE REFERENCE SHOWCASE!) --- */
-  function renderUsageScreen() {
-    const isOverview = state.usageTab === "overview";
-    const providersList = ["codex", "claude", "antigravity", "deepseek"];
-    const snap = activeUsageSnapshot();
-
-    // Build heatmap matrix (26 cols on iPhone, 36 cols on iPad Split matching Ref 1 & 2!)
-    const hmSeed = isOverview ? 5 : snap.prov.seed + (state.usageAccountIdx[snap.prov.id] || 0) * 7;
-    const hmDensity = isOverview ? 1.15 : snap.prov.density;
-    const hmCols = state.viewport === "ipad" ? 36 : 26;
-    const hmCells = buildHeatmapMatrix(hmSeed, state.usageHeatmapMode, hmDensity, hmCols);
-    const months = ["Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov"];
-
-    // Overview combined figures
-    const ovSpark = [26, 48, 38, 44, 58, 52, 74, 70, 46, 68, 72, 84, 76, 80, 92, 78, 86, 100, 94, 62, 34];
-    const activeSpark = isOverview ? ovSpark : snap.prov.spark;
-    const cost30d = isOverview
-      ? (state.surface === "bento" ? "$2,453.35" : "$2,453")
-      : (state.surface === "bento" ? snap.acc.cost30dBento : snap.acc.cost30dFrameless);
-    const cost24h = isOverview ? "$34.20" : snap.acc.cost24h;
-
-    const selectedCell = state.selectedHeatmapCell !== null ? hmCells[state.selectedHeatmapCell] : null;
-    const selectedSparkVal = state.selectedSparkIdx !== null ? activeSpark[state.selectedSparkIdx] : null;
-
-    return `
-      <!-- Top Bar (Exact Reference 1 & 2 layout) -->
-      <header class="usage-header">
-        <div class="usage-header-left">
-          <button class="glass-capsule compact pressable" type="button" data-action="usage-back">
-            ${ICONS.back}
-            <span>Back</span>
-          </button>
-          <span class="usage-quiet-title">Usage &amp; Quota</span>
-        </div>
-        <div class="usage-header-right">
-          <button class="circle-btn sm pressable ${state.usagePinned ? "active-pin" : ""}" type="button" data-action="toggle-usage-pin" aria-label="Pin usage panel" title="Pin">
-            ${ICONS.pin}
-          </button>
-          <button class="circle-btn sm pressable" type="button" data-action="usage-back" aria-label="Collapse usage panel" title="Collapse">
-            ${ICONS.chevUp}
-          </button>
-        </div>
-      </header>
-
-      <!-- Row 2: Overview Capsule + Horizontal Provider Filter Capsules -->
-      <div class="usage-nav-row">
-        <button class="filter-pill pressable ${isOverview ? "active" : ""}" type="button" data-action="set-usage-tab" data-tab="overview">
-          ${ICONS.overview}
-          <span>Overview</span>
-        </button>
-
-        <div class="usage-provider-rail no-scroll">
-          ${providersList.map((pid) => {
-            const p = USAGE_PROVIDERS[pid];
-            return `
-              <button class="filter-pill pressable ${state.usageTab === pid ? "active" : ""}" type="button" data-action="set-usage-tab" data-tab="${pid}">
-                ${providerBadgeHtml(pid, 17)}
-                <span>${p.name}</span>
-              </button>
-            `;
-          }).join("")}
-        </div>
-      </div>
-
-      <div class="screen-scroll no-scroll" style="padding-top:2px;padding-bottom:6px">
-        <!-- Active Provider Header (Ref 2 Signature Identity Row) -->
-        ${!isOverview ? `
-          <div class="usage-provider-title-row">
-            <div class="usage-provider-identity">
-              <span class="provider-sq-badge ${snap.prov.id === "claude" ? "claude-bg" : ""}">
-                ${providerSvg(snap.prov.id, 16)}
-              </span>
-              <span class="usage-provider-name">${snap.prov.name}</span>
-            </div>
-            ${snap.prov.accounts.length > 1 ? `
-              <button class="account-switch-chip pressable" type="button" data-action="cycle-usage-account" data-prov="${snap.prov.id}" title="Switch provider account">
-                <span>${escapeHtml(snap.acc.label)}</span>
-                ${ICONS.chevDown}
-              </button>
-            ` : `
-              <span class="account-switch-chip" style="cursor:default">${escapeHtml(snap.acc.label)}</span>
-            `}
-          </div>
-        ` : `
-          <div class="usage-provider-title-row">
-            <div class="usage-provider-identity">
-              <span class="provider-sq-badge" style="background:rgba(255,255,255,0.10);color:#FFFFFF">${ICONS.overview}</span>
-              <span class="usage-provider-name">All Providers</span>
-            </div>
-            <span class="account-switch-chip tabular" style="cursor:default">4 connected</span>
-          </div>
-        `}
-
-        ${isOverview ? `
-          <!-- OVERVIEW ROLLUP -->
-          <div class="telemetry-section">
-            <div class="quota-top-labels">
-              <span>Provider Quota Overview</span>
-              <span class="quota-reset-txt">Tap provider to inspect</span>
-            </div>
-            <div class="overview-bars">
-              ${providersList.map((pid) => {
-                const p = USAGE_PROVIDERS[pid];
-                const a = p.accounts[state.usageAccountIdx[pid] || 0];
-                const low = a.remaining <= 20;
-                return `
-                  <div class="ov-provider-row pressable" data-action="set-usage-tab" data-tab="${pid}">
-                    <div class="ov-row-top">
-                      <span class="ov-row-left">${providerBadgeHtml(pid, 17)}<span>${p.name}</span><span style="color:var(--text-muted);font-weight:500;font-size:11px">${a.tier}</span></span>
-                      <span class="ov-row-right tabular">
-                        <strong style="color:${low ? "var(--amber)" : "#FFFFFF"}">${a.remaining}%</strong>
-                        <span>· ${a.shortReset}</span>
-                      </span>
-                    </div>
-                    <div class="ov-mini-track">
-                      <div class="ov-mini-fill ${low ? "amber" : ""}" style="width:${a.remaining}%"></div>
-                    </div>
-                  </div>
-                `;
-              }).join("")}
-            </div>
-            <div class="token-strip" style="margin-top:14px">
-              <div class="token-col">
-                <span class="token-lbl">24h Tokens</span>
-                <span class="token-val tabular">78.6M</span>
-              </div>
-              <div class="token-col">
-                <span class="token-lbl">30d Tokens</span>
-                <span class="token-val tabular">6.06B</span>
-              </div>
-              <div class="token-col">
-                <span class="token-lbl">Total Tokens</span>
-                <span class="token-val tabular">32.6B</span>
-              </div>
-            </div>
-          </div>
-        ` : `
-          <!-- SINGLE PROVIDER: WEEKLY QUOTA + INSET ACCOUNT HARDWARE CARD -->
-          <div class="usage-top-grid">
-            <!-- Weekly Quota (Frameless in Ref 2, Bento Card in Ref 1) -->
-            <div class="telemetry-section">
-              <div class="quota-top-labels">
-                <span>Weekly Quota</span>
-                <span class="quota-reset-txt tabular">Resets in ${snap.acc.resetsIn}</span>
-              </div>
-              <div class="quota-hero-row">
-                <div class="quota-hero-left">
-                  <span class="quota-pct-num tabular">${snap.acc.remaining}%</span>
-                  <span class="quota-pct-sub">remaining</span>
-                </div>
-                <span class="quota-used-right tabular">${snap.acc.used}% used</span>
-              </div>
-              <div class="quota-track" role="progressbar" aria-valuenow="${snap.acc.remaining}" aria-valuemin="0" aria-valuemax="100">
-                <div class="quota-fill ${snap.isLow ? "amber" : ""}" style="width:${snap.acc.remaining}%"></div>
-              </div>
-              <div class="token-strip">
-                <div class="token-col">
-                  <span class="token-lbl">24h Tokens</span>
-                  <span class="token-val tabular">${snap.acc.tok24h}</span>
-                </div>
-                <div class="token-col">
-                  <span class="token-lbl">30d Tokens</span>
-                  <span class="token-val tabular">${snap.acc.tok30d}</span>
-                </div>
-                <div class="token-col">
-                  <span class="token-lbl">Total Tokens</span>
-                  <span class="token-val tabular">${snap.acc.tokTotal}</span>
-                </div>
-              </div>
-            </div>
-
-            <!-- Inset Account Hardware Card (Elevated in BOTH Ref 1 & Ref 2!) -->
-            <div class="account-hardware-card">
-              <div>
-                <div class="acct-label">Account</div>
-                <div class="acct-tier">${escapeHtml(snap.acc.tier)}</div>
-              </div>
-              <div class="acct-credits-row">
-                <span>Credits</span>
-                <span class="acct-credits-val tabular">${escapeHtml(snap.acc.credits)}</span>
-              </div>
-              <div class="acct-bottom-row">
-                <div class="silver-hardware-card" title="${escapeHtml(snap.prov.name)} ${escapeHtml(snap.acc.tier)}">
-                  <span class="silver-engraved">${providerSvg(snap.prov.id, 18, true)}</span>
-                </div>
-                <div class="acct-resets">
-                  <div class="acct-resets-lbl">Quota resets</div>
-                  <div class="acct-resets-val tabular">${escapeHtml(snap.acc.resetCount)}</div>
-                </div>
-              </div>
-            </div>
-          </div>
-        `}
-
-        <!-- COST ESTIMATE + MONOCHROME VERTICAL PILL SPARKLINE -->
-        <div class="telemetry-section cost-section">
-          <div class="cost-grid">
-            <div class="cost-col-left">
-              <span class="cost-kicker">Cost Estimate</span>
-              <span class="cost-amount tabular">${cost30d}</span>
-              <span class="cost-sub">Last 30 days</span>
-            </div>
-
-            <div class="sparkline-wrap">
-              ${selectedSparkVal !== null ? `
-                <div class="spark-tooltip tabular">Day ${state.selectedSparkIdx + 1} · $${((selectedSparkVal / 100) * 62).toFixed(2)}</div>
-              ` : ""}
-              <div class="sparkline-bars" role="group" aria-label="30-day cost sparkline">
-                ${activeSpark.map((h, i) => `
-                  <button
-                    type="button"
-                    class="spark-bar ${h < 32 ? "dim" : ""} ${state.selectedSparkIdx === i ? "active" : ""}"
-                    style="height:${Math.max(12, h)}%"
-                    data-action="select-spark"
-                    data-idx="${i}"
-                    title="Day ${i + 1}: $${((h / 100) * 62).toFixed(2)}"
-                  ></button>
-                `).join("")}
-              </div>
-              <div class="spark-track"></div>
-            </div>
-
-            <div class="cost-col-right">
-              <span class="cost-kicker">Last 24h</span>
-              <span class="cost-amount tabular">${cost24h}</span>
-              <span class="cost-sub">Estimated · non-billing</span>
-            </div>
-          </div>
-        </div>
-
-        <!-- TOKEN ACTIVITY 7-ROW ROUNDED-SQUARE HEATMAP -->
-        <div class="telemetry-section heatmap-section">
-          <div class="heatmap-head">
-            <span class="heatmap-title">Token Activity</span>
-            <div class="hm-seg" role="tablist">
-              ${["daily", "weekly", "total"].map((mode) => `
-                <button type="button" class="${state.usageHeatmapMode === mode ? "active" : ""}" data-action="set-hm-mode" data-mode="${mode}">
-                  ${mode.charAt(0).toUpperCase() + mode.slice(1)}
-                </button>
-              `).join("")}
-            </div>
-          </div>
-
-          <div class="heatmap-viewport">
-            <div class="heatmap-grid">
-              ${hmCells.map((cell, idx) => `
-                <button
-                  type="button"
-                  class="hm-cell ${state.selectedHeatmapCell === idx ? "selected" : ""}"
-                  data-lvl="${cell.lvl}"
-                  data-action="select-hm-cell"
-                  data-idx="${idx}"
-                  title="${cell.dateLabel} · ${cell.tokens} tokens · ${cell.cost}"
-                  aria-label="${cell.dateLabel}, ${cell.tokens} tokens, ${cell.cost}"
-                ></button>
-              `).join("")}
-            </div>
-          </div>
-
-          <div class="heatmap-months">
-            ${months.map((m) => `<span>${m}</span>`).join("")}
-          </div>
-
-          <div class="heatmap-inspector tabular">
-            ${selectedCell
-              ? `<span><strong style="color:#FFFFFF">${selectedCell.dateLabel}</strong> · ${selectedCell.tokens} tokens · ${selectedCell.cost}</span><button type="button" style="color:var(--text-muted);font-size:11px" data-action="clear-hm-cell">Clear</button>`
-              : `<span style="color:var(--text-faint)">Tap any cell to inspect daily token volume</span><span style="color:var(--text-faint)">${state.heatmapTone === "cobalt" ? "Cobalt" : "Platinum"} scale</span>`
-            }
-          </div>
-
-          <div class="hm-scrubber-track" data-action="nudge-hm-scroll" title="Scrub date range">
-            <div class="hm-scrubber-thumb" style="left:${state.heatmapScrollPos}%"></div>
-          </div>
-        </div>
-
-        <!-- Panel Footer (Updated timestamp + Refresh & Settings circular buttons) -->
-        <div class="usage-footer">
-          <span class="tabular">Updated ${state.usageUpdatedAt}</span>
-          <div class="usage-footer-actions">
-            <button class="circle-btn sm pressable" type="button" data-action="refresh-usage" aria-label="Refresh usage">
-              <span class="${state.usageRefreshing ? "spin-once" : ""}" style="display:inline-flex">${ICONS.refresh}</span>
-            </button>
-            <button class="circle-btn sm pressable" type="button" data-action="open-settings" aria-label="Usage settings">
-              ${ICONS.settings}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Detached Floating Bottom Quota Pill -->
-      ${renderFloatingQuotaPill({ compact: false })}
-    `;
-  }
-
-  /* --- SCREEN 5: GIT CHANGES & UNIFIED DIFF --- */
+  /* --- SCREEN 4: GIT CHANGES & UNIFIED DIFF --- */
   function renderChangesScreen() {
     const staged = state.changedFiles.filter((f) => f.staged);
     const unstaged = state.changedFiles.filter((f) => !f.staged);
@@ -8719,18 +8194,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
               `;
             }).join("")}
           ` : ""}
-
-          <div class="drawer-sec-lbl">Telemetry</div>
-          <div class="drawer-row ${state.screen === "usage" ? "active" : ""}" data-action="open-usage">
-            <div class="drawer-chats-icon">${quotaRingSvg(activeUsageSnapshot().acc.remaining, 18, activeUsageSnapshot().isLow)}</div>
-            <div class="drawer-row-body">
-              <div class="drawer-row-top">
-                <span class="drawer-row-name">Usage &amp; Quota</span>
-                <span class="drawer-row-time tabular" style="color:${activeUsageSnapshot().isLow ? "var(--amber)" : "var(--emerald)"}">${activeUsageSnapshot().acc.remaining}%</span>
-              </div>
-              <div class="drawer-row-sub">${activeUsageSnapshot().prov.name} · ${activeUsageSnapshot().acc.shortReset}</div>
-            </div>
-          </div>
         </div>
 
         <div class="drawer-footer">
@@ -8996,6 +8459,133 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     `;
   }
 
+  function renderInlineUsageDeck() {
+    const snap = activeUsageSnapshot();
+    const prov = snap.prov;
+    const activeAccIdx = state.usageAccountIdx[prov.id] || 0;
+    const curProvIdx = USAGE_STRIP_ORDER.indexOf(prov.id);
+
+    return `
+      <div id="usageDeckCollapsible" class="ud-collapsible ${state.usageDeckOpen ? "open" : ""}" aria-hidden="${!state.usageDeckOpen}">
+        <div class="ud-collapsible-inner">
+          <div class="ud-card" role="region" aria-label="Multi-provider accounts and usage">
+            <div class="ud-top-bar">
+              <div class="ud-tabs no-scroll" role="tablist" aria-label="Usage providers">
+                ${USAGE_STRIP_ORDER.map((pid) => {
+                  const p = USAGE_PROVIDERS[pid];
+                  const a = p.accounts[state.usageAccountIdx[pid] || 0] || p.accounts[0];
+                  const selected = pid === prov.id;
+                  const low = a.remaining <= 20;
+                  return `
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected="${selected}"
+                      class="ud-tab pressable ${selected ? "active" : ""}"
+                      data-action="set-usage-provider"
+                      data-prov="${pid}"
+                    >
+                      <span class="ud-tab-dot ${low ? "amber" : ""}" aria-hidden="true"></span>
+                      <span>${escapeHtml(p.name)}</span>
+                    </button>
+                  `;
+                }).join("")}
+              </div>
+              <button class="ud-refresh-btn pressable" type="button" data-action="refresh-usage" aria-label="Refresh provider usage" title="Refresh usage">
+                <span class="${state.usageRefreshing ? "spin-once" : ""}" style="display:inline-flex">${ICONS.refresh}</span>
+              </button>
+            </div>
+
+            <div class="ud-subhead">
+              <div class="ud-subhead-left">
+                ${providerBadgeHtml(prov.id, 16)}
+                <span class="ud-subhead-name">${escapeHtml(prov.name)}</span>
+                <span class="tabular">· ${prov.accounts.length} ${prov.accounts.length === 1 ? "account" : "accounts"}</span>
+              </div>
+              <span class="ud-subhead-right tabular">Updated ${escapeHtml(state.usageUpdatedAt)}</span>
+            </div>
+
+            <div class="ud-accounts" role="radiogroup" aria-label="${escapeHtml(prov.name)} accounts">
+              ${prov.accounts.map((acc, idx) => {
+                const isActive = idx === activeAccIdx;
+                const accLow = acc.remaining <= 20;
+                return `
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked="${isActive}"
+                    class="ud-account-row pressable ${isActive ? "active" : ""} ${accLow ? "low" : ""}"
+                    data-action="pick-usage-account"
+                    data-prov="${prov.id}"
+                    data-idx="${idx}"
+                  >
+                    <div class="ud-account-head">
+                      <div class="ud-account-left">
+                        <span class="ud-account-name">${escapeHtml(acc.name)}</span>
+                        <span class="ud-silver-badge ${isActive ? "" : "muted"}">${escapeHtml(acc.tier)}</span>
+                      </div>
+                      <div class="ud-account-right">
+                        ${accLow ? `<span class="ud-low-badge">Low</span>` : ""}
+                        ${isActive ? `<span class="ud-check ${accLow ? "amber" : ""}">${ICONS.check}</span>` : ""}
+                      </div>
+                    </div>
+
+                    <div class="ud-meters-grid">
+                      ${acc.windows.map((w) => {
+                        const wLow = w.remaining <= 20;
+                        return `
+                          <div class="ud-meter">
+                            <div class="ud-meter-top">
+                              <span class="ud-meter-label">${escapeHtml(w.label)} <span class="ud-meter-reset tabular">· ${escapeHtml(w.reset)}</span></span>
+                              <span class="ud-meter-pct tabular ${wLow ? "amber" : ""}">${w.remaining}%</span>
+                            </div>
+                            <div class="ud-meter-track" role="progressbar" aria-label="${escapeHtml(w.label)} quota" aria-valuenow="${w.remaining}" aria-valuemin="0" aria-valuemax="100">
+                              <div class="ud-meter-fill ${wLow ? "amber" : ""}" style="width:${w.remaining}%"></div>
+                            </div>
+                            <div class="ud-meter-sub tabular">
+                              <span>${w.remaining}% left</span>
+                              <span>${w.used}% used</span>
+                            </div>
+                          </div>
+                        `;
+                      }).join("")}
+                    </div>
+                  </button>
+                `;
+              }).join("")}
+            </div>
+
+            <div class="ud-footer">
+              <div class="ud-dots" aria-label="Provider pagination">
+                ${USAGE_STRIP_ORDER.map((pid) => {
+                  const p = USAGE_PROVIDERS[pid];
+                  const a = p.accounts[state.usageAccountIdx[pid] || 0] || p.accounts[0];
+                  const isAct = pid === prov.id;
+                  const isLow = a.remaining <= 20;
+                  return `<button type="button" class="ud-dot ${isAct ? "active" : ""} ${isAct && isLow ? "amber" : ""}" data-action="set-usage-provider" data-prov="${pid}" aria-label="${escapeHtml(p.name)} usage"></button>`;
+                }).join("")}
+              </div>
+              <div class="ud-footer-right">
+                ${state.modelRailTab !== prov.id ? `
+                  <button class="ud-browse-btn pressable" type="button" data-action="browse-usage-models" data-prov="${prov.id}">
+                    <span>Browse ${escapeHtml(prov.shortLabel)}</span>
+                    ${ICONS.chevRight}
+                  </button>
+                ` : ""}
+                <button class="ud-nudge-btn pressable" type="button" data-action="nudge-usage-provider" data-dir="-1" ${curProvIdx <= 0 ? "disabled" : ""} aria-label="Previous provider">
+                  ${ICONS.chevLeft}
+                </button>
+                <button class="ud-nudge-btn pressable" type="button" data-action="nudge-usage-provider" data-dir="1" ${curProvIdx >= USAGE_STRIP_ORDER.length - 1 ? "disabled" : ""} aria-label="Next provider">
+                  ${ICONS.chevRight}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderModelsSheet() {
     const mod = currentModel();
     const snap = activeUsageSnapshot();
@@ -9040,9 +8630,10 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           ` : `
             <span class="sheet-title">Model</span>
             <div style="display:flex;align-items:center;gap:7px">
-              <button class="glass-capsule compact pressable" type="button" data-action="open-usage">
+              <button id="usageHeaderPill" class="ud-header-pill pressable ${state.usageDeckOpen ? "open" : ""} ${snap.isLow ? "low" : ""}" type="button" data-action="toggle-usage-deck" aria-expanded="${state.usageDeckOpen}" aria-label="Toggle Accounts and Usage Deck">
                 ${quotaRingSvg(snap.acc.remaining, 14, snap.isLow)}
-                <span class="tabular">${snap.acc.remaining}%</span>
+                <span class="ud-header-pct tabular">${snap.acc.remaining}%</span>
+                <span class="ud-header-chev">${ICONS.chevDown}</span>
               </button>
               <button class="circle-btn sm pressable" type="button" data-action="open-model-search" aria-label="Search models">${ICONS.search}</button>
               <button class="glass-capsule compact pressable" type="button" data-action="close-sheet">Done</button>
@@ -9052,6 +8643,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
 
         <div class="sheet-scroll no-scroll">
           ${!q ? `
+            <!-- Collapsible Obsidian Multi-Provider Account & Usage Deck (ModelPicker.tsx) -->
+            ${renderInlineUsageDeck()}
+
             <!-- Pinned Active Configuration Command Deck -->
             <div class="active-deck-card">
               <div class="deck-identity-row">
@@ -9319,10 +8913,10 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           </div>
 
           <div>
-            <div class="agents-sec-lbl">Workspace &amp; Telemetry</div>
+            <div class="agents-sec-lbl">Workspace &amp; Accounts</div>
             <div class="settings-group">
-              <button class="settings-row settings-row-btn" type="button" data-action="open-usage">
-                <span>Usage &amp; Quota Deck</span>
+              <button class="settings-row settings-row-btn" type="button" data-action="open-models-usage">
+                <span>Accounts &amp; Usage</span>
                 <span class="settings-val tabular">${activeUsageSnapshot().acc.remaining}% · ${activeUsageSnapshot().prov.name} ${ICONS.chevRight}</span>
               </button>
               <div class="settings-row">
@@ -9375,7 +8969,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           <button class="circle-btn sm pressable" type="button" data-action="close-sheet">${ICONS.close}</button>
         </div>
         <div class="sheet-scroll no-scroll" style="font-size:13px;line-height:1.55;color:var(--text-secondary)">
-          <p><strong style="color:var(--text-primary)">1. Frameless Obsidian Default (Ref 2)</strong>: Weekly Quota, Cost Estimate, and Token Activity sit directly on #06070A while elevating only the inset Account brushed-silver plate.</p>
+          <p><strong style="color:var(--text-primary)">1. Frameless Obsidian Default (Ref 2)</strong>: Workspace surfaces sit directly on #07080A while compact account rows inside Model Command Deck carry brushed-silver metallic tier badges.</p>
           <p><strong style="color:var(--text-primary)">2. Chromatic Discipline</strong>: Reserve electric emerald (#18E642) for live quota &amp; active agent status, and signal amber (#F5A524) for low quota (&le;20%), full access, and pending approvals.</p>
           <p><strong style="color:var(--text-primary)">3. Breakpoint Parity</strong>: Engage persistent 260pt WorkspaceSidebar at 740pt+ iPad width with zero route unmount.</p>
         </div>
@@ -9396,13 +8990,10 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       ? (pane.querySelector(".screen-scroll")?.scrollTop || 0)
       : 0;
 
-    screenEl.classList.toggle("show-refraction", state.screen === "usage");
-
     let html = "";
     if (state.screen === "home") html = renderHomeScreen();
     else if (state.screen === "sessions") html = renderSessionsScreen();
     else if (state.screen === "transcript") html = renderTranscriptScreen();
-    else if (state.screen === "usage") html = renderUsageScreen();
     else if (state.screen === "changes") html = renderChangesScreen();
     else if (state.screen === "mono") html = renderMonoChatScreen();
 
@@ -9450,7 +9041,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   function renderWorkbench() {
     const root = document.documentElement;
     root.setAttribute("data-surface", state.surface);
-    root.setAttribute("data-heatmap", state.heatmapTone);
     root.setAttribute("data-viewport", state.viewport);
 
     const wb = document.getElementById("workbench");
@@ -9463,12 +9053,11 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       { id: "home", label: "Home" },
       { id: "sessions", label: "Sessions", badge: needsCount > 0 ? { txt: String(needsCount), cls: "amber" } : null },
       { id: "transcript", label: "Transcript", badge: state.pendingApproval ? { txt: "1", cls: "amber" } : null },
-      { id: "usage", label: "Usage", badge: { txt: `${activeUsageSnapshot().acc.remaining}%`, cls: activeUsageSnapshot().isLow ? "amber" : "emerald" } },
       { id: "changes", label: "Changes", badge: state.changedFiles.length ? { txt: String(state.changedFiles.length), cls: "emerald" } : null },
       { id: "mono", label: "Mono Chat" },
       { id: "drawer", label: "Drawer" },
       { id: "models", label: "Model Deck" },
-      { id: "settings", label: "Settings", span2: true },
+      { id: "settings", label: "Settings" },
     ];
 
     const grid = document.getElementById("wbScreenGrid");
@@ -9481,7 +9070,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
             ? "drawer"
             : state.screen;
       grid.innerHTML = screens.map((s) => `
-        <button type="button" class="wb-nav-btn pressable ${effectiveActive === s.id ? "active" : ""} ${s.span2 ? "span-2" : ""}" data-wb-screen="${s.id}">
+        <button type="button" class="wb-nav-btn pressable ${effectiveActive === s.id ? "active" : ""}" data-wb-screen="${s.id}">
           <span>${s.label}</span>
           ${s.badge ? `<span class="wb-badge ${s.badge.cls}">${s.badge.txt}</span>` : ""}
         </button>
@@ -9489,7 +9078,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     }
 
     syncSeg("wbSurfaceSeg", state.surface);
-    syncSeg("wbHeatmapSeg", state.heatmapTone);
     syncSeg("wbViewportSeg", state.viewport);
     syncSeg("wbHostSeg", state.hostMode);
 
@@ -9714,6 +9302,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     // Close sheet backdrop when clicking outside sheet panel
     if (e.target.id === "sheetBackdrop") {
       state.activeSheet = null;
+      state.usageDeckOpen = false;
+      state.modelSearchOpen = false;
+      state.modelSearchQuery = "";
       renderAll();
       return;
     }
@@ -9797,9 +9388,18 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
         renderAll();
         break;
       case "open-models":
+        state.drawerOpen = false;
         state.popover = null;
         state.transcriptLedge = null;
         state.activeSheet = "models";
+        renderAll();
+        break;
+      case "open-models-usage":
+        state.drawerOpen = false;
+        state.popover = null;
+        state.transcriptLedge = null;
+        state.activeSheet = "models";
+        state.usageDeckOpen = true;
         renderAll();
         break;
       case "open-agents":
@@ -9808,14 +9408,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
         state.activeSheet = "agents";
         renderAll();
         break;
-      case "open-usage":
-        navigateTo("usage");
-        break;
-      case "usage-back":
-        navigateTo(state.prevScreen && state.prevScreen !== "usage" ? state.prevScreen : "home");
-        break;
       case "close-sheet":
         state.activeSheet = null;
+        state.usageDeckOpen = false;
         state.modelSearchOpen = false;
         state.modelSearchQuery = "";
         renderAll();
@@ -10082,57 +9677,63 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
         renderActiveSheet();
         break;
 
-      // Usage & Quota interactions
-      case "set-usage-tab":
-        state.usageTab = actEl.getAttribute("data-tab");
-        state.selectedSparkIdx = null;
-        state.selectedHeatmapCell = null;
-        renderAll();
+      // Embedded Usage & Accounts Deck interactions (inside Model Command Deck)
+      case "toggle-usage-deck": {
+        state.usageDeckOpen = !state.usageDeckOpen;
+        const coll = document.getElementById("usageDeckCollapsible");
+        const pill = document.getElementById("usageHeaderPill");
+        if (coll && pill) {
+          coll.classList.toggle("open", state.usageDeckOpen);
+          coll.setAttribute("aria-hidden", String(!state.usageDeckOpen));
+          pill.classList.toggle("open", state.usageDeckOpen);
+          pill.setAttribute("aria-expanded", String(state.usageDeckOpen));
+        } else {
+          renderActiveSheet();
+        }
         break;
-      case "cycle-usage-account": {
+      }
+      case "set-usage-provider": {
         const pid = actEl.getAttribute("data-prov");
-        const prov = USAGE_PROVIDERS[pid];
-        if (prov && prov.accounts.length > 1) {
-          state.usageAccountIdx[pid] = ((state.usageAccountIdx[pid] || 0) + 1) % prov.accounts.length;
-          const acc = prov.accounts[state.usageAccountIdx[pid]];
-          showToast(`Account: ${acc.label}`);
+        if (pid && USAGE_PROVIDERS[pid]) {
+          state.usageTab = pid;
           renderAll();
         }
         break;
       }
-      case "set-hm-mode":
-        state.usageHeatmapMode = actEl.getAttribute("data-mode");
-        state.selectedHeatmapCell = null;
-        renderContentPane();
-        break;
-      case "select-spark": {
-        const idx = Number(actEl.getAttribute("data-idx"));
-        state.selectedSparkIdx = state.selectedSparkIdx === idx ? null : idx;
-        renderContentPane();
-        break;
-      }
-      case "select-hm-cell": {
-        const idx = Number(actEl.getAttribute("data-idx"));
-        state.selectedHeatmapCell = state.selectedHeatmapCell === idx ? null : idx;
-        renderContentPane();
+      case "nudge-usage-provider": {
+        const dir = Number(actEl.getAttribute("data-dir") || 0);
+        const curIdx = USAGE_STRIP_ORDER.indexOf(state.usageTab);
+        const nextIdx = Math.max(0, Math.min(USAGE_STRIP_ORDER.length - 1, curIdx + dir));
+        if (nextIdx !== curIdx) {
+          state.usageTab = USAGE_STRIP_ORDER[nextIdx];
+          renderAll();
+        }
         break;
       }
-      case "clear-hm-cell":
-        state.selectedHeatmapCell = null;
-        renderContentPane();
+      case "pick-usage-account": {
+        const pid = actEl.getAttribute("data-prov");
+        const idx = Number(actEl.getAttribute("data-idx"));
+        const prov = USAGE_PROVIDERS[pid];
+        if (prov && prov.accounts[idx] && state.usageAccountIdx[pid] !== idx) {
+          state.usageAccountIdx[pid] = idx;
+          showToast(`Account: ${prov.accounts[idx].label}`, "emerald");
+          renderAll();
+        }
         break;
-      case "nudge-hm-scroll":
-        state.heatmapScrollPos = state.heatmapScrollPos >= 34 ? 4 : state.heatmapScrollPos + 15;
-        renderContentPane();
+      }
+      case "browse-usage-models": {
+        const pid = actEl.getAttribute("data-prov");
+        if (pid) {
+          state.modelRailTab = pid;
+          state.usageDeckOpen = false;
+          renderActiveSheet();
+        }
         break;
-      case "toggle-usage-pin":
-        state.usagePinned = !state.usagePinned;
-        showToast(state.usagePinned ? "Usage deck pinned" : "Unpinned");
-        renderContentPane();
-        break;
+      }
       case "refresh-usage": {
+        if (state.usageRefreshing) break;
         state.usageRefreshing = true;
-        renderContentPane();
+        renderActiveSheet();
         setTimeout(() => {
           state.usageRefreshing = false;
           const now = new Date();
@@ -10140,7 +9741,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           const mm = String(now.getMinutes()).padStart(2, "0");
           state.usageUpdatedAt = `${hh}:${mm}`;
           showToast("Quota refreshed", "emerald");
-          renderContentPane();
+          renderActiveSheet();
         }, 620);
         break;
       }
@@ -10183,8 +9784,8 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       case "regenerate-commit": {
         const drafts = [
           "feat(mobile): adopt Obsidian Instrument telemetry deck & tokens",
-          "refactor(mobile): frameless obsidian UsageDeck with silver account plate",
-          "style(mobile): align AgentsDock specular glass & platinum heatmap ramp",
+          "refactor(mobile): embed compact UsageDeck inside Model Command Deck",
+          "style(mobile): align AgentsDock specular glass & silver tier badges",
         ];
         const nextIdx = (drafts.indexOf(state.commitMessage) + 1) % drafts.length;
         state.commitMessage = drafts[nextIdx];
@@ -10226,7 +9827,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       case "select-project":
         state.activeProjectId = actEl.getAttribute("data-id");
         state.drawerOpen = false;
-        if (state.screen === "mono" || state.screen === "usage") state.screen = "home";
+        if (state.screen === "mono") state.screen = "home";
         renderAll();
         break;
       case "select-mono": {
@@ -10514,11 +10115,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
         break;
       }
       case "cycle-usage-strip": {
-        const cur = state.usageTab === "overview" ? "codex" : state.usageTab;
+        const cur = USAGE_PROVIDERS[state.usageTab] ? state.usageTab : "codex";
         const next = USAGE_STRIP_ORDER[(USAGE_STRIP_ORDER.indexOf(cur) + 1) % USAGE_STRIP_ORDER.length];
         state.usageTab = next;
-        state.selectedSparkIdx = null;
-        state.selectedHeatmapCell = null;
         renderAll();
         break;
       }
@@ -10595,12 +10194,6 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     state.surface = btn.getAttribute("data-val");
     renderAll();
   });
-  document.getElementById("wbHeatmapSeg").addEventListener("click", (e) => {
-    const btn = e.target.closest("button[data-val]");
-    if (!btn) return;
-    state.heatmapTone = btn.getAttribute("data-val");
-    renderAll();
-  });
   document.getElementById("wbViewportSeg").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-val]");
     if (!btn) return;
@@ -10646,7 +10239,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       const uiAgent = state.agents.find((a) => a.id === "ag-ui");
       if (uiAgent) {
         uiAgent.status = "working";
-        uiAgent.step = "Refining UsageDeck platinum ramp";
+        uiAgent.step = "Refining UsageDeck tier badges";
       }
     }
     renderAll();
@@ -10739,18 +10332,18 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   // Boot directly on Home (or respect URL query params for fast A/B testing!)
   const params = new URLSearchParams(window.location.search);
   const pSurface = params.get("surface");
-  const pHeatmap = params.get("heatmap");
   const pViewport = params.get("viewport");
   const pSheet = params.get("sheet");
   const pHost = params.get("host");
   const pLedge = params.get("ledge");
+  const pUsage = params.get("usage");
   if (pSurface === "bento" || pSurface === "frameless") state.surface = pSurface;
-  if (pHeatmap === "cobalt" || pHeatmap === "platinum") state.heatmapTone = pHeatmap;
   if (pViewport === "ipad" || pViewport === "iphone") state.viewport = pViewport;
   if (pHost === "offline" || pHost === "tailscale" || pHost === "quic") state.hostMode = pHost;
+  if (pUsage === "open") state.usageDeckOpen = true;
 
   const startScreen = params.get("screen");
-  if (startScreen && ["home", "sessions", "transcript", "usage", "changes", "mono", "drawer", "models", "settings"].includes(startScreen)) {
+  if (startScreen && ["home", "sessions", "transcript", "changes", "mono", "drawer", "models", "settings"].includes(startScreen)) {
     navigateTo(startScreen, { openAgentsSheet: pSheet === "agents", keepLedge: Boolean(pLedge) });
     if (pLedge && ["changes", "context", "btw", "slash", "quickModels"].includes(pLedge)) {
       state.transcriptLedge = pLedge;
