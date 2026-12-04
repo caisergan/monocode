@@ -30,15 +30,21 @@ vi.mock("expo-blur", () => ({
 }));
 
 vi.mock("react-native", () => {
-  const View = ({ children, onLayout, style }: {
+  const View = ({ children, onLayout, style, testID }: {
     children?: ReactNode;
     onLayout?: typeof layout.onBelowLayout;
     style?: unknown;
+    testID?: string;
   }) => {
     if (onLayout && Array.isArray(style) && style.some((entry) => entry?.minHeight === 22)) {
       layout.onBelowLayout = onLayout;
     }
-    return <div>{children}</div>;
+    const flatStyle = Array.isArray(style)
+      ? Object.assign({}, ...style.filter(Boolean))
+      : style && typeof style === "object"
+        ? style
+        : undefined;
+    return <div data-testid={testID} style={flatStyle as React.CSSProperties | undefined}>{children}</div>;
   };
   return {
     Platform: { get OS() { return layout.OS; } },
@@ -226,6 +232,80 @@ describe("persistent session frame", () => {
       expect(renders).toBeLessThan(20);
     } finally {
       act(() => root.unmount());
+    }
+  });
+
+  it("mounts Layer 4 telemetry slot with +44pt resting clearance and matching keyboard offset, leaving callers without telemetry unchanged", () => {
+    function Screen({ withTelemetry }: { withTelemetry: boolean }) {
+      const { bottom, dockBottom, bareBottom, keyboardOffset } = useSessionLayout();
+      return (
+        <SessionScreen
+          composer={<span>Composer</span>}
+          telemetry={withTelemetry ? <span data-pill>Codex 97%</span> : undefined}
+        >
+          <output>{`${bottom}:${dockBottom}:${bareBottom}:${keyboardOffset}`}</output>
+        </SessionScreen>
+      );
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const render = (withTelemetry: boolean) =>
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <Screen withTelemetry={withTelemetry} />
+          </SessionFrame>,
+        ),
+      );
+    try {
+      // Without telemetry: base insets (12 bottom, 28 contentBottom, 52 bareBottom, 4 keyboardOffset).
+      render(false);
+      expect(container.querySelector('[data-testid="session-telemetry-slot"]')).toBeNull();
+      expect(container.querySelector("output")?.textContent).toBe("28:12:52:4");
+
+      // With telemetry: +44pt resting clearance across bottom, dockBottom, bareBottom, and keyboardOffset.
+      render(true);
+      const slot = container.querySelector<HTMLElement>('[data-testid="session-telemetry-slot"]');
+      expect(slot).not.toBeNull();
+      expect(slot?.textContent).toContain("Codex 97%");
+      expect(slot?.style.paddingBottom).toBe("8px");
+      expect(container.querySelector("output")?.textContent).toBe("72:56:96:48");
+
+      // Removing telemetry restores base clearance immediately.
+      render(false);
+      expect(container.querySelector('[data-testid="session-telemetry-slot"]')).toBeNull();
+      expect(container.querySelector("output")?.textContent).toBe("28:12:52:4");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("passes the Android page blur target to the Layer 4 telemetry slot without placing it inside BlurTargetView", () => {
+    layout.OS = "android";
+    let telemetryTarget: unknown;
+    function TelemetryProbe() {
+      telemetryTarget = use(GlassBlurTarget);
+      return <span data-telemetry-probe>Usage</span>;
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() =>
+        root.render(
+          <SessionFrame nativeHeaderHeight={80}>
+            <SessionScreen composer={<span>Composer</span>} telemetry={<TelemetryProbe />}>
+              <SessionContent><span>PageBody</span></SessionContent>
+            </SessionScreen>
+          </SessionFrame>,
+        ),
+      );
+      const background = container.querySelector("[data-blur-target]")!;
+      expect(background.querySelector("[data-telemetry-probe]")).toBeNull();
+      act(() => layout.onTargetLayout!());
+      expect((telemetryTarget as { current: unknown }).current).toBe(background);
+    } finally {
+      act(() => root.unmount());
+      layout.OS = "ios";
     }
   });
 });

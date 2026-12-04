@@ -80,6 +80,8 @@ const PAGE_TOP_GAP = 8;
 const BELOW_HEIGHT = 22;
 /** Space between the header and that line. */
 const BELOW_GAP = 2;
+/** Extra resting bottom clearance reserved above the Layer 4 floating telemetry pill (36pt + 8pt gap). */
+const TELEMETRY_CLEARANCE = 44;
 /** Matches `nativeID` on the composer input, for interactive keyboard dismissal. */
 export const COMPOSER_INPUT_ID = "composer-input";
 /** How far the layout's `bottom` reaches past the composer's top, for a view resting on it. */
@@ -233,6 +235,8 @@ export type Chrome = {
   /** Moves the composer with its blur and scroll button, e.g. off with a page
    *  that has it; pages without it then pad by `bareBottom`. */
   dockStyle?: StyleProp<AnimatedStyle<ViewStyle>>;
+  /** Optional Layer 4 floating telemetry / triage pill docked centered above the home indicator. */
+  telemetry?: ReactNode;
 };
 
 /** Publishes a screen's chrome, filed under its route. */
@@ -259,6 +263,7 @@ export function SessionScreen({
   below,
   composer,
   dockStyle,
+  telemetry,
 }: Chrome & {
   children: ReactNode;
 }) {
@@ -283,6 +288,7 @@ export function SessionScreen({
         below,
         composer,
         dockStyle,
+        telemetry,
       });
     },
     [
@@ -300,6 +306,7 @@ export function SessionScreen({
       below,
       composer,
       dockStyle,
+      telemetry,
     ],
   );
   return children;
@@ -509,7 +516,10 @@ export function SessionFrame({
     : native
       ? nativeHeaderHeight
       : headerBottom;
-  const composerBottom = Math.max(insets.bottom, 12);
+  const baseBottom = Math.max(insets.bottom, 12);
+  const hasTelemetry = !covered && chrome?.telemetry != null;
+  const composerBottom = baseBottom + (hasTelemetry ? TELEMETRY_CLEARANCE : 0);
+  const telemetryBottom = Math.max(insets.bottom, 8);
   const keyboardOffset = composerBottom - KEYBOARD_GAP;
   const keyboardLift = useKeyboardLift(keyboardOffset);
   const contentBottom = chrome?.composer
@@ -734,6 +744,20 @@ export function SessionFrame({
                 ) : null}
               </Animated.View>
             </Animated.View>
+
+            {hasTelemetry ? (
+              <View
+                testID="session-telemetry-slot"
+                pointerEvents="box-none"
+                style={[styles.telemetryDock, { paddingBottom: telemetryBottom }]}
+              >
+                <GlassBlurTarget
+                  value={androidBlur && blurTargetReady ? blurTarget : undefined}
+                >
+                  {chrome.telemetry}
+                </GlassBlurTarget>
+              </View>
+            ) : null}
           </KeyboardGestureArea>
         </SessionLayoutContext>
       </JumpToEndContext>
@@ -1083,5 +1107,12 @@ const useStyles = themedStyles((colors) => ({
     right: 0,
     bottom: 0,
     justifyContent: "flex-end",
+  },
+  telemetryDock: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    alignItems: "center",
   },
 }));

@@ -28,7 +28,7 @@ import Animated, {
   type SharedValue,
 } from "react-native-reanimated";
 
-import type { Turn } from "@/features/workspace/types";
+import type { LiveSpeedInfo, Turn } from "@/features/workspace/types";
 import {
   CollapseMotionContext,
   type CollapseMotion,
@@ -79,6 +79,7 @@ export function Transcript({
   turns: allTurns,
   agent,
   delegatedFrom,
+  liveSpeed,
   hasOlder = false,
   loadOlder,
   pushed = false,
@@ -92,6 +93,8 @@ export function Transcript({
   agent?: TranscriptAgent;
   /** Parent lead context for child agent chats; styles the opening prompt as a brief card. */
   delegatedFrom?: DelegatedBriefContext;
+  /** Optional live streaming throughput telemetry for the active turn. */
+  liveSpeed?: LiveSpeedInfo | null;
   /** Whether there are turns before the first one here to page in. */
   hasOlder?: boolean;
   loadOlder?: () => Promise<void>;
@@ -420,6 +423,7 @@ export function Transcript({
                 // Only the opening turn reads it, so the rest keep their memo.
                 delegatedFrom={!hasOlder && index === 0 ? delegatedFrom : undefined}
                 isFirstTurn={!hasOlder && index === 0}
+                liveSpeed={index === turns.length - 1 ? liveSpeed : undefined}
                 onError={showError}
               />
             </HeldRow>
