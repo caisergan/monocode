@@ -153,6 +153,8 @@ export type AgentEntry = {
   status: AgentStatus;
   outcome?: "completed" | "failed" | "stopped";
   waiting?: "approval" | "question";
+  /** Epoch ms when the agent began running, for live 1Hz elapsed timers; absent from older hosts. */
+  startedAt?: number;
   updatedAt?: number;
 };
 
@@ -185,6 +187,12 @@ export type AgentParentRef = {
   title?: string;
 };
 
+export type SessionDiffTotals = {
+  files: number;
+  additions: number;
+  deletions: number;
+};
+
 export type SessionSummary = {
   id: string;
   projectId: string;
@@ -207,6 +215,8 @@ export type SessionSummary = {
   orchestration?: OrchestrationInfo;
   /** Set when this session is a child agent spawned by an orchestrator lead. */
   agentOf?: AgentParentRef;
+  /** Per-session diff totals for SessionCard diffstats; absent from older hosts. */
+  sessionDiffTotals?: SessionDiffTotals;
 };
 
 // The desktop's UserQuestionPrompt (src/features/sessions/model/userQuestion.ts):
@@ -295,7 +305,14 @@ export type TurnItem =
   /** A Mono's suggested replies; `chosen` is the reply sent after them. */
   | { type: "choices"; id: string; options: string[]; chosen?: string }
   /** A document a Mono wrote, opened in the reader. */
-  | { type: "document"; id: string; documentId: string; title: string; kind: string };
+  | { type: "document"; id: string; documentId: string; title: string; kind: string }
+  /** An inline file diff card embedded in the transcript; absent from older hosts. */
+  | {
+      type: "fileDiff";
+      id: string;
+      file: ChangedFile;
+      previewLines?: number;
+    };
 
 // The desktop's LaunchedSessionState (src/features/monos/model/monoSpawnedSessions.ts).
 export type LaunchedSessionState = "working" | "input" | "draft" | "failed" | "stopped" | "done";
@@ -334,7 +351,41 @@ export type TurnMetrics = {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   cacheHitPercent?: number;
+  /** Prompt cache TTL in seconds, when reported by the backend. */
+  cacheTtlSeconds?: number;
   costUsd?: number;
+};
+
+/** Context window consumption for the active conversation; absent from older hosts. */
+export type ContextUsage = {
+  used: number;
+  window?: number;
+};
+
+/** Prompt cache hit telemetry and optional TTL countdown; absent from older hosts. */
+export type CacheHitInfo = {
+  latestPct: number;
+  sessionPct?: number;
+  ttlSeconds?: number;
+  expiresAt?: number;
+};
+
+export type LiveSpeedState = "writing" | "paused" | "finished";
+
+/** Live streaming throughput telemetry for the active turn; absent from older hosts. */
+export type LiveSpeedInfo = {
+  rate: number;
+  average?: number;
+  state: LiveSpeedState;
+};
+
+/** Turn-scoped file review summary for the Composer Ledge ChangesShelf; absent from older hosts. */
+export type SessionReview = {
+  files: ChangedFile[];
+  additions?: number;
+  deletions?: number;
+  canKeepAll?: boolean;
+  canUndoAll?: boolean;
 };
 
 /** Desktop-owned usage recovery state; mobile only renders these capabilities. */

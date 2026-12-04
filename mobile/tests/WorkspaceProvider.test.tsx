@@ -8,10 +8,16 @@ import {
   useWorkspace,
   WorkspaceProvider,
 } from "@/features/workspace/WorkspaceProvider";
-import type { Turn } from "@/features/workspace/types";
+import type {
+  CacheHitInfo,
+  ContextUsage,
+  LiveSpeedInfo,
+  SessionReview,
+  Turn,
+} from "@/features/workspace/types";
 
 const link = vi.hoisted(() => ({
-  pairing: { desktop: { fingerprint: "desktop" } },
+  pairing: { desktop: { fingerprint: "desktop" } } as { desktop: { fingerprint: string } } | null,
   catalog: {
     projects: [{ id: "project" }] as { id: string; isChats?: boolean }[],
     monos: [] as { id: string }[],
@@ -89,6 +95,7 @@ describe("starting mobile sessions", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    link.pairing = { desktop: { fingerprint: "desktop" } };
     link.nativeTranscript = false;
     link.storage.clear();
     link.catalog = { projects: [{ id: "project" }], monos: [], sessions: [] };
@@ -577,6 +584,196 @@ describe("starting mobile sessions", () => {
       },
       "request-id",
     );
+  });
+
+  const sampleContextUsage: ContextUsage = { used: 292_000, window: 1_000_000 };
+  const sampleCacheHit: CacheHitInfo = {
+    latestPct: 94,
+    sessionPct: 68,
+    ttlSeconds: 300,
+    expiresAt: 1_800_000_000_000,
+  };
+  const sampleLiveSpeed: LiveSpeedInfo = { rate: 84.2, average: 76.5, state: "writing" };
+  const sampleSessionReview: SessionReview = {
+    files: [
+      {
+        relative: "src/index.ts",
+        status: "modified",
+        additions: 18,
+        deletions: 4,
+        lines: [],
+      },
+    ],
+    additions: 18,
+    deletions: 4,
+    canKeepAll: true,
+    canUndoAll: true,
+  };
+
+  it("exposes watch-frame telemetry via useConversation, preserves across partial frames, and clears on null", async () => {
+    await act(async () => { render("session"); });
+    expect(conversation.contextUsage).toBeNull();
+    expect(conversation.cacheHit).toBeNull();
+    expect(conversation.liveSpeed).toBeNull();
+    expect(conversation.sessionReview).toBeNull();
+
+    // Older hosts omit all telemetry fields.
+    await frame([{ order: [], turns: [], busy: true }]);
+    expect(conversation.contextUsage).toBeNull();
+    expect(conversation.cacheHit).toBeNull();
+    expect(conversation.liveSpeed).toBeNull();
+    expect(conversation.sessionReview).toBeNull();
+
+    await frame([
+      {
+        contextUsage: sampleContextUsage,
+        cacheHit: sampleCacheHit,
+        liveSpeed: sampleLiveSpeed,
+        sessionReview: sampleSessionReview,
+      },
+    ]);
+    expect(conversation.contextUsage).toEqual(sampleContextUsage);
+    expect(conversation.cacheHit).toEqual(sampleCacheHit);
+    expect(conversation.liveSpeed).toEqual(sampleLiveSpeed);
+    expect(conversation.sessionReview).toEqual(sampleSessionReview);
+
+    // Subsequent frames omitting telemetry keep existing values.
+    await frame([{ busy: false }]);
+    expect(conversation.contextUsage).toEqual(sampleContextUsage);
+    expect(conversation.cacheHit).toEqual(sampleCacheHit);
+    expect(conversation.liveSpeed).toEqual(sampleLiveSpeed);
+    expect(conversation.sessionReview).toEqual(sampleSessionReview);
+
+    // Explicit null clears each telemetry channel.
+    await frame([
+      {
+        contextUsage: null,
+        cacheHit: null,
+        liveSpeed: null,
+        sessionReview: null,
+      },
+    ]);
+    expect(conversation.contextUsage).toBeNull();
+    expect(conversation.cacheHit).toBeNull();
+    expect(conversation.liveSpeed).toBeNull();
+    expect(conversation.sessionReview).toBeNull();
+  });
+
+  it("clears watch telemetry on host switch and connection reset", async () => {
+    await act(async () => { render("session"); });
+    await frame([
+      {
+        contextUsage: sampleContextUsage,
+        cacheHit: sampleCacheHit,
+        liveSpeed: sampleLiveSpeed,
+        sessionReview: sampleSessionReview,
+      },
+    ]);
+    expect(conversation.contextUsage).toEqual(sampleContextUsage);
+    expect(conversation.sessionReview).toEqual(sampleSessionReview);
+
+    // Switch paired host without unmounting the provider.
+    link.pairing = { desktop: { fingerprint: "desktop-b" } };
+    await act(async () => { render("session"); });
+    expect(conversation.contextUsage).toBeNull();
+    expect(conversation.cacheHit).toBeNull();
+    expect(conversation.liveSpeed).toBeNull();
+    expect(conversation.sessionReview).toBeNull();
+
+    // Repopulate on desktop-b, then disconnect (pairing -> null).
+    await frame([
+      {
+        contextUsage: sampleContextUsage,
+        cacheHit: sampleCacheHit,
+        liveSpeed: sampleLiveSpeed,
+        sessionReview: sampleSessionReview,
+      },
+    ]);
+    expect(conversation.liveSpeed).toEqual(sampleLiveSpeed);
+
+    link.pairing = null;
+    await act(async () => { render("session"); });
+    expect(conversation.contextUsage).toBeNull();
+    expect(conversation.cacheHit).toBeNull();
+    expect(conversation.liveSpeed).toBeNull();
+    expect(conversation.sessionReview).toBeNull();
+  });
+
+  it("wires keepReviewAll and undoReviewAll RPCs and clears sessionReview only after success", async () => {
+    await act(async () => { render("session"); });
+    await frame([{ sessionReview: sampleSessionReview }]);
+    expect(conversation.sessionReview).toEqual(sampleSessionReview);
+
+    link.command.mockRejectedValueOnce(new Error("Unknown method: review.keepAll"));
+    await act(async () => {
+      await expect(workspace.keepReviewAll!("session")).rejects.toThrow("review.keepAll");
+    });
+    expect(conversation.sessionReview).toEqual(sampleSessionReview);
+
+    link.command.mockResolvedValueOnce({});
+    await act(async () => {
+      await workspace.keepReviewAll!("session");
+    });
+    expect(link.command).toHaveBeenCalledWith(
+      "review.keepAll",
+      { conversationId: "session" },
+      "request-id",
+    );
+    expect(conversation.sessionReview).toBeNull();
+    expect(link.refresh).toHaveBeenCalled();
+
+    await frame([{ sessionReview: sampleSessionReview }]);
+    expect(conversation.sessionReview).toEqual(sampleSessionReview);
+
+    link.command.mockRejectedValueOnce(new Error("Unknown method: review.undoAll"));
+    await act(async () => {
+      await expect(workspace.undoReviewAll!("session")).rejects.toThrow("review.undoAll");
+    });
+    expect(conversation.sessionReview).toEqual(sampleSessionReview);
+
+    link.command.mockResolvedValueOnce({});
+    await act(async () => {
+      await workspace.undoReviewAll!("session");
+    });
+    expect(link.command).toHaveBeenCalledWith(
+      "review.undoAll",
+      { conversationId: "session" },
+      "request-id",
+    );
+    expect(conversation.sessionReview).toBeNull();
+  });
+
+  it("forwards native transcript telemetry status updates and clears", () => {
+    link.nativeTranscript = true;
+    render("session");
+    const base = { busy: true, error: null, hasTurns: true, userCount: 1, pendingId: null };
+    act(() =>
+      workspace.nativeTranscriptStatus("session", {
+        ...base,
+        contextUsage: sampleContextUsage,
+        cacheHit: sampleCacheHit,
+        liveSpeed: sampleLiveSpeed,
+        sessionReview: sampleSessionReview,
+      }),
+    );
+    expect(conversation.contextUsage).toEqual(sampleContextUsage);
+    expect(conversation.cacheHit).toEqual(sampleCacheHit);
+    expect(conversation.liveSpeed).toEqual(sampleLiveSpeed);
+    expect(conversation.sessionReview).toEqual(sampleSessionReview);
+
+    act(() =>
+      workspace.nativeTranscriptStatus("session", {
+        ...base,
+        contextUsage: null,
+        cacheHit: null,
+        liveSpeed: null,
+        sessionReview: null,
+      }),
+    );
+    expect(conversation.contextUsage).toBeNull();
+    expect(conversation.cacheHit).toBeNull();
+    expect(conversation.liveSpeed).toBeNull();
+    expect(conversation.sessionReview).toBeNull();
   });
 
 });
