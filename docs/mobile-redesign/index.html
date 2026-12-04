@@ -974,8 +974,16 @@ html[data-mascot-talk="true"] .mascot-animated .mascot-frame-talk { display: inl
   .nw-ring::before,
   .ap-breathing-ring::before,
   .mascot-bulb-glow,
-  .mini-pill {
+  .mini-pill,
+  .scrubber-flow::before,
+  .scrubber-ignition::before,
+  .scrubber-thumb::before,
+  .scrubber-stop-lbl,
+  .qmt-effort-chip::before {
     animation: none !important;
+  }
+  .scrubber-ignition {
+    opacity: 0 !important;
   }
   .nw-ring::before,
   .ap-breathing-ring::before {
@@ -1944,48 +1952,121 @@ html[data-viewport="ipad"] .composer-tools-left {
   flex-direction: column;
   gap: 6px;
 }
+.qmt-effort-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+}
 .qmt-effort-label {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
-  padding: 0 2px;
+}
+.qmt-effort-readout {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--mc-ink);
+  transition: color 0.26s var(--ease-spring), text-shadow 0.26s var(--ease-spring);
+}
+.qmt-effort-readout.warm-max {
+  color: var(--amber);
+  text-shadow: 0 0 10px rgba(245, 165, 36, 0.42);
+}
+.qmt-effort-readout.warm-ultra {
+  color: var(--ultra);
+  text-shadow: 0 0 12px rgba(183, 139, 250, 0.52);
 }
 .qmt-effort-row {
+  position: relative;
   display: flex;
-  gap: 4px;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: #0A0C10;
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 0 0 rgba(0, 0, 0, 0);
+  overflow: hidden;
+  transition: border-color 0.28s var(--ease-spring), box-shadow 0.28s var(--ease-spring), background-color 0.28s var(--ease-spring);
+}
+.qmt-effort-row.track-warm-max {
+  border-color: rgba(245, 165, 36, 0.34);
+  background: #100D08;
+  box-shadow: inset 0 1px 0 rgba(255, 214, 138, 0.16), 0 0 18px rgba(245, 165, 36, 0.10);
+}
+.qmt-effort-row.track-warm-ultra {
+  border-color: rgba(183, 139, 250, 0.42);
+  background: #0E0B14;
+  box-shadow: inset 0 1px 0 rgba(226, 208, 255, 0.20), 0 0 22px rgba(183, 139, 250, 0.16);
 }
 .qmt-effort-chip {
+  position: relative;
+  z-index: 3;
   flex: 1;
-  height: 28px;
-  border-radius: 8px;
-  background: var(--mc-ink-045);
-  border: 1px solid var(--mc-ink-09);
+  height: 26px;
+  border-radius: 7px;
+  background: transparent;
+  border: 1px solid transparent;
   font-size: 11px;
   font-weight: 550;
   color: var(--text-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
+  transition: color 0.26s var(--ease-spring), background-color 0.24s var(--ease-spring), border-color 0.24s var(--ease-spring), box-shadow 0.26s var(--ease-spring);
 }
 .qmt-effort-chip:hover {
-  background: var(--mc-ink-09);
+  background: rgba(235, 235, 235, 0.07);
   color: var(--mc-ink);
 }
+.qmt-effort-row.track-warm-max .qmt-effort-chip:not(.active) {
+  color: rgba(245, 198, 120, 0.62);
+}
+.qmt-effort-row.track-warm-ultra .qmt-effort-chip:not(.active) {
+  color: rgba(206, 184, 255, 0.64);
+}
 .qmt-effort-chip.active {
-  background: rgba(235, 235, 235, 0.16);
-  border-color: rgba(235, 235, 235, 0.36);
+  background: rgba(235, 235, 235, 0.15);
+  border-color: rgba(235, 235, 235, 0.28);
   color: #FFFFFF;
   font-weight: 650;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 .qmt-effort-chip.active.warm-max {
-  background: var(--amber-soft);
-  border-color: var(--amber-border);
-  color: var(--amber);
+  background: rgba(245, 165, 36, 0.22);
+  border-color: rgba(245, 165, 36, 0.54);
+  color: #FFD07A;
+  text-shadow: 0 0 10px rgba(245, 165, 36, 0.45);
+  box-shadow: inset 0 1px 0 rgba(255, 232, 178, 0.44), 0 0 10px rgba(245, 165, 36, 0.22);
 }
 .qmt-effort-chip.active.warm-ultra {
-  background: var(--ultra-soft);
-  border-color: var(--ultra-border);
-  color: var(--ultra);
+  background: rgba(183, 139, 250, 0.24);
+  border-color: rgba(183, 139, 250, 0.58);
+  color: #DFC8FF;
+  text-shadow: 0 0 12px rgba(183, 139, 250, 0.55);
+  box-shadow: inset 0 1px 0 rgba(240, 230, 255, 0.52), 0 0 12px rgba(183, 139, 250, 0.28);
+}
+.qmt-effort-chip.active.warm-max::before,
+.qmt-effort-chip.active.warm-ultra::before {
+  content: "";
+  position: absolute;
+  inset: -14px;
+  pointer-events: none;
+  background-size: 7px 7px;
+  will-change: transform;
+}
+.qmt-effort-chip.active.warm-max::before {
+  background-image: radial-gradient(rgba(255, 214, 130, 0.50) 1px, transparent 1px);
+  animation: scrubberDotDrift 4.8s linear infinite;
+}
+.qmt-effort-chip.active.warm-ultra::before {
+  background-image: radial-gradient(rgba(222, 204, 255, 0.58) 1px, transparent 1px);
+  animation: scrubberDotDrift 4.0s linear infinite;
+}
+.qmt-effort-chip .scrubber-stop-lbl {
+  position: relative;
+  z-index: 1;
 }
 
 /* Detached Floating Bottom Quota Pill (Iconic Ref 1 & Ref 2 Motif) */
@@ -4928,13 +5009,26 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   color: var(--amber);
 }
 
-/* Tactile Thermal Effort Scrubber */
+/* Tactile Thermal Effort Scrubber (Whole-Row Amber Max & Plasma Violet Ultra) */
 .scrubber-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   font-size: 12px;
   margin-bottom: 6px;
+}
+.scrubber-readout {
+  font-weight: 650;
+  color: #FFFFFF;
+  transition: color 0.26s var(--ease-spring), text-shadow 0.26s var(--ease-spring);
+}
+.scrubber-readout.warm-max {
+  color: var(--amber);
+  text-shadow: 0 0 12px rgba(245, 165, 36, 0.42);
+}
+.scrubber-readout.warm-ultra {
+  color: var(--ultra);
+  text-shadow: 0 0 14px rgba(183, 139, 250, 0.52);
 }
 .scrubber-whisper {
   padding: 2px 7px;
@@ -4950,38 +5044,233 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   border-radius: 12px;
   background: #0A0C10;
   border: 1px solid rgba(255, 255, 255, 0.085);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 0 0 rgba(0, 0, 0, 0);
   display: flex;
   align-items: center;
   touch-action: none;
   cursor: pointer;
+  overflow: hidden;
+  transition: border-color 0.28s var(--ease-spring), box-shadow 0.28s var(--ease-spring), background-color 0.28s var(--ease-spring);
 }
+.scrubber-track.track-warm-max {
+  border-color: rgba(245, 165, 36, 0.34);
+  background: #100D08;
+  box-shadow: inset 0 1px 0 rgba(255, 214, 138, 0.16), 0 0 18px rgba(245, 165, 36, 0.10);
+}
+.scrubber-track.track-warm-ultra {
+  border-color: rgba(183, 139, 250, 0.42);
+  background: #0E0B14;
+  box-shadow: inset 0 1px 0 rgba(226, 208, 255, 0.20), 0 0 22px rgba(183, 139, 250, 0.16);
+}
+
+/* Layer 1: Continuous Whole-Row Ambient Flow & Tapered Thermal Floor */
+.scrubber-flow {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.28s var(--ease-spring);
+}
+.scrubber-flow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 65%;
+  transform: translateX(-115%);
+  will-change: transform, opacity;
+  pointer-events: none;
+}
+.scrubber-flow::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  pointer-events: none;
+}
+.track-warm-max > .scrubber-flow {
+  opacity: 1;
+  background: linear-gradient(
+    90deg,
+    rgba(245, 165, 36, 0.02) 0%,
+    rgba(245, 165, 36, 0.065) 45%,
+    rgba(245, 165, 36, 0.145) 78%,
+    rgba(245, 165, 36, 0.085) 100%
+  );
+}
+.track-warm-max > .scrubber-flow::before {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(245, 165, 36, 0.04) 20%,
+    rgba(245, 185, 76, 0.20) 52%,
+    rgba(255, 224, 158, 0.28) 68%,
+    rgba(245, 165, 36, 0.08) 86%,
+    transparent 100%
+  );
+  animation: scrubberWaveSweep 3.2s linear infinite;
+}
+.track-warm-max > .scrubber-flow::after {
+  background: linear-gradient(
+    90deg,
+    transparent 4%,
+    rgba(245, 165, 36, 0.22) 48%,
+    rgba(255, 216, 140, 0.50) 76%,
+    rgba(245, 165, 36, 0.20) 96%,
+    transparent 100%
+  );
+}
+.track-warm-ultra > .scrubber-flow {
+  opacity: 1;
+  background:
+    radial-gradient(rgba(183, 139, 250, 0.22) 0.85px, transparent 0.85px) 0 0 / 8px 8px,
+    linear-gradient(
+      90deg,
+      rgba(183, 139, 250, 0.03) 0%,
+      rgba(183, 139, 250, 0.08) 42%,
+      rgba(183, 139, 250, 0.16) 78%,
+      rgba(218, 200, 255, 0.20) 100%
+    );
+}
+.track-warm-ultra > .scrubber-flow::before {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(183, 139, 250, 0.05) 18%,
+    rgba(183, 139, 250, 0.24) 48%,
+    rgba(235, 226, 255, 0.34) 66%,
+    rgba(183, 139, 250, 0.10) 86%,
+    transparent 100%
+  );
+  animation: scrubberWaveSweep 2.8s linear infinite;
+}
+.track-warm-ultra > .scrubber-flow::after {
+  background: linear-gradient(
+    90deg,
+    transparent 4%,
+    rgba(183, 139, 250, 0.26) 44%,
+    rgba(238, 228, 255, 0.58) 88%,
+    rgba(183, 139, 250, 0.28) 100%
+  );
+}
+
+/* Layer 1b: Instant Ignition Ripple Expanding Outward from --ignite-x */
+.scrubber-ignition {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+}
+.scrubber-ignition::before {
+  content: "";
+  position: absolute;
+  top: -35%;
+  bottom: -35%;
+  left: var(--ignite-x, 75%);
+  width: 200%;
+  margin-left: -100%;
+  opacity: 0;
+  transform: scaleX(0.06);
+  transform-origin: 50% 50%;
+  will-change: transform, opacity;
+  pointer-events: none;
+}
+.row-igniting-max > .scrubber-ignition::before {
+  background: radial-gradient(
+    ellipse 50% 90% at 50% 50%,
+    rgba(255, 224, 152, 0.56) 0%,
+    rgba(245, 165, 36, 0.34) 36%,
+    rgba(245, 165, 36, 0.14) 68%,
+    transparent 100%
+  );
+  animation: scrubberIgniteRipple 620ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.row-igniting-ultra > .scrubber-ignition::before {
+  background: radial-gradient(
+    ellipse 50% 90% at 50% 50%,
+    rgba(244, 238, 255, 0.62) 0%,
+    rgba(183, 139, 250, 0.40) 34%,
+    rgba(183, 139, 250, 0.16) 68%,
+    transparent 100%
+  );
+  animation: scrubberIgniteRipple 620ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Layer 2: Spring-Gliding Thumb + Drifting Micro-Dot Lattice */
 .scrubber-thumb {
   position: absolute;
   top: 3px;
   bottom: 3px;
   left: 3px;
+  z-index: 2;
   border-radius: 9px;
   background: rgba(255, 255, 255, 0.15);
   border: 1px solid rgba(255, 255, 255, 0.22);
-  transition: transform 0.22s var(--ease-spring), background-color 0.2s ease, border-color 0.2s ease;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  transition: transform 0.26s var(--ease-spring), background-color 0.28s var(--ease-spring), border-color 0.28s var(--ease-spring), box-shadow 0.28s var(--ease-spring);
   pointer-events: none;
   overflow: hidden;
+  will-change: transform;
+}
+.scrubber-thumb::before {
+  content: "";
+  position: absolute;
+  inset: -14px;
+  opacity: 0;
+  background-size: 7px 7px;
+  pointer-events: none;
+  will-change: transform;
+  transition: opacity 0.28s var(--ease-spring);
+}
+.scrubber-thumb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.28s var(--ease-spring);
 }
 .scrubber-thumb.warm-max {
   background: rgba(245, 165, 36, 0.22);
-  border-color: rgba(245, 165, 36, 0.50);
-  background-image: radial-gradient(rgba(245,165,36,0.55) 1px, transparent 1px);
-  background-size: 7px 7px;
+  border-color: rgba(245, 165, 36, 0.56);
+  box-shadow: inset 0 1px 0 rgba(255, 232, 178, 0.48), 0 0 12px rgba(245, 165, 36, 0.24);
+}
+.scrubber-thumb.warm-max::before {
+  opacity: 1;
+  background-image: radial-gradient(rgba(255, 214, 130, 0.56) 1px, transparent 1px);
+  animation: scrubberDotDrift 4.8s linear infinite;
+}
+.scrubber-thumb.warm-max::after {
+  opacity: 1;
+  background: linear-gradient(180deg, rgba(255, 234, 186, 0.16) 0%, transparent 52%);
 }
 .scrubber-thumb.warm-ultra {
-  background: rgba(183, 139, 250, 0.22);
-  border-color: rgba(183, 139, 250, 0.52);
-  background-image: radial-gradient(rgba(183,139,250,0.6) 1px, transparent 1px);
-  background-size: 7px 7px;
+  background: rgba(183, 139, 250, 0.24);
+  border-color: rgba(183, 139, 250, 0.60);
+  box-shadow: inset 0 1px 0 rgba(240, 230, 255, 0.56), inset 0 -1px 0 rgba(183, 139, 250, 0.20), 0 0 14px rgba(183, 139, 250, 0.30);
 }
+.scrubber-thumb.warm-ultra::before {
+  opacity: 1;
+  background-image: radial-gradient(rgba(222, 204, 255, 0.64) 1px, transparent 1px);
+  animation: scrubberDotDrift 4.0s linear infinite;
+}
+.scrubber-thumb.warm-ultra::after {
+  opacity: 1;
+  background: linear-gradient(145deg, rgba(240, 232, 255, 0.22) 0%, rgba(183, 139, 250, 0.04) 48%, transparent 100%);
+}
+
+/* Layer 3: Interactive Effort Stops + Staggered Propagation Micro-Pulse */
 .scrubber-stop {
   position: relative;
-  z-index: 2;
+  z-index: 3;
   flex: 1;
   height: 100%;
   display: flex;
@@ -4990,13 +5279,99 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   font-size: 11px;
   font-weight: 550;
   color: var(--text-muted);
+  transition: color 0.26s var(--ease-spring), text-shadow 0.26s var(--ease-spring);
+}
+.scrubber-stop-lbl {
+  display: inline-block;
+  transform-origin: center;
+  will-change: transform;
+}
+.scrubber-track.track-warm-max .scrubber-stop:not(.active) {
+  color: rgba(245, 198, 120, 0.62);
+}
+.scrubber-track.track-warm-ultra .scrubber-stop:not(.active) {
+  color: rgba(206, 184, 255, 0.64);
 }
 .scrubber-stop.active {
   color: #FFFFFF;
   font-weight: 650;
 }
-.scrubber-stop.active.warm-max { color: var(--amber); }
-.scrubber-stop.active.warm-ultra { color: var(--ultra); }
+.scrubber-stop.active.warm-max {
+  color: #FFD07A;
+  text-shadow: 0 0 10px rgba(245, 165, 36, 0.45);
+}
+.scrubber-stop.active.warm-ultra {
+  color: #DFC8FF;
+  text-shadow: 0 0 12px rgba(183, 139, 250, 0.55);
+}
+.row-igniting-max .scrubber-stop-lbl {
+  animation: scrubberStopPulseMax 440ms var(--ease-spring) var(--stop-delay, 0ms) 1 both;
+}
+.row-igniting-ultra .scrubber-stop-lbl {
+  animation: scrubberStopPulseUltra 440ms var(--ease-spring) var(--stop-delay, 0ms) 1 both;
+}
+
+@keyframes scrubberWaveSweep {
+  0% {
+    transform: translateX(-115%);
+    opacity: 0.25;
+  }
+  18% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(270%);
+    opacity: 0.25;
+  }
+}
+@keyframes scrubberIgniteRipple {
+  0% {
+    transform: scaleX(0.06);
+    opacity: 0.92;
+  }
+  30% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: scaleX(1.14);
+    opacity: 0;
+  }
+}
+@keyframes scrubberDotDrift {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(14px, -7px, 0);
+  }
+}
+@keyframes scrubberStopPulseMax {
+  0% {
+    transform: scale(1);
+  }
+  38% {
+    transform: scale(1.085);
+    color: #FFE0A3;
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+@keyframes scrubberStopPulseUltra {
+  0% {
+    transform: scale(1);
+  }
+  38% {
+    transform: scale(1.095);
+    color: #EFE4FF;
+  }
+  100% {
+    transform: scale(1);
+  }
+}
 
 /* 4-Mode Access Bar */
 .access-bar {
@@ -6880,6 +7255,11 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       .map((id) => MODEL_CATALOG.find((m) => m.id === id))
       .filter(Boolean);
 
+    const qmtEfforts = activeMod.efforts;
+    const qmtEffIdx = Math.max(0, qmtEfforts.indexOf(state.effort));
+    const qmtCurEff = EFFORT_LABELS[qmtEfforts[qmtEffIdx]] || EFFORT_LABELS.high;
+    const qmtIgniteX = ((qmtEffIdx + 0.5) / Math.max(1, qmtEfforts.length)) * 100;
+
     return `
       <div class="quick-model-tray" id="quickModelTray" role="dialog" aria-label="Quick model switch">
         <div class="qmt-header">
@@ -6909,14 +7289,20 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
           }).join("")}
         </div>
         <div class="qmt-effort-section">
-          <span class="qmt-effort-label">Reasoning effort</span>
-          <div class="qmt-effort-row" role="radiogroup" aria-label="Reasoning effort">
-            ${activeMod.efforts.map((ev) => {
+          <div class="qmt-effort-head">
+            <span class="qmt-effort-label">Reasoning effort</span>
+            <span id="qmtEffortReadout" class="qmt-effort-readout ${qmtCurEff.warm ? "warm-" + qmtCurEff.warm : ""}">${escapeHtml(qmtCurEff.full)}</span>
+          </div>
+          <div id="quickEffortRow" class="qmt-effort-row ${qmtCurEff.warm === "max" ? "track-warm-max" : qmtCurEff.warm === "ultra" ? "track-warm-ultra" : ""}" data-efforts="${qmtEfforts.join(",")}" style="--ignite-x:${qmtIgniteX.toFixed(2)}%" role="radiogroup" aria-label="Reasoning effort">
+            <div class="scrubber-flow" aria-hidden="true"></div>
+            <div class="scrubber-ignition" aria-hidden="true"></div>
+            ${qmtEfforts.map((ev, idx) => {
               const meta = EFFORT_LABELS[ev] || { short: ev, full: ev, warm: null };
-              const active = state.effort === ev;
+              const active = idx === qmtEffIdx;
+              const dist = Math.abs(idx - qmtEffIdx);
               return `
-                <button type="button" class="qmt-effort-chip pressable ${active ? "active" : ""} ${meta.warm ? "warm-" + meta.warm : ""}" data-action="quick-set-effort" data-effort="${ev}">
-                  ${escapeHtml(meta.short)}
+                <button type="button" class="qmt-effort-chip pressable ${active ? "active" : ""} ${meta.warm ? "warm-" + meta.warm : ""}" data-action="quick-set-effort" data-effort="${ev}" data-idx="${idx}" data-dist="${dist}" style="--stop-delay:${dist * 35}ms" aria-pressed="${active}">
+                  <span class="scrubber-stop-lbl">${escapeHtml(meta.short)}</span>
                 </button>
               `;
             }).join("")}
@@ -8592,8 +8978,8 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     const efforts = mod.efforts;
     const effIdx = Math.max(0, efforts.indexOf(state.effort));
     const curEff = EFFORT_LABELS[efforts[effIdx]] || EFFORT_LABELS.high;
-    const thumbWidthPct = 100 / efforts.length;
     const thumbX = effIdx * 100;
+    const igniteX = ((effIdx + 0.5) / Math.max(1, efforts.length)) * 100;
 
     const tabs = [
       { id: "saved", label: "Saved", isStar: true },
@@ -8667,18 +9053,21 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
                 <div class="scrubber-head">
                   <span style="color:var(--text-muted);font-weight:600">Reasoning Effort</span>
                   <div style="display:flex;align-items:center;gap:6px">
-                    ${state.effortWhisper ? `<span class="scrubber-whisper">${escapeHtml(state.effortWhisper)}</span>` : ""}
-                    <span style="font-weight:650;color:${curEff.warm === "ultra" ? "var(--ultra)" : curEff.warm === "max" ? "var(--amber)" : "#FFFFFF"}">${curEff.full}</span>
+                    <span id="effortWhisperBadge" class="scrubber-whisper" style="${state.effortWhisper ? "" : "display:none"}">${state.effortWhisper ? escapeHtml(state.effortWhisper) : ""}</span>
+                    <span id="effortReadoutValue" class="scrubber-readout ${curEff.warm ? "warm-" + curEff.warm : ""}">${curEff.full}</span>
                   </div>
                 </div>
-                <div class="scrubber-track" id="effortScrubberTrack" data-efforts="${efforts.join(",")}">
+                <div class="scrubber-track ${curEff.warm === "max" ? "track-warm-max" : curEff.warm === "ultra" ? "track-warm-ultra" : ""}" id="effortScrubberTrack" data-efforts="${efforts.join(",")}" style="--ignite-x:${igniteX.toFixed(2)}%">
+                  <div class="scrubber-flow" aria-hidden="true"></div>
+                  <div class="scrubber-ignition" aria-hidden="true"></div>
                   <div class="scrubber-thumb ${curEff.warm ? "warm-" + curEff.warm : ""}" style="width:calc((100% - 6px) / ${efforts.length});transform:translateX(${thumbX}%)"></div>
                   ${efforts.map((ev, idx) => {
                     const meta = EFFORT_LABELS[ev];
                     const active = idx === effIdx;
+                    const dist = Math.abs(idx - effIdx);
                     return `
-                      <button type="button" class="scrubber-stop ${active ? "active" : ""} ${meta.warm ? "warm-" + meta.warm : ""}" data-action="set-effort" data-effort="${ev}">
-                        ${meta.short}
+                      <button type="button" class="scrubber-stop ${active ? "active" : ""} ${meta.warm ? "warm-" + meta.warm : ""}" data-action="set-effort" data-effort="${ev}" data-idx="${idx}" data-dist="${dist}" style="--stop-delay:${dist * 35}ms" aria-pressed="${active}">
+                        <span class="scrubber-stop-lbl">${meta.short}</span>
                       </button>
                     `;
                   }).join("")}
@@ -9283,31 +9672,177 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   /* ========================================================================
      10. EVENT DELEGATION (DEVICE + WORKBENCH + SCRUBBER POINTER DRAG)
      ======================================================================== */
+  let sheetBackdropDown = false;
+  let drawerBackdropDown = false;
+  let backdropResetTimer = null;
+  const effortIgniteTimers = new WeakMap();
+
+  function triggerRowIgnition(trackEl, warm) {
+    if (!trackEl) return;
+    const prevTimer = effortIgniteTimers.get(trackEl);
+    if (prevTimer) clearTimeout(prevTimer);
+    trackEl.classList.remove("row-igniting-max", "row-igniting-ultra");
+    if (warm !== "max" && warm !== "ultra") {
+      effortIgniteTimers.delete(trackEl);
+      return;
+    }
+    void trackEl.offsetWidth;
+    const cls = warm === "max" ? "row-igniting-max" : "row-igniting-ultra";
+    trackEl.classList.add(cls);
+    const tid = setTimeout(() => {
+      trackEl.classList.remove("row-igniting-max", "row-igniting-ultra");
+      effortIgniteTimers.delete(trackEl);
+    }, 880);
+    effortIgniteTimers.set(trackEl, tid);
+  }
+
+  function syncEffortInPlace(nextEff, { fromQuickTray = false, triggerIgnition = true } = {}) {
+    if (!nextEff) return;
+    const mod = currentModel();
+    if (!mod.efforts.includes(nextEff)) return;
+    const prevEff = state.effort;
+    const hadWhisper = Boolean(state.effortWhisper);
+    if (nextEff === prevEff && !hadWhisper) return;
+
+    state.effort = nextEff;
+    state.effortWhisper = null;
+
+    const efforts = mod.efforts;
+    const effIdx = Math.max(0, efforts.indexOf(nextEff));
+    const curEff = EFFORT_LABELS[efforts[effIdx]] || EFFORT_LABELS.high;
+    const warm = curEff.warm || null;
+    const igniteX = ((effIdx + 0.5) / Math.max(1, efforts.length)) * 100;
+    const shouldIgnite = triggerIgnition && nextEff !== prevEff && (warm === "max" || warm === "ultra");
+
+    // 1. Update Model Command Deck scrubber directly in-place (preserving DOM identity)
+    const deckTrack = document.getElementById("effortScrubberTrack");
+    if (deckTrack) {
+      deckTrack.style.setProperty("--ignite-x", `${igniteX.toFixed(2)}%`);
+      deckTrack.classList.toggle("track-warm-max", warm === "max");
+      deckTrack.classList.toggle("track-warm-ultra", warm === "ultra");
+
+      const thumb = deckTrack.querySelector(".scrubber-thumb");
+      if (thumb) {
+        thumb.style.width = `calc((100% - 6px) / ${efforts.length})`;
+        thumb.style.transform = `translateX(${effIdx * 100}%)`;
+        thumb.classList.toggle("warm-max", warm === "max");
+        thumb.classList.toggle("warm-ultra", warm === "ultra");
+      }
+
+      deckTrack.querySelectorAll(".scrubber-stop").forEach((btn, idx) => {
+        const isActive = idx === effIdx;
+        const dist = Math.abs(idx - effIdx);
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", String(isActive));
+        btn.setAttribute("data-dist", String(dist));
+        btn.style.setProperty("--stop-delay", `${dist * 35}ms`);
+      });
+
+      const readout = document.getElementById("effortReadoutValue");
+      if (readout) {
+        readout.textContent = curEff.full;
+        readout.classList.toggle("warm-max", warm === "max");
+        readout.classList.toggle("warm-ultra", warm === "ultra");
+      }
+
+      const whisper = document.getElementById("effortWhisperBadge");
+      if (whisper) {
+        whisper.textContent = "";
+        whisper.style.display = "none";
+      }
+
+      if (shouldIgnite) {
+        triggerRowIgnition(deckTrack, warm);
+      } else if (!warm) {
+        triggerRowIgnition(deckTrack, null);
+      }
+    }
+
+    // 2. Update QuickModelTray effort row directly in-place (keeps QuickModelTray open smoothly)
+    const quickRow = document.getElementById("quickEffortRow");
+    if (quickRow) {
+      quickRow.style.setProperty("--ignite-x", `${igniteX.toFixed(2)}%`);
+      quickRow.classList.toggle("track-warm-max", warm === "max");
+      quickRow.classList.toggle("track-warm-ultra", warm === "ultra");
+
+      quickRow.querySelectorAll(".qmt-effort-chip").forEach((btn, idx) => {
+        const isActive = idx === effIdx;
+        const dist = Math.abs(idx - effIdx);
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", String(isActive));
+        btn.setAttribute("data-dist", String(dist));
+        btn.style.setProperty("--stop-delay", `${dist * 35}ms`);
+      });
+
+      const qmtReadout = document.getElementById("qmtEffortReadout");
+      if (qmtReadout) {
+        qmtReadout.textContent = curEff.full;
+        qmtReadout.classList.toggle("warm-max", warm === "max");
+        qmtReadout.classList.toggle("warm-ultra", warm === "ultra");
+      }
+
+      if (shouldIgnite) {
+        triggerRowIgnition(quickRow, warm);
+      } else if (!warm) {
+        triggerRowIgnition(quickRow, null);
+      }
+    }
+
+    // 3. Keep underlying Composer pill & Workbench live in sync
+    if (fromQuickTray) {
+      document.querySelectorAll('[data-action="cycle-effort-quick"]').forEach((pill) => {
+        pill.classList.toggle("warm-max", warm === "max");
+        pill.classList.toggle("warm-ultra", warm === "ultra");
+        const span = pill.querySelector("span");
+        if (span) span.textContent = curEff.full;
+      });
+      renderWorkbench();
+    } else {
+      renderContentPane();
+      renderWorkbench();
+    }
+  }
+
   document.addEventListener("click", (e) => {
     // Workbench screen buttons
     const wbScreenBtn = e.target.closest("[data-wb-screen]");
     if (wbScreenBtn) {
+      sheetBackdropDown = false;
+      drawerBackdropDown = false;
       navigateTo(wbScreenBtn.getAttribute("data-wb-screen"));
       return;
     }
 
-    // Close drawer backdrop
+    // Close drawer backdrop ONLY when pointerdown originated directly on drawerBackdrop
     if (e.target.id === "drawerBackdrop") {
-      state.drawerOpen = false;
-      state.popover = null;
-      renderAll();
+      const allowClose = drawerBackdropDown;
+      drawerBackdropDown = false;
+      sheetBackdropDown = false;
+      if (allowClose) {
+        state.drawerOpen = false;
+        state.popover = null;
+        renderAll();
+      }
       return;
     }
 
-    // Close sheet backdrop when clicking outside sheet panel
+    // Close sheet backdrop ONLY when pointerdown originated directly on sheetBackdrop
     if (e.target.id === "sheetBackdrop") {
-      state.activeSheet = null;
-      state.usageDeckOpen = false;
-      state.modelSearchOpen = false;
-      state.modelSearchQuery = "";
-      renderAll();
+      const allowClose = sheetBackdropDown;
+      sheetBackdropDown = false;
+      drawerBackdropDown = false;
+      if (allowClose) {
+        state.activeSheet = null;
+        state.usageDeckOpen = false;
+        state.modelSearchOpen = false;
+        state.modelSearchQuery = "";
+        renderAll();
+      }
       return;
     }
+
+    sheetBackdropDown = false;
+    drawerBackdropDown = false;
 
     // Close /btw floating sheet when clicking outside panel
     if (e.target.id === "btwBackdrop") {
@@ -9901,9 +10436,7 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
         renderAll();
         break;
       case "set-effort":
-        state.effort = actEl.getAttribute("data-effort");
-        state.effortWhisper = null;
-        renderAll();
+        syncEffortInPlace(actEl.getAttribute("data-effort"));
         break;
       case "set-access":
         state.accessMode = actEl.getAttribute("data-access");
@@ -10107,10 +10640,8 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
       case "quick-set-effort": {
         const eff = actEl.getAttribute("data-effort");
         if (eff) {
-          state.effort = eff;
-          state.effortWhisper = null;
+          syncEffortInPlace(eff, { fromQuickTray: true });
           showToast(`Effort: ${EFFORT_LABELS[eff]?.full || eff}`);
-          renderAll();
         }
         break;
       }
@@ -10142,8 +10673,9 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     }, 10);
   }
 
-  // Tactile pointer drag on Effort Scrubber inside Model Command Deck
+  // Tactile pointer drag on Effort Scrubber (Model Command Deck + QuickModelTray) + Backdrop Guard
   let scrubbingTrack = null;
+  let scrubbingQuickTray = false;
   function updateScrubFromEvent(clientX) {
     if (!scrubbingTrack) return;
     const rect = scrubbingTrack.getBoundingClientRect();
@@ -10153,16 +10685,21 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
     const idx = Math.min(efforts.length - 1, Math.floor((rel / rect.width) * efforts.length));
     const nextEff = efforts[idx];
     if (nextEff && nextEff !== state.effort) {
-      state.effort = nextEff;
-      state.effortWhisper = null;
-      renderAll();
-      scrubbingTrack = document.getElementById("effortScrubberTrack");
+      syncEffortInPlace(nextEff, { fromQuickTray: scrubbingQuickTray });
     }
   }
   document.addEventListener("pointerdown", (e) => {
-    const track = e.target.closest("#effortScrubberTrack");
+    if (backdropResetTimer) {
+      clearTimeout(backdropResetTimer);
+      backdropResetTimer = null;
+    }
+    sheetBackdropDown = e.target.id === "sheetBackdrop";
+    drawerBackdropDown = e.target.id === "drawerBackdrop";
+
+    const track = e.target.closest("#effortScrubberTrack, #quickEffortRow");
     if (track) {
       scrubbingTrack = track;
+      scrubbingQuickTray = track.id === "quickEffortRow";
       updateScrubFromEvent(e.clientX);
     }
   });
@@ -10171,6 +10708,23 @@ html[data-viewport="ipad"] .agents-floating-panel.above-transcript-composer {
   });
   document.addEventListener("pointerup", () => {
     scrubbingTrack = null;
+    scrubbingQuickTray = false;
+    if (backdropResetTimer) clearTimeout(backdropResetTimer);
+    backdropResetTimer = setTimeout(() => {
+      sheetBackdropDown = false;
+      drawerBackdropDown = false;
+      backdropResetTimer = null;
+    }, 0);
+  });
+  document.addEventListener("pointercancel", () => {
+    scrubbingTrack = null;
+    scrubbingQuickTray = false;
+    if (backdropResetTimer) {
+      clearTimeout(backdropResetTimer);
+      backdropResetTimer = null;
+    }
+    sheetBackdropDown = false;
+    drawerBackdropDown = false;
   });
 
   /* ========================================================================
