@@ -13,6 +13,28 @@ const EMERALD: u32 = 0x34d399;
 const ROSE: u32 = 0xf87171;
 const LEAD_TINT: u32 = 0xa78bfa;
 
+// Icon sizing and alignment grid shared across all Activity card row variants.
+const TITLE_ICON_SIZE: f32 = 16.;
+const TITLE_ICON_GAP: f32 = 8.;
+const TITLE_CONTENT_INDENT: f32 = TITLE_ICON_SIZE + TITLE_ICON_GAP;
+const META_ICON_SIZE: f32 = 16.;
+const SECONDARY_LINE_HEIGHT: f32 = 16.;
+const STATUS_ICON_SIZE: f32 = 14.;
+const DONE_CHECK_ICON_SIZE: f32 = 13.;
+const SUB_PROVIDER_ICON_SIZE: f32 = 14.;
+const SUB_STATUS_ICON_SIZE: f32 = 12.;
+const SUB_ROW_LINE_HEIGHT: f32 = 16.;
+const PILL_ALERT_ICON_SIZE: f32 = 11.;
+const PILL_CHEVRON_ICON_SIZE: f32 = 10.;
+/// Aligns `rail_branch_at`'s 6px vertical spine under the 16px title icon center
+/// (`px_2()` = 8px + 16/2 = 16px; `10 + 6 = 16px`).
+const TREE_RAIL_OFFSET_X: f32 = 10.;
+/// `rail_branch_at`'s horizontal arm sits at `y = 6 + offset + 8 = 14 + offset`
+/// (`tool-branch.svg` terminates at `y = 8`). Sub-agent rows render `24px` tall
+/// (`py(3.5)` rounded to 4px + `16px` line height), so `14 + (-2) = 12` centers
+/// the curve on the 14px provider mark (matching `rails.rs`: `2 + 28/2 = 16 = 14 + 2`).
+const TREE_RAIL_BRANCH_OFFSET_Y: f32 = -2.;
+
 pub(super) struct LiveAgent {
     pub(super) id: i64,
     pub(super) cwd: String,
@@ -1049,7 +1071,7 @@ impl Shell {
         let show_approval_line = lead.needs_approval || (has_approval && !expanded);
 
         let status: AnyElement = if show_approval_line {
-            icon("alert-circle", 12.)
+            icon("alert-circle", STATUS_ICON_SIZE)
                 .text_color(rgb(AMBER))
                 .into_any_element()
         } else if lead_is_working {
@@ -1066,7 +1088,7 @@ impl Shell {
                 })
                 .clone();
             div()
-                .size(px(12.))
+                .size(px(STATUS_ICON_SIZE))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -1075,7 +1097,7 @@ impl Shell {
                 .into_any_element()
         } else {
             div()
-                .size(px(12.))
+                .size(px(STATUS_ICON_SIZE))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -1133,7 +1155,7 @@ impl Shell {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
                 .when(has_approval, |d| {
-                    d.child(icon("alert-circle", 10.).text_color(fg))
+                    d.child(icon("alert-circle", PILL_ALERT_ICON_SIZE).text_color(fg))
                 })
                 .child(format!("{active_subagents}/{total_subs}"))
                 .child(
@@ -1143,7 +1165,7 @@ impl Shell {
                         } else {
                             "chevron-down"
                         },
-                        9.,
+                        PILL_CHEVRON_ICON_SIZE,
                     )
                     .text_color(fg),
                 )
@@ -1187,14 +1209,15 @@ impl Shell {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(TITLE_ICON_GAP))
                     .child(
-                        icon("share", 13.)
+                        icon("share", TITLE_ICON_SIZE)
                             .flex_shrink_0()
                             .text_color(rgb(LEAD_TINT)),
                     )
                     .child(
                         div()
+                            .debug_selector(move || format!("live-agent-title-{id}"))
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -1209,13 +1232,13 @@ impl Shell {
             .child(
                 div()
                     .mt_1()
-                    .pl(px(19.))
+                    .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .text_size(px(11.))
-                    .line_height(px(14.))
+                    .line_height(px(SECONDARY_LINE_HEIGHT))
                     .text_color(if show_approval_line {
                         rgb(AMBER).into()
                     } else {
@@ -1227,16 +1250,21 @@ impl Shell {
             .child(
                 div()
                     .mt_1()
-                    .pl(px(19.))
+                    .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .text_size(px(11.))
-                    .line_height(px(14.))
+                    .line_height(px(SECONDARY_LINE_HEIGHT))
                     .text_color(content(0.45))
-                    .child(self.project_mark(&lead.cwd, 7.))
-                    .child(provider_icon(&lead.provider, 11.))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("live-agent-meta-mark-{id}"))
+                            .flex_shrink_0()
+                            .child(self.project_mark(&lead.cwd, META_ICON_SIZE)),
+                    )
+                    .child(provider_icon(&lead.provider, META_ICON_SIZE))
                     .child(div().flex_1().min_w_0().truncate().child(project))
                     .children(elapsed.map(|elapsed| div().flex_shrink_0().child(elapsed))),
             )
@@ -1251,7 +1279,7 @@ impl Shell {
             .when(!sub_rows.is_empty(), |d| {
                 d.child(
                     div()
-                        .ml(px(7.))
+                        .ml(px(TREE_RAIL_OFFSET_X))
                         .pb(px(3.))
                         .flex()
                         .flex_col()
@@ -1283,7 +1311,7 @@ impl Shell {
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(AMBER))
-                .child(icon("alert-circle", 10.).text_color(rgb(AMBER)))
+                .child(icon("alert-circle", SUB_STATUS_ICON_SIZE).text_color(rgb(AMBER)))
                 .child("Approval")
                 .into_any_element(),
             WorkingSubStatus::Running { started_at } => {
@@ -1313,7 +1341,7 @@ impl Shell {
                 .gap(px(3.))
                 .text_size(px(10.5))
                 .text_color(rgb(EMERALD))
-                .child(icon("check", 10.).text_color(rgb(EMERALD)))
+                .child(icon("check", SUB_STATUS_ICON_SIZE).text_color(rgb(EMERALD)))
                 .child("Done")
                 .into_any_element(),
             WorkingSubStatus::Failed => div()
@@ -1323,7 +1351,7 @@ impl Shell {
                 .gap(px(3.))
                 .text_size(px(10.5))
                 .text_color(rgb(ROSE))
-                .child(icon("circle-x", 10.).text_color(rgb(ROSE)))
+                .child(icon("circle-x", SUB_STATUS_ICON_SIZE).text_color(rgb(ROSE)))
                 .child("Failed")
                 .into_any_element(),
             WorkingSubStatus::Stopped => div()
@@ -1362,7 +1390,7 @@ impl Shell {
             .when(!selected && sid.is_some(), |d| {
                 d.hover(|s| s.bg(content(0.08)))
             })
-            .child(provider_icon(&sub.provider, 11.))
+            .child(provider_icon(&sub.provider, SUB_PROVIDER_ICON_SIZE))
             .child(
                 div()
                     .flex_1()
@@ -1370,7 +1398,7 @@ impl Shell {
                     .truncate()
                     .font_family(crate::fonts::mono())
                     .text_size(px(11.))
-                    .line_height(px(15.))
+                    .line_height(px(SUB_ROW_LINE_HEIGHT))
                     .text_color(content(0.85))
                     .child(format!("@{}", sub.handle)),
             )
@@ -1384,7 +1412,11 @@ impl Shell {
         div()
             .relative()
             .pl(px(18.))
-            .child(crate::activity::rail_branch_at(last, true, 1.))
+            .child(crate::activity::rail_branch_at(
+                last,
+                true,
+                TREE_RAIL_BRANCH_OFFSET_Y,
+            ))
             .child(row)
             .into_any()
     }
@@ -1689,7 +1721,7 @@ impl Shell {
                         } else {
                             "chevron-down"
                         },
-                        9.,
+                        PILL_CHEVRON_ICON_SIZE,
                     )
                     .text_color(fg),
                 )
@@ -1736,14 +1768,15 @@ impl Shell {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(TITLE_ICON_GAP))
                     .child(
-                        icon("share", 13.)
+                        icon("share", TITLE_ICON_SIZE)
                             .flex_shrink_0()
                             .text_color(rgb(LEAD_TINT)),
                     )
                     .child(
                         div()
+                            .debug_selector(move || format!("done-agent-title-{id}"))
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -1777,15 +1810,20 @@ impl Shell {
             .child(
                 div()
                     .mt_1()
-                    .pl(px(19.))
+                    .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .text_size(px(11.))
-                    .line_height(px(14.))
+                    .line_height(px(SECONDARY_LINE_HEIGHT))
                     .text_color(content(0.45))
-                    .child(self.project_mark(&lead.cwd, 7.))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("done-agent-meta-mark-{id}"))
+                            .flex_shrink_0()
+                            .child(self.project_mark(&lead.cwd, META_ICON_SIZE)),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(project))
                     .children(pill),
             )
@@ -1800,7 +1838,7 @@ impl Shell {
             .when(!sub_rows.is_empty(), |d| {
                 d.child(
                     div()
-                        .ml(px(7.))
+                        .ml(px(TREE_RAIL_OFFSET_X))
                         .pb(px(3.))
                         .flex()
                         .flex_col()
@@ -1831,7 +1869,7 @@ impl Shell {
                 .gap(px(3.))
                 .text_size(px(10.5))
                 .text_color(rgb(ROSE))
-                .child(icon("circle-x", 10.).text_color(rgb(ROSE)))
+                .child(icon("circle-x", SUB_STATUS_ICON_SIZE).text_color(rgb(ROSE)))
                 .child("Failed")
                 .into_any_element()
         } else if sub.stopped {
@@ -1853,7 +1891,7 @@ impl Shell {
                 .gap(px(3.))
                 .text_size(px(10.5))
                 .text_color(rgb(EMERALD))
-                .child(icon("check", 10.).text_color(rgb(EMERALD)))
+                .child(icon("check", SUB_STATUS_ICON_SIZE).text_color(rgb(EMERALD)))
                 .child(text)
                 .into_any_element()
         };
@@ -1884,7 +1922,7 @@ impl Shell {
                     if archived { s.opacity(1.) } else { s }
                 })
             })
-            .child(provider_icon(&sub.provider, 11.))
+            .child(provider_icon(&sub.provider, SUB_PROVIDER_ICON_SIZE))
             .child(
                 div()
                     .flex_1()
@@ -1892,7 +1930,7 @@ impl Shell {
                     .truncate()
                     .font_family(crate::fonts::mono())
                     .text_size(px(11.))
-                    .line_height(px(15.))
+                    .line_height(px(SUB_ROW_LINE_HEIGHT))
                     .font_weight(if sub.unseen {
                         FontWeight::SEMIBOLD
                     } else {
@@ -1920,7 +1958,11 @@ impl Shell {
         div()
             .relative()
             .pl(px(18.))
-            .child(crate::activity::rail_branch_at(last, true, 1.))
+            .child(crate::activity::rail_branch_at(
+                last,
+                true,
+                TREE_RAIL_BRANCH_OFFSET_Y,
+            ))
             .child(row)
             .into_any()
     }
@@ -1983,10 +2025,16 @@ impl Shell {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(self.project_mark(&agent.cwd, 8.))
+                    .gap(px(TITLE_ICON_GAP))
                     .child(
                         div()
+                            .debug_selector(move || format!("done-agent-title-mark-{id}"))
+                            .flex_shrink_0()
+                            .child(self.project_mark(&agent.cwd, TITLE_ICON_SIZE)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("done-agent-title-{id}"))
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -2033,15 +2081,20 @@ impl Shell {
             .child(
                 div()
                     .mt_1()
-                    .pl_4()
+                    .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .text_size(px(11.))
-                    .line_height(px(14.))
+                    .line_height(px(SECONDARY_LINE_HEIGHT))
                     .text_color(content(0.45))
-                    .child(provider_icon(&agent.provider, 12.))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("done-agent-meta-mark-{id}"))
+                            .flex_shrink_0()
+                            .child(provider_icon(&agent.provider, META_ICON_SIZE)),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(subtitle))
                     .children(clock_pill.map(|clock| {
                         div()
@@ -2059,7 +2112,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(icon("check", 11.).text_color(rgb(EMERALD)))
+                            .child(icon("check", DONE_CHECK_ICON_SIZE).text_color(rgb(EMERALD)))
                             .child(duration)
                     })),
             )
@@ -2092,7 +2145,7 @@ impl Shell {
         let selected = self.selected_sessions.contains(&id)
             || (self.workspace.active == Some(id) && !self.mono_active(cx));
         let status: AnyElement = if agent.needs_approval {
-            icon("alert-circle", 12.)
+            icon("alert-circle", STATUS_ICON_SIZE)
                 .text_color(rgb(AMBER))
                 .into_any_element()
         } else {
@@ -2109,7 +2162,7 @@ impl Shell {
                 })
                 .clone();
             div()
-                .size(px(12.))
+                .size(px(STATUS_ICON_SIZE))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -2155,10 +2208,16 @@ impl Shell {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(self.project_mark(&agent.cwd, 8.))
+                    .gap(px(TITLE_ICON_GAP))
                     .child(
                         div()
+                            .debug_selector(move || format!("live-agent-title-mark-{id}"))
+                            .flex_shrink_0()
+                            .child(self.project_mark(&agent.cwd, TITLE_ICON_SIZE)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("live-agent-title-{id}"))
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -2185,13 +2244,13 @@ impl Shell {
             .child(
                 div()
                     .mt_1()
-                    .pl_4()
+                    .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .text_size(px(11.))
-                    .line_height(px(14.))
+                    .line_height(px(SECONDARY_LINE_HEIGHT))
                     .text_color(if agent.needs_approval {
                         rgb(AMBER).into()
                     } else {
@@ -2203,15 +2262,20 @@ impl Shell {
             .child(
                 div()
                     .mt_1()
-                    .pl_4()
+                    .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .text_size(px(11.))
-                    .line_height(px(14.))
+                    .line_height(px(SECONDARY_LINE_HEIGHT))
                     .text_color(content(0.45))
-                    .child(provider_icon(&agent.provider, 12.))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("live-agent-meta-mark-{id}"))
+                            .flex_shrink_0()
+                            .child(provider_icon(&agent.provider, META_ICON_SIZE)),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(subtitle))
                     .children(elapsed.map(|elapsed| div().flex_shrink_0().child(elapsed))),
             )
@@ -2540,6 +2604,211 @@ mod tests {
                 .debug_bounds(selector(format!("done-agent-{lead}")))
                 .is_some(),
             "Mark read keeps the 24h Done list intact"
+        );
+    }
+
+    #[gpui::test]
+    fn activity_card_icon_sizes_and_alignment_grid(cx: &mut TestAppContext) {
+        let (window, worker, lead) = super::super::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let now = monocode_core::time::now_ms();
+        let direct = window
+            .update(visual, |shell, _, cx| {
+                let summary = locked(&shell.store)
+                    .unwrap()
+                    .create("claude", &shell.workspace.project)
+                    .unwrap();
+                let id = summary.id;
+                shell.add(summary, cx);
+                shell.orchestration_summaries.insert(
+                    lead,
+                    Summary {
+                        live: true,
+                        tasks: vec![SummaryTask {
+                            session: Some(worker),
+                            name: "align-worker".into(),
+                            title: "Verify alignment".into(),
+                            provider: "codex".into(),
+                            model: None,
+                            status: "running".into(),
+                            outcome: None,
+                        }],
+                    },
+                );
+                shell.notify_sidebar(cx);
+                id
+            })
+            .unwrap();
+        set_updated_at(window, lead, now - 60_000, true, visual);
+        set_updated_at(window, worker, now - 60_000, true, visual);
+        set_updated_at(window, direct, now - 60_000, true, visual);
+
+        // Both a direct card and an orchestrator card are live in Working.
+        set_busy(window, direct, true, visual);
+        set_busy(window, worker, true, visual);
+
+        let direct_card = visual
+            .debug_bounds(selector(format!("live-agent-{direct}")))
+            .unwrap();
+        let lead_card = visual
+            .debug_bounds(selector(format!("live-agent-{lead}")))
+            .unwrap();
+        let direct_title_mark = visual
+            .debug_bounds(selector(format!("live-agent-title-mark-{direct}")))
+            .unwrap();
+        let direct_title = visual
+            .debug_bounds(selector(format!("live-agent-title-{direct}")))
+            .unwrap();
+        let lead_title = visual
+            .debug_bounds(selector(format!("live-agent-title-{lead}")))
+            .unwrap();
+        let direct_meta_mark = visual
+            .debug_bounds(selector(format!("live-agent-meta-mark-{direct}")))
+            .unwrap();
+        let lead_meta_mark = visual
+            .debug_bounds(selector(format!("live-agent-meta-mark-{lead}")))
+            .unwrap();
+        let working_sub = visual
+            .debug_bounds(selector(format!("live-subagent-{worker}")))
+            .unwrap();
+
+        assert_eq!(
+            direct_title_mark.size,
+            gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
+            "direct working card title project mark renders at 16x16"
+        );
+        assert_eq!(
+            direct_meta_mark.size,
+            gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
+            "direct working card provider icon renders at 16x16"
+        );
+        assert_eq!(
+            lead_meta_mark.size,
+            gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
+            "orchestrator working card meta project mark renders at 16x16"
+        );
+        assert_eq!(
+            direct_title.left(),
+            lead_title.left(),
+            "direct and orchestrator Working titles share the 24px alignment axis"
+        );
+        assert_eq!(
+            direct_title.left() - direct_card.left(),
+            px(8. + super::TITLE_CONTENT_INDENT),
+            "title starts at card px_2 (8px) + 16px icon + 8px gap"
+        );
+        assert_eq!(
+            direct_meta_mark.left(),
+            direct_title.left(),
+            "direct working secondary row stays flush under the title"
+        );
+        assert_eq!(
+            lead_meta_mark.left(),
+            lead_title.left(),
+            "orchestrator working secondary row stays flush under the title"
+        );
+        assert_eq!(
+            working_sub.left() - lead_card.left(),
+            px(super::TREE_RAIL_OFFSET_X + 18.),
+            "working sub-agent rail spine sits centered under the 16px share icon"
+        );
+        assert_eq!(
+            working_sub.size.height,
+            px(24.),
+            "working sub-agent row height matches rounded py(3.5) + 16px line height"
+        );
+        assert_eq!(
+            px(14. + super::TREE_RAIL_BRANCH_OFFSET_Y),
+            working_sub.size.height / 2.,
+            "rail branch arm meets the vertical midpoint of the working sub-agent row"
+        );
+
+        // Move both into Done and expand Done + orchestrator tree.
+        set_busy(window, direct, false, visual);
+        set_busy(window, worker, false, visual);
+        let done_toggle = visual.debug_bounds("sidebar-done-toggle").unwrap();
+        visual.simulate_click(done_toggle.center(), Default::default());
+        visual.run_until_parked();
+        let lead_toggle = visual
+            .debug_bounds(selector(format!("done-lead-toggle-{lead}")))
+            .unwrap();
+        visual.simulate_click(lead_toggle.center(), Default::default());
+        visual.run_until_parked();
+
+        let direct_done_card = visual
+            .debug_bounds(selector(format!("done-agent-{direct}")))
+            .unwrap();
+        let lead_done_card = visual
+            .debug_bounds(selector(format!("done-agent-{lead}")))
+            .unwrap();
+        let direct_done_title_mark = visual
+            .debug_bounds(selector(format!("done-agent-title-mark-{direct}")))
+            .unwrap();
+        let direct_done_title = visual
+            .debug_bounds(selector(format!("done-agent-title-{direct}")))
+            .unwrap();
+        let lead_done_title = visual
+            .debug_bounds(selector(format!("done-agent-title-{lead}")))
+            .unwrap();
+        let direct_done_meta_mark = visual
+            .debug_bounds(selector(format!("done-agent-meta-mark-{direct}")))
+            .unwrap();
+        let lead_done_meta_mark = visual
+            .debug_bounds(selector(format!("done-agent-meta-mark-{lead}")))
+            .unwrap();
+        let done_sub = visual
+            .debug_bounds(selector(format!("done-subagent-{worker}")))
+            .unwrap();
+
+        assert_eq!(
+            direct_done_title_mark.size,
+            gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
+            "direct done row title project mark renders at 16x16"
+        );
+        assert_eq!(
+            direct_done_meta_mark.size,
+            gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
+            "direct done row provider icon renders at 16x16"
+        );
+        assert_eq!(
+            lead_done_meta_mark.size,
+            gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
+            "orchestrator done row meta project mark renders at 16x16"
+        );
+        assert_eq!(
+            direct_done_title.left(),
+            lead_done_title.left(),
+            "direct and orchestrator Done titles share the 24px alignment axis"
+        );
+        assert_eq!(
+            direct_done_title.left() - direct_done_card.left(),
+            px(8. + super::TITLE_CONTENT_INDENT),
+            "done title starts at card px_2 (8px) + 16px icon + 8px gap"
+        );
+        assert_eq!(
+            direct_done_meta_mark.left(),
+            direct_done_title.left(),
+            "direct done secondary row stays flush under the title"
+        );
+        assert_eq!(
+            lead_done_meta_mark.left(),
+            lead_done_title.left(),
+            "orchestrator done secondary row stays flush under the title"
+        );
+        assert_eq!(
+            done_sub.left() - lead_done_card.left(),
+            px(super::TREE_RAIL_OFFSET_X + 18.),
+            "done sub-agent rail spine sits centered under the 16px share icon"
+        );
+        assert_eq!(
+            done_sub.size.height,
+            px(24.),
+            "done sub-agent row height matches rounded py(3.5) + 16px line height"
+        );
+        assert_eq!(
+            px(14. + super::TREE_RAIL_BRANCH_OFFSET_Y),
+            done_sub.size.height / 2.,
+            "rail branch arm meets the vertical midpoint of the done sub-agent row"
         );
     }
 }
