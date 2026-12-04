@@ -339,19 +339,28 @@ export class HostUsageCache {
           w.resetsAt > entry!.snapshot!.updatedAt &&
           w.resetsAt <= current,
       ) ?? false;
-    const ttl = hasReset ? RATE_LIMIT_MIN_REFETCH_MS : RATE_LIMIT_POLL_MS;
+    const ttl =
+      hasReset || (entry.error != null && !entry.error.unavailable)
+        ? RATE_LIMIT_MIN_REFETCH_MS
+        : RATE_LIMIT_POLL_MS;
     const fresh = entry.attemptedAt > 0 && current - entry.attemptedAt < ttl;
 
-    if (options.refresh || !fresh) {
-      if (!entry.inflight) {
-        entry.attemptedAt = current;
-        entry.inflight = this.probe(entry, provider, options.model).finally(
-          () => {
-            entry!.inflight = null;
-          },
+    if (options.refresh) {
+      await this.startProbe(entry, provider, options.model);
+    } else if (entry.snapshot) {
+      if (!fresh) {
+        // Stale-while-revalidate: immediately return the cached snapshot while
+        // refreshing in the background.
+        void this.startProbe(entry, provider, options.model).catch(
+          () => undefined,
         );
       }
+    } else if (entry.inflight) {
+      // Single-flight coalescing: await the in-flight probe instead of
+      // returning an empty "Checking…" response.
       await entry.inflight;
+    } else if (!fresh) {
+      await this.startProbe(entry, provider, options.model);
     }
 
     return {
@@ -367,6 +376,23 @@ export class HostUsageCache {
         ),
       },
     };
+  }
+
+  private startProbe(
+    entry: CacheEntry,
+    provider: UsageProvider,
+    model?: string,
+  ): Promise<void> {
+    if (!entry.inflight) {
+      const promise = this.probe(entry, provider, model).finally(() => {
+        entry.attemptedAt = this.now();
+        if (entry.inflight === promise) {
+          entry.inflight = null;
+        }
+      });
+      entry.inflight = promise;
+    }
+    return entry.inflight;
   }
 
   private async probe(
@@ -1474,33 +1500,54 @@ export function parseDevinUserStatus(
   return ok({ windows, groups: [], updatedAt: now });
 }
 
-async function fetchDevinUsage(): Promise<UsageFetchResult> {
+async function readDevinCliVersion(binary: string): Promise<string | null> {
+  const launch = await providerLaunch(binary, ["--version"]);
+  const { stdout } = await exec(launch.command, launch.args, {
+    timeout: CLI_TIMEOUT_MS,
+    maxBuffer: 256 * 1024,
+    windowsHide: true,
+  });
+  const match = /\d+(?:\.\d+)+/.exec(stdout);
+  return match ? match[0] : null;
+}
+
+export async function fetchDevinUsage(
+  deps: {
+    resolveBinary?: () => Promise<string>;
+    readCredentials?: () => Promise<{
+      apiKey: string;
+      apiServer: string;
+    } | null>;
+    readVersion?: (binary: string) => Promise<string | null>;
+    fetchImpl?: typeof fetch;
+  } = {},
+): Promise<UsageFetchResult> {
+  const resolveBinary = deps.resolveBinary ?? (() => resolveProvider("devin"));
+  const readCredentials = deps.readCredentials ?? readDevinCredentials;
+  const readVersion = deps.readVersion ?? readDevinCliVersion;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+
   let binary: string;
   try {
-    binary = await resolveProvider("devin");
+    binary = await resolveBinary();
   } catch {
     return unavailable("Devin CLI not found");
   }
+  const credentials = await readCredentials();
+  if (!credentials) return unavailable("Devin not signed in");
+
   let cliVersion: string;
   try {
-    const launch = await providerLaunch(binary, ["--version"]);
-    const { stdout } = await exec(launch.command, launch.args, {
-      timeout: CLI_TIMEOUT_MS,
-      maxBuffer: 256 * 1024,
-      windowsHide: true,
-    });
-    const match = /\d+(?:\.\d+)+/.exec(stdout);
-    if (!match) return failed("Devin CLI version unknown");
-    cliVersion = match[0];
+    const version = await readVersion(binary);
+    if (!version) return failed("Devin CLI version unknown");
+    cliVersion = version;
   } catch {
     return unavailable("Devin CLI not found");
   }
-  const credentials = await readDevinCredentials();
-  if (!credentials) return unavailable("Devin not signed in");
 
   let response: Response;
   try {
-    response = await fetch(
+    response = await fetchImpl(
       `${credentials.apiServer}${DEVIN_USER_STATUS_PATH}`,
       {
         method: "POST",

@@ -28,8 +28,12 @@ import type { SendTurnInput } from "../src/integrations/harness/core/types";
 import type { RemoteProvider } from "../src/features/connections/model/protocol";
 
 const modelProbe = vi.hoisted(() => vi.fn());
+const claudeModelProbe = vi.hoisted(() => vi.fn(async () => []));
 vi.mock("../src/integrations/harness/providers/codex/codexCatalog", () => ({
   discoverCodexModels: modelProbe,
+}));
+vi.mock("../src/integrations/harness/providers/claude/claudeCatalog", () => ({
+  discoverClaudeModels: claudeModelProbe,
 }));
 // Catalog tests point the host at a stand-in provider CLI.
 const binaries: { codex?: string } = {};
@@ -528,6 +532,89 @@ describe("remote host API", () => {
       vi.useRealTimers();
     }
     expect(modelProbe).toHaveBeenCalledTimes(2);
+  });
+  it("caches healthy providers for 5m even when another provider errors and retries after 30s", async () => {
+    const s = await setup(["codex", "claude"]);
+    modelProbe.mockClear();
+    claudeModelProbe.mockClear();
+    modelProbe
+      .mockResolvedValueOnce([{ id: "codex:v1", name: "Codex v1" }])
+      .mockResolvedValueOnce([{ id: "codex:v2", name: "Codex v2" }]);
+    claudeModelProbe
+      .mockRejectedValueOnce(new Error("claude auth failed"))
+      .mockResolvedValueOnce([{ id: "claude:v1", name: "Claude v1" }]);
+    const list = async () =>
+      (await s.call("models.list", { projectId: s.project.id })).value.result;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const first = await list();
+      expect(first.models.codex).toEqual([{ id: "codex:v1", name: "Codex v1" }]);
+      expect(first.errors.claude).toBe("claude auth failed");
+      expect(modelProbe).toHaveBeenCalledTimes(1);
+      expect(claudeModelProbe).toHaveBeenCalledTimes(1);
+
+      // After 30s, only the errored provider retries; the healthy provider stays cached.
+      vi.setSystemTime(Date.now() + 31_000);
+      const second = await list();
+      expect(second.models.codex).toEqual([{ id: "codex:v1", name: "Codex v1" }]);
+      expect(second.models.claude).toEqual([
+        { id: "claude:v1", name: "Claude v1" },
+      ]);
+      expect(second.errors).toEqual({});
+      expect(modelProbe).toHaveBeenCalledTimes(1);
+      expect(claudeModelProbe).toHaveBeenCalledTimes(2);
+
+      // Healthy codex still stays cached before 5m, then refreshes at 5m.
+      vi.setSystemTime(Date.now() + 4 * 60_000);
+      await list();
+      expect(modelProbe).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(Date.now() + 60_000);
+      const third = await list();
+      expect(third.models.codex).toEqual([{ id: "codex:v2", name: "Codex v2" }]);
+      expect(modelProbe).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("coalesces concurrent models.list calls per provider without double-spawning", async () => {
+    const s = await setup(["codex", "claude"]);
+    modelProbe.mockClear();
+    claudeModelProbe.mockClear();
+    let releaseCodex!: () => void;
+    let releaseClaude!: () => void;
+    modelProbe.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseCodex = () => resolve([{ id: "codex:sync", name: "Codex" }]);
+        }),
+    );
+    claudeModelProbe.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseClaude = () =>
+            resolve([{ id: "claude:sync", name: "Claude" }]);
+        }),
+    );
+
+    const first = s.call("models.list", { projectId: s.project.id });
+    const second = s.call("models.list", { projectId: s.project.id });
+    await vi.waitFor(() => {
+      expect(modelProbe).toHaveBeenCalledTimes(1);
+      expect(claudeModelProbe).toHaveBeenCalledTimes(1);
+    });
+    releaseCodex();
+    releaseClaude();
+
+    const [a, b] = await Promise.all([first, second]);
+    expect(modelProbe).toHaveBeenCalledTimes(1);
+    expect(claudeModelProbe).toHaveBeenCalledTimes(1);
+    expect(a.value.result.models.codex).toEqual([
+      { id: "codex:sync", name: "Codex" },
+    ]);
+    expect(b.value.result.models.claude).toEqual([
+      { id: "claude:sync", name: "Claude" },
+    ]);
   });
   it("lets an authenticated desktop browse host folders without reading files", async () => {
     const s = await setup();
