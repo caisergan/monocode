@@ -1,13 +1,17 @@
 //! LiveAgentsPreview.tsx: the sidebar's card of working sessions across every
-//! project, with a folded Done section of recently finished ones.
+//! project, with a folded 24-hour Done section and Orchestrator tree grouping.
 use super::*;
 
 /// LiveAgentsPreview shows for a single chat in flight, too.
 const LIVE_AGENT_MIN: usize = 1;
 const LIVE_AGENT_CAP: usize = 4;
-// Tailwind amber-400 and emerald-400.
+const ONE_HOUR_MS: u64 = 60 * 60 * 1_000;
+const SIX_HOURS_MS: u64 = 6 * ONE_HOUR_MS;
+// Tailwind amber-400, emerald-400, rose-400 and violet-400 (orchestrator lead tint).
 const AMBER: u32 = 0xfbbf24;
 const EMERALD: u32 = 0x34d399;
+const ROSE: u32 = 0xf87171;
+const LEAD_TINT: u32 = 0xa78bfa;
 
 pub(super) struct LiveAgent {
     pub(super) id: i64,
@@ -19,7 +23,7 @@ pub(super) struct LiveAgent {
     pub(super) needs_approval: bool,
 }
 
-/// A recently finished turn in the card's Done section.
+/// A finished turn within the 24-hour window in the card's Done section.
 pub(super) struct DoneAgent {
     pub(super) id: i64,
     pub(super) cwd: String,
@@ -28,6 +32,170 @@ pub(super) struct DoneAgent {
     pub(super) finished_at: u64,
     pub(super) duration_ms: Option<u64>,
     pub(super) unseen: bool,
+    pub(super) backfilled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkingSubStatus {
+    Running { started_at: Option<u64> },
+    Approval,
+    Done,
+    Failed,
+    Stopped,
+    Queued,
+}
+
+struct WorkingSubagent {
+    session: Option<i64>,
+    handle: String,
+    title: String,
+    provider: String,
+    status: WorkingSubStatus,
+}
+
+enum WorkingItem {
+    Orchestrator {
+        lead: LiveAgent,
+        lead_is_working: bool,
+        subagents: Vec<WorkingSubagent>,
+        active_subagents: usize,
+        has_approval: bool,
+    },
+    Direct(LiveAgent),
+    OrphanSubagent {
+        agent: LiveAgent,
+        handle: String,
+        lead_title: Option<String>,
+    },
+}
+
+impl WorkingItem {
+    fn needs_approval(&self) -> bool {
+        match self {
+            Self::Orchestrator {
+                lead, has_approval, ..
+            } => lead.needs_approval || *has_approval,
+            Self::Direct(a) | Self::OrphanSubagent { agent: a, .. } => a.needs_approval,
+        }
+    }
+    fn started_at(&self) -> Option<u64> {
+        match self {
+            Self::Orchestrator { lead, .. } => lead.started_at,
+            Self::Direct(a) | Self::OrphanSubagent { agent: a, .. } => a.started_at,
+        }
+    }
+    fn nested_active_count(&self) -> usize {
+        match self {
+            Self::Orchestrator {
+                active_subagents, ..
+            } => *active_subagents,
+            Self::Direct(_) | Self::OrphanSubagent { .. } => 0,
+        }
+    }
+}
+
+struct DoneSubagent {
+    session: Option<i64>,
+    openable: bool,
+    handle: String,
+    title: String,
+    provider: String,
+    archived: bool,
+    failed: bool,
+    stopped: bool,
+    duration_ms: Option<u64>,
+    unseen: bool,
+}
+
+enum DoneItem {
+    Orchestrator {
+        lead: DoneAgent,
+        subagents: Vec<DoneSubagent>,
+        failed_count: usize,
+        any_unseen: bool,
+    },
+    Direct(DoneAgent),
+    OrphanSubagent {
+        agent: DoneAgent,
+        handle: String,
+        lead_title: Option<String>,
+    },
+}
+
+impl DoneItem {
+    fn finished_at(&self) -> u64 {
+        match self {
+            Self::Orchestrator { lead, .. } => lead.finished_at,
+            Self::Direct(a) | Self::OrphanSubagent { agent: a, .. } => a.finished_at,
+        }
+    }
+    fn unseen(&self) -> bool {
+        match self {
+            Self::Orchestrator { any_unseen, .. } => *any_unseen,
+            Self::Direct(a) | Self::OrphanSubagent { agent: a, .. } => a.unseen,
+        }
+    }
+    fn session_ids(&self, out: &mut Vec<i64>) {
+        match self {
+            Self::Orchestrator {
+                lead, subagents, ..
+            } => {
+                out.push(lead.id);
+                for sub in subagents {
+                    if let Some(id) = sub.session {
+                        out.push(id);
+                    }
+                }
+            }
+            Self::Direct(a) | Self::OrphanSubagent { agent: a, .. } => out.push(a.id),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DoneBucket {
+    LastHour,
+    EarlierToday,
+    Overnight,
+}
+
+impl DoneBucket {
+    fn from_age(age_ms: u64) -> Self {
+        if age_ms <= ONE_HOUR_MS {
+            Self::LastHour
+        } else if age_ms <= SIX_HOURS_MS {
+            Self::EarlierToday
+        } else {
+            Self::Overnight
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::LastHour => "Last hour",
+            Self::EarlierToday => "Earlier today",
+            Self::Overnight => "Overnight · 24h",
+        }
+    }
+}
+
+fn format_local_clock(ts_ms: u64) -> Option<String> {
+    if ts_ms == 0 {
+        return None;
+    }
+    i64::try_from(ts_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+}
+
+fn task_handle(task: &monocode_core::orchestration::SummaryTask) -> String {
+    if !task.name.is_empty() {
+        task.name.clone()
+    } else if !task.title.is_empty() {
+        task.title.clone()
+    } else {
+        "agent".to_owned()
+    }
 }
 
 /// liveAgents.ts's formatLiveElapsed.
@@ -67,6 +235,43 @@ fn next_age_change(ms: u64) -> u64 {
 }
 
 impl Shell {
+    /// Returns `(lead_id, task_index)` for any orchestrated sub-agent,
+    /// including closed/archived ones, preferring an open entry when present.
+    fn orchestration_parent(&self, session: i64) -> Option<(i64, usize)> {
+        let mut closed_match = None;
+        for (&lead, summary) in &self.orchestration_summaries {
+            for (ix, task) in summary.tasks.iter().enumerate() {
+                if task.session == Some(session) {
+                    if task.open() {
+                        return Some((lead, ix));
+                    }
+                    closed_match = Some((lead, ix));
+                }
+            }
+        }
+        closed_match
+    }
+
+    fn session_exists_active(&self, id: i64, cx: &App) -> bool {
+        if self.deleting.contains(&id)
+            || (!self.sessions.contains_key(&id) && !self.session_summaries.contains_key(&id))
+        {
+            return false;
+        }
+        !self.session_metadata(id, cx).summary.archived
+    }
+
+    fn session_openable(&self, id: i64) -> bool {
+        !self.deleting.contains(&id)
+            && (self.sessions.contains_key(&id) || self.session_summaries.contains_key(&id))
+    }
+
+    fn is_orchestrator_with_tasks(&self, id: i64) -> bool {
+        self.orchestration_summaries
+            .get(&id)
+            .is_some_and(|summary| !summary.tasks.is_empty())
+    }
+
     /// A chat without a project is working, wants an approval or has a reply
     /// nobody has read. Nothing else shows this from inside a project.
     pub(super) fn chats_need_attention(&self, cx: &App) -> bool {
@@ -80,6 +285,7 @@ impl Shell {
                     }
             })
     }
+
     pub(super) fn live_agents(&self, cx: &App) -> Vec<LiveAgent> {
         let mut seen = HashSet::new();
         let mut agents: Vec<_> = self
@@ -152,43 +358,392 @@ impl Shell {
         agents
     }
 
-    /// Finished turns, newest first. A chat that started another turn is
-    /// back under Working, and archived or deleted chats drop out.
+    /// Finished turns in the last 24 hours, newest first. Merges live-recorded
+    /// completions (`workspace.recent_done`, carrying duration) with SQLite
+    /// session history (`updated_at` within 24h) so overnight, sleep, and
+    /// remote-host completions are never missed.
     pub(super) fn done_agents(&self, cx: &App) -> Vec<DoneAgent> {
-        self.workspace
+        let now = monocode_core::time::now_ms();
+        let window_cutoff = now.saturating_sub(crate::workspace::DONE_WINDOW_MS);
+        let cleared_at = self.workspace.done_cleared_at;
+        let mut seen = HashSet::new();
+        let mut done = Vec::new();
+
+        let is_active = |id: i64, session: &session_loading::Metadata<'_>| {
+            let unloaded_remote_active = !session.live.is_some_and(Conversation::history_loaded)
+                && self
+                    .remote_marks
+                    .get(&id)
+                    .is_some_and(|(running, waiting)| *running || *waiting);
+            session.summary.archived
+                || session.busy
+                || session.responding()
+                || unloaded_remote_active
+        };
+
+        // Pass 1: live-recorded turns (exact duration_ms, newest insertion order first).
+        for turn in &self.workspace.recent_done {
+            if turn.finished_at < window_cutoff {
+                continue;
+            }
+            if !self.session_openable(turn.id) || !seen.insert(turn.id) {
+                continue;
+            }
+            let session = self.session_metadata(turn.id, cx);
+            if is_active(turn.id, &session) {
+                continue;
+            }
+            done.push(DoneAgent {
+                id: turn.id,
+                cwd: session.summary.cwd.clone(),
+                provider: session.summary.provider.clone(),
+                title: session.display_title(),
+                finished_at: turn.finished_at,
+                duration_ms: turn.duration_ms,
+                unseen: self.unseen_finished.contains(&turn.id),
+                backfilled: false,
+            });
+        }
+
+        // Pass 2: 24-hour SQLite backfill for overnight / sleep / remote completions.
+        for &id in self
+            .order
+            .iter()
+            .chain(self.session_summaries.keys())
+            .chain(self.sessions.keys())
+        {
+            if !self.session_openable(id) || !seen.insert(id) {
+                continue;
+            }
+            let session = self.session_metadata(id, cx);
+            if !session.summary.has_messages || is_active(id, &session) {
+                continue;
+            }
+            let updated_at = session.summary.updated_at;
+            if updated_at == 0 || updated_at < window_cutoff || updated_at <= cleared_at {
+                continue;
+            }
+            done.push(DoneAgent {
+                id,
+                cwd: session.summary.cwd.clone(),
+                provider: session.summary.provider.clone(),
+                title: session.display_title(),
+                finished_at: updated_at,
+                duration_ms: None,
+                unseen: self.unseen_finished.contains(&id),
+                backfilled: true,
+            });
+        }
+
+        // Stable descending sort keeps recent_done tie order when two turns
+        // finish within the same millisecond.
+        done.sort_by_key(|a| std::cmp::Reverse(a.finished_at));
+        done
+    }
+
+    fn group_working_agents(
+        &self,
+        agents: Vec<LiveAgent>,
+        cx: &App,
+    ) -> (Vec<WorkingItem>, HashSet<i64>) {
+        let mut live_by_id: HashMap<i64, LiveAgent> =
+            agents.into_iter().map(|a| (a.id, a)).collect();
+        let mut lead_ids = Vec::new();
+        let mut lead_set = HashSet::new();
+        let mut orphans = Vec::new();
+        let mut directs = Vec::new();
+
+        // Classify active sessions into leads, sub-agents (pulling their lead in),
+        // orphan sub-agents (lead gone/archived), and standalone direct tasks.
+        let active_ids: Vec<i64> = live_by_id.keys().copied().collect();
+        for id in active_ids {
+            if let Some((lead_id, task_ix)) = self.orchestration_parent(id) {
+                if self.session_exists_active(lead_id, cx) {
+                    if lead_set.insert(lead_id) {
+                        lead_ids.push(lead_id);
+                    }
+                } else if let Some(agent) = live_by_id.remove(&id) {
+                    let handle = self
+                        .orchestration_summaries
+                        .get(&lead_id)
+                        .and_then(|s| s.tasks.get(task_ix))
+                        .map(task_handle)
+                        .unwrap_or_else(|| agent.title.clone());
+                    let lead_title = self
+                        .session_openable(lead_id)
+                        .then(|| self.session_metadata(lead_id, cx).display_title());
+                    orphans.push(WorkingItem::OrphanSubagent {
+                        agent,
+                        handle,
+                        lead_title,
+                    });
+                }
+            } else if self.is_orchestrator_with_tasks(id) {
+                if lead_set.insert(id) {
+                    lead_ids.push(id);
+                }
+            } else if let Some(agent) = live_by_id.remove(&id) {
+                directs.push(WorkingItem::Direct(agent));
+            }
+        }
+
+        let mut items = Vec::new();
+        for lead_id in lead_ids {
+            let summary = &self.orchestration_summaries[&lead_id];
+            let mut subagents = Vec::new();
+            let mut active_subagents = 0usize;
+            let mut has_approval = false;
+            let mut earliest_sub_start: Option<u64> = None;
+
+            for task in &summary.tasks {
+                let live_sub = task.session.and_then(|sid| live_by_id.remove(&sid));
+                // Include open tasks and any task currently live; skip old closed tasks in Working.
+                if !task.open() && live_sub.is_none() {
+                    continue;
+                }
+                let status = if let Some(live) = live_sub {
+                    active_subagents += 1;
+                    if let Some(at) = live.started_at {
+                        earliest_sub_start = Some(earliest_sub_start.map_or(at, |cur| cur.min(at)));
+                    }
+                    if live.needs_approval {
+                        has_approval = true;
+                        WorkingSubStatus::Approval
+                    } else {
+                        WorkingSubStatus::Running {
+                            started_at: live.started_at,
+                        }
+                    }
+                } else if task.status == "blocked" {
+                    active_subagents += 1;
+                    has_approval = true;
+                    WorkingSubStatus::Approval
+                } else if task.status == "completed" || task.outcome.as_deref() == Some("completed")
+                {
+                    WorkingSubStatus::Done
+                } else if task.status == "failed" || task.outcome.as_deref() == Some("failed") {
+                    WorkingSubStatus::Failed
+                } else if task.status == "stopped" || task.outcome.as_deref() == Some("stopped") {
+                    WorkingSubStatus::Stopped
+                } else if task.status == "running" {
+                    active_subagents += 1;
+                    WorkingSubStatus::Running { started_at: None }
+                } else {
+                    WorkingSubStatus::Queued
+                };
+
+                subagents.push(WorkingSubagent {
+                    session: task.session.filter(|sid| self.session_openable(*sid)),
+                    handle: task_handle(task),
+                    title: task.title.clone(),
+                    provider: task.provider.clone(),
+                    status,
+                });
+            }
+
+            let (lead, lead_is_working) = if let Some(live_lead) = live_by_id.remove(&lead_id) {
+                (live_lead, true)
+            } else {
+                let meta = self.session_metadata(lead_id, cx);
+                let activity = if has_approval {
+                    "Waiting on approval".to_owned()
+                } else if active_subagents > 0 {
+                    format!(
+                        "Waiting on {active_subagents} sub-agent{}",
+                        if active_subagents == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Orchestrating".to_owned()
+                };
+                (
+                    LiveAgent {
+                        id: lead_id,
+                        cwd: meta.summary.cwd.clone(),
+                        provider: meta.summary.provider.clone(),
+                        title: meta.display_title(),
+                        activity,
+                        started_at: earliest_sub_start,
+                        needs_approval: has_approval,
+                    },
+                    false,
+                )
+            };
+
+            items.push(WorkingItem::Orchestrator {
+                lead,
+                lead_is_working,
+                subagents,
+                active_subagents,
+                has_approval,
+            });
+        }
+
+        items.extend(directs);
+        items.extend(orphans);
+        // Any remaining live session (defensive fallback).
+        for (_, agent) in live_by_id {
+            items.push(WorkingItem::Direct(agent));
+        }
+
+        items.sort_by_key(|item| {
+            (
+                !item.needs_approval(),
+                item.started_at().unwrap_or(u64::MAX),
+            )
+        });
+        (items, lead_set)
+    }
+
+    fn group_done_agents(
+        &self,
+        done: Vec<DoneAgent>,
+        working_leads: &HashSet<i64>,
+        cx: &App,
+    ) -> Vec<DoneItem> {
+        let mut done_by_id: HashMap<i64, DoneAgent> = HashMap::new();
+        let mut order = Vec::with_capacity(done.len());
+        for agent in done {
+            order.push(agent.id);
+            done_by_id.insert(agent.id, agent);
+        }
+
+        let recent_durations: HashMap<i64, Option<u64>> = self
+            .workspace
             .recent_done
             .iter()
-            .filter(|turn| {
-                (self.sessions.contains_key(&turn.id)
-                    || self.session_summaries.contains_key(&turn.id))
-                    && !self.deleting.contains(&turn.id)
-            })
-            .filter_map(|turn| {
-                let session = self.session_metadata(turn.id, cx);
-                let unloaded_remote_active =
-                    !session.live.is_some_and(Conversation::history_loaded)
-                        && self
-                            .remote_marks
-                            .get(&turn.id)
-                            .is_some_and(|(running, waiting)| *running || *waiting);
-                if session.summary.archived
-                    || session.busy
-                    || session.responding()
-                    || unloaded_remote_active
-                {
-                    return None;
+            .map(|t| (t.id, t.duration_ms))
+            .collect();
+
+        let mut lead_order = Vec::new();
+        let mut lead_set = HashSet::new();
+        let mut direct_ids = Vec::new();
+        let mut orphan_subs = Vec::new();
+
+        for id in order {
+            if let Some((lead_id, task_ix)) = self.orchestration_parent(id) {
+                if working_leads.contains(&lead_id) {
+                    // Already represented inside the active lead's Working tree.
+                    continue;
                 }
-                Some(DoneAgent {
-                    id: turn.id,
-                    cwd: session.summary.cwd.clone(),
-                    provider: session.summary.provider.clone(),
-                    title: session.display_title(),
-                    finished_at: turn.finished_at,
-                    duration_ms: turn.duration_ms,
-                    unseen: self.unseen_finished.contains(&turn.id),
-                })
-            })
-            .collect()
+                if self.session_exists_active(lead_id, cx) {
+                    if lead_set.insert(lead_id) {
+                        lead_order.push(lead_id);
+                    }
+                } else {
+                    let handle = self
+                        .orchestration_summaries
+                        .get(&lead_id)
+                        .and_then(|s| s.tasks.get(task_ix))
+                        .map(task_handle);
+                    orphan_subs.push((id, lead_id, handle));
+                }
+            } else if self.is_orchestrator_with_tasks(id) {
+                if !working_leads.contains(&id) && lead_set.insert(id) {
+                    lead_order.push(id);
+                }
+            } else {
+                direct_ids.push(id);
+            }
+        }
+
+        let mut items = Vec::new();
+
+        for lead_id in lead_order {
+            let summary = &self.orchestration_summaries[&lead_id];
+            let mut subagents = Vec::new();
+            let mut latest_sub_finished = 0u64;
+            let mut any_sub_unseen = false;
+            let mut failed_count = 0usize;
+
+            // Open tasks first, then closed/past tasks (matching rails.rs).
+            let (open_ixs, closed_ixs): (Vec<usize>, Vec<usize>) =
+                (0..summary.tasks.len()).partition(|&ix| summary.tasks[ix].open());
+            for ix in open_ixs.into_iter().chain(closed_ixs) {
+                let task = &summary.tasks[ix];
+                let sub_done = task.session.and_then(|sid| done_by_id.remove(&sid));
+                if let Some(ref sd) = sub_done {
+                    latest_sub_finished = latest_sub_finished.max(sd.finished_at);
+                }
+                let archived = !task.open();
+                let failed = task.status == "failed" || task.outcome.as_deref() == Some("failed");
+                let stopped =
+                    task.status == "stopped" || task.outcome.as_deref() == Some("stopped");
+                if failed {
+                    failed_count += 1;
+                }
+                let unseen = sub_done.as_ref().is_some_and(|sd| sd.unseen)
+                    || task
+                        .session
+                        .is_some_and(|sid| self.unseen_finished.contains(&sid));
+                if unseen {
+                    any_sub_unseen = true;
+                }
+                let duration_ms = sub_done.as_ref().and_then(|sd| sd.duration_ms).or_else(|| {
+                    task.session
+                        .and_then(|sid| recent_durations.get(&sid).copied().flatten())
+                });
+                let openable = task.session.is_some_and(|sid| self.session_openable(sid));
+                subagents.push(DoneSubagent {
+                    session: task.session,
+                    openable,
+                    handle: task_handle(task),
+                    title: task.title.clone(),
+                    provider: task.provider.clone(),
+                    archived,
+                    failed,
+                    stopped,
+                    duration_ms,
+                    unseen,
+                });
+            }
+
+            let mut lead = if let Some(done_lead) = done_by_id.remove(&lead_id) {
+                done_lead
+            } else {
+                let meta = self.session_metadata(lead_id, cx);
+                DoneAgent {
+                    id: lead_id,
+                    cwd: meta.summary.cwd.clone(),
+                    provider: meta.summary.provider.clone(),
+                    title: meta.display_title(),
+                    finished_at: meta.summary.updated_at.max(latest_sub_finished),
+                    duration_ms: recent_durations.get(&lead_id).copied().flatten(),
+                    unseen: self.unseen_finished.contains(&lead_id),
+                    backfilled: true,
+                }
+            };
+            lead.finished_at = lead.finished_at.max(latest_sub_finished);
+            let any_unseen = lead.unseen || any_sub_unseen;
+            items.push(DoneItem::Orchestrator {
+                lead,
+                subagents,
+                failed_count,
+                any_unseen,
+            });
+        }
+
+        for id in direct_ids {
+            if let Some(agent) = done_by_id.remove(&id) {
+                items.push(DoneItem::Direct(agent));
+            }
+        }
+
+        for (id, lead_id, handle) in orphan_subs {
+            if let Some(agent) = done_by_id.remove(&id) {
+                let handle = handle.unwrap_or_else(|| agent.title.clone());
+                let lead_title = self
+                    .session_openable(lead_id)
+                    .then(|| self.session_metadata(lead_id, cx).display_title());
+                items.push(DoneItem::OrphanSubagent {
+                    agent,
+                    handle,
+                    lead_title,
+                });
+            }
+        }
+
+        items.sort_by_key(|a| std::cmp::Reverse(a.finished_at()));
+        items
     }
 
     pub(super) fn live_agents_preview(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -199,20 +754,60 @@ impl Shell {
         } else {
             (Vec::new(), Vec::new())
         };
-        let working = agents.len() >= LIVE_AGENT_MIN;
-        let shown = working || !done.is_empty();
-        let done_open = self.workspace.sidebar_done_open && !done.is_empty();
-        self.live_marks
-            .retain(|id, _| working && agents.iter().any(|a| a.id == *id));
-        let ticking = (working && agents.iter().any(|a| a.started_at.is_some())) || done_open;
+        let (working_items, working_leads) = self.group_working_agents(agents, cx);
+        let done_items = self.group_done_agents(done, &working_leads, cx);
+
+        let working = working_items.len() >= LIVE_AGENT_MIN;
+        let shown = working || !done_items.is_empty();
+        let done_open = self.workspace.sidebar_done_open && !done_items.is_empty();
+
+        // Keep live_marks only for currently live top-level sessions.
+        let mut live_ids = HashSet::new();
+        for item in &working_items {
+            match item {
+                WorkingItem::Orchestrator {
+                    lead,
+                    lead_is_working,
+                    ..
+                } if *lead_is_working => {
+                    live_ids.insert(lead.id);
+                }
+                WorkingItem::Direct(a) | WorkingItem::OrphanSubagent { agent: a, .. } => {
+                    live_ids.insert(a.id);
+                }
+                _ => {}
+            }
+        }
+        self.live_marks.retain(|id, _| live_ids.contains(id));
+
         let now = monocode_core::time::now_ms();
-        let done_ages = done
+        let working_starts: Vec<u64> = working_items
+            .iter()
+            .flat_map(|item| {
+                let mut starts = Vec::new();
+                if let Some(at) = item.started_at() {
+                    starts.push(at);
+                }
+                if let WorkingItem::Orchestrator { subagents, .. } = item {
+                    for sub in subagents {
+                        if let WorkingSubStatus::Running {
+                            started_at: Some(at),
+                        } = sub.status
+                        {
+                            starts.push(at);
+                        }
+                    }
+                }
+                starts
+            })
+            .collect();
+        let ticking = (working && !working_starts.is_empty()) || done_open;
+        let done_ages = done_items
             .iter()
             .filter(|_| done_open)
-            .map(|d| next_age_change(now.saturating_sub(d.finished_at)));
-        self.live_next_change = agents
-            .iter()
-            .filter_map(|a| a.started_at)
+            .map(|d| next_age_change(now.saturating_sub(d.finished_at())));
+        self.live_next_change = working_starts
+            .into_iter()
             .map(|at| next_label_change(now.saturating_sub(at)))
             .chain(done_ages)
             .min()
@@ -246,8 +841,8 @@ impl Shell {
         if !shown {
             return None;
         }
-        let count = agents.len();
-        let finished = done.len();
+        let count = working_items.len();
+        let finished = done_items.len();
         let mut label = vec![];
         if working {
             label.push(format!(
@@ -258,8 +853,9 @@ impl Shell {
         if finished > 0 {
             label.push(format!("{finished} done"));
         }
-        let working_section = working.then(|| self.live_agents_section(agents, now, cx));
-        let done_section = (finished > 0).then(|| self.done_section(done, done_open, now, cx));
+        let working_section = working.then(|| self.live_agents_section(working_items, now, cx));
+        let done_section =
+            (finished > 0).then(|| self.done_section(done_items, done_open, now, cx));
         Some(
             div()
                 .id("live-agents")
@@ -286,18 +882,28 @@ impl Shell {
 
     fn live_agents_section(
         &mut self,
-        agents: Vec<LiveAgent>,
+        items: Vec<WorkingItem>,
         now: u64,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let count = agents.len();
+        let count = items.len();
+        let nested_subs: usize = items.iter().map(WorkingItem::nested_active_count).sum();
         let extra = count.saturating_sub(LIVE_AGENT_CAP);
         let expanded = self.live_agents_expanded;
-        let cards: Vec<_> = agents
+        let has_open_tree = items.iter().any(|item| {
+            matches!(item, WorkingItem::Orchestrator { lead, subagents, .. }
+                if !subagents.is_empty() && !self.activity_collapsed_working_leads.contains(&lead.id))
+        });
+        let cards: Vec<_> = items
             .into_iter()
             .take(if expanded { count } else { LIVE_AGENT_CAP })
-            .map(|agent| self.live_agent_card(agent, now, cx))
+            .map(|item| self.working_item_card(item, now, cx))
             .collect();
+        let count_text = if nested_subs > 0 {
+            format!("{count} · +{nested_subs} sub")
+        } else {
+            count.to_string()
+        };
         div()
             .child(
                 div()
@@ -327,9 +933,10 @@ impl Shell {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(content(0.4))
-                            .child(count.to_string()),
+                            .child(count_text),
                     ),
             )
             .child(
@@ -340,7 +947,9 @@ impl Shell {
                     .gap_px()
                     .px_1()
                     .when(extra == 0, |d| d.pb_1())
-                    .when(expanded, |d| d.max_h(px(360.)).overflow_y_scroll())
+                    .when(expanded || has_open_tree, |d| {
+                        d.max_h(px(360.)).overflow_y_scroll()
+                    })
                     .children(cards),
             )
             .when(extra > 0, |d| {
@@ -386,28 +995,474 @@ impl Shell {
             })
     }
 
-    /// The Done section: a folded header that still says how many replies
-    /// arrived unseen, and the finished chats beneath it once opened.
+    fn working_item_card(
+        &mut self,
+        item: WorkingItem,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match item {
+            WorkingItem::Direct(agent) => self.live_agent_card(agent, None, now, cx),
+            WorkingItem::OrphanSubagent {
+                agent,
+                handle,
+                lead_title,
+            } => self.live_agent_card(agent, Some((handle, lead_title)), now, cx),
+            WorkingItem::Orchestrator {
+                lead,
+                lead_is_working,
+                subagents,
+                active_subagents,
+                has_approval,
+            } => self.working_orchestrator_card(
+                lead,
+                lead_is_working,
+                subagents,
+                active_subagents,
+                has_approval,
+                now,
+                cx,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn working_orchestrator_card(
+        &mut self,
+        lead: LiveAgent,
+        lead_is_working: bool,
+        subagents: Vec<WorkingSubagent>,
+        active_subagents: usize,
+        has_approval: bool,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = lead.id;
+        let project = self.project_label(&lead.cwd);
+        let elapsed = lead
+            .started_at
+            .map(|at| live_elapsed(now.saturating_sub(at)));
+        let selected = self.selected_sessions.contains(&id)
+            || (self.workspace.active == Some(id) && !self.mono_active(cx));
+        let expanded = !self.activity_collapsed_working_leads.contains(&id);
+        let total_subs = subagents.len();
+        let show_approval_line = lead.needs_approval || (has_approval && !expanded);
+
+        let status: AnyElement = if show_approval_line {
+            icon("alert-circle", 12.)
+                .text_color(rgb(AMBER))
+                .into_any_element()
+        } else if lead_is_working {
+            let provider = lead.provider.clone();
+            let mark = self
+                .live_marks
+                .entry(id)
+                .or_insert_with(|| {
+                    cx.new(|cx| {
+                        let mut mark = SessionMark::tab(provider.clone());
+                        mark.set(&provider, MarkState::Working, cx);
+                        mark
+                    })
+                })
+                .clone();
+            div()
+                .size(px(12.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(mark)
+                .into_any_element()
+        } else {
+            div()
+                .size(px(12.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(content(0.5))
+                .child(crate::pulse::looping(
+                    SharedString::from(format!("live-lead-spinner-{id}")),
+                    crate::session_mark::SPINNER_PERIOD,
+                    crate::pulse::Rate::Half,
+                    crate::session_mark::spinner_at,
+                ))
+                .into_any_element()
+        };
+
+        let activity_text = if has_approval && !expanded {
+            "Sub-agent needs approval".to_owned()
+        } else {
+            lead.activity.clone()
+        };
+
+        let pill = (!subagents.is_empty()).then(|| {
+            let (bg, border, fg) = if has_approval {
+                (
+                    rgba((AMBER << 8) | 0x24),
+                    rgba((AMBER << 8) | 0x4d),
+                    rgb(AMBER),
+                )
+            } else {
+                (
+                    rgba((LEAD_TINT << 8) | 0x22),
+                    rgba((LEAD_TINT << 8) | 0x44),
+                    rgb(LEAD_TINT),
+                )
+            };
+            div()
+                .id(("working-lead-toggle", id as usize))
+                .debug_selector(move || format!("working-lead-toggle-{id}"))
+                .role(Role::Button)
+                .aria_expanded(expanded)
+                .aria_label(format!(
+                    "{active_subagents} of {total_subs} sub-agents active"
+                ))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .h(px(17.))
+                .px(px(5.))
+                .rounded(px(4.))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .when(has_approval, |d| {
+                    d.child(icon("alert-circle", 10.).text_color(fg))
+                })
+                .child(format!("{active_subagents}/{total_subs}"))
+                .child(
+                    icon(
+                        if expanded {
+                            "chevron-up"
+                        } else {
+                            "chevron-down"
+                        },
+                        9.,
+                    )
+                    .text_color(fg),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.activity_collapsed_working_leads.remove(&id) {
+                        this.activity_collapsed_working_leads.insert(id);
+                    }
+                    this.notify_sidebar(cx);
+                }))
+        });
+
+        let sub_rows: Vec<_> = if expanded {
+            let len = subagents.len();
+            subagents
+                .into_iter()
+                .enumerate()
+                .map(|(ix, sub)| self.working_subagent_row(id, ix, ix + 1 == len, sub, now, cx))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let header = div()
+            .id(("live-agent", id as usize))
+            .debug_selector(move || format!("live-agent-{id}"))
+            .role(Role::Button)
+            .aria_label(format!("Orchestrator {}, {}", lead.title, activity_text))
+            .cursor_pointer()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .px_2()
+            .py_1p5()
+            .when(selected, |d| d.bg(content(0.1)))
+            .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        icon("share", 13.)
+                            .flex_shrink_0()
+                            .text_color(rgb(LEAD_TINT)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(content(1.))
+                            .child(lead.title),
+                    )
+                    .children(pill),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .pl(px(19.))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .text_color(if show_approval_line {
+                        rgb(AMBER).into()
+                    } else {
+                        content(0.5)
+                    })
+                    .child(status)
+                    .child(div().min_w_0().truncate().child(activity_text)),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .pl(px(19.))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .text_color(content(0.45))
+                    .child(self.project_mark(&lead.cwd, 7.))
+                    .child(provider_icon(&lead.provider, 11.))
+                    .child(div().flex_1().min_w_0().truncate().child(project))
+                    .children(elapsed.map(|elapsed| div().flex_shrink_0().child(elapsed))),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_from_activity(id, window, cx);
+            }));
+
+        div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .when(!sub_rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .ml(px(7.))
+                        .pb(px(3.))
+                        .flex()
+                        .flex_col()
+                        .children(sub_rows),
+                )
+            })
+            .into_any()
+    }
+
+    fn working_subagent_row(
+        &self,
+        lead_id: i64,
+        ix: usize,
+        last: bool,
+        sub: WorkingSubagent,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = sub.session.is_some_and(|sid| {
+            self.selected_sessions.contains(&sid)
+                || (self.workspace.active == Some(sid) && !self.mono_active(cx))
+        });
+        let status_el: AnyElement = match sub.status {
+            WorkingSubStatus::Approval => div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(AMBER))
+                .child(icon("alert-circle", 10.).text_color(rgb(AMBER)))
+                .child("Approval")
+                .into_any_element(),
+            WorkingSubStatus::Running { started_at } => {
+                let elapsed = started_at
+                    .map(|at| live_elapsed(now.saturating_sub(at)))
+                    .unwrap_or_else(|| "Working".to_owned());
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .text_size(px(10.5))
+                    .text_color(accent_color())
+                    .child(crate::pulse::looping(
+                        SharedString::from(format!("live-sub-spinner-{lead_id}-{ix}")),
+                        crate::session_mark::SPINNER_PERIOD,
+                        crate::pulse::Rate::Half,
+                        crate::session_mark::spinner_at,
+                    ))
+                    .child(elapsed)
+                    .into_any_element()
+            }
+            WorkingSubStatus::Done => div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .text_size(px(10.5))
+                .text_color(rgb(EMERALD))
+                .child(icon("check", 10.).text_color(rgb(EMERALD)))
+                .child("Done")
+                .into_any_element(),
+            WorkingSubStatus::Failed => div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .text_size(px(10.5))
+                .text_color(rgb(ROSE))
+                .child(icon("circle-x", 10.).text_color(rgb(ROSE)))
+                .child("Failed")
+                .into_any_element(),
+            WorkingSubStatus::Stopped => div()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(content(0.45))
+                .child("Stopped")
+                .into_any_element(),
+            WorkingSubStatus::Queued => div()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(content(0.45))
+                .child("Queued")
+                .into_any_element(),
+        };
+
+        let sid = sub.session;
+        let row = div()
+            .id(("live-subagent", (lead_id as usize) << 8 | ix))
+            .debug_selector(move || match sid {
+                Some(id) => format!("live-subagent-{id}"),
+                None => format!("live-subagent-{lead_id}-{ix}"),
+            })
+            .role(Role::Button)
+            .aria_label(format!("Sub-agent @{}, {}", sub.handle, sub.title))
+            .when(sid.is_some(), |d| d.cursor_pointer())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(5.))
+            .px(px(6.))
+            .py(px(3.5))
+            .when(selected, |d| d.bg(content(0.1)))
+            .when(!selected && sid.is_some(), |d| {
+                d.hover(|s| s.bg(content(0.08)))
+            })
+            .child(provider_icon(&sub.provider, 11.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(crate::fonts::mono())
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(content(0.85))
+                    .child(format!("@{}", sub.handle)),
+            )
+            .child(status_el)
+            .when_some(sid, |d, id| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_from_activity(id, window, cx);
+                }))
+            });
+
+        div()
+            .relative()
+            .pl(px(18.))
+            .child(crate::activity::rail_branch_at(last, true, 1.))
+            .child(row)
+            .into_any()
+    }
+
+    /// The Done section: a folded header showing how many replies arrived
+    /// unseen across the last 24 hours, with grouped Orchestrator trees and
+    /// subtle time-bucket dividers once opened.
     fn done_section(
         &mut self,
-        done: Vec<DoneAgent>,
+        done: Vec<DoneItem>,
         open: bool,
         now: u64,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let count = done.len();
-        let unseen = done.iter().filter(|d| d.unseen).count();
-        let rows: Vec<_> = if open {
-            done.into_iter()
-                .map(|agent| self.done_agent_row(agent, now, cx))
-                .collect()
+        let unseen = done.iter().filter(|d| d.unseen()).count();
+        let mut mark_read_ids = Vec::new();
+        for item in &done {
+            item.session_ids(&mut mark_read_ids);
+        }
+
+        let rows: Vec<AnyElement> = if open {
+            let show_buckets = count > 1
+                || done
+                    .first()
+                    .is_some_and(|d| now.saturating_sub(d.finished_at()) > ONE_HOUR_MS);
+            let overnight_unseen = done
+                .iter()
+                .filter(|d| {
+                    DoneBucket::from_age(now.saturating_sub(d.finished_at()))
+                        == DoneBucket::Overnight
+                        && d.unseen()
+                })
+                .count();
+            let mut out = Vec::with_capacity(done.len() + 3);
+            let mut last_bucket: Option<DoneBucket> = None;
+            for item in done {
+                if show_buckets {
+                    let bucket = DoneBucket::from_age(now.saturating_sub(item.finished_at()));
+                    if last_bucket != Some(bucket) {
+                        let hint = (bucket == DoneBucket::Overnight && overnight_unseen > 0)
+                            .then(|| format!("{overnight_unseen} unseen"));
+                        out.push(
+                            div()
+                                .px_2()
+                                .pt(px(if last_bucket.is_none() { 4. } else { 8. }))
+                                .pb(px(3.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(content(0.4))
+                                .child(bucket.label())
+                                .children(hint.map(|h| {
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(EMERALD))
+                                        .child(h)
+                                }))
+                                .into_any(),
+                        );
+                        last_bucket = Some(bucket);
+                    }
+                }
+                out.push(self.done_item_row(item, now, cx));
+            }
+            out
         } else {
             Vec::new()
         };
+
         let mut label = format!("Done, {count} finished");
         if unseen > 0 {
             label.push_str(&format!(", {unseen} new"));
         }
+
         div()
             .child(
                 div()
@@ -485,45 +1540,417 @@ impl Shell {
                         .flex_col()
                         .gap_px()
                         .px_1()
-                        .max_h(px(280.))
+                        .pb_1()
+                        .max_h(px(340.))
                         .overflow_y_scroll()
                         .children(rows),
                 )
                 .child(
                     div()
-                        .id("sidebar-done-clear")
-                        .debug_selector(|| "sidebar-done-clear".into())
-                        .role(Role::Button)
-                        .aria_label("Clear done list")
-                        .cursor_pointer()
-                        .w_full()
+                        .border_t_1()
+                        .border_color(content(0.06))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .px_2()
-                        .py_1p5()
-                        .text_size(px(11.))
-                        .text_color(content(0.4))
-                        .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
-                        .child("Clear")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.recent_done.clear();
-                            this.save_state(cx);
-                            this.notify_sidebar(cx);
-                        })),
+                        .when(unseen > 0, |d| {
+                            let ids = mark_read_ids.clone();
+                            d.child(
+                                div()
+                                    .id("sidebar-done-mark-read")
+                                    .debug_selector(|| "sidebar-done-mark-read".into())
+                                    .role(Role::Button)
+                                    .aria_label("Mark all done sessions as read")
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .px_2()
+                                    .py_1p5()
+                                    .text_size(px(11.))
+                                    .text_color(content(0.45))
+                                    .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
+                                    .child("Mark read")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        for &id in &ids {
+                                            if this.unseen_finished.remove(&id) {
+                                                this.refresh_session_mark(id, cx);
+                                            }
+                                        }
+                                        this.invalidate_chrome(cx);
+                                        this.notify_sidebar(cx);
+                                    })),
+                            )
+                            .child(div().w_px().h(px(14.)).bg(content(0.08)))
+                        })
+                        .child(
+                            div()
+                                .id("sidebar-done-clear")
+                                .debug_selector(|| "sidebar-done-clear".into())
+                                .role(Role::Button)
+                                .aria_label("Clear done list")
+                                .cursor_pointer()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px_2()
+                                .py_1p5()
+                                .text_size(px(11.))
+                                .text_color(content(0.4))
+                                .hover(|s| s.bg(content(0.08)).text_color(content(1.)))
+                                .child("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace.recent_done.clear();
+                                    this.workspace.done_cleared_at = monocode_core::time::now_ms();
+                                    this.save_state(cx);
+                                    this.notify_sidebar(cx);
+                                })),
+                        ),
                 )
             })
     }
 
-    fn done_agent_row(&mut self, agent: DoneAgent, now: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn done_item_row(&mut self, item: DoneItem, now: u64, cx: &mut Context<Self>) -> AnyElement {
+        match item {
+            DoneItem::Direct(agent) => self.done_agent_row(agent, None, now, cx),
+            DoneItem::OrphanSubagent {
+                agent,
+                handle,
+                lead_title,
+            } => self.done_agent_row(agent, Some((handle, lead_title)), now, cx),
+            DoneItem::Orchestrator {
+                lead,
+                subagents,
+                failed_count,
+                any_unseen,
+            } => self.done_orchestrator_row(lead, subagents, failed_count, any_unseen, now, cx),
+        }
+    }
+
+    fn done_orchestrator_row(
+        &mut self,
+        lead: DoneAgent,
+        subagents: Vec<DoneSubagent>,
+        failed_count: usize,
+        any_unseen: bool,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = lead.id;
+        let project = self.project_label(&lead.cwd);
+        let age = monocode_core::time::relative(lead.finished_at, now);
+        let selected = self.selected_sessions.contains(&id)
+            || (self.workspace.active == Some(id) && !self.mono_active(cx));
+        let expanded = self.activity_expanded_done_leads.contains(&id);
+        let total = subagents.len();
+        let ok = total.saturating_sub(failed_count);
+
+        let pill = (!subagents.is_empty()).then(|| {
+            let (bg, border, fg, text) = if failed_count > 0 {
+                (
+                    rgba((AMBER << 8) | 0x24),
+                    rgba((AMBER << 8) | 0x4d),
+                    rgb(AMBER),
+                    format!("{ok}/{total} · {failed_count}!"),
+                )
+            } else {
+                (
+                    rgba((LEAD_TINT << 8) | 0x22),
+                    rgba((LEAD_TINT << 8) | 0x44),
+                    rgb(LEAD_TINT),
+                    format!("{total} sub"),
+                )
+            };
+            div()
+                .id(("done-lead-toggle", id as usize))
+                .debug_selector(move || format!("done-lead-toggle-{id}"))
+                .role(Role::Button)
+                .aria_expanded(expanded)
+                .aria_label(format!("{total} sub-agents"))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .h(px(17.))
+                .px(px(5.))
+                .rounded(px(4.))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(text)
+                .child(
+                    icon(
+                        if expanded {
+                            "chevron-up"
+                        } else {
+                            "chevron-down"
+                        },
+                        9.,
+                    )
+                    .text_color(fg),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.activity_expanded_done_leads.remove(&id) {
+                        this.activity_expanded_done_leads.insert(id);
+                    }
+                    this.notify_sidebar(cx);
+                }))
+        });
+
+        let sub_rows: Vec<_> = if expanded {
+            let len = subagents.len();
+            subagents
+                .into_iter()
+                .enumerate()
+                .map(|(ix, sub)| self.done_subagent_row(id, ix, ix + 1 == len, sub, cx))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let header = div()
+            .id(("done-agent", id as usize))
+            .debug_selector(move || format!("done-agent-{id}"))
+            .role(Role::Button)
+            .aria_label(format!(
+                "Orchestrator {}, {}, {} sub-agents",
+                lead.title, project, total
+            ))
+            .cursor_pointer()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .px_2()
+            .py_1p5()
+            .when(selected, |d| d.bg(content(0.1)))
+            .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        icon("share", 13.)
+                            .flex_shrink_0()
+                            .text_color(rgb(LEAD_TINT)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .font_weight(if any_unseen {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(content(if any_unseen { 1. } else { 0.75 }))
+                            .child(lead.title),
+                    )
+                    .when(any_unseen, |d| {
+                        d.child(
+                            div()
+                                .size(px(6.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(EMERALD)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(content(0.4))
+                            .child(age),
+                    ),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .pl(px(19.))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .text_color(content(0.45))
+                    .child(self.project_mark(&lead.cwd, 7.))
+                    .child(div().flex_1().min_w_0().truncate().child(project))
+                    .children(pill),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_from_activity(id, window, cx);
+            }));
+
+        div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .when(!sub_rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .ml(px(7.))
+                        .pb(px(3.))
+                        .flex()
+                        .flex_col()
+                        .children(sub_rows),
+                )
+            })
+            .into_any()
+    }
+
+    fn done_subagent_row(
+        &self,
+        lead_id: i64,
+        ix: usize,
+        last: bool,
+        sub: DoneSubagent,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open_id = sub.openable.then_some(sub.session).flatten();
+        let selected = open_id.is_some_and(|sid| {
+            self.selected_sessions.contains(&sid)
+                || (self.workspace.active == Some(sid) && !self.mono_active(cx))
+        });
+        let status_el: AnyElement = if sub.failed {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .text_size(px(10.5))
+                .text_color(rgb(ROSE))
+                .child(icon("circle-x", 10.).text_color(rgb(ROSE)))
+                .child("Failed")
+                .into_any_element()
+        } else if sub.stopped {
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(content(0.45))
+                .child("Stopped")
+                .into_any_element()
+        } else {
+            let text = sub
+                .duration_ms
+                .map(live_elapsed)
+                .unwrap_or_else(|| "Done".to_owned());
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .text_size(px(10.5))
+                .text_color(rgb(EMERALD))
+                .child(icon("check", 10.).text_color(rgb(EMERALD)))
+                .child(text)
+                .into_any_element()
+        };
+
+        let row = div()
+            .id(("done-subagent", (lead_id as usize) << 8 | ix))
+            .debug_selector(move || match open_id {
+                Some(id) => format!("done-subagent-{id}"),
+                None => format!("done-subagent-{lead_id}-{ix}"),
+            })
+            .role(Role::Button)
+            .aria_label(format!("Sub-agent @{}, {}", sub.handle, sub.title))
+            .when(open_id.is_some(), |d| d.cursor_pointer())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(5.))
+            .px(px(6.))
+            .py(px(3.5))
+            .when(sub.archived && !selected, |d| d.opacity(0.72))
+            .when(selected, |d| d.bg(content(0.1)))
+            .when(!selected && open_id.is_some(), |d| {
+                let archived = sub.archived;
+                d.hover(move |s| {
+                    let s = s.bg(content(0.08));
+                    if archived { s.opacity(1.) } else { s }
+                })
+            })
+            .child(provider_icon(&sub.provider, 11.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(crate::fonts::mono())
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .font_weight(if sub.unseen {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(content(if sub.unseen { 1. } else { 0.8 }))
+                    .child(format!("@{}", sub.handle)),
+            )
+            .when(sub.unseen, |d| {
+                d.child(
+                    div()
+                        .size(px(6.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(EMERALD)),
+                )
+            })
+            .child(status_el)
+            .when_some(open_id, |d, id| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_from_activity(id, window, cx);
+                }))
+            });
+
+        div()
+            .relative()
+            .pl(px(18.))
+            .child(crate::activity::rail_branch_at(last, true, 1.))
+            .child(row)
+            .into_any()
+    }
+
+    fn done_agent_row(
+        &mut self,
+        agent: DoneAgent,
+        orphan: Option<(String, Option<String>)>,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let id = agent.id;
         let project = self.project_label(&agent.cwd);
         let age = monocode_core::time::relative(agent.finished_at, now);
         let duration = agent.duration_ms.map(live_elapsed);
+        let clock_pill = (duration.is_none() && agent.backfilled)
+            .then(|| format_local_clock(agent.finished_at))
+            .flatten();
         let selected = self.selected_sessions.contains(&id)
             || (self.workspace.active == Some(id) && !self.mono_active(cx));
+        let display_title = match &orphan {
+            Some((handle, _)) => format!("@{handle}"),
+            None => agent.title.clone(),
+        };
+        let subtitle = match &orphan {
+            Some((_, Some(lead_title))) => format!("{project} · {lead_title}"),
+            _ => project.clone(),
+        };
         let label = [
-            Some(agent.title.clone()),
+            Some(display_title.clone()),
             Some(project.clone()),
             agent.unseen.then(|| "New reply".to_owned()),
             Some(if age == "now" {
@@ -563,7 +1990,8 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
+                            .when(orphan.is_some(), |d| d.font_family(crate::fonts::mono()))
+                            .text_size(px(if orphan.is_some() { 12. } else { 13. }))
                             .line_height(px(18.))
                             .font_weight(if agent.unseen {
                                 FontWeight::SEMIBOLD
@@ -571,8 +1999,20 @@ impl Shell {
                                 FontWeight::MEDIUM
                             })
                             .text_color(content(if agent.unseen { 1. } else { 0.75 }))
-                            .child(agent.title),
+                            .child(display_title),
                     )
+                    .when(orphan.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .bg(content(0.06))
+                                .text_size(px(9.5))
+                                .text_color(content(0.5))
+                                .child("Sub"),
+                        )
+                    })
                     .when(agent.unseen, |d| {
                         d.child(
                             div()
@@ -602,7 +2042,17 @@ impl Shell {
                     .line_height(px(14.))
                     .text_color(content(0.45))
                     .child(provider_icon(&agent.provider, 12.))
-                    .child(div().flex_1().min_w_0().truncate().child(project))
+                    .child(div().flex_1().min_w_0().truncate().child(subtitle))
+                    .children(clock_pill.map(|clock| {
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .bg(content(0.06))
+                            .text_size(px(10.))
+                            .text_color(content(0.45))
+                            .child(clock)
+                    }))
                     .children(duration.map(|duration| {
                         div()
                             .flex_shrink_0()
@@ -630,6 +2080,7 @@ impl Shell {
     fn live_agent_card(
         &mut self,
         agent: LiveAgent,
+        orphan: Option<(String, Option<String>)>,
         now: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -666,8 +2117,16 @@ impl Shell {
                 .child(mark)
                 .into_any_element()
         };
+        let display_title = match &orphan {
+            Some((handle, _)) => format!("@{handle}"),
+            None => agent.title.clone(),
+        };
+        let subtitle = match &orphan {
+            Some((_, Some(lead_title))) => format!("{project} · {lead_title}"),
+            _ => project.clone(),
+        };
         let label = [
-            Some(agent.title.clone()),
+            Some(display_title.clone()),
             Some(project.clone()),
             Some(agent.activity.clone()),
             elapsed.clone(),
@@ -703,12 +2162,25 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
+                            .when(orphan.is_some(), |d| d.font_family(crate::fonts::mono()))
+                            .text_size(px(if orphan.is_some() { 12. } else { 13. }))
                             .line_height(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(content(1.))
-                            .child(agent.title),
-                    ),
+                            .child(display_title),
+                    )
+                    .when(orphan.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .bg(content(0.06))
+                                .text_size(px(9.5))
+                                .text_color(content(0.5))
+                                .child("Sub"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -740,7 +2212,7 @@ impl Shell {
                     .line_height(px(14.))
                     .text_color(content(0.45))
                     .child(provider_icon(&agent.provider, 12.))
-                    .child(div().flex_1().min_w_0().truncate().child(project))
+                    .child(div().flex_1().min_w_0().truncate().child(subtitle))
                     .children(elapsed.map(|elapsed| div().flex_shrink_0().child(elapsed))),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -753,7 +2225,9 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::ONE_HOUR_MS;
     use gpui::{TestAppContext, WindowHandle};
+    use monocode_core::orchestration::{Summary, SummaryTask};
 
     fn selector(name: String) -> &'static str {
         Box::leak(name.into_boxed_str())
@@ -776,10 +2250,39 @@ mod tests {
         visual.run_until_parked();
     }
 
+    fn set_updated_at(
+        window: WindowHandle<Shell>,
+        id: i64,
+        updated_at: u64,
+        has_messages: bool,
+        visual: &mut gpui::VisualTestContext,
+    ) {
+        window
+            .update(visual, |shell, _, cx| {
+                if let Some(summary) = shell.session_summaries.get_mut(&id) {
+                    summary.updated_at = updated_at;
+                    summary.has_messages = has_messages;
+                }
+                if let Some(view) = shell.sessions.get(&id) {
+                    view.update(cx, |session, _| {
+                        session.summary.updated_at = updated_at;
+                        session.summary.has_messages = has_messages;
+                    });
+                }
+                shell.notify_sidebar(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+    }
+
     #[gpui::test]
     fn done_section_starts_folded_lists_newest_first_and_survives_restart(cx: &mut TestAppContext) {
         let (window, a, b) = super::super::tests::window(cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        // Age the fixture's pre-existing chat past 24h so we start from an empty card.
+        let old =
+            monocode_core::time::now_ms().saturating_sub(crate::workspace::DONE_WINDOW_MS + 60_000);
+        set_updated_at(window, a, old, true, visual);
         assert!(visual.debug_bounds("sidebar-activity-card").is_none());
         for id in [a, b] {
             set_busy(window, id, true, visual);
@@ -862,8 +2365,181 @@ mod tests {
         window
             .update(visual, |shell, _, _| {
                 assert!(shell.workspace.recent_done.is_empty());
+                assert!(shell.workspace.done_cleared_at > 0);
             })
             .unwrap();
         assert!(visual.debug_bounds("sidebar-activity-card").is_none());
+    }
+
+    #[gpui::test]
+    fn done_backfills_overnight_sessions_within_24h_and_excludes_older_ones(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, a, b) = super::super::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let now = monocode_core::time::now_ms();
+        // `a` finished 8 hours ago (overnight); `b` finished 30 hours ago (outside 24h).
+        set_updated_at(window, a, now - 8 * ONE_HOUR_MS, true, visual);
+        set_updated_at(window, b, now - 30 * ONE_HOUR_MS, true, visual);
+
+        window
+            .update(visual, |shell, _, cx| {
+                let done = shell.done_agents(cx);
+                let ids: Vec<i64> = done.iter().map(|d| d.id).collect();
+                assert_eq!(ids, vec![a], "only the session within 24h is backfilled");
+                assert!(done[0].backfilled);
+            })
+            .unwrap();
+
+        let toggle = visual.debug_bounds("sidebar-done-toggle").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds(selector(format!("done-agent-{a}")))
+                .is_some(),
+            "overnight backfilled session renders in Done"
+        );
+        assert!(
+            visual
+                .debug_bounds(selector(format!("done-agent-{b}")))
+                .is_none(),
+            "session older than 24h stays out of Done"
+        );
+    }
+
+    #[gpui::test]
+    fn orchestrator_groups_subagents_in_working_and_done_including_closed_workers(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, worker, lead) = super::super::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let now = monocode_core::time::now_ms();
+        set_updated_at(window, lead, now - 2 * ONE_HOUR_MS, true, visual);
+        set_updated_at(window, worker, now - 2 * ONE_HOUR_MS, true, visual);
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.orchestration_summaries.insert(
+                    lead,
+                    Summary {
+                        live: true,
+                        tasks: vec![SummaryTask {
+                            session: Some(worker),
+                            name: "trace-ipc".into(),
+                            title: "Trace mobile RPC latency".into(),
+                            provider: "codex".into(),
+                            model: None,
+                            status: "running".into(),
+                            outcome: None,
+                        }],
+                    },
+                );
+                shell.notify_sidebar(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        // Worker is running while lead itself is idle waiting for it: lead appears in Working
+        // with the worker nested underneath, and does NOT duplicate into Done.
+        set_busy(window, worker, true, visual);
+        assert!(
+            visual
+                .debug_bounds(selector(format!("live-agent-{lead}")))
+                .is_some(),
+            "lead with active sub-agent appears in Working"
+        );
+        assert!(
+            visual
+                .debug_bounds(selector(format!("live-subagent-{worker}")))
+                .is_some(),
+            "working lead unfolds its sub-agent tree by default"
+        );
+        assert!(
+            visual
+                .debug_bounds(selector(format!("done-agent-{lead}")))
+                .is_none(),
+            "active lead does not duplicate in Done"
+        );
+
+        // Collapse the working lead tree via its pill.
+        let work_toggle = visual
+            .debug_bounds(selector(format!("working-lead-toggle-{lead}")))
+            .unwrap();
+        visual.simulate_click(work_toggle.center(), Default::default());
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds(selector(format!("live-subagent-{worker}")))
+                .is_none(),
+            "clicking the lead pill folds its working sub-agents"
+        );
+
+        // Worker finishes and gets closed (archived): lead moves into Done and still
+        // exposes the closed sub-agent when expanded.
+        set_busy(window, worker, false, visual);
+        window
+            .update(visual, |shell, _, cx| {
+                if let Some(summary) = shell.orchestration_summaries.get_mut(&lead) {
+                    summary.live = false;
+                    summary.tasks[0].status = "closed".into();
+                    summary.tasks[0].outcome = Some("completed".into());
+                }
+                if let Some(s) = shell.session_summaries.get_mut(&worker) {
+                    s.archived = true;
+                }
+                if let Some(v) = shell.sessions.get(&worker) {
+                    v.update(cx, |v, _| v.summary.archived = true);
+                }
+                shell.unseen_finished.insert(lead);
+                shell.notify_sidebar(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        let done_toggle = visual.debug_bounds("sidebar-done-toggle").unwrap();
+        visual.simulate_click(done_toggle.center(), Default::default());
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds(selector(format!("done-agent-{lead}")))
+                .is_some(),
+            "orchestrator lead appears in Done"
+        );
+        assert!(
+            visual
+                .debug_bounds(selector(format!("done-subagent-{worker}")))
+                .is_none(),
+            "done lead starts folded to keep the 24h list clean"
+        );
+
+        // Unfold the done lead's sub-agent tree: even the closed/archived worker is visible.
+        let lead_toggle = visual
+            .debug_bounds(selector(format!("done-lead-toggle-{lead}")))
+            .unwrap();
+        visual.simulate_click(lead_toggle.center(), Default::default());
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds(selector(format!("done-subagent-{worker}")))
+                .is_some(),
+            "closed/archived sub-agent remains accessible under its lead in Done"
+        );
+
+        // Mark read clears unseen badges without deleting the 24h Done items.
+        let mark_read = visual.debug_bounds("sidebar-done-mark-read").unwrap();
+        visual.simulate_click(mark_read.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert!(!shell.unseen_finished.contains(&lead));
+            })
+            .unwrap();
+        assert!(
+            visual
+                .debug_bounds(selector(format!("done-agent-{lead}")))
+                .is_some(),
+            "Mark read keeps the 24h Done list intact"
+        );
     }
 }
