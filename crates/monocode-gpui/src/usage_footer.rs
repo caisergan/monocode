@@ -46,6 +46,7 @@ fn index(kind: Kind) -> usize {
 pub(crate) struct UsageFooter {
     kind: Kind,
     key: Key,
+    model: Option<String>,
     project: String,
     session: Option<i64>,
     show_accounts: bool,
@@ -74,6 +75,9 @@ impl UsageFooter {
         cx: &mut Context<Self>,
     ) {
         let key = Key::new(kind, profile, model);
+        let next_model = model.map(str::to_owned);
+        let model_changed = self.model != next_model;
+        self.model = next_model;
         self.project = project;
         self.session = session;
         if self.key != key {
@@ -89,6 +93,8 @@ impl UsageFooter {
             }
             self.cache[index(kind)] = Default::default();
             self.refresh(false, cx);
+            cx.notify();
+        } else if model_changed {
             cx.notify();
         }
     }
@@ -144,6 +150,7 @@ impl UsageFooter {
             }),
             kind,
             key: Key::new(kind, Default::default(), None),
+            model: None,
             project: String::new(),
             session: None,
             show_accounts: false,
@@ -193,6 +200,7 @@ impl UsageFooter {
         if self.kind != kind {
             self.kind = kind;
             self.key = Key::new(kind, Default::default(), None);
+            self.model = None;
             self.open = false;
             self.refresh(false, cx);
             cx.notify();
@@ -301,26 +309,56 @@ impl UsageFooter {
         window.focus(self.previous_focus.as_ref().unwrap_or(&self.trigger), cx);
         cx.notify();
     }
-    fn isolated_antigravity_plan(&self, cx: &App) -> Option<String> {
+    fn chip_windows<'a>(&self, snapshot: &'a usage::Snapshot) -> &'a [usage::Window] {
+        if self.kind == Kind::Antigravity
+            && snapshot.groups.len() > 1
+            && let Some(model) = self.model.as_deref()
+        {
+            let lower_model = model.to_ascii_lowercase();
+            let wants_third_party = lower_model.contains("claude") || lower_model.contains("gpt");
+            if wants_third_party
+                && let Some(group) = snapshot.groups.iter().find(|group| {
+                    let name = group.name.to_ascii_lowercase();
+                    let models = group
+                        .models
+                        .as_deref()
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_default();
+                    name.contains("claude")
+                        || name.contains("gpt")
+                        || models.contains("claude")
+                        || models.contains("gpt")
+                })
+                && !group.windows.is_empty()
+            {
+                return &group.windows;
+            }
+        }
+        &snapshot.windows
+    }
+    fn isolated_antigravity_plan(&self, cx: &App) -> Option<&'static str> {
         if self.kind != Kind::Antigravity
             || self.key.profile.id == monocode_core::accounts::DEFAULT
         {
             return None;
         }
         crate::accounts::get(cx).and_then(|center| {
-            center
+            let identity = center
                 .read(cx)
                 .identities
-                .get(&(Kind::Antigravity, self.key.profile.id.clone()))
-                .and_then(|identity| identity.plan.clone())
-                .filter(|plan| matches!(plan.as_str(), "Gemini API Key" | "Google Cloud ADC"))
+                .get(&(Kind::Antigravity, self.key.profile.id.clone()))?;
+            if identity.plan.as_deref() == Some("Gemini API Key") {
+                Some("Gemini API Key")
+            } else {
+                Some("Google Cloud ADC")
+            }
         })
     }
     fn empty_state_heading(&self, loading: bool, state: &CachedUsage, cx: &App) -> &'static str {
         if loading {
             "Loading usage…"
         } else if let Some(error) = state.error.as_ref().filter(|e| e.unavailable) {
-            match self.isolated_antigravity_plan(cx).as_deref() {
+            match self.isolated_antigravity_plan(cx) {
                 Some("Gemini API Key") => "Billed via Google AI Studio",
                 Some("Google Cloud ADC")
                     if !error.message.to_ascii_lowercase().contains("cli not found") =>
@@ -896,8 +934,7 @@ impl Render for UsageFooter {
         let state = &self.cache[index(self.kind)];
         let now = usage::now_ms();
         let label = if let Some(snapshot) = &state.snapshot {
-            snapshot
-                .windows
+            self.chip_windows(snapshot)
                 .iter()
                 .map(|w| {
                     format!(
@@ -911,7 +948,7 @@ impl Render for UsageFooter {
         } else if state.fetching || state.error.is_none() {
             "···".into()
         } else if let Some(error) = state.error.as_ref().filter(|e| e.unavailable) {
-            match self.isolated_antigravity_plan(cx).as_deref() {
+            match self.isolated_antigravity_plan(cx) {
                 Some("Gemini API Key") => "AI Studio".into(),
                 Some("Google Cloud ADC")
                     if !error.message.to_ascii_lowercase().contains("cli not found") =>
@@ -927,7 +964,7 @@ impl Render for UsageFooter {
             .snapshot
             .as_ref()
             .map(|s| {
-                s.windows
+                self.chip_windows(s)
                     .iter()
                     .map(|w| {
                         format!(
@@ -941,10 +978,12 @@ impl Render for UsageFooter {
             })
             .or_else(|| state.error.as_ref().map(|e| e.message.clone()))
             .unwrap_or_else(|| "Loading usage".into());
-        let tightest = state
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.windows.iter().map(|w| w.used_percent).reduce(f64::max));
+        let tightest = state.snapshot.as_ref().and_then(|s| {
+            self.chip_windows(s)
+                .iter()
+                .map(|w| w.used_percent)
+                .reduce(f64::max)
+        });
         let weak = cx.weak_entity();
         let classic = self.classic;
         div()
@@ -1310,6 +1349,179 @@ mod tests {
                 assert!(!center.update(cx, |center, cx| {
                     center.cancel_editor_for_surface(crate::accounts::Surface::Footer, None, cx)
                 }));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn antigravity_chip_windows_follows_active_model_and_details_renders_both_groups(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let adc_profile = center.update(cx, |center, _| {
+            let adc = center.book.add(Kind::Antigravity, "Enterprise GCP").unwrap();
+            center.identities.insert(
+                (Kind::Antigravity, monocode_core::accounts::DEFAULT.into()),
+                monocode_core::accounts::Identity {
+                    plan: Some("Google AI Ultra".into()),
+                    ..Default::default()
+                },
+            );
+            center.identities.insert(
+                (Kind::Antigravity, adc.id.clone()),
+                monocode_core::accounts::Identity {
+                    plan: Some("Gemini Enterprise".into()),
+                    name: Some("ent-proj · global".into()),
+                    organization: Some("ent-proj".into()),
+                    ..Default::default()
+                },
+            );
+            center.profile(&adc.id)
+        });
+
+        let now = usage::now_ms();
+        let gemini_windows = vec![
+            usage::Window {
+                used_percent: 10.,
+                minutes: 300,
+                resets_at: Some(now + 3_600_000),
+            },
+            usage::Window {
+                used_percent: 15.,
+                minutes: 10_080,
+                resets_at: Some(now + 4 * 86_400_000),
+            },
+        ];
+        let claude_windows = vec![
+            usage::Window {
+                used_percent: 50.,
+                minutes: 300,
+                resets_at: Some(now + 5_400_000),
+            },
+            usage::Window {
+                used_percent: 90.,
+                minutes: 10_080,
+                resets_at: Some(now + 86_400_000),
+            },
+        ];
+        let snapshot = Snapshot {
+            windows: gemini_windows.clone(),
+            updated_at: now,
+            identity: Some(monocode_core::accounts::Identity {
+                plan: Some("Google AI Ultra".into()),
+                ..Default::default()
+            }),
+            groups: vec![
+                usage::WindowGroup {
+                    name: "Gemini Models".into(),
+                    models: None,
+                    windows: gemini_windows.clone(),
+                },
+                usage::WindowGroup {
+                    name: "Claude and GPT models".into(),
+                    models: Some("Claude Opus 5.5, Claude Sonnet 5.5".into()),
+                    windows: claude_windows.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Antigravity, cx))
+            })
+            .unwrap()
+        });
+
+        window
+            .update(cx, |footer, _, cx| {
+                footer.cache[index(Kind::Antigravity)].complete(Ok(snapshot.clone()));
+                // Default / Gemini model selects Gemini Models windows.
+                assert_eq!(footer.chip_windows(&snapshot), gemini_windows.as_slice());
+
+                footer.context(
+                    Kind::Antigravity,
+                    Default::default(),
+                    Some("gemini-4-neon"),
+                    "/fixture".into(),
+                    None,
+                    cx,
+                );
+                assert_eq!(footer.chip_windows(&snapshot), gemini_windows.as_slice());
+                assert!(footer.cache[index(Kind::Antigravity)].snapshot.is_some());
+
+                // Claude and GPT models select "Claude and GPT models" windows without dropping cached snapshot.
+                for model in ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-oss-120b"] {
+                    footer.context(
+                        Kind::Antigravity,
+                        Default::default(),
+                        Some(model),
+                        "/fixture".into(),
+                        None,
+                        cx,
+                    );
+                    assert_eq!(
+                        footer.chip_windows(&snapshot),
+                        claude_windows.as_slice(),
+                        "expected Claude/GPT group for model `{model}`"
+                    );
+                    assert!(footer.cache[index(Kind::Antigravity)].snapshot.is_some());
+                }
+
+                // Switching back to Gemini model restores Gemini windows.
+                footer.context(
+                    Kind::Antigravity,
+                    Default::default(),
+                    Some("gemini-4-neon"),
+                    "/fixture".into(),
+                    None,
+                    cx,
+                );
+                assert_eq!(footer.chip_windows(&snapshot), gemini_windows.as_slice());
+
+                // Open multi-group details popover to smoke-render both Gemini and Claude sections.
+                footer.open = true;
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+
+        // Isolated ADC profile with enriched tier ("Gemini Enterprise") still uses ADC billing fallback.
+        window
+            .update(cx, |footer, _, cx| {
+                footer.context(
+                    Kind::Antigravity,
+                    adc_profile.clone(),
+                    None,
+                    "/fixture".into(),
+                    None,
+                    cx,
+                );
+                footer.cache[index(Kind::Antigravity)].complete(Err(FetchError {
+                    message: "No Antigravity quota.".into(),
+                    unavailable: true,
+                }));
+                assert_eq!(
+                    footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
+                    "Billed via Google Cloud ADC"
+                );
+                // Non-Antigravity providers always use primary snapshot.windows.
+                footer.context(
+                    Kind::Claude,
+                    Default::default(),
+                    Some("claude-opus-5-5"),
+                    "/fixture".into(),
+                    None,
+                    cx,
+                );
+                assert_eq!(footer.chip_windows(&snapshot), gemini_windows.as_slice());
             })
             .unwrap();
     }

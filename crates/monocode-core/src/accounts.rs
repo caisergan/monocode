@@ -212,6 +212,7 @@ impl Profile {
             crate::usage::claude::delete_keychain(&dir)?;
         }
         if kind == Kind::Antigravity {
+            antigravity::invalidate_tier(self);
             antigravity::delete_profile_secret(&dir)?;
         }
         match std::fs::symlink_metadata(&dir) {

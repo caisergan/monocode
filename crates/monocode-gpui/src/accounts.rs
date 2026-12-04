@@ -406,24 +406,19 @@ impl Accounts {
                 .identities
                 .get(&(Kind::Antigravity, key.profile.id.clone()))
         {
-            match identity.plan.as_deref() {
-                Some("Gemini API Key") => {
-                    return Status {
-                        tone: Tone::Ready,
-                        label: "Ready".into(),
-                        detail: Some("AI Studio billing".into()),
-                    };
-                }
-                Some("Google Cloud ADC")
-                    if !error.message.to_ascii_lowercase().contains("cli not found") =>
-                {
-                    return Status {
-                        tone: Tone::Ready,
-                        label: "Ready".into(),
-                        detail: Some("Google Cloud ADC".into()),
-                    };
-                }
-                _ => {}
+            if identity.plan.as_deref() == Some("Gemini API Key") {
+                return Status {
+                    tone: Tone::Ready,
+                    label: "Ready".into(),
+                    detail: Some("AI Studio billing".into()),
+                };
+            }
+            if !error.message.to_ascii_lowercase().contains("cli not found") {
+                return Status {
+                    tone: Tone::Ready,
+                    label: "Ready".into(),
+                    detail: Some("Google Cloud ADC".into()),
+                };
             }
         }
         Status {
@@ -463,6 +458,9 @@ impl Accounts {
         }
         state.fetching = true;
         state.attempted = Some(Instant::now());
+        if force && key.kind == Kind::Antigravity {
+            accounts::antigravity::invalidate_tier(&key.profile);
+        }
         let generation = state.generation;
         let request = key.clone();
         let work = cx.background_executor().spawn(async move {
@@ -504,8 +502,11 @@ impl Accounts {
     }
     pub(crate) fn load_provider(&mut self, kind: Kind, force: bool, cx: &mut Context<Self>) {
         for account in self.book.list(kind) {
-            self.refresh(Key::new(kind, self.profile(&account.id), None), force, cx);
+            let profile = self.profile(&account.id);
             if force {
+                if kind == Kind::Antigravity {
+                    accounts::antigravity::invalidate_tier(&profile);
+                }
                 self.identities.remove(&(kind, account.id.clone()));
                 self.identity_loading.remove(&(kind, account.id.clone()));
                 *self
@@ -513,8 +514,33 @@ impl Accounts {
                     .entry((kind, account.id.clone()))
                     .or_default() += 1;
             }
+            self.refresh(Key::new(kind, profile, None), force, cx);
             self.identity(kind, &account.id, cx);
         }
+    }
+    fn apply_loaded_identity(
+        &mut self,
+        key: (Kind, String),
+        generation: u64,
+        identity: Option<accounts::Identity>,
+    ) -> bool {
+        if self
+            .identity_generation
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+            != generation
+            || !self.book.exists(key.0, &key.1)
+        {
+            self.identity_loading.remove(&key);
+            return false;
+        }
+        if !self.identities.contains_key(&key)
+            && let Some(identity) = identity
+        {
+            self.identities.insert(key, identity);
+        }
+        true
     }
     fn identity(&mut self, kind: Kind, id: &str, cx: &mut Context<Self>) {
         let key = (kind, id.to_owned());
@@ -532,21 +558,9 @@ impl Accounts {
         cx.spawn(async move |this, cx| {
             let identity = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .identity_generation
-                    .get(&key)
-                    .copied()
-                    .unwrap_or_default()
-                    != generation
-                    || !this.book.exists(key.0, &key.1)
-                {
-                    this.identity_loading.remove(&key);
-                    return;
+                if this.apply_loaded_identity(key, generation, identity) {
+                    cx.notify();
                 }
-                if let Some(identity) = identity {
-                    this.identities.insert(key, identity);
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -1479,6 +1493,10 @@ impl Accounts {
         cx.notify();
     }
     fn invalidate(&mut self, kind: Kind, id: &str, cx: &mut Context<Self>) {
+        let profile = self.profile(id);
+        if kind == Kind::Antigravity {
+            accounts::antigravity::invalidate_tier(&profile);
+        }
         self.reset_actions
             .retain(|key, _| key.kind != kind || key.profile.id != id);
         self.identities.remove(&(kind, id.to_owned()));
@@ -1495,7 +1513,7 @@ impl Accounts {
                 state.attempted = None;
             }
         }
-        self.refresh(Key::new(kind, self.profile(id), None), true, cx);
+        self.refresh(Key::new(kind, profile, None), true, cx);
         self.identity(kind, id, cx);
     }
     fn remove(&mut self, account: Account, window: &mut Window, cx: &mut Context<Self>) {
@@ -2881,5 +2899,245 @@ for line in sys.stdin:
                 accounts.update(cx, |accounts, cx| accounts.cancel_editor(Some(window), cx));
             })
             .unwrap();
+    }
+
+    #[test]
+    fn short_group_label_condenses_gemini_claude_and_other_groups() {
+        assert_eq!(ui::short_group_label("Gemini Models"), "Gemini");
+        assert_eq!(ui::short_group_label("  gemini pro  "), "Gemini");
+        assert_eq!(ui::short_group_label("Claude and GPT models"), "Claude");
+        assert_eq!(ui::short_group_label("Claude Models"), "Claude");
+        assert_eq!(ui::short_group_label("OpenAI Models"), "OpenAI");
+        assert_eq!(ui::short_group_label("Other models"), "Other");
+        assert_eq!(ui::short_group_label("DeepSeek"), "DeepSeek");
+    }
+
+    fn antigravity_multi_group_snapshot() -> Snapshot {
+        let now = usage::now_ms();
+        let gemini_windows = vec![
+            usage::Window {
+                used_percent: 10.,
+                minutes: 300,
+                resets_at: Some(now + 3_600_000),
+            },
+            usage::Window {
+                used_percent: 25.,
+                minutes: 10_080,
+                resets_at: Some(now + 4 * 86_400_000),
+            },
+        ];
+        let claude_windows = vec![
+            usage::Window {
+                used_percent: 45.,
+                minutes: 300,
+                resets_at: Some(now + 7_200_000),
+            },
+            usage::Window {
+                used_percent: 85.,
+                minutes: 10_080,
+                resets_at: Some(now + 2 * 86_400_000),
+            },
+        ];
+        Snapshot {
+            windows: gemini_windows.clone(),
+            updated_at: now,
+            identity: Some(accounts::Identity {
+                plan: Some("Google AI Ultra".into()),
+                ..Default::default()
+            }),
+            groups: vec![
+                usage::WindowGroup {
+                    name: "Gemini Models".into(),
+                    models: None,
+                    windows: gemini_windows,
+                },
+                usage::WindowGroup {
+                    name: "Claude and GPT models".into(),
+                    models: Some("Claude Opus 5.5, Claude Sonnet 5.5".into()),
+                    windows: claude_windows,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn antigravity_multi_group_settings_rows_picker_and_enriched_adc_status_render_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let root = dir.path().to_path_buf();
+        let mut settings_entity = None;
+        let settings_window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                let accounts =
+                    cx.new(|cx| Accounts::new(root.clone(), Book::default(), store.clone(), cx));
+                settings_entity = Some(accounts.clone());
+                cx.new(|_| SettingsRowsHarness(accounts))
+            })
+            .unwrap()
+        });
+        let accounts = settings_entity.unwrap();
+        let adc_id = accounts.update(cx, |accounts, cx| {
+            let adc = accounts.book.add(Kind::Antigravity, "Enterprise GCP").unwrap();
+            accounts.identities.insert(
+                (Kind::Antigravity, accounts::DEFAULT.into()),
+                accounts::Identity {
+                    plan: Some("Google AI Ultra".into()),
+                    ..Default::default()
+                },
+            );
+            accounts.identities.insert(
+                (Kind::Antigravity, adc.id.clone()),
+                accounts::Identity {
+                    plan: Some("Gemini Enterprise".into()),
+                    name: Some("ent-proj · global".into()),
+                    organization: Some("ent-proj".into()),
+                    ..Default::default()
+                },
+            );
+
+            let default_key = Key::new(Kind::Antigravity, Profile::default(), None);
+            let mut default_cached = Cached::default();
+            default_cached.complete(Ok(antigravity_multi_group_snapshot()));
+            accounts.usage.insert(default_key, default_cached);
+
+            let adc_key = Key::new(Kind::Antigravity, accounts.profile(&adc.id), None);
+            let mut adc_cached = Cached::default();
+            adc_cached.complete(Err(unavailable_error("No subscription quota reported.")));
+            accounts.usage.insert(adc_key.clone(), adc_cached);
+
+            // Isolated ADC profile with enriched tier ("Gemini Enterprise") still reports Ready / Google Cloud ADC.
+            let adc_status = accounts.status(Kind::Antigravity, &adc.id);
+            assert!(adc_status.tone == Tone::Ready);
+            assert_eq!(adc_status.label, "Ready");
+            assert_eq!(adc_status.detail.as_deref(), Some("Google Cloud ADC"));
+
+            // Single-group provider alongside Antigravity remains intact.
+            let claude_key = Key::new(Kind::Claude, Profile::default(), None);
+            let mut claude_cached = Cached::default();
+            claude_cached.complete(Ok(snapshot_with_used(30.)));
+            accounts.usage.insert(claude_key, claude_cached);
+
+            let rows = accounts.settings_rows(cx);
+            assert_eq!(rows.len(), accounts::PROVIDERS.len());
+            cx.notify();
+            adc.id
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(settings_window.into(), cx);
+        visual.refresh().unwrap();
+
+        // Also smoke-render with show_remaining = true.
+        accounts.update(visual, |accounts, cx| {
+            accounts.show_remaining = true;
+            cx.notify();
+        });
+        visual.refresh().unwrap();
+
+        // Smoke-render the Usage Footer account picker with the multi-group Antigravity snapshot.
+        let picker_window = visual.update(|_, cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|_| FooterEditorHarness(accounts.clone()))
+            })
+            .unwrap()
+        });
+        let picker_visual = &mut gpui::VisualTestContext::from_window(picker_window.into(), cx);
+        picker_visual.refresh().unwrap();
+
+        // Missing CLI still reports Unknown for enriched ADC tier.
+        accounts.update(picker_visual, |accounts, _| {
+            let adc_key = Key::new(Kind::Antigravity, accounts.profile(&adc_id), None);
+            accounts
+                .usage
+                .get_mut(&adc_key)
+                .unwrap()
+                .complete(Err(unavailable_error("Antigravity CLI not found")));
+            let status = accounts.status(Kind::Antigravity, &adc_id);
+            assert!(status.tone == Tone::Unknown);
+        });
+    }
+
+    #[gpui::test]
+    fn accounts_identity_preserves_richer_snapshot_tier_and_force_invalidates_tier_cache(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let (accounts, _) = test_accounts(dir.path().to_path_buf(), cx);
+
+        accounts.update(cx, |accounts, cx| {
+            let key = (Kind::Antigravity, accounts::DEFAULT.to_owned());
+            let adc = accounts.book.add(Kind::Antigravity, "Work ADC").unwrap();
+            let adc_profile = accounts.profile(&adc.id);
+
+            // 1. When identities already holds a richer tier from snapshot.identity,
+            //    a slower profile.identity() fallback must NOT clobber it.
+            accounts.identities.insert(
+                key.clone(),
+                accounts::Identity {
+                    plan: Some("Google AI Ultra".into()),
+                    ..Default::default()
+                },
+            );
+            assert!(accounts.apply_loaded_identity(
+                key.clone(),
+                0,
+                Some(accounts::Identity {
+                    plan: Some("Google Account".into()),
+                    ..Default::default()
+                }),
+            ));
+            assert_eq!(
+                accounts.identities.get(&key).and_then(|i| i.plan.as_deref()),
+                Some("Google AI Ultra")
+            );
+
+            // 2. When empty, apply_loaded_identity populates it; stale generation is ignored.
+            let adc_key = (Kind::Antigravity, adc.id.clone());
+            assert!(!accounts.apply_loaded_identity(
+                adc_key.clone(),
+                99,
+                Some(accounts::Identity {
+                    plan: Some("Stale".into()),
+                    ..Default::default()
+                }),
+            ));
+            assert!(!accounts.identities.contains_key(&adc_key));
+            assert!(accounts.apply_loaded_identity(
+                adc_key.clone(),
+                0,
+                Some(accounts::Identity {
+                    plan: Some("Google Cloud ADC".into()),
+                    ..Default::default()
+                }),
+            ));
+            assert_eq!(
+                accounts
+                    .identities
+                    .get(&adc_key)
+                    .and_then(|i| i.plan.as_deref()),
+                Some("Google Cloud ADC")
+            );
+
+            // 3. load_provider(Kind::Antigravity, true) and invalidate() clear cached tier.
+            accounts::antigravity::remember_tier(&adc_profile, "Gemini Enterprise");
+            assert_eq!(
+                accounts::antigravity::cached_tier(&adc_profile).as_deref(),
+                Some("Gemini Enterprise")
+            );
+            accounts.load_provider(Kind::Antigravity, false, cx);
+            assert_eq!(
+                accounts::antigravity::cached_tier(&adc_profile).as_deref(),
+                Some("Gemini Enterprise")
+            );
+            accounts.load_provider(Kind::Antigravity, true, cx);
+            assert_eq!(accounts::antigravity::cached_tier(&adc_profile), None);
+
+            accounts::antigravity::remember_tier(&adc_profile, "Gemini Enterprise");
+            accounts.invalidate(Kind::Antigravity, &adc.id, cx);
+            assert_eq!(accounts::antigravity::cached_tier(&adc_profile), None);
+        });
     }
 }

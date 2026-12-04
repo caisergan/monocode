@@ -327,6 +327,7 @@ pub fn update_gemini_base_url(
         .map_err(|e| format!("Could not encode Antigravity profile: {e}"))?;
     ensure_private_dir(&dir)?;
     write_private_file(&dir.join(PROFILE_FILE), &serialized)?;
+    invalidate_tier(profile);
     Ok(config)
 }
 
@@ -361,6 +362,7 @@ pub fn save_profile(
             ensure_private_dir(&dir)?;
             write_private_file(&dir.join(PROFILE_FILE), &serialized)?;
             delete_profile_secret(&dir)?;
+            invalidate_tier(profile);
             Ok(config)
         }
         AntigravityProfileInput::GeminiApiKey { api_key, base_url } => {
@@ -375,6 +377,7 @@ pub fn save_profile(
             ensure_private_dir(&dir)?;
             set_secret(&keyring_account(&dir), api_key)?;
             write_private_file(&dir.join(PROFILE_FILE), &serialized)?;
+            invalidate_tier(profile);
             Ok(config)
         }
     }
@@ -882,6 +885,7 @@ pub fn authenticate_default(
     if cancel.load(Ordering::Relaxed) {
         return Err(cancel_message(action).into());
     }
+    invalidate_tier(&Profile::default());
     let mut command = Command::new(binary);
     crate::scm::shell::apply_gui_env(&mut command);
     Profile::default().apply(Kind::Antigravity, &mut command)?;
@@ -948,6 +952,7 @@ pub fn authenticate_default(
         let _ = stdout_reader.join();
         let _ = stderr_reader.join();
     }
+    invalidate_tier(&Profile::default());
 
     result.map_err(|error| {
         if error == ACP_EOF_SENTINEL {
@@ -978,8 +983,384 @@ pub fn switch_account(
     let default = Profile::default();
     super::stop_processes(Kind::Antigravity, &default);
     let result = authenticate_default(AntigravityAcpAuthAction::SwitchAccount(oauth_kind), cancel);
+    invalidate_tier(&default);
     crate::catalog::invalidate(Kind::Antigravity, &default);
     result
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TierCacheKey {
+    id: String,
+    root: Option<PathBuf>,
+}
+
+impl TierCacheKey {
+    fn from_profile(profile: &Profile) -> Self {
+        if profile.id == super::DEFAULT {
+            Self {
+                id: super::DEFAULT.to_owned(),
+                root: None,
+            }
+        } else {
+            Self {
+                id: profile.id.clone(),
+                root: profile.root.clone(),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TierCache {
+    tiers: HashMap<TierCacheKey, String>,
+    generations: HashMap<TierCacheKey, u64>,
+}
+
+fn tier_cache() -> &'static Mutex<TierCache> {
+    static CACHE: OnceLock<Mutex<TierCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn is_multiplier_token(word: &str) -> bool {
+    let Some(digits) = word.strip_suffix('x') else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn humanize_tier_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace('_', "-");
+    let known = match normalized.as_str() {
+        "g1-ultra-tier" => Some("Google AI Ultra"),
+        "g1-pro-tier" => Some("Google AI Pro"),
+        "g1-plus-tier" => Some("Google AI Plus"),
+        "free-tier" | "standard-tier" => Some("Free"),
+        "legacy-tier" => Some("Legacy"),
+        _ => None,
+    };
+    if let Some(known) = known {
+        return Some(known.to_owned());
+    }
+    let stripped = normalized.strip_prefix("g1-").unwrap_or(&normalized);
+    let stripped = stripped.strip_suffix("-tier").unwrap_or(stripped);
+    let words: Vec<String> = stripped
+        .split(|c: char| c == '-' || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            if is_multiplier_token(word) {
+                word.to_owned()
+            } else if word == "ai" {
+                "AI".to_owned()
+            } else {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().chain(chars).collect(),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Extract a human-readable Antigravity subscription tier from an official
+/// `agy acp` `session/new` response (either the `result` object or full JSON-RPC
+/// envelope).
+pub fn parse_acp_tier(value: &Value) -> Option<String> {
+    let tier = value
+        .get("_meta")
+        .and_then(|meta| meta.get("antigravity"))
+        .and_then(|ag| ag.get("tier"))
+        .or_else(|| {
+            value
+                .get("result")
+                .and_then(|result| result.get("_meta"))
+                .and_then(|meta| meta.get("antigravity"))
+                .and_then(|ag| ag.get("tier"))
+        })?;
+    if let Some(raw) = tier.as_str() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase().replace('_', "-");
+        if !trimmed.contains(char::is_whitespace)
+            && (lower.starts_with("g1-") || lower.ends_with("-tier"))
+        {
+            return humanize_tier_id(trimmed);
+        }
+        return Some(trimmed.to_owned());
+    }
+    let obj = tier.as_object()?;
+    if let Some(name) = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(name.to_owned());
+    }
+    obj.get("id")
+        .and_then(Value::as_str)
+        .and_then(humanize_tier_id)
+}
+
+/// Cache an Antigravity account tier observed from an official `agy acp` session.
+pub fn remember_tier(profile: &Profile, tier: &str) {
+    let trimmed = tier.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut cache = tier_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .tiers
+        .insert(TierCacheKey::from_profile(profile), trimmed.to_owned());
+}
+
+/// Read the last observed Antigravity account tier for `profile`, if cached.
+pub fn cached_tier(profile: &Profile) -> Option<String> {
+    tier_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .tiers
+        .get(&TierCacheKey::from_profile(profile))
+        .cloned()
+}
+
+/// Clear any cached Antigravity account tier for `profile`.
+pub fn invalidate_tier(profile: &Profile) {
+    let key = TierCacheKey::from_profile(profile);
+    let mut cache = tier_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.tiers.remove(&key);
+    *cache.generations.entry(key).or_default() += 1;
+}
+
+enum ProbeRpcResult {
+    Result(Value),
+    Error,
+    ClosedOrTimeout,
+}
+
+fn await_probe_rpc(
+    rx: &mpsc::Receiver<Result<String, String>>,
+    expected_id: u64,
+    deadline: Instant,
+) -> ProbeRpcResult {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return ProbeRpcResult::ClosedOrTimeout;
+        }
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        match rx.recv_timeout(wait) {
+            Ok(Ok(line)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if value.get("method").is_some() {
+                    continue;
+                }
+                if value.get("id").and_then(Value::as_u64) != Some(expected_id) {
+                    continue;
+                }
+                if value.get("error").is_some_and(|e| !e.is_null()) {
+                    return ProbeRpcResult::Error;
+                }
+                return ProbeRpcResult::Result(
+                    value.get("result").cloned().unwrap_or(Value::Null),
+                );
+            }
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return ProbeRpcResult::ClosedOrTimeout;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn run_acp_tier_probe_protocol_channel<W: Write>(
+    cwd: &Path,
+    rx: &mpsc::Receiver<Result<String, String>>,
+    writer: &mut W,
+    deadline: Instant,
+) -> Option<String> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+
+    // 1. initialize
+    write_rpc(
+        writer,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientInfo": {
+                    "name": "monocode",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "clientCapabilities": {},
+            }
+        }),
+    )
+    .ok()?;
+    match await_probe_rpc(rx, 1, deadline) {
+        ProbeRpcResult::Result(_) => {}
+        ProbeRpcResult::Error | ProbeRpcResult::ClosedOrTimeout => return None,
+    }
+
+    // 2. session/new
+    write_rpc(
+        writer,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd.to_string_lossy(),
+                "mcpServers": [],
+            }
+        }),
+    )
+    .ok()?;
+    let session_result = match await_probe_rpc(rx, 2, deadline) {
+        ProbeRpcResult::Result(result) => result,
+        ProbeRpcResult::Error | ProbeRpcResult::ClosedOrTimeout => return None,
+    };
+
+    // 3. Extract tier
+    let tier = parse_acp_tier(&session_result);
+
+    // 4. Cleanly close the ephemeral session so no ghost session lingers
+    if let Some(session_id) = session_result
+        .get("sessionId")
+        .or_else(|| session_result.get("session_id"))
+        .or_else(|| session_result.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if write_rpc(
+            writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/close",
+                "params": {
+                    "sessionId": session_id,
+                }
+            }),
+        )
+        .is_ok()
+        {
+            let close_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+            let _ = await_probe_rpc(rx, 3, close_deadline);
+        }
+    }
+
+    tier
+}
+
+/// Drive the official Antigravity ACP tier probe handshake (`initialize` ->
+/// `session/new` -> `session/close`) over generic `BufRead + Write`.
+pub fn run_acp_tier_probe_protocol<R, W>(
+    cwd: &Path,
+    reader: R,
+    writer: &mut W,
+    deadline: Instant,
+) -> Option<String>
+where
+    R: BufRead + Send + 'static,
+    W: Write,
+{
+    let (rx, _reader) = spawn_line_reader(reader);
+    run_acp_tier_probe_protocol_channel(cwd, &rx, writer, deadline)
+}
+
+/// Fetch the Antigravity account tier for `profile`, returning the cached value
+/// immediately when available or probing via official `agy acp` `session/new`.
+pub fn fetch_tier(profile: &Profile) -> Option<String> {
+    if let Some(tier) = cached_tier(profile) {
+        return Some(tier);
+    }
+    if profile.id != super::DEFAULT {
+        match load_profile(profile) {
+            Ok(Some(AntigravityProfileConfig::Adc { .. })) => {}
+            _ => return None,
+        }
+    }
+    let binary = provider::resolve(Kind::Antigravity)?;
+    let key = TierCacheKey::from_profile(profile);
+    let generation = tier_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .generations
+        .get(&key)
+        .copied()
+        .unwrap_or_default();
+
+    let cwd = super::home().unwrap_or_else(std::env::temp_dir);
+    let mut command = Command::new(binary);
+    crate::scm::shell::apply_gui_env(&mut command);
+    profile.apply(Kind::Antigravity, &mut command).ok()?;
+    command
+        .arg("acp")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    process::isolate(&mut command);
+
+    let mut child = command.spawn().ok()?;
+    let _registration = process::register(child.id());
+    let _account_process = super::track(child.id(), Kind::Antigravity, profile);
+
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let (stdout_rx, stdout_reader) = spawn_line_reader(BufReader::new(stdout));
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let tier = run_acp_tier_probe_protocol_channel(&cwd, &stdout_rx, &mut stdin, deadline);
+
+    drop(stdin);
+    let mut exited = false;
+    if tier.is_some() {
+        let grace = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < grace {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    } else if matches!(child.try_wait(), Ok(Some(_))) {
+        exited = true;
+    }
+    drop(stdout_rx);
+    if !exited {
+        process::terminate(&mut child);
+        let _ = stdout_reader.join();
+    }
+
+    if let Some(ref tier) = tier {
+        let mut cache = tier_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.generations.get(&key).copied().unwrap_or_default() == generation {
+            cache.tiers.insert(key, tier.clone());
+        }
+    }
+    tier
 }
 
 #[cfg(test)]
@@ -1718,5 +2099,330 @@ for line in sys.stdin:
             elapsed < Duration::from_secs(3),
             "authenticate_default hung waiting for inherited stdout/stderr pipes: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn parse_acp_tier_handles_objects_envelopes_strings_id_fallbacks_and_empty_meta() {
+        for (name, id) in [
+            ("Google AI Ultra", "g1-ultra-tier"),
+            ("Google AI Pro", "g1-pro-tier"),
+            ("Google AI Ultra 5x", "g1-ultra-5x-tier"),
+            ("Google AI Ultra 20x", "g1-ultra-20x-tier"),
+            ("Gemini Enterprise", "gemini-enterprise-tier"),
+        ] {
+            let payload = json!({
+                "sessionId": "s-1",
+                "_meta": {
+                    "antigravity": {
+                        "tier": {
+                            "name": name,
+                            "id": id,
+                            "upgradeUri": ""
+                        }
+                    }
+                }
+            });
+            assert_eq!(parse_acp_tier(&payload).as_deref(), Some(name));
+
+            let envelope = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": payload
+            });
+            assert_eq!(parse_acp_tier(&envelope).as_deref(), Some(name));
+        }
+
+        // Plain string forms (display name or tier id)
+        assert_eq!(
+            parse_acp_tier(&json!({ "_meta": { "antigravity": { "tier": "  Google AI Ultra  " } } }))
+                .as_deref(),
+            Some("Google AI Ultra")
+        );
+        assert_eq!(
+            parse_acp_tier(&json!({ "_meta": { "antigravity": { "tier": "g1-ultra-tier" } } }))
+                .as_deref(),
+            Some("Google AI Ultra")
+        );
+
+        // id-only fallbacks (missing or blank name)
+        for (id, expected) in [
+            ("g1-ultra-tier", "Google AI Ultra"),
+            ("g1-pro-tier", "Google AI Pro"),
+            ("g1-plus-tier", "Google AI Plus"),
+            ("g1-ultra-5x-tier", "Ultra 5x"),
+            ("g1-ultra-20x-tier", "Ultra 20x"),
+            ("free-tier", "Free"),
+            ("standard-tier", "Free"),
+            ("legacy-tier", "Legacy"),
+            ("google_ai_enterprise_tier", "Google AI Enterprise"),
+        ] {
+            assert_eq!(
+                parse_acp_tier(&json!({
+                    "_meta": { "antigravity": { "tier": { "name": "   ", "id": id } } }
+                }))
+                .as_deref(),
+                Some(expected),
+                "id={id}"
+            );
+            assert_eq!(
+                parse_acp_tier(&json!({
+                    "_meta": { "antigravity": { "tier": { "id": id } } }
+                }))
+                .as_deref(),
+                Some(expected),
+                "id-only={id}"
+            );
+        }
+
+        // Missing or empty _meta
+        for empty in [
+            json!({}),
+            json!({ "_meta": {} }),
+            json!({ "_meta": { "antigravity": {} } }),
+            json!({ "_meta": { "antigravity": { "tier": {} } } }),
+            json!({ "_meta": { "antigravity": { "tier": "   " } } }),
+            json!({ "_meta": { "antigravity": { "tier": { "name": "", "id": "" } } } }),
+        ] {
+            assert_eq!(parse_acp_tier(&empty), None, "expected None for {empty}");
+        }
+    }
+
+    #[test]
+    fn acp_tier_probe_protocol_initializes_extracts_tier_and_closes_session() {
+        let server_output = concat!(
+            "Antigravity ACP server starting...\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"note\":\"ignore\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"close\":{}}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"note\":\"still ignore\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-42\",\"_meta\":{\"antigravity\":{\"tier\":{\"name\":\"Google AI Ultra\",\"id\":\"g1-ultra-tier\",\"upgradeUri\":\"\"}}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n"
+        );
+        let mut sent = Vec::new();
+        let tier = run_acp_tier_probe_protocol(
+            Path::new("/tmp/agy-probe-cwd"),
+            Cursor::new(server_output.as_bytes()),
+            &mut sent,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(tier.as_deref(), Some("Google AI Ultra"));
+
+        let frames = parse_sent_frames(&sent);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["id"], 1);
+        assert_eq!(frames[0]["method"], "initialize");
+        assert_eq!(frames[0]["params"]["protocolVersion"], 1);
+        assert_eq!(frames[0]["params"]["clientInfo"]["name"], "monocode");
+        assert_eq!(frames[1]["id"], 2);
+        assert_eq!(frames[1]["method"], "session/new");
+        assert_eq!(frames[1]["params"]["cwd"], "/tmp/agy-probe-cwd");
+        assert_eq!(frames[1]["params"]["mcpServers"], json!([]));
+        assert_eq!(frames[2]["id"], 3);
+        assert_eq!(frames[2]["method"], "session/close");
+        assert_eq!(frames[2]["params"]["sessionId"], "sess-42");
+
+        // Error during session/new returns None without sending session/close.
+        let error_output = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Auth required\"}}\n"
+        );
+        let mut sent = Vec::new();
+        assert_eq!(
+            run_acp_tier_probe_protocol(
+                Path::new("/tmp"),
+                Cursor::new(error_output.as_bytes()),
+                &mut sent,
+                Instant::now() + Duration::from_secs(5),
+            ),
+            None
+        );
+        let frames = parse_sent_frames(&sent);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1]["method"], "session/new");
+    }
+
+    #[test]
+    fn tier_cache_isolates_profiles_and_invalidates_on_profile_mutations() {
+        let _lock = lock_antigravity_binary_test();
+        struct DefaultTierGuard;
+        impl Drop for DefaultTierGuard {
+            fn drop(&mut self) {
+                invalidate_tier(&Profile::default());
+            }
+        }
+        let _default_guard = DefaultTierGuard;
+        invalidate_tier(&Profile::default());
+
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let profile_a = Profile::new("tier-iso", root_a.path());
+        let profile_b = Profile::new("tier-iso", root_b.path());
+        let default = Profile::default();
+
+        remember_tier(&default, "Google AI Ultra");
+        remember_tier(&profile_a, "Gemini Enterprise");
+        remember_tier(&profile_b, "Google AI Pro");
+        remember_tier(&profile_a, "   "); // whitespace ignored
+
+        assert_eq!(cached_tier(&default).as_deref(), Some("Google AI Ultra"));
+        assert_eq!(
+            cached_tier(&profile_a).as_deref(),
+            Some("Gemini Enterprise")
+        );
+        assert_eq!(cached_tier(&profile_b).as_deref(), Some("Google AI Pro"));
+
+        // save_profile invalidates only the target profile
+        let adc_file = root_a.path().join("adc.json");
+        std::fs::write(&adc_file, r#"{"type":"authorized_user"}"#).unwrap();
+        save_profile(
+            &profile_a,
+            &AntigravityProfileInput::Adc {
+                credentials_path: adc_file.to_string_lossy().into_owned(),
+                quota_project: None,
+                location: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cached_tier(&profile_a), None);
+        assert_eq!(cached_tier(&profile_b).as_deref(), Some("Google AI Pro"));
+        assert_eq!(cached_tier(&default).as_deref(), Some("Google AI Ultra"));
+
+        // update_gemini_base_url invalidates the target profile
+        save_profile(
+            &profile_a,
+            &AntigravityProfileInput::GeminiApiKey {
+                api_key: "AIza-tier-test".into(),
+                base_url: None,
+            },
+        )
+        .unwrap();
+        remember_tier(&profile_a, "Stale Tier");
+        update_gemini_base_url(&profile_a, Some("https://proxy.example.test".into())).unwrap();
+        assert_eq!(cached_tier(&profile_a), None);
+
+        // remove_credentials invalidates the target profile
+        remember_tier(&profile_a, "Stale Before Remove");
+        profile_a.remove_credentials(Kind::Antigravity).unwrap();
+        assert_eq!(cached_tier(&profile_a), None);
+        assert_eq!(cached_tier(&profile_b).as_deref(), Some("Google AI Pro"));
+
+        // Explicit invalidate_tier clears default without touching others
+        invalidate_tier(&default);
+        assert_eq!(cached_tier(&default), None);
+        assert_eq!(cached_tier(&profile_b).as_deref(), Some("Google AI Pro"));
+        invalidate_tier(&profile_b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_tier_probes_acp_caches_result_skips_api_key_and_invalidates_on_switch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = lock_antigravity_binary_test();
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(v) = &self.1 {
+                        std::env::set_var(self.0, v);
+                    } else {
+                        std::env::remove_var(self.0);
+                    }
+                }
+            }
+        }
+        struct DefaultTierGuard;
+        impl Drop for DefaultTierGuard {
+            fn drop(&mut self) {
+                invalidate_tier(&Profile::default());
+            }
+        }
+        let _default_guard = DefaultTierGuard;
+        invalidate_tier(&Profile::default());
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_agy = dir.path().join("agy-tier");
+        let count_file = dir.path().join("calls.txt");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, pathlib, sys
+assert sys.argv[1:] == ['acp']
+counter = pathlib.Path({:?})
+with counter.open('a') as f:
+    f.write('call\n')
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get('id')
+    m = req.get('method')
+    if m == 'initialize':
+        print(json.dumps({{'jsonrpc':'2.0','id':rid,'result':{{'protocolVersion':1}}}}), flush=True)
+    elif m == 'session/new':
+        print(json.dumps({{
+            'jsonrpc':'2.0',
+            'id':rid,
+            'result':{{
+                'sessionId':'probe-session-1',
+                '_meta':{{'antigravity':{{'tier':{{'name':'Google AI Ultra','id':'g1-ultra-tier','upgradeUri':''}}}}}}
+            }}
+        }}), flush=True)
+    elif m == 'session/close':
+        print(json.dumps({{'jsonrpc':'2.0','id':rid,'result':{{}}}}), flush=True)
+        break
+    elif m in ('logout', 'authenticate'):
+        print(json.dumps({{'jsonrpc':'2.0','id':rid,'result':{{}}}}), flush=True)
+"#,
+                count_file.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _guard = EnvGuard(
+            "MONOCODE_ANTIGRAVITY_BINARY",
+            std::env::var_os("MONOCODE_ANTIGRAVITY_BINARY"),
+        );
+        unsafe {
+            std::env::set_var("MONOCODE_ANTIGRAVITY_BINARY", &fake_agy);
+        }
+
+        // Unconfigured and GeminiApiKey isolated profiles never spawn agy acp.
+        let unconfigured = Profile::new("tier-unconfigured", dir.path());
+        assert_eq!(fetch_tier(&unconfigured), None);
+        let api_profile = Profile::new("tier-api-key", dir.path());
+        save_profile(
+            &api_profile,
+            &AntigravityProfileInput::GeminiApiKey {
+                api_key: "AIza-skip-tier".into(),
+                base_url: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(fetch_tier(&api_profile), None);
+        assert!(!count_file.exists());
+
+        // Cold probe spawns agy acp once and caches result.
+        let default = Profile::default();
+        assert_eq!(fetch_tier(&default).as_deref(), Some("Google AI Ultra"));
+        assert_eq!(cached_tier(&default).as_deref(), Some("Google AI Ultra"));
+        assert_eq!(
+            std::fs::read_to_string(&count_file).unwrap().lines().count(),
+            1
+        );
+
+        // Warm call hits cache without spawning agy again.
+        assert_eq!(fetch_tier(&default).as_deref(), Some("Google AI Ultra"));
+        assert_eq!(
+            std::fs::read_to_string(&count_file).unwrap().lines().count(),
+            1
+        );
+
+        // switch_account invalidates the cached default tier.
+        switch_account(
+            AntigravityOAuthKind::Personal,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(cached_tier(&default), None);
     }
 }

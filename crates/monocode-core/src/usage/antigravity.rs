@@ -1,7 +1,7 @@
 //! Antigravity quota, read with the CLI's own `agy -p /usage --output-format
 //! json`: no model turn, and MonoCode never touches agy's Google login. Each
-//! model group has its own limits. The chip shows Gemini, the group MonoCode
-//! runs; the popover shows every group.
+//! model group (Gemini Models, Claude and GPT models, etc.) has its own limits.
+//! The account tier is enriched via official `agy acp` `session/new` metadata.
 use super::{FetchError, Snapshot, Window, WindowGroup, now_ms, timestamp};
 use crate::provider::Kind;
 use serde_json::Value;
@@ -34,7 +34,24 @@ pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, 
         profile,
     )
     .map_err(map_cli_error)?;
-    parse(&output)
+    let mut snapshot = parse(&output)?;
+    let tier = crate::accounts::antigravity::fetch_tier(profile);
+    snapshot.identity = if profile.id == crate::accounts::DEFAULT {
+        Some(crate::accounts::Identity {
+            email: None,
+            name: None,
+            plan: Some(tier.unwrap_or_else(|| "Google Account".into())),
+            organization: None,
+        })
+    } else {
+        profile.identity(Kind::Antigravity).map(|mut identity| {
+            if let Some(tier) = tier {
+                identity.plan = Some(tier);
+            }
+            identity
+        })
+    };
+    Ok(snapshot)
 }
 
 fn map_cli_error(error: String) -> FetchError {
@@ -42,6 +59,17 @@ fn map_cli_error(error: String) -> FetchError {
         FetchError::unavailable(error)
     } else {
         FetchError::failed(error)
+    }
+}
+
+fn group_order(name: &str) -> u8 {
+    let lower = name.to_lowercase();
+    if lower.contains("gemini") {
+        0
+    } else if lower.contains("claude") {
+        1
+    } else {
+        2
     }
 }
 
@@ -61,21 +89,18 @@ fn parse(output: &str) -> Result<Snapshot, FetchError> {
         .flatten()
         .filter_map(group)
         .collect();
-    // Gemini first: its limits are the chip's.
-    groups.sort_by_key(|group| !group.name.to_lowercase().contains("gemini"));
-    let Some(gemini) = groups
-        .first()
-        .filter(|group| group.name.to_lowercase().contains("gemini"))
-    else {
+    // Gemini first, Claude second, any remaining groups after.
+    groups.sort_by_key(|group| group_order(&group.name));
+    let Some(primary) = groups.first() else {
         let message = value["response"]
             .as_str()
             .map(str::trim)
             .filter(|text| !text.is_empty())
-            .unwrap_or("No Antigravity Gemini quota is available for this account.");
+            .unwrap_or("No Antigravity quota is available for this account.");
         return Err(FetchError::unavailable(message.to_owned()));
     };
     Ok(Snapshot {
-        windows: gemini.windows.clone(),
+        windows: primary.windows.clone(),
         updated_at: now_ms(),
         groups,
         ..Default::default()
@@ -328,5 +353,155 @@ print(json.dumps({{
         }
         let err = fetch_for(&profile).unwrap_err();
         assert!(!err.unavailable);
+    }
+
+    #[test]
+    fn parse_keeps_claude_only_group_and_sorts_gemini_claude_other() {
+        let claude_only = r#"{"command":{"name":"usage","data":{"groups":[{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-04T15:04:49Z"},{"id":"3p-5h","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-04T05:00:00Z"}]}]}}}"#;
+        let snapshot = parse(claude_only).unwrap().ordered();
+        assert_eq!(snapshot.groups.len(), 1);
+        assert_eq!(snapshot.groups[0].name, "Claude and GPT models");
+        assert_eq!(snapshot.windows, snapshot.groups[0].windows);
+        assert_eq!(snapshot.windows.len(), 2);
+        assert!((snapshot.windows[0].used_percent - 20.).abs() < 1e-6);
+        assert!((snapshot.windows[1].used_percent - 75.).abs() < 1e-6);
+
+        let mixed = r#"{"command":{"name":"usage","data":{"groups":[{"name":"Other models","buckets":[{"id":"o-5h","window":"5h","remaining_fraction":0.5,"reset_time":"1970-01-01T00:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.7,"reset_time":"1970-01-01T00:00:00Z"}]},{"name":"Gemini Models","buckets":[{"id":"g-5h","window":"5h","remaining_fraction":0.9,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#;
+        let snapshot = parse(mixed).unwrap();
+        let names: Vec<_> = snapshot.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Gemini Models", "Claude and GPT models", "Other models"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_for_populates_probed_tier_and_keeps_both_gemini_and_claude_groups() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::accounts::antigravity::lock_antigravity_binary_test();
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(v) = &self.1 {
+                        std::env::set_var(self.0, v);
+                    } else {
+                        std::env::remove_var(self.0);
+                    }
+                }
+            }
+        }
+        struct DefaultTierGuard;
+        impl Drop for DefaultTierGuard {
+            fn drop(&mut self) {
+                crate::accounts::antigravity::invalidate_tier(&crate::accounts::Profile::default());
+            }
+        }
+        let _default_guard = DefaultTierGuard;
+        crate::accounts::antigravity::invalidate_tier(&crate::accounts::Profile::default());
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_agy = dir.path().join("agy");
+        std::fs::write(
+            &fake_agy,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] == ['-p', '/usage', '--output-format', 'json']:
+    print(json.dumps({
+        'command': {
+            'name': 'usage',
+            'data': {
+                'groups': [
+                    {
+                        'name': 'Claude and GPT models',
+                        'description': 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+                        'buckets': [
+                            {'id': '3p-weekly', 'window': 'weekly', 'remaining_fraction': 0.2, 'reset_time': '2026-12-08T00:00:00Z'},
+                            {'id': '3p-5h', 'window': '5h', 'remaining_fraction': 0.6, 'reset_time': '2026-12-04T23:00:00Z'}
+                        ]
+                    },
+                    {
+                        'name': 'Gemini Models',
+                        'buckets': [
+                            {'id': 'gemini-weekly', 'window': 'weekly', 'remaining_fraction': 0.85, 'reset_time': '2026-12-08T00:00:00Z'},
+                            {'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': 0.9, 'reset_time': '2026-12-04T23:00:00Z'}
+                        ]
+                    }
+                ]
+            }
+        }
+    }))
+elif sys.argv[1:] == ['acp']:
+    if os.environ.get('FAIL_ACP_PROBE') == '1':
+        sys.exit(1)
+    for line in sys.stdin:
+        req = json.loads(line)
+        rid = req.get('id')
+        m = req.get('method')
+        if m == 'initialize':
+            print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)
+        elif m == 'session/new':
+            print(json.dumps({
+                'jsonrpc': '2.0',
+                'id': rid,
+                'result': {
+                    'sessionId': 'usage-probe-1',
+                    '_meta': {
+                        'antigravity': {
+                            'tier': {
+                                'name': 'Google AI Ultra',
+                                'id': 'g1-ultra-tier',
+                                'upgradeUri': ''
+                            }
+                        }
+                    }
+                }
+            }), flush=True)
+        elif m == 'session/close':
+            print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)
+            break
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _bin_guard = EnvGuard(
+            "MONOCODE_ANTIGRAVITY_BINARY",
+            std::env::var_os("MONOCODE_ANTIGRAVITY_BINARY"),
+        );
+        let _fail_guard = EnvGuard("FAIL_ACP_PROBE", std::env::var_os("FAIL_ACP_PROBE"));
+        unsafe {
+            std::env::set_var("MONOCODE_ANTIGRAVITY_BINARY", &fake_agy);
+            std::env::remove_var("FAIL_ACP_PROBE");
+        }
+
+        // 1. Live ACP tier probe populates identity.plan and preserves both groups.
+        let snapshot = fetch_for(&crate::accounts::Profile::default())
+            .unwrap()
+            .ordered();
+        assert_eq!(
+            snapshot.identity.as_ref().and_then(|i| i.plan.as_deref()),
+            Some("Google AI Ultra")
+        );
+        let group_names: Vec<_> = snapshot.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(group_names, ["Gemini Models", "Claude and GPT models"]);
+        assert_eq!(snapshot.groups[0].windows.len(), 2);
+        assert_eq!(snapshot.groups[1].windows.len(), 2);
+
+        // 2. When ACP probe is unavailable and cache is empty, falls back to "Google Account".
+        crate::accounts::antigravity::invalidate_tier(&crate::accounts::Profile::default());
+        unsafe {
+            std::env::set_var("FAIL_ACP_PROBE", "1");
+        }
+        let fallback = fetch_for(&crate::accounts::Profile::default())
+            .unwrap()
+            .ordered();
+        assert_eq!(
+            fallback.identity.as_ref().and_then(|i| i.plan.as_deref()),
+            Some("Google Account")
+        );
+        assert_eq!(fallback.groups.len(), 2);
     }
 }

@@ -113,7 +113,10 @@ fn antigravity_identity(profile: &Profile) -> Option<Identity> {
         return Some(Identity {
             email: None,
             name: None,
-            plan: Some("Google Account".into()),
+            plan: Some(
+                super::antigravity::cached_tier(profile)
+                    .unwrap_or_else(|| "Google Account".into()),
+            ),
             organization: None,
         });
     }
@@ -135,7 +138,10 @@ fn antigravity_identity(profile: &Profile) -> Option<Identity> {
             Some(Identity {
                 email: None,
                 name: Some(name),
-                plan: Some("Google Cloud ADC".into()),
+                plan: Some(
+                    super::antigravity::cached_tier(profile)
+                        .unwrap_or_else(|| "Google Cloud ADC".into()),
+                ),
                 organization: project,
             })
         }
@@ -264,12 +270,28 @@ mod tests {
 
     #[test]
     fn antigravity_identity_covers_default_adc_api_key_and_unconfigured() {
+        let _lock = super::super::antigravity::lock_antigravity_binary_test();
+        struct DefaultTierGuard;
+        impl Drop for DefaultTierGuard {
+            fn drop(&mut self) {
+                super::super::antigravity::invalidate_tier(&Profile::default());
+            }
+        }
+        let _default_guard = DefaultTierGuard;
+        super::super::antigravity::invalidate_tier(&Profile::default());
+
         let root = tempfile::tempdir().unwrap();
 
         assert_eq!(
             Profile::default().identity(Kind::Antigravity),
             identity(None, None, Some("Google Account"), None)
         );
+        super::super::antigravity::remember_tier(&Profile::default(), "Google AI Ultra");
+        assert_eq!(
+            Profile::default().identity(Kind::Antigravity),
+            identity(None, None, Some("Google AI Ultra"), None)
+        );
+        super::super::antigravity::invalidate_tier(&Profile::default());
 
         let unconfigured = Profile::new("empty-agy", root.path());
         assert_eq!(unconfigured.identity(Kind::Antigravity), None);
@@ -299,6 +321,17 @@ mod tests {
                 Some("override-proj")
             )
         );
+        super::super::antigravity::remember_tier(&adc_explicit, "Gemini Enterprise");
+        assert_eq!(
+            adc_explicit.identity(Kind::Antigravity),
+            identity(
+                None,
+                Some("override-proj · us-central1"),
+                Some("Gemini Enterprise"),
+                Some("override-proj")
+            )
+        );
+        super::super::antigravity::invalidate_tier(&adc_explicit);
 
         let adc_inferred = Profile::new("adc-inferred", root.path());
         super::super::antigravity::save_profile(

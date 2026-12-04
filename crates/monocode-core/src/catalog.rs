@@ -736,6 +736,9 @@ fn probe_models_for(
     } else if kind.is_acp() {
         let mut models = acp_models(&value);
         if kind == Kind::Antigravity {
+            if let Some(tier) = crate::accounts::antigravity::parse_acp_tier(&value) {
+                crate::accounts::antigravity::remember_tier(account, &tier);
+            }
             narrow_antigravity_efforts(&mut models, &value);
         }
         if kind == Kind::Hermes {
