@@ -8,6 +8,7 @@ import {
   type BlockedTelemetryItem,
   type TelemetryUsageSlide,
 } from "@/features/models/FloatingTelemetryPill";
+import { clearAccountUsageCacheForTests } from "@/features/models/useAccountUsage";
 import {
   setShowRemainingUsage,
   setShowUsageBar,
@@ -317,6 +318,7 @@ describe("FloatingTelemetryPill (Layer 4)", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearAccountUsageCacheForTests();
     mocks.keyboardVisible = false;
     mocks.lastPanHandlers = {};
     mocks.command.mockResolvedValue({ accounts: {} });

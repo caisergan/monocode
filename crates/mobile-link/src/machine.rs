@@ -35,9 +35,12 @@ pub struct HostLink {
     pub token: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Failure {
     /// The host could not be reached; trying again may work.
     Link(String),
+    /// The host did not answer in time; trying again would wait again.
+    Timeout,
     /// The host answered, refusing the request.
     Refused(String),
 }
@@ -45,8 +48,45 @@ impl From<Failure> for String {
     fn from(failure: Failure) -> Self {
         match failure {
             Failure::Link(error) | Failure::Refused(error) => error,
+            Failure::Timeout => "Machine request timed out".into(),
         }
     }
+}
+
+fn is_timeout_io(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn is_transport_timeout(error: &ureq::Transport) -> bool {
+    if error.kind() != ureq::ErrorKind::Io {
+        return false;
+    }
+    let mut current = std::error::Error::source(error);
+    while let Some(source) = current {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            if is_timeout_io(io) {
+                return true;
+            }
+        }
+        current = source.source();
+    }
+    false
+}
+
+fn classify_transport(error: ureq::Transport) -> Failure {
+    if is_transport_timeout(&error) {
+        return Failure::Timeout;
+    }
+    Failure::Link(match error.kind() {
+        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
+            "Cannot reach this machine. Check that Tailscale is connected on this phone.".into()
+        }
+        ureq::ErrorKind::Io => "This machine stopped answering".into(),
+        _ => format!("Cannot reach this machine: {error}"),
+    })
 }
 
 fn agent() -> &'static ureq::Agent {
@@ -115,25 +155,23 @@ fn post(link: &HostLink, request: &Value, wait: Duration) -> Result<Value, Failu
     if !link.token.is_empty() {
         call = call.set("Authorization", &format!("Bearer {}", link.token));
     }
-    let response =
-        match call.send_bytes(&body) {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(error)) => return Err(Failure::Link(match error.kind() {
-                ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
-                    "Cannot reach this machine. Check that Tailscale is connected on this phone."
-                        .into()
-                }
-                ureq::ErrorKind::Io => "This machine stopped answering".into(),
-                _ => format!("Cannot reach this machine: {error}"),
-            })),
-        };
+    let response = match call.send_bytes(&body) {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(ureq::Error::Transport(error)) => return Err(classify_transport(error)),
+    };
     let status = response.status();
     let mut bytes = Vec::new();
     response
         .into_reader()
         .take(RESPONSE_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| Failure::Link(e.to_string()))?;
+        .map_err(|e| {
+            if is_timeout_io(&e) {
+                Failure::Timeout
+            } else {
+                Failure::Link(e.to_string())
+            }
+        })?;
     if bytes.len() > RESPONSE_LIMIT {
         return Err(Failure::Refused(
             "Message exceeds the connection limit".into(),
@@ -163,14 +201,22 @@ async fn post_async(link: HostLink, request: Value, wait: Duration) -> Result<Va
         .unwrap_or_else(|_| Err(Failure::Link("Machine request stopped".into())))
 }
 
-pub async fn exchange(link: &HostLink, request: Value) -> LinkResult<Value> {
-    let wait = exchange_timeout(&request);
+async fn exchange_with_timeout(
+    link: &HostLink,
+    request: Value,
+    wait: Duration,
+) -> LinkResult<Value> {
     // A request whose reply was lost is sent again under its ID, which the
-    // host takes only once.
+    // host takes only once. A request that timed out is not sent again.
     match post_async(link.clone(), request.clone(), wait).await {
         Err(Failure::Link(_)) => Ok(post_async(link.clone(), request, wait).await?),
         other => Ok(other?),
     }
+}
+
+pub async fn exchange(link: &HostLink, request: Value) -> LinkResult<Value> {
+    let wait = exchange_timeout(&request);
+    exchange_with_timeout(link, request, wait).await
 }
 
 /// Opens a watch: the host keeps its place, and each poll brings the frames
@@ -402,6 +448,174 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("Tailscale"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn read_timeout_maps_to_timeout_and_does_not_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = attempts.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            let _ = listener.set_nonblocking(true);
+            while done_rx.try_recv().is_err() {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        // Hold the socket open past the client timeout so ureq
+                        // hits a read timeout rather than EOF.
+                        held.push(stream);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let link = HostLink {
+            url,
+            token: String::new(),
+        };
+        let request = json!({"version":1,"id":"timeout-1","method":"accounts.usage"});
+        let direct = post(&link, &request, Duration::from_millis(120));
+        assert_eq!(direct, Err(Failure::Timeout));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let err = exchange_with_timeout(&link, request, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Machine request timed out");
+        // Only one additional attempt from exchange_with_timeout — no retry.
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let _ = done_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn body_read_timeout_maps_to_timeout_and_does_not_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = attempts.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            let _ = listener.set_nonblocking(true);
+            while done_rx.try_recv().is_err() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim_end();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some(v) = trimmed
+                                .to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                            {
+                                length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        let _ = reader.read_exact(&mut body);
+                        // Send headers immediately, then stall before the body finishes.
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"ok\":"
+                        );
+                        let _ = stream.flush();
+                        held.push(stream);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let link = HostLink {
+            url,
+            token: String::new(),
+        };
+        let request = json!({"version":1,"id":"timeout-body","method":"accounts.usage"});
+        let err = exchange_with_timeout(&link, request, Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Machine request timed out");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let _ = done_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn transient_link_drop_still_retries_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = attempts.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = trimmed
+                        .to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                    {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                if attempt == 0 {
+                    // Drop the first connection abruptly without replying -> Failure::Link.
+                    drop(stream);
+                    continue;
+                }
+                let text = json!({"ok":true,"result":{"retried":true}}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                )
+                .unwrap();
+            }
+        });
+        let link = HostLink {
+            url,
+            token: String::new(),
+        };
+        let request = json!({"version":1,"id":"retry-1","method":"workspace.list"});
+        let reply = exchange_with_timeout(&link, request, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(reply, json!({"retried": true}));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     /// Against a running host: `monocode-host phone --url <its address>`

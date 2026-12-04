@@ -55,7 +55,11 @@ fn result(
     }
 }
 
-pub(super) fn fetch_sync(app_version: &str, cli_version: &str) -> Result<DevinUsageFetch, String> {
+pub(super) fn fetch_sync(
+    app_version: &str,
+    cli_version: &str,
+    credentials: &Credentials,
+) -> Result<DevinUsageFetch, String> {
     let cli_version = cli_version.trim();
     if !valid_version(cli_version) {
         return Ok(result(
@@ -65,14 +69,6 @@ pub(super) fn fetch_sync(app_version: &str, cli_version: &str) -> Result<DevinUs
             Some("Devin CLI version unknown"),
         ));
     }
-    let Some(credentials) = read_credentials() else {
-        return Ok(result(
-            "unavailable",
-            None,
-            None,
-            Some("Devin not signed in"),
-        ));
-    };
     let body = json!({
         "metadata": {
             "apiKey": credentials.api_key,
@@ -135,9 +131,10 @@ fn valid_version(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
 }
 
-struct Credentials {
-    api_key: String,
-    api_server: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Credentials {
+    pub(super) api_key: String,
+    pub(super) api_server: String,
 }
 
 fn credentials_candidates() -> Vec<PathBuf> {
@@ -184,7 +181,7 @@ fn candidate_paths(
     paths
 }
 
-fn read_credentials() -> Option<Credentials> {
+pub(super) fn read_credentials() -> Option<Credentials> {
     credentials_candidates()
         .into_iter()
         .find_map(|path| parse_credentials(&std::fs::read_to_string(path).ok()?))

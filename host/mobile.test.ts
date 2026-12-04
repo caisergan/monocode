@@ -762,6 +762,44 @@ describe("direct mobile orchestration bridge", () => {
       call("accounts.usage", { projectId: project.id, provider: "cursor" }),
     ).rejects.toThrow("Usage is not available for this provider");
   });
+
+  it("coalesces concurrent accounts.usage requests onto one in-flight probe without returning Checking", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const usageFetcher = vi.fn(async () => {
+      await gate;
+      return {
+        ok: true as const,
+        snapshot: {
+          updatedAt: 1_700_000_000_000,
+          windows: [{ usedPercent: 35, minutes: 300, resetsAt: null }],
+          groups: [],
+        },
+      };
+    });
+    const { pair, project } = await setup({ usageFetcher });
+    const { call } = await pair();
+
+    const firstReq = call("accounts.usage", {
+      projectId: project.id,
+      provider: "claude",
+    });
+    const secondReq = call("accounts.usage", {
+      projectId: project.id,
+      provider: "claude",
+    });
+    await vi.waitFor(() => expect(usageFetcher).toHaveBeenCalledTimes(1));
+
+    release();
+    const [first, second] = await Promise.all([firstReq, secondReq]);
+    expect(usageFetcher).toHaveBeenCalledTimes(1);
+    expect(first.accounts.default.status.tone).toBe("ready");
+    expect(second.accounts.default.status.tone).toBe("ready");
+    expect(second.accounts.default.stale).toBe(false);
+    expect(second.accounts.default.meters[0].label).toBe("35% used");
+  });
 });
 
 describe("built-in Chats space (~)", () => {

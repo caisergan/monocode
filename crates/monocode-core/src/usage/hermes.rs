@@ -11,23 +11,26 @@ pub(crate) fn home() -> Option<PathBuf> {
         .or_else(|| crate::accounts::home().map(|home| home.join(".hermes")))
 }
 
+/// The provider explicitly named by a Hermes model string (`<provider>:<model>`,
+/// `hermes:<provider>:<model>`, or `<provider>/<model>`), normalized to lowercase.
+pub fn model_provider(model: Option<&str>) -> Option<String> {
+    let model = model.unwrap_or("").trim();
+    let model = model.strip_prefix("hermes:").unwrap_or(model);
+    model
+        .split_once([':', '/'])
+        .map(|(provider, _)| provider.trim())
+        .filter(|provider| !provider.is_empty())
+        .map(str::to_lowercase)
+}
+
 /// The provider a Hermes model bills through. ACP names a model
 /// `<provider>:<model>`; the footer's key keeps just `<provider>/`. A session
 /// on the default model names none, and config.yaml has it.
 pub(super) fn provider(model: Option<&str>, home: Option<&Path>) -> Option<String> {
-    let model = model.unwrap_or("").trim();
-    let model = model.strip_prefix("hermes:").unwrap_or(model);
-    let named = model
-        .split_once([':', '/'])
-        .map(|(provider, _)| provider.trim())
-        .filter(|provider| !provider.is_empty());
-    named
-        .map(str::to_owned)
-        .or_else(|| {
-            let config = std::fs::read_to_string(home?.join("config.yaml")).ok()?;
-            configured_provider(&config)
-        })
-        .map(|provider| provider.to_lowercase())
+    model_provider(model).or_else(|| {
+        let config = std::fs::read_to_string(home?.join("config.yaml")).ok()?;
+        configured_provider(&config).map(|provider| provider.to_lowercase())
+    })
 }
 
 /// `opencode-go`, and a custom provider that extends it (`opencode-go-bridge`).
@@ -100,10 +103,16 @@ mod tests {
         for model in [
             "opencode-go:deepseek-v4.1-flash",
             "hermes:opencode-go:glm-5.3",
+            "opencode-go/deepseek-v4.1-flash",
+            "hermes:opencode-go/glm-5.3",
             "OpenCode-Go/",
+            " OpenCode-Go : glm-5.3 ",
         ] {
+            assert_eq!(model_provider(Some(model)).as_deref(), Some("opencode-go"));
             assert_eq!(provider(Some(model), None).as_deref(), Some("opencode-go"));
         }
+        assert_eq!(model_provider(Some("deepseek-v4.1-flash")), None);
+        assert_eq!(model_provider(Some("hermes:deepseek-v4.1-flash")), None);
         assert_eq!(provider(Some("deepseek-v4.1-flash"), None), None);
         assert_eq!(provider(None, None), None);
         assert!(is_opencode_go("opencode-go") && is_opencode_go("opencode-go-bridge"));

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetModelBookmarks } from "@/features/models/modelBookmarksStore";
 import { useModelBookmarks } from "@/features/models/modelFavorites";
 import {
+  clearAccountUsageCacheForTests,
   reportsProviderUsage,
   USAGE_CAPABLE_PROVIDERS,
   useAccountUsage,
@@ -206,11 +207,15 @@ describe("multi-provider usage", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearAccountUsageCacheForTests();
     desktop.fingerprint = "desktop";
     desktop.deviceId = "desktop-id";
     root = createRoot(document.createElement("div"));
   });
-  afterEach(() => act(() => root.unmount()));
+  afterEach(() => {
+    act(() => root.unmount());
+    vi.useRealTimers();
+  });
 
   it("reports all usage-capable providers and skips non-usage harnesses", async () => {
     expect(USAGE_CAPABLE_PROVIDERS).toEqual([
@@ -456,6 +461,584 @@ describe("multi-provider usage", () => {
     expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
       "codex desktop-2",
     );
+  });
+
+  it("reuses fresh module-level cached usage immediately across unmount and remount, and quietly revalidates when stale", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    desktop.command.mockResolvedValueOnce(response("Cached 30%"));
+
+    function DeckProbe({
+      activeProvider = "codex",
+      deckOpen = false,
+    }: {
+      activeProvider?: Harness;
+      deckOpen?: boolean;
+    }) {
+      multi = useMultiProviderUsage("project", ["codex", "claude"], {
+        activeProvider,
+        deckOpen,
+      });
+      return null;
+    }
+
+    await act(async () => {
+      root.render(<DeckProbe />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(1);
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "Cached 30%",
+    );
+
+    // Unmount and remount within the 60s freshness window: instant cache hit, zero RPCs.
+    act(() => root.unmount());
+    desktop.command.mockClear();
+    root = createRoot(document.createElement("div"));
+    await act(async () => {
+      root.render(<DeckProbe />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).not.toHaveBeenCalled();
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "Cached 30%",
+    );
+    expect(multi.byProvider.codex?.refreshing).toBe(false);
+
+    // Advance past 60s freshness window, unmount and remount: cached data shows
+    // immediately with refreshing: false while quietly revalidating in background.
+    act(() => root.unmount());
+    vi.advanceTimersByTime(61_000);
+    const reval = deferred<ReturnType<typeof response>>();
+    desktop.command.mockReturnValueOnce(reval.promise);
+    root = createRoot(document.createElement("div"));
+    await act(async () => {
+      root.render(<DeckProbe />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(1);
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "Cached 30%",
+    );
+    expect(multi.byProvider.codex?.refreshing).toBe(false);
+
+    await act(async () => {
+      reval.resolve(response("Fresh 35%"));
+    });
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "Fresh 35%",
+    );
+    expect(multi.byProvider.codex?.refreshing).toBe(false);
+  });
+
+  it("fetches only the active provider when deckOpen is false and lazily fetches others with bounded concurrency when opened", async () => {
+    const pending = new Map<
+      Harness,
+      ReturnType<typeof deferred<ReturnType<typeof response>>>
+    >();
+    const requested: Harness[] = [];
+    desktop.command.mockImplementation(
+      (_method: string, params: { provider: Harness }) => {
+        requested.push(params.provider);
+        const slot = deferred<ReturnType<typeof response>>();
+        pending.set(params.provider, slot);
+        return slot.promise;
+      },
+    );
+
+    function LazyProbe({
+      activeProvider,
+      deckOpen,
+    }: {
+      activeProvider: Harness;
+      deckOpen: boolean;
+    }) {
+      multi = useMultiProviderUsage("project", USAGE_CAPABLE_PROVIDERS, {
+        activeProvider,
+        deckOpen,
+      });
+      return null;
+    }
+
+    // 1. Mount closed on codex (index 2): ONLY 1 RPC fired (no 7-way burst!).
+    await act(async () => {
+      root.render(<LazyProbe activeProvider="codex" deckOpen={false} />);
+      await Promise.resolve();
+    });
+    expect(requested).toEqual(["codex"]);
+    expect(multi.byProvider.codex?.refreshing).toBe(true);
+    expect(multi.byProvider.claude?.refreshing).toBe(false);
+    expect(multi.byProvider.hermes?.refreshing).toBe(false);
+
+    await act(async () => {
+      pending.get("codex")!.resolve(response("codex ready"));
+    });
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "codex ready",
+    );
+
+    // 2. Open Usage Deck: codex is fresh (not re-fetched); only nearest 2 neighbors
+    //    start concurrently (pi @ index 3 and antigravity @ index 1).
+    await act(async () => {
+      root.render(<LazyProbe activeProvider="codex" deckOpen />);
+      await Promise.resolve();
+    });
+    expect(requested).toEqual(["codex", "pi", "antigravity"]);
+    expect(multi.byProvider.hermes?.refreshing).toBe(true);
+
+    // 3. Switch active tab to hermes while pi and antigravity are still pending:
+    //    hermes is immediately prioritized without waiting on slow probes.
+    await act(async () => {
+      root.render(<LazyProbe activeProvider="hermes" deckOpen />);
+      await Promise.resolve();
+    });
+    expect(requested).toEqual(["codex", "pi", "antigravity", "hermes"]);
+
+    // 4. Resolving in-flight slots drains the remaining queue nearest to hermes
+    //    (devin -> opencode -> claude) while keeping background concurrency <= 2.
+    await act(async () => {
+      pending.get("pi")!.resolve(response("pi ready"));
+      await Promise.resolve();
+    });
+    // Still 2 in flight (antigravity + hermes), so nothing extra dispatched yet.
+    expect(requested).toEqual(["codex", "pi", "antigravity", "hermes"]);
+
+    await act(async () => {
+      pending.get("antigravity")!.resolve(response("antigravity ready"));
+      await Promise.resolve();
+    });
+    expect(requested).toEqual([
+      "codex",
+      "pi",
+      "antigravity",
+      "hermes",
+      "devin",
+    ]);
+
+    await act(async () => {
+      pending.get("hermes")!.resolve(response("hermes ready"));
+      pending.get("devin")!.resolve(response("devin ready"));
+      await Promise.resolve();
+    });
+    expect(requested).toEqual([
+      "codex",
+      "pi",
+      "antigravity",
+      "hermes",
+      "devin",
+      "opencode",
+      "claude",
+    ]);
+
+    await act(async () => {
+      pending.get("opencode")!.resolve(response("opencode ready"));
+      pending.get("claude")!.resolve(response("claude ready"));
+      await Promise.resolve();
+    });
+    expect(multi.byProvider.claude?.accounts.default.status.label).toBe(
+      "claude ready",
+    );
+    expect(multi.byProvider.hermes?.accounts.default.status.label).toBe(
+      "hermes ready",
+    );
+  });
+
+  it("automatically re-polls checking responses without refresh:true until settled, caps retries, and cleans up on unmount", async () => {
+    vi.useFakeTimers();
+    const checking = () =>
+      response("Checking…", {
+        status: { tone: "checking", label: "Checking…", detail: null },
+      });
+
+    // Case A: checking -> checking -> settled
+    desktop.command
+      .mockResolvedValueOnce(checking())
+      .mockResolvedValueOnce(checking())
+      .mockResolvedValueOnce(response("Codex 25%"));
+
+    await renderMulti(["codex"]);
+    expect(desktop.command).toHaveBeenCalledTimes(1);
+    expect(multi.byProvider.codex?.refreshing).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(2);
+    expect(desktop.command).toHaveBeenLastCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "codex",
+    });
+    expect(multi.byProvider.codex?.refreshing).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(3);
+    expect(multi.byProvider.codex?.refreshing).toBe(false);
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "Codex 25%",
+    );
+
+    // No further polling once settled.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(3);
+
+    // Case B: bounded retry cap (initial + 3 automatic retries = 4 calls max).
+    act(() => root.unmount());
+    clearAccountUsageCacheForTests();
+    desktop.command.mockReset();
+    desktop.command.mockResolvedValue(checking());
+    root = createRoot(document.createElement("div"));
+
+    await renderMulti(["devin"]);
+    expect(desktop.command).toHaveBeenCalledTimes(1);
+    expect(multi.byProvider.devin?.refreshing).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(2);
+    expect(multi.byProvider.devin?.refreshing).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(3);
+    expect(multi.byProvider.devin?.refreshing).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(4);
+    expect(multi.byProvider.devin?.refreshing).toBe(false);
+
+    // Retry cap reached: advancing further triggers zero additional polls.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(4);
+
+    // Case C: unmount cancels pending poll timer.
+    act(() => root.unmount());
+    clearAccountUsageCacheForTests();
+    desktop.command.mockReset();
+    desktop.command.mockResolvedValue(checking());
+    root = createRoot(document.createElement("div"));
+
+    await renderMulti(["codex"]);
+    expect(desktop.command).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders stale backend snapshots immediately on reopen without flashing and quietly revalidates in background", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+
+    desktop.command.mockImplementation(
+      (_method: string, params: { provider: Harness }) => {
+        if (params.provider === "codex") {
+          return Promise.resolve(
+            response("Stale 30%", {
+              stale: true,
+              meters: [
+                {
+                  title: "5h",
+                  usedPercent: 30,
+                  percent: 30,
+                  label: "30% used",
+                  reset: "Resets in 2h",
+                },
+              ],
+            }),
+          );
+        }
+        return Promise.resolve(response(`${params.provider} ready`));
+      },
+    );
+
+    function StaleDeckProbe({
+      activeProvider = "codex",
+      deckOpen = false,
+    }: {
+      activeProvider?: Harness;
+      deckOpen?: boolean;
+    }) {
+      multi = useMultiProviderUsage("project", ["codex", "claude"], {
+        activeProvider,
+        deckOpen,
+      });
+      return null;
+    }
+
+    await act(async () => {
+      root.render(<StaleDeckProbe activeProvider="codex" deckOpen={false} />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(1);
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "Stale 30%",
+    );
+    expect(multi.byProvider.codex?.accounts.default.stale).toBe(true);
+    expect(multi.byProvider.codex?.refreshing).toBe(false);
+
+    // Same-mount tab switch away and back should not spam RPCs for codex.
+    await act(async () => {
+      root.render(<StaleDeckProbe activeProvider="claude" deckOpen />);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      root.render(<StaleDeckProbe activeProvider="codex" deckOpen />);
+      await Promise.resolve();
+    });
+    expect(
+      desktop.command.mock.calls.filter(
+        ([, params]) => (params as { provider: Harness }).provider === "codex",
+      ),
+    ).toHaveLength(1);
+
+    // Unmount and immediately remount (0ms elapsed): stale snapshot renders
+    // immediately with refreshing: false (no "Checking usage…" flash) AND
+    // triggers a quiet background revalidation RPC.
+    act(() => root.unmount());
+    desktop.command.mockClear();
+    const reval = deferred<ReturnType<typeof response>>();
+    desktop.command.mockReturnValueOnce(reval.promise);
+    root = createRoot(document.createElement("div"));
+
+    await act(async () => {
+      root.render(<StaleDeckProbe activeProvider="codex" deckOpen={false} />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(1);
+    expect(desktop.command).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "codex",
+    });
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "Stale 30%",
+    );
+    expect(multi.byProvider.codex?.accounts.default.meters[0]?.usedPercent).toBe(
+      30,
+    );
+    expect(multi.byProvider.codex?.refreshing).toBe(false);
+
+    await act(async () => {
+      reval.resolve(response("Fresh 42%", { stale: false }));
+    });
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "Fresh 42%",
+    );
+    expect(multi.byProvider.codex?.accounts.default.stale).toBe(false);
+    expect(multi.byProvider.codex?.refreshing).toBe(false);
+
+    // Subsequent reopen within 60s now sees fresh cache: zero RPCs.
+    act(() => root.unmount());
+    desktop.command.mockClear();
+    root = createRoot(document.createElement("div"));
+    await act(async () => {
+      root.render(<StaleDeckProbe activeProvider="codex" deckOpen={false} />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).not.toHaveBeenCalled();
+    expect(multi.byProvider.codex?.accounts.default.status.label).toBe(
+      "Fresh 42%",
+    );
+  });
+
+  it("does not schedule background re-poll timers when a non-primary checking RPC resolves after deckOpen closes", async () => {
+    vi.useFakeTimers();
+    const codexDeferred = deferred<ReturnType<typeof response>>();
+    const claudeDeferred = deferred<ReturnType<typeof response>>();
+
+    desktop.command.mockImplementation(
+      (_method: string, params: { provider: Harness }) => {
+        if (params.provider === "codex") return codexDeferred.promise;
+        if (params.provider === "claude") return claudeDeferred.promise;
+        return Promise.resolve(response(`${params.provider} ready`));
+      },
+    );
+
+    function CloseDeckProbe({ deckOpen }: { deckOpen: boolean }) {
+      multi = useMultiProviderUsage("project", ["codex", "claude"], {
+        activeProvider: "codex",
+        deckOpen,
+      });
+      return null;
+    }
+
+    await act(async () => {
+      root.render(<CloseDeckProbe deckOpen />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      codexDeferred.resolve(response("Codex ready"));
+      await Promise.resolve();
+    });
+
+    // Close deck while non-primary `claude` is still in flight.
+    await act(async () => {
+      root.render(<CloseDeckProbe deckOpen={false} />);
+      await Promise.resolve();
+    });
+
+    // `claude` resolves with tone: "checking" after deck closed.
+    await act(async () => {
+      claudeDeferred.resolve(
+        response("Checking…", {
+          status: { tone: "checking", label: "Checking…", detail: null },
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(multi.byProvider.claude?.refreshing).toBe(false);
+
+    // Advancing well past CHECKING_POLL_DELAY_MS must not fire any background poll.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(2);
+
+    // Reopening the deck later picks up the un-settled checking provider immediately.
+    desktop.command.mockResolvedValueOnce(response("Claude settled"));
+    await act(async () => {
+      root.render(<CloseDeckProbe deckOpen />);
+      await Promise.resolve();
+    });
+    expect(desktop.command).toHaveBeenCalledTimes(3);
+    expect(desktop.command).toHaveBeenLastCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "claude",
+    });
+    expect(multi.byProvider.claude?.accounts.default.status.label).toBe(
+      "Claude settled",
+    );
+  });
+
+  it("queues non-primary checking re-polls so background concurrency never exceeds MAX_CONCURRENT_USAGE_FETCHES", async () => {
+    vi.useFakeTimers();
+    const pending = new Map<
+      Harness,
+      ReturnType<typeof deferred<ReturnType<typeof response>>>
+    >();
+    const requested: Harness[] = [];
+    let inFlightCount = 0;
+    let maxBackgroundInFlight = 0;
+
+    desktop.command.mockImplementation(
+      (_method: string, params: { provider: Harness }) => {
+        requested.push(params.provider);
+        inFlightCount += 1;
+        if (params.provider !== "codex") {
+          maxBackgroundInFlight = Math.max(
+            maxBackgroundInFlight,
+            inFlightCount,
+          );
+        }
+        const slot = deferred<ReturnType<typeof response>>();
+        pending.set(params.provider, slot);
+        return slot.promise.finally(() => {
+          inFlightCount -= 1;
+        });
+      },
+    );
+
+    function ConcurrencyProbe() {
+      multi = useMultiProviderUsage(
+        "project",
+        ["codex", "claude", "antigravity", "pi", "opencode"],
+        {
+          activeProvider: "codex",
+          deckOpen: true,
+        },
+      );
+      return null;
+    }
+
+    await act(async () => {
+      root.render(<ConcurrencyProbe />);
+      await Promise.resolve();
+    });
+    // codex (primary) + claude (1st background slot) started; total inFlight === 2.
+    expect(requested).toEqual(["codex", "claude"]);
+
+    // Resolve primary `codex`: releases slot -> `antigravity` starts (inFlight: claude + antigravity = 2).
+    await act(async () => {
+      pending.get("codex")!.resolve(response("Codex ready"));
+      await Promise.resolve();
+    });
+    expect(requested).toEqual(["codex", "claude", "antigravity"]);
+    expect(inFlightCount).toBe(2);
+
+    // `claude` resolves with "checking": schedules 3.5s retry and releases slot -> `pi` starts.
+    // Now `antigravity` and `pi` are BOTH in flight (2 concurrent background requests).
+    await act(async () => {
+      pending.get("claude")!.resolve(
+        response("Checking…", {
+          status: { tone: "checking", label: "Checking…", detail: null },
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(requested).toEqual(["codex", "claude", "antigravity", "pi"]);
+    expect(inFlightCount).toBe(2);
+
+    // Advance 3.5s so `claude`'s retry timer fires while `antigravity` and `pi` are still in flight.
+    // Concurrency cap (2) must prevent `claude` from starting a 3rd concurrent request.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    expect(requested).toEqual(["codex", "claude", "antigravity", "pi"]);
+    expect(inFlightCount).toBe(2);
+
+    // Completing `antigravity` frees a slot and drains `claude`'s queued checking re-poll first.
+    await act(async () => {
+      pending.get("antigravity")!.resolve(response("Antigravity ready"));
+      await Promise.resolve();
+    });
+    expect(requested).toEqual([
+      "codex",
+      "claude",
+      "antigravity",
+      "pi",
+      "claude",
+    ]);
+    expect(inFlightCount).toBe(2);
+    expect(maxBackgroundInFlight).toBeLessThanOrEqual(2);
+    expect(desktop.command).toHaveBeenLastCalledWith("accounts.usage", {
+      projectId: "project",
+      provider: "claude",
+    });
+
+    // Finish remaining requests cleanly.
+    await act(async () => {
+      pending.get("claude")!.resolve(response("Claude settled"));
+      pending.get("pi")!.resolve(response("Pi ready"));
+      await Promise.resolve();
+    });
+    expect(requested).toEqual([
+      "codex",
+      "claude",
+      "antigravity",
+      "pi",
+      "claude",
+      "opencode",
+    ]);
+    await act(async () => {
+      pending.get("opencode")!.resolve(response("OpenCode ready"));
+      await Promise.resolve();
+    });
+    expect(multi.byProvider.claude?.accounts.default.status.label).toBe(
+      "Claude settled",
+    );
+    expect(maxBackgroundInFlight).toBeLessThanOrEqual(2);
   });
 });
 

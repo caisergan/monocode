@@ -221,21 +221,28 @@ async function body(
   return value as Record<string, unknown>;
 }
 
-/** Identifies each installed provider CLI. An update changes its real path or
+/** Identifies an installed provider CLI. An update changes its real path or
  * modification time, which invalidates the catalog the old version reported. */
-async function providerBinaries(providers: RemoteProvider[]): Promise<string> {
-  const binaries = await Promise.all(
-    providers.map(async (provider) => {
-      try {
-        const file = await realpath((await resolveBinary[provider]()).path);
-        return `${file}:${(await stat(file)).mtimeMs}`;
-      } catch {
-        return "";
-      }
-    }),
-  );
-  return binaries.join("\n");
+async function providerBinary(provider: RemoteProvider): Promise<string> {
+  try {
+    const file = await realpath((await resolveBinary[provider]()).path);
+    return `${file}:${(await stat(file)).mtimeMs}`;
+  } catch {
+    return "";
+  }
 }
+
+type ProviderCatalogResult =
+  | { ok: true; models: AgentModel[] }
+  | { ok: false; error: string };
+
+type ProviderCatalogEntry = {
+  binary: string;
+  probed: number;
+  maxAge: number;
+  result: ProviderCatalogResult | null;
+  inflight: Promise<ProviderCatalogResult> | null;
+};
 
 export function createHostServer(
   engine: HostEngine,
@@ -253,15 +260,7 @@ export function createHostServer(
     ssePingMs?: number;
   } = {},
 ) {
-  const catalogs = new Map<
-    string,
-    {
-      binaries: string;
-      probed: number;
-      maxAge: number;
-      catalog: Promise<HostModelCatalog>;
-    }
-  >();
+  const catalogs = new Map<string, Map<RemoteProvider, ProviderCatalogEntry>>();
   // `sessions.list` is polled every few seconds; reading each worktree's branch
   // spawns git, so a branch is reused for a short while.
   const branches = new Map<string, { branch: string; read: number }>();
@@ -284,60 +283,85 @@ export function createHostServer(
     engine.store,
     (projectId, action) => engine.withIdleProject(projectId, action),
   );
+  const discoverProvider = (
+    cwd: string,
+    provider: RemoteProvider,
+    binary: string,
+    refresh: boolean,
+  ): Promise<ProviderCatalogResult> => {
+    let cwdCatalog = catalogs.get(cwd);
+    if (!cwdCatalog) {
+      cwdCatalog = new Map();
+      catalogs.set(cwd, cwdCatalog);
+    }
+    const cached = cwdCatalog.get(provider);
+    if (cached?.binary === binary) {
+      if (cached.inflight) return cached.inflight;
+      if (
+        !refresh &&
+        cached.result &&
+        Date.now() - cached.probed < cached.maxAge
+      ) {
+        return Promise.resolve(cached.result);
+      }
+    }
+    const entry: ProviderCatalogEntry = {
+      binary,
+      probed: 0,
+      maxAge: CATALOG_MAX_AGE_MS,
+      result: null,
+      inflight: null,
+    };
+    const inflight = (async (): Promise<ProviderCatalogResult> => {
+      try {
+        const discovered = await discoverModels[provider](cwd);
+        if (discovered.length) setHarnessModels(provider, discovered);
+        return { ok: true, models: discovered };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    })().then((settled) => {
+      // A provider that is signed out or whose probe fails is asked again
+      // after a short wait, scoped only to that provider so healthy providers
+      // keep their full 5-minute TTL.
+      entry.result = settled;
+      entry.probed = Date.now();
+      entry.maxAge = settled.ok ? CATALOG_MAX_AGE_MS : CATALOG_ERROR_MAX_AGE_MS;
+      entry.inflight = null;
+      return settled;
+    });
+    entry.inflight = inflight;
+    cwdCatalog.set(provider, entry);
+    return inflight;
+  };
   /** `refresh` re-probes now, as the model picker's refresh asks. */
-  const models = async (projectId?: unknown, refresh = false) => {
+  const models = async (
+    projectId?: unknown,
+    refresh = false,
+  ): Promise<HostModelCatalog> => {
     const cwd =
       typeof projectId === "string"
         ? engine.store.project(projectId).cwd
         : homedir();
-    const binaries = await providerBinaries(providers);
-    const cached = catalogs.get(cwd);
-    let catalog =
-      !refresh &&
-      cached?.binaries === binaries &&
-      Date.now() - cached.probed < cached.maxAge
-        ? cached.catalog
-        : undefined;
-    if (!catalog) {
-      const entry = {
-        binaries,
-        probed: Date.now(),
-        maxAge: CATALOG_MAX_AGE_MS,
-        catalog: Promise.resolve<HostModelCatalog>({ models: {}, errors: {} }),
-      };
-      catalog = (async () => {
-        const result: HostModelCatalog = { models: {}, errors: {} };
-        await Promise.all(
-          providers.map(async (provider) => {
-            try {
-              const discovered = await discoverModels[provider](cwd);
-              result.models[provider] = discovered;
-              if (discovered.length) setHarnessModels(provider, discovered);
-            } catch (error) {
-              result.errors[provider] =
-                error instanceof Error ? error.message : String(error);
-            }
-          }),
-        );
-        return result;
-      })().then(
-        (result) => {
-          // A provider that is signed out or whose probe fails is asked again
-          // after a short wait, not on every request: a failing probe can take
-          // seconds and would hold every model list up with it.
-          if (Object.keys(result.errors).length)
-            entry.maxAge = CATALOG_ERROR_MAX_AGE_MS;
-          return result;
-        },
-        (error) => {
-          if (catalogs.get(cwd) === entry) catalogs.delete(cwd);
-          throw error;
-        },
-      );
-      entry.catalog = catalog;
-      catalogs.set(cwd, entry);
+    const entries = await Promise.all(
+      providers.map(async (provider) => {
+        const binary = await providerBinary(provider);
+        const settled = await discoverProvider(cwd, provider, binary, refresh);
+        return [provider, settled] as const;
+      }),
+    );
+    const result: HostModelCatalog = { models: {}, errors: {} };
+    for (const [provider, settled] of entries) {
+      if (settled.ok) {
+        result.models[provider] = settled.models;
+      } else {
+        result.errors[provider] = settled.error;
+      }
     }
-    return catalog;
+    return result;
   };
   const port = options.port ?? 3774;
   const hostScriptPath =

@@ -69,15 +69,11 @@ impl Key {
                 .unwrap_or("")
                 .into()
         } else if kind == Kind::Hermes {
-            // `<provider>:<model>`: Hermes bills through the provider, so a
-            // change of provider is a different usage to show.
-            let model = model.unwrap_or("");
-            model
-                .strip_prefix("hermes:")
-                .unwrap_or(model)
-                .split_once(':')
-                .map_or("", |(provider, _)| provider)
-                .into()
+            // `<provider>:<model>` or `<provider>/<model>`: Hermes bills
+            // through the provider, so a change of provider is a different
+            // usage to show. Share the exact normalization used by
+            // `monocode_core::usage::hermes`.
+            usage::hermes_model_provider(model).unwrap_or_default()
         } else {
             String::new()
         };
@@ -924,5 +920,48 @@ mod tests {
             Key::new(Kind::Pi, Profile::default(), Some("anthropic/model")),
             Key::new(Kind::Pi, Profile::default(), Some("openai-codex/model"))
         );
+    }
+
+    #[test]
+    fn hermes_keys_normalize_colon_slash_prefix_and_case_identically() {
+        let canonical = Key::new(
+            Kind::Hermes,
+            Profile::default(),
+            Some("opencode-go:deepseek-v4.1-flash"),
+        );
+        assert_eq!(canonical.billing, "opencode-go");
+        for model in [
+            "hermes:opencode-go:glm-5.3",
+            "opencode-go/deepseek-v4.1-flash",
+            "hermes:opencode-go/glm-5.3",
+            "OpenCode-Go/",
+            " OpenCode-Go : glm-5.3 ",
+            "opencode-go:anthropic/claude-sonnet",
+            "hermes:opencode-go/anthropic/claude-sonnet",
+        ] {
+            assert_eq!(
+                Key::new(Kind::Hermes, Profile::default(), Some(model)),
+                canonical,
+                "model `{model}` should share the same Hermes cache key"
+            );
+        }
+        assert_ne!(
+            Key::new(Kind::Hermes, Profile::default(), Some("anthropic/claude")),
+            canonical
+        );
+        assert_eq!(
+            Key::new(Kind::Hermes, Profile::default(), Some("anthropic/claude")),
+            Key::new(
+                Kind::Hermes,
+                Profile::default(),
+                Some("hermes:anthropic:claude")
+            )
+        );
+        for bare in [None, Some(""), Some("deepseek-v4.1-flash"), Some("hermes:glm-5.3")] {
+            assert_eq!(
+                Key::new(Kind::Hermes, Profile::default(), bare).billing,
+                ""
+            );
+        }
     }
 }

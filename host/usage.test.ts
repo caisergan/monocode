@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   antigravityProbeFailure,
+  fetchDevinUsage,
   HostUsageCache,
   parseAntigravityUsage,
   parseDevinUserStatus,
@@ -272,6 +273,151 @@ describe("HostUsageCache", () => {
       detail: "back in 31m",
     });
   });
+
+  it("coalesces concurrent non-refresh reads onto an in-flight cold probe instead of returning Checking", async () => {
+    let clock = 1_700_000_000_000;
+    let resolveProbe!: (result: UsageFetchResult) => void;
+    const fetcher = vi.fn<
+      (provider: string, model?: string) => Promise<UsageFetchResult>
+    >(
+      () =>
+        new Promise<UsageFetchResult>((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+
+    const cache = new HostUsageCache(fetcher, () => clock);
+
+    const firstPromise = cache.read("claude");
+    const secondPromise = cache.read("claude");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Ensure the second request does NOT resolve prematurely while probe is running.
+    let secondSettled = false;
+    void secondPromise.then(() => {
+      secondSettled = true;
+    });
+    await Promise.resolve();
+    expect(secondSettled).toBe(false);
+
+    clock += 2_000;
+    resolveProbe({
+      ok: true,
+      snapshot: {
+        updatedAt: clock,
+        windows: [{ usedPercent: 40, minutes: 300, resetsAt: null }],
+        groups: [],
+      },
+    });
+
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(first.accounts.default.status.tone).toBe("ready");
+    expect(second.accounts.default.status.tone).toBe("ready");
+    expect(second.accounts.default.stale).toBe(false);
+    expect(second.accounts.default.meters[0].label).toBe("40% used");
+  });
+
+  it("serves expired snapshots immediately via stale-while-revalidate and still awaits explicit refresh", async () => {
+    let clock = 1_700_000_000_000;
+    let resolveBg!: (result: UsageFetchResult) => void;
+    const fetcher = vi
+      .fn<(provider: string, model?: string) => Promise<UsageFetchResult>>()
+      .mockResolvedValueOnce({
+        ok: true,
+        snapshot: {
+          updatedAt: clock,
+          windows: [{ usedPercent: 20, minutes: 300, resetsAt: null }],
+          groups: [],
+        },
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<UsageFetchResult>((resolve) => {
+            resolveBg = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        snapshot: {
+          updatedAt: clock + 20 * 60_000,
+          windows: [{ usedPercent: 80, minutes: 300, resetsAt: null }],
+          groups: [],
+        },
+      });
+
+    const cache = new HostUsageCache(fetcher, () => clock);
+    const initial = await cache.read("codex");
+    expect(initial.accounts.default.stale).toBe(false);
+    expect(initial.accounts.default.meters[0].usedPercent).toBe(20);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Expire the 15-minute TTL.
+    clock += 16 * 60_000;
+
+    // Non-refresh immediately returns cached snapshot marked stale while refreshing in background.
+    const swr = await cache.read("codex");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(swr.accounts.default.stale).toBe(true);
+    expect(swr.accounts.default.updatedAt).toBe(1_700_000_000_000);
+    expect(swr.accounts.default.meters[0].usedPercent).toBe(20);
+
+    // Another non-refresh while background refresh is in-flight still returns stale without double-probing.
+    const swrDuringBg = await cache.read("codex");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(swrDuringBg.accounts.default.stale).toBe(true);
+    expect(swrDuringBg.accounts.default.meters[0].usedPercent).toBe(20);
+
+    // Background refresh settles; subsequent read returns fresh updated snapshot.
+    clock += 1_000;
+    resolveBg({
+      ok: true,
+      snapshot: {
+        updatedAt: clock,
+        windows: [{ usedPercent: 55, minutes: 300, resetsAt: null }],
+        groups: [],
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const updated = await cache.read("codex");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(updated.accounts.default.stale).toBe(false);
+    expect(updated.accounts.default.updatedAt).toBe(clock);
+    expect(updated.accounts.default.meters[0].usedPercent).toBe(55);
+
+    // Explicit refresh: true awaits a fresh probe immediately.
+    const forced = await cache.read("codex", { refresh: true });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(forced.accounts.default.stale).toBe(false);
+    expect(forced.accounts.default.meters[0].usedPercent).toBe(80);
+  });
+
+  it("preserves negative caching within TTL after an unavailable probe settles", async () => {
+    let clock = 1_700_000_000_000;
+    const fetcher = vi.fn<
+      (provider: string, model?: string) => Promise<UsageFetchResult>
+    >(async () => ({
+      ok: false,
+      unavailable: true,
+      message: "Devin not signed in",
+    }));
+
+    const cache = new HostUsageCache(fetcher, () => clock);
+    const first = await cache.read("devin");
+    expect(first.accounts.default.status).toEqual({
+      tone: "unknown",
+      label: "Devin not signed in",
+      detail: null,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    clock += 60_000;
+    const second = await cache.read("devin");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(second.accounts.default.status.label).toBe("Devin not signed in");
+  });
 });
 
 describe("host usage probe failures", () => {
@@ -336,5 +482,90 @@ describe("host usage probe failures", () => {
     });
     const used = await cache.read("claude");
     expect(used.accounts.default.meters[0].label).toBe("30% used");
+  });
+});
+
+describe("fetchDevinUsage", () => {
+  it("fails fast without spawning devin --version when local credentials are missing", async () => {
+    const resolveBinary = vi.fn(async () => "/usr/local/bin/devin");
+    const readCredentials = vi.fn(async () => null);
+    const readVersion = vi.fn(async () => "1.2.3");
+    const fetchImpl = vi.fn<typeof fetch>();
+
+    const result = await fetchDevinUsage({
+      resolveBinary,
+      readCredentials,
+      readVersion,
+      fetchImpl,
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      unavailable: true,
+      message: "Devin not signed in",
+    });
+    expect(resolveBinary).toHaveBeenCalledTimes(1);
+    expect(readCredentials).toHaveBeenCalledTimes(1);
+    expect(readVersion).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("reports missing binary before checking credentials or version", async () => {
+    const resolveBinary = vi.fn(async () => {
+      throw new Error("not found");
+    });
+    const readCredentials = vi.fn(async () => null);
+    const readVersion = vi.fn(async () => "1.2.3");
+
+    const result = await fetchDevinUsage({
+      resolveBinary,
+      readCredentials,
+      readVersion,
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      unavailable: true,
+      message: "Devin CLI not found",
+    });
+    expect(readCredentials).not.toHaveBeenCalled();
+    expect(readVersion).not.toHaveBeenCalled();
+  });
+
+  it("checks CLI version and fetches usage when binary and credentials are present", async () => {
+    const resolveBinary = vi.fn(async () => "/usr/local/bin/devin");
+    const readCredentials = vi.fn(async () => ({
+      apiKey: "test-key",
+      apiServer: "https://server.codeium.com",
+    }));
+    const readVersion = vi.fn(async () => "2.4.1");
+    const fetchImpl = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          JSON.stringify({
+            userStatus: {
+              planStatus: {
+                dailyQuotaRemainingPercent: 70,
+                dailyQuotaResetAtUnix: "1791273600",
+              },
+            },
+          }),
+          { status: 200 },
+        ),
+    );
+
+    const result = await fetchDevinUsage({
+      resolveBinary,
+      readCredentials,
+      readVersion,
+      fetchImpl,
+    });
+
+    expect(readVersion).toHaveBeenCalledWith("/usr/local/bin/devin");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.snapshot.windows[0].usedPercent).toBe(30);
+    }
   });
 });

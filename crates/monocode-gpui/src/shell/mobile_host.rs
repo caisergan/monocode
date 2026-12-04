@@ -3426,24 +3426,25 @@ impl Shell {
                     (Vec::new(), Vec::new())
                 }
             } else {
-                let harnesses: Vec<Kind> = profiles
-                    .iter()
-                    .map(|(k, _)| *k)
-                    .filter(|k| !hidden.iter().any(|h| h == k.id()))
-                    .filter(|k| monocode_core::provider::resolve(*k).is_some())
+                let candidates: Vec<(Kind, monocode_core::accounts::Profile)> = profiles
+                    .into_iter()
+                    .filter(|(k, _)| !hidden.iter().any(|h| h == k.id()))
                     .collect();
-                let models: Vec<Value> = profiles
-                    .iter()
-                    .filter(|(k, _)| harnesses.contains(k))
-                    .flat_map(|(k, profile)| {
-                        let rows =
-                            monocode_core::catalog::models_for(*k, profile).unwrap_or_default();
-                        if *k == kind {
+                let discovered = discover_local_mobile_models(
+                    &candidates,
+                    |k| monocode_core::provider::resolve(k).is_some(),
+                    |k, profile| monocode_core::catalog::models_for(k, profile).unwrap_or_default(),
+                );
+                let harnesses: Vec<Kind> = discovered.iter().map(|(k, _)| *k).collect();
+                let models: Vec<Value> = discovered
+                    .into_iter()
+                    .flat_map(|(k, rows)| {
+                        if k == kind {
                             current_model =
                                 mobile_catalog::current_model_id(kind, model.as_deref(), &rows);
                             normalize_mobile_effort(kind, model.as_deref(), &rows, &mut settings);
                         }
-                        rows.into_iter().map(move |m| catalog_model(*k, m))
+                        rows.into_iter().map(move |m| catalog_model(k, m))
                     })
                     .collect();
                 (harnesses, models)
@@ -3639,65 +3640,150 @@ impl Shell {
             }
         });
         let show_remaining = self.workspace.preferences.show_remaining_usage;
+        let should_wait = mobile_usage_needs_wait(
+            center.read(cx),
+            kind,
+            &accounts,
+            model.as_deref(),
+            refresh,
+        );
+        if !should_wait {
+            let result = build_mobile_usage_response(
+                center.read(cx),
+                kind,
+                &accounts,
+                model.as_deref(),
+                show_remaining,
+            );
+            return request.reply(Ok(result));
+        }
         cx.spawn(async move |_, cx| {
             // Wait for probes in flight, covering CLI probes up to their 15s timeout.
+            // When `refresh == false`, only wait for cold accounts with no cached
+            // snapshot yet so stale-while-revalidate returns immediately.
             for _ in 0..80 {
-                let fetching = cx
-                    .update(|cx| {
-                        let center = center.read(cx);
-                        accounts.iter().any(|id| {
-                            let key = crate::accounts::Key::new(
-                                kind,
-                                center.profile(id),
-                                model.as_deref(),
-                            );
-                            center.usage.get(&key).is_some_and(|state| state.fetching)
-                        })
-                    });
-                if !fetching {
+                let waiting = cx.update(|cx| {
+                    mobile_usage_needs_wait(
+                        center.read(cx),
+                        kind,
+                        &accounts,
+                        model.as_deref(),
+                        refresh,
+                    )
+                });
+                if !waiting {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(200)).await;
             }
             let result = cx.update(|cx| {
-                let center = center.read(cx);
-                let now = monocode_core::usage::now_ms();
-                let snapshots: serde_json::Map<String, Value> = accounts
-                    .iter()
-                    .map(|id| {
-                        let key =
-                            crate::accounts::Key::new(kind, center.profile(id), model.as_deref());
-                        let state = center.usage.get(&key);
-                        let status = center.status_for(&key);
-                        let snapshot = state.and_then(|s| s.snapshot.as_ref());
-                        let meters = snapshot
-                            .map(|s| serialize_usage_meters(&s.windows, now, show_remaining))
-                            .unwrap_or_default();
-                        let mut entry = json!({
-                            "status": {
-                                "tone": tone_id(status.tone),
-                                "label": status.label,
-                                "detail": status.detail,
-                            },
-                            "updatedAt": snapshot.map_or(0, |s| s.updated_at),
-                            "stale": state.is_none_or(|s| s.fetching || s.error.is_some()),
-                            "meters": meters,
-                        });
-                        if let Some(groups) = snapshot
-                            .filter(|s| !s.groups.is_empty())
-                            .map(|s| serialize_usage_groups(&s.groups, now, show_remaining))
-                        {
-                            entry["groups"] = json!(groups);
-                        }
-                        (id.clone(), entry)
-                    })
-                    .collect();
-                json!({"accounts": snapshots})
+                build_mobile_usage_response(
+                    center.read(cx),
+                    kind,
+                    &accounts,
+                    model.as_deref(),
+                    show_remaining,
+                )
             });
             request.reply(Ok(result));
         })
         .detach();
     }
+}
+
+/// Resolves and loads model catalogs for candidate providers in parallel while
+/// preserving the exact input order for both harnesses and models.
+fn discover_local_mobile_models<R, M>(
+    candidates: &[(Kind, monocode_core::accounts::Profile)],
+    resolve: R,
+    models_for: M,
+) -> Vec<(Kind, Vec<monocode_core::catalog::Model>)>
+where
+    R: Fn(Kind) -> bool + Sync,
+    M: Fn(Kind, &monocode_core::accounts::Profile) -> Vec<monocode_core::catalog::Model> + Sync,
+{
+    if candidates.len() <= 1 {
+        return candidates
+            .iter()
+            .filter_map(|(k, profile)| resolve(*k).then(|| (*k, models_for(*k, profile))))
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .iter()
+            .map(|(k, profile)| {
+                let k = *k;
+                let resolve = &resolve;
+                let models_for = &models_for;
+                scope.spawn(move || resolve(k).then(|| (k, models_for(k, profile))))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect()
+    })
+}
+
+/// Whether `mobile_usage` should block in its poll loop for an account's probe.
+/// On explicit refresh, wait for any in-flight fetch to finish. On passive reads
+/// (`refresh == false`), return cached snapshots immediately while background
+/// refreshes continue, waiting only for completely cold accounts with no snapshot.
+fn should_wait_for_usage_probe(state: Option<&crate::accounts::Cached>, refresh: bool) -> bool {
+    state.is_some_and(|state| state.fetching && (refresh || state.snapshot.is_none()))
+}
+
+fn mobile_usage_needs_wait(
+    center: &crate::accounts::Accounts,
+    kind: Kind,
+    accounts: &[String],
+    model: Option<&str>,
+    refresh: bool,
+) -> bool {
+    accounts.iter().any(|id| {
+        let key = crate::accounts::Key::new(kind, center.profile(id), model);
+        should_wait_for_usage_probe(center.usage.get(&key), refresh)
+    })
+}
+
+fn build_mobile_usage_response(
+    center: &crate::accounts::Accounts,
+    kind: Kind,
+    accounts: &[String],
+    model: Option<&str>,
+    show_remaining: bool,
+) -> Value {
+    let now = monocode_core::usage::now_ms();
+    let snapshots: serde_json::Map<String, Value> = accounts
+        .iter()
+        .map(|id| {
+            let key = crate::accounts::Key::new(kind, center.profile(id), model);
+            let state = center.usage.get(&key);
+            let status = center.status_for(&key);
+            let snapshot = state.and_then(|s| s.snapshot.as_ref());
+            let meters = snapshot
+                .map(|s| serialize_usage_meters(&s.windows, now, show_remaining))
+                .unwrap_or_default();
+            let mut entry = json!({
+                "status": {
+                    "tone": tone_id(status.tone),
+                    "label": status.label,
+                    "detail": status.detail,
+                },
+                "updatedAt": snapshot.map_or(0, |s| s.updated_at),
+                "stale": state.is_none_or(|s| s.fetching || s.error.is_some()),
+                "meters": meters,
+            });
+            if let Some(groups) = snapshot
+                .filter(|s| !s.groups.is_empty())
+                .map(|s| serialize_usage_groups(&s.groups, now, show_remaining))
+            {
+                entry["groups"] = json!(groups);
+            }
+            (id.clone(), entry)
+        })
+        .collect();
+    json!({"accounts": snapshots})
 }
 
 fn usage_provider_kind(provider: &str) -> Option<Kind> {
@@ -4992,6 +5078,198 @@ mod tests {
             );
             assert!(center.status_for(&unscoped).tone == Tone::Checking);
         });
+    }
+
+    #[test]
+    fn mobile_usage_wait_predicate_implements_stale_while_revalidate() {
+        let snapshot = monocode_core::usage::Snapshot {
+            windows: vec![monocode_core::usage::Window {
+                used_percent: 25.,
+                minutes: 300,
+                resets_at: None,
+            }],
+            updated_at: 1_700_000_000_000,
+            ..Default::default()
+        };
+
+        // Missing or idle entries never need waiting.
+        assert!(!should_wait_for_usage_probe(None, false));
+        assert!(!should_wait_for_usage_probe(None, true));
+        let idle_cached = crate::accounts::Cached {
+            snapshot: Some(snapshot.clone()),
+            fetching: false,
+            ..Default::default()
+        };
+        assert!(!should_wait_for_usage_probe(Some(&idle_cached), false));
+        assert!(!should_wait_for_usage_probe(Some(&idle_cached), true));
+
+        let idle_failed = crate::accounts::Cached {
+            snapshot: None,
+            fetching: false,
+            error: Some(monocode_core::usage::FetchError {
+                message: "Not signed in".into(),
+                unavailable: true,
+            }),
+            ..Default::default()
+        };
+        assert!(!should_wait_for_usage_probe(Some(&idle_failed), false));
+        assert!(!should_wait_for_usage_probe(Some(&idle_failed), true));
+
+        // Fetching with a cached snapshot: passive read returns immediately
+        // (stale-while-revalidate), explicit refresh waits for fresh data.
+        let refreshing_cached = crate::accounts::Cached {
+            snapshot: Some(snapshot),
+            fetching: true,
+            ..Default::default()
+        };
+        assert!(!should_wait_for_usage_probe(Some(&refreshing_cached), false));
+        assert!(should_wait_for_usage_probe(Some(&refreshing_cached), true));
+
+        // Completely cold fetch (no snapshot yet): wait on both passive and explicit refresh.
+        let cold_fetching = crate::accounts::Cached {
+            snapshot: None,
+            fetching: true,
+            ..Default::default()
+        };
+        assert!(should_wait_for_usage_probe(Some(&cold_fetching), false));
+        assert!(should_wait_for_usage_probe(Some(&cold_fetching), true));
+    }
+
+    #[gpui::test]
+    fn mobile_usage_returns_cached_snapshot_while_refreshing_and_shares_hermes_cache_keys(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| crate::accounts::install(store, cx));
+        let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let account_id = monocode_core::accounts::DEFAULT.to_owned();
+
+        // Desktop UsageStrip caches Hermes under `<provider>:<model>` while
+        // Mobile may query with `hermes:<provider>/<model>` or `<provider>/`.
+        let desktop_key = cx.update(|cx| {
+            crate::accounts::Key::new(
+                Kind::Hermes,
+                center.read(cx).profile(&account_id),
+                Some("opencode-go:deepseek-v4.1-flash"),
+            )
+        });
+        let updated_at = monocode_core::usage::now_ms();
+        center.update(cx, |center, _| {
+            center.usage.insert(
+                desktop_key.clone(),
+                crate::accounts::Cached {
+                    snapshot: Some(monocode_core::usage::Snapshot {
+                        windows: vec![monocode_core::usage::Window {
+                            used_percent: 42.,
+                            minutes: 300,
+                            resets_at: None,
+                        }],
+                        updated_at,
+                        ..Default::default()
+                    }),
+                    fetching: true,
+                    ..Default::default()
+                },
+            );
+        });
+
+        cx.update(|cx| {
+            let center = center.read(cx);
+            let accounts = vec![account_id.clone()];
+            let mobile_model = Some("hermes:opencode-go/glm-5.3");
+            // Passive read does not wait for the in-flight refresh since a cached snapshot exists.
+            assert!(!mobile_usage_needs_wait(
+                center,
+                Kind::Hermes,
+                &accounts,
+                mobile_model,
+                false,
+            ));
+            // Explicit refresh still waits for `fetching` to finish.
+            assert!(mobile_usage_needs_wait(
+                center,
+                Kind::Hermes,
+                &accounts,
+                mobile_model,
+                true,
+            ));
+
+            let response = build_mobile_usage_response(
+                center,
+                Kind::Hermes,
+                &accounts,
+                mobile_model,
+                false,
+            );
+            let entry = &response["accounts"][&account_id];
+            assert_eq!(entry["status"]["tone"], "ready");
+            assert_eq!(entry["status"]["label"], "Ready");
+            assert_eq!(entry["updatedAt"], updated_at);
+            assert_eq!(entry["stale"], true);
+            assert_eq!(entry["meters"][0]["title"], "5h");
+            assert_eq!(entry["meters"][0]["usedPercent"], 42.);
+        });
+    }
+
+    #[test]
+    fn discover_local_mobile_models_runs_in_parallel_and_preserves_provider_order() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let candidates = vec![
+            (Kind::Claude, monocode_core::accounts::Profile::default()),
+            (Kind::Codex, monocode_core::accounts::Profile::default()),
+            (Kind::Cursor, monocode_core::accounts::Profile::default()),
+            (Kind::Devin, monocode_core::accounts::Profile::default()),
+        ];
+        // A barrier of 3 across the 3 installed providers proves they execute
+        // concurrently (sequential execution would deadlock here).
+        let barrier = Barrier::new(3);
+        let unresolved_calls = AtomicUsize::new(0);
+        let model = |id: &str| monocode_core::catalog::Model {
+            id: id.into(),
+            name: id.into(),
+            alias_target: None,
+            efforts: Vec::new(),
+            default_effort: None,
+            fast: false,
+            thinking: false,
+            default: false,
+            tiers: Vec::new(),
+            controls: Vec::new(),
+        };
+
+        let discovered = discover_local_mobile_models(
+            &candidates,
+            |k| k != Kind::Cursor,
+            |k, _| {
+                if k == Kind::Cursor {
+                    unresolved_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                barrier.wait();
+                // Finish in reverse order to ensure output order follows `candidates`,
+                // not completion order.
+                if k == Kind::Claude {
+                    std::thread::sleep(Duration::from_millis(30));
+                } else if k == Kind::Codex {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                vec![model(k.id())]
+            },
+        );
+
+        assert_eq!(unresolved_calls.load(Ordering::SeqCst), 0);
+        let kinds: Vec<Kind> = discovered.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, vec![Kind::Claude, Kind::Codex, Kind::Devin]);
+        let ids: Vec<&str> = discovered
+            .iter()
+            .map(|(_, rows)| rows[0].id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["claude", "codex", "devin"]);
     }
 
     #[gpui::test]
