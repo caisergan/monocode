@@ -1,3 +1,4 @@
+import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
 import { Fragment, useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
@@ -10,7 +11,14 @@ import { FileTypeIcon } from "@/features/files/FileTypeIcon";
 import { GradualBlur } from "@/ui/GradualBlur";
 import { Icon, type IconName } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
-import { withAlpha, themedStyles, useColors } from "@/ui/theme";
+import {
+  contentAlpha,
+  radii,
+  TABULAR_NUMS,
+  themedStyles,
+  useColors,
+  useScheme,
+} from "@/ui/theme";
 
 import { CommitSheet } from "./CommitSheet";
 import { keepDiff } from "./shownDiffs";
@@ -30,13 +38,10 @@ const LEAD_GAP = 10;
 const TYPE_ICON = 14;
 
 /**
- * The project's uncommitted changes, after the desktop's changes panel and
- * diff view: each file with its status, the branch and totals being on the
- * line under the header. Tapping a file opens its
- * unified diff in a bottom sheet. The circle on a file stages or unstages it,
- * and staged files gather above the rest, as in the desktop's panel. A glass
- * button where the composer rests stages everything, or with something staged
- * opens the commit sheet, the desktop's commit box.
+ * The project's uncommitted changes, styled as collapsible `#121318` Obsidian
+ * inset groups (`Staged Changes` & `Changes`) with `content(0.10)` hairline
+ * rims, authentic `#00D492`/`#FF6467` diffstat counts, circular stage toggles
+ * with Medium haptics, and a contextual floating Obsidian glass bottom CTA.
  */
 export function ChangesView({
   projectId,
@@ -110,6 +115,7 @@ export function ChangesView({
   };
 
   const stage = async (paths: string[], toStaged: boolean, all = false) => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     const mark = (done: boolean) =>
       setWanted((current) => {
         const next = new Map(current);
@@ -164,16 +170,26 @@ export function ChangesView({
         showsVerticalScrollIndicator={false}
       >
         {files.length === 0 ? (
-          // Nothing to list: the Changes card, folded and at zero, rather than a note.
-          <View style={styles.sections}>
-            <Section title="Changes" count={0} loading={loading && !error} />
-            {error ? <Text style={styles.empty}>{error}</Text> : null}
+          <View style={styles.emptyWrap}>
+            {error ? (
+              <Text style={styles.empty}>{error}</Text>
+            ) : loading ? (
+              <View style={styles.loadingRow}>
+                <ActivityIndicator size="small" color={colors.muted} />
+                <Text style={styles.empty}>Checking changes…</Text>
+              </View>
+            ) : (
+              <Text testID="changes-empty-state" style={styles.empty}>
+                Working tree clean
+              </Text>
+            )}
           </View>
         ) : (
           <View style={styles.sections}>
             {staged.length > 0 ? (
               <Section
                 key="staged"
+                testID="changes-section-staged"
                 title="Staged Changes"
                 count={staged.length}
                 open={!collapsed.has("staged")}
@@ -186,6 +202,7 @@ export function ChangesView({
             {unstaged.length > 0 ? (
               <Section
                 key="changes"
+                testID="changes-section-unstaged"
                 title="Changes"
                 count={unstaged.length}
                 open={!collapsed.has("changes")}
@@ -206,16 +223,23 @@ export function ChangesView({
               onPress={() => (bar.stage ? void stageAll(true) : setSheetOpen(true))}
               accessibilityLabel={bar.label}
               disabled={stagingAll}
-              pressedScale={1.02}
+              haptics={!bar.stage}
+              tintColor={bar.primary ? colors.inverseSurface : undefined}
               style={styles.barButton}
               innerStyle={styles.barInner}
             >
               {stagingAll ? (
-                <ActivityIndicator color={colors.content} />
+                <ActivityIndicator color={bar.primary ? colors.inverse : colors.content} />
               ) : (
-                <Icon name={bar.icon} size={18} />
+                <Icon
+                  name={bar.icon}
+                  size={18}
+                  color={bar.primary ? colors.inverse : colors.content}
+                />
               )}
-              <Text style={styles.barLabel}>{bar.label}</Text>
+              <Text style={[styles.barLabel, bar.primary && styles.barLabelPrimary]}>
+                {bar.label}
+              </Text>
             </LiquidView>
           </View>
         </>
@@ -238,10 +262,9 @@ export function ChangesView({
   );
 }
 
-/** A section as a card: its header, after the desktop's, with its title and
- *  count, staging or unstaging all of it, and a chevron; tapping the header
- *  folds the files away to leave just the header. */
+/** A collapsible `#121318` inset card for Staged Changes or Changes. */
 function Section({
+  testID,
   title,
   count,
   open = false,
@@ -250,6 +273,7 @@ function Section({
   loading = false,
   children,
 }: {
+  testID?: string;
   title: string;
   count: number;
   /** Without these, as with no changes, the card stays folded and does nothing. */
@@ -261,12 +285,19 @@ function Section({
   children?: ReactNode;
 }) {
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
   const empty = count === 0;
+  const rim =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.1)
+      : (colors.inkFill10 ?? colors.stroke);
+
   return (
-    <View style={styles.card}>
+    <View testID={testID} style={[styles.card, { borderColor: rim }]}>
       <Pressable
         accessibilityRole="button"
+        accessibilityLabel={`${title}, ${formatCount(count)}`}
         accessibilityState={{ expanded: open, disabled: !onToggle }}
         disabled={!onToggle}
         onPress={onToggle}
@@ -280,7 +311,9 @@ function Section({
             <ActivityIndicator size="small" color={colors.muted} />
           ) : (
             <View style={[styles.badge, empty && styles.badgeEmpty]}>
-              <Text style={[styles.badgeLabel, empty && styles.badgeLabelEmpty]}>{formatCount(count)}</Text>
+              <Text style={[styles.badgeLabel, empty && styles.badgeLabelEmpty]}>
+                {formatCount(count)}
+              </Text>
             </View>
           )}
         </View>
@@ -316,12 +349,17 @@ function Section({
 /** What the bottom button offers: staging everything while nothing is, then
  *  committing what is, else the branch's next step, as the desktop's panel
  *  leads with it. None with nothing to do. */
-function barAction(
+export function barAction(
   changed: number,
   staged: number,
   status: GitStatus | null,
-): { icon: IconName; label: string; stage?: boolean } | null {
-  if (staged > 0) return { icon: "check", label: `Commit ${staged} ${staged === 1 ? "file" : "files"}` };
+): { icon: IconName; label: string; stage?: boolean; primary?: boolean } | null {
+  if (staged > 0)
+    return {
+      icon: "check",
+      label: `Commit ${staged} ${staged === 1 ? "file" : "files"}`,
+      primary: true,
+    };
   if (changed > 0) return { icon: "add", label: "Stage All", stage: true };
   if (!status?.remote) return null;
   if (!status.upstream) return { icon: "send", label: "Publish Branch" };
@@ -351,7 +389,6 @@ function FileChange({
   const openable = file.lines.length > 0;
 
   return (
-    // Laid out like the SessionCard in the drawer.
     <Pressable
       accessibilityRole="button"
       disabled={!openable}
@@ -374,7 +411,6 @@ function FileChange({
       </Pressable>
       <View style={styles.fileText}>
         <View style={styles.cardLine}>
-          {/* The explorer's file-type icon, as on the Files page and desktop. */}
           <View style={styles.typeIcon}>
             <FileTypeIcon name={name} isDir={false} size={TYPE_ICON} />
           </View>
@@ -411,17 +447,18 @@ const useStyles = themedStyles((colors) => ({
     gap: 12,
     paddingTop: 4,
   },
-  // Cards over the page: a light wash, as the sheets' cards.
-  // Rounded as the Files page's native card.
+  // Obsidian inset module (#121318 dark / #FFFFFF light) with hairline content(0.10) rim.
   card: {
-    borderRadius: 26,
+    borderRadius: radii.card,
     borderCurve: "continuous",
-    backgroundColor: withAlpha(colors.content, 0.05),
+    backgroundColor: colors.listCard,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inkFill10 ?? colors.stroke,
     overflow: "hidden",
   },
   cardDivider: {
     height: StyleSheet.hairlineWidth,
-    backgroundColor: colors.stroke,
+    backgroundColor: colors.listDivider ?? colors.hairline ?? colors.stroke,
   },
   // A square slot, so either chevron sits centred on the header's middle.
   chevron: {
@@ -446,32 +483,31 @@ const useStyles = themedStyles((colors) => ({
   sectionTitle: {
     flexShrink: 1,
     color: colors.muted,
-    fontSize: 13,
+    fontSize: 11.5,
     fontWeight: "600",
     textTransform: "uppercase",
     letterSpacing: 0.6,
   },
   badge: {
-    minWidth: 24,
+    minWidth: 22,
     height: 20,
     paddingHorizontal: 7,
     borderRadius: 10,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: colors.accent,
+    backgroundColor: colors.inkFill10 ?? colors.selection,
   },
-  // At zero the count goes grey, as there is nothing in it to call out.
   badgeEmpty: {
-    backgroundColor: colors.surfaceRaised,
+    backgroundColor: colors.inkFill04 ?? colors.surfaceRaised,
   },
   badgeLabelEmpty: {
     color: colors.muted,
   },
   badgeLabel: {
-    color: "#ffffff",
+    color: colors.content,
     fontSize: 12,
     fontWeight: "600",
-    fontVariant: ["tabular-nums"],
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
   sectionAction: {
     width: 36,
@@ -516,8 +552,12 @@ const useStyles = themedStyles((colors) => ({
   },
   barLabel: {
     color: colors.content,
-    fontSize: 17,
+    fontSize: 16,
     fontWeight: "600",
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
+  },
+  barLabelPrimary: {
+    color: colors.inverse,
   },
   // The cards' margin from the screen edges; the Files card matches it.
   content: {
@@ -528,13 +568,22 @@ const useStyles = themedStyles((colors) => ({
     height: StyleSheet.hairlineWidth,
     marginLeft: INSET + LEAD + LEAD_GAP,
     marginRight: INSET,
-    marginVertical: 2,
-    backgroundColor: colors.stroke,
+    backgroundColor: colors.listDivider ?? colors.hairline ?? colors.stroke,
+  },
+  emptyWrap: {
+    paddingHorizontal: INSET,
+    paddingTop: 28,
+    alignItems: "center",
+  },
+  loadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
   },
   empty: {
-    paddingHorizontal: INSET,
     color: colors.muted,
     fontSize: 15,
+    fontWeight: "500",
   },
   // Square: the card's rounding clips its first and last rows.
   fileRow: {
@@ -566,7 +615,7 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
   },
   fileRowPressed: {
-    backgroundColor: withAlpha(colors.content, 0.05),
+    backgroundColor: colors.inkFill04 ?? colors.fill,
   },
   fileName: {
     flex: 1,
@@ -580,9 +629,10 @@ const useStyles = themedStyles((colors) => ({
     fontSize: 12,
   },
   count: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: "600",
-    fontVariant: ["tabular-nums"],
+    fontFamily: MONO,
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
   status: {
     width: 16,
@@ -590,5 +640,6 @@ const useStyles = themedStyles((colors) => ({
     fontFamily: MONO,
     fontSize: 12,
     fontWeight: "600",
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
 }));

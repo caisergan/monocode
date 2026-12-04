@@ -1,20 +1,46 @@
 import * as Haptics from "expo-haptics";
 import { useEffect, useState, type ReactNode } from "react";
-import { Platform, Pressable, View, type LayoutChangeEvent } from "react-native";
+import { Platform, Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import Animated, {
-  Easing,
   interpolate,
+  ReduceMotion,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
+  withSpring,
   withTiming,
   type SharedValue,
 } from "react-native-reanimated";
 
 import { LiquidView } from "./LiquidView";
-import { themedStyles } from "./theme";
+import {
+  contentAlpha,
+  TABULAR_NUMS,
+  themedStyles,
+  useColors,
+  useScheme,
+  withAlpha,
+  type Scheme,
+} from "./theme";
+
+export type SegmentedSwitchItem<T extends string> = {
+  value: T;
+  label: string;
+  icon: ReactNode;
+  /** Optional compact tabular badge count shown when > 0. */
+  badge?: number;
+  /** Renders the badge with amber caution tint instead of neutral translucent ink. */
+  badgeUrgent?: boolean;
+  /** Full accessibility label override (defaults to label + badge count when present). */
+  accessibilityLabel?: string;
+};
 
 const HEIGHT = 44;
 const INSET = 4;
+const ICON_ONLY_HEIGHT = 38;
+const ICON_ONLY_INSET = 3;
+const ICON_ONLY_THUMB = ICON_ONLY_HEIGHT - ICON_ONLY_INSET * 2; // 32pt
+const ICON_ONLY_SEGMENT_WIDTH = 54;
 const PAD_COLLAPSED = 12;
 const PAD_EXPANDED = 16;
 const GAP = 8;
@@ -22,7 +48,18 @@ const GAP = 8;
 const ICON_DIMMED = 0.5;
 /** Long project names cut off with an ellipsis rather than stretching the switch. */
 const LABEL_MAX = 120;
-const TIMING = { duration: 240, easing: Easing.out(Easing.cubic) };
+const REDUCED_MOTION_MS = 120;
+const SPRING_CONFIG = {
+  duration: 240,
+  dampingRatio: 1.0,
+  ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+};
+
+const useSafeReducedMotion: () => boolean =
+  typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
+const useSafeScheme: () => Scheme =
+  typeof useScheme === "function" ? useScheme : () => "dark";
 
 /**
  * Widths measured by any switch, by what was measured, so one that mounts
@@ -39,37 +76,62 @@ function activeness(progress: number, index: number) {
   return Math.max(0, 1 - Math.abs(progress - index));
 }
 
+function segmentAccessibilityLabel<T extends string>(segment: SegmentedSwitchItem<T>): string {
+  if (segment.accessibilityLabel) return segment.accessibilityLabel;
+  if (segment.badge && segment.badge > 0) {
+    return segment.badgeUrgent
+      ? `${segment.label}, ${segment.badge} needs attention`
+      : `${segment.label}, ${segment.badge}`;
+  }
+  return segment.label;
+}
+
+function formatBadge(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
+
 /**
- * Glass segmented control, like the Chat / Work switch in the ChatGPT app: a
- * lighter thumb slides behind the selected segment. Unselected segments show
- * only their icon; the selected one reveals its label, like the tabs in desktop
- * mono chats. Everything follows one continuous `progress` (the selected
- * index), so a parent that pages its content by swipe can pass its own and the
- * thumb and labels move with the finger. Without one, a tap animates there.
+ * Glass segmented control: a lighter thumb slides behind the selected segment.
+ * Supports two modes:
+ * - Default (`iconOnly = false`): unselected segments show only their icon; the
+ *   selected one reveals its label.
+ * - Icon-only (`iconOnly = true`): compact 38pt Obsidian Liquid Glass capsule with
+ *   32pt symmetric inner thumb, icons only, and optional compact tabular badges.
+ * Everything follows one continuous `progress` (the selected index), so a parent
+ * that pages its content by swipe can pass its own and the thumb moves 1:1 with
+ * the finger. Without one, a tap animates with a critically damped spring.
  */
 export function SegmentedSwitch<T extends string>({
   segments,
   value,
   onChange,
   progress: external,
+  iconOnly = false,
 }: {
-  segments: { value: T; label: string; icon: ReactNode }[];
+  segments: SegmentedSwitchItem<T>[];
   value: T;
   onChange: (value: T) => void;
   progress?: SharedValue<number>;
+  iconOnly?: boolean;
 }) {
   const styles = useStyles();
+  const reducedMotion = useSafeReducedMotion();
   const selectedIndex = Math.max(
     0,
     segments.findIndex((segment) => segment.value === value),
   );
   const own = useSharedValue(selectedIndex);
   useEffect(() => {
-    if (!external) own.set(withTiming(selectedIndex, TIMING));
-  }, [external, own, selectedIndex]);
+    if (external) return;
+    if (reducedMotion || typeof withSpring !== "function") {
+      own.set(withTiming(selectedIndex, { duration: REDUCED_MOTION_MS }));
+    } else {
+      own.set(withSpring(selectedIndex, SPRING_CONFIG));
+    }
+  }, [external, own, selectedIndex, reducedMotion]);
   const progress = external ?? own;
 
-  // Natural widths, so each segment's width is a function of progress alone.
+  // Natural widths for label-expanding mode, so each segment's width is a function of progress alone.
   const [iconWidths, setIconWidths] = useState<number[]>(() =>
     known(segments.map((segment) => iconKey(segment.value))),
   );
@@ -89,22 +151,32 @@ export function SegmentedSwitch<T extends string>({
 
   const count = segments.length;
   const thumbStyle = useAnimatedStyle(() => {
-    const p = Math.min(count - 1, Math.max(0, progress.get()));
+    const maxIndex = Math.max(0, count - 1);
+    const p = Math.min(maxIndex, Math.max(0, progress.get()));
+    if (iconOnly) {
+      return {
+        opacity: count > 0 ? 1 : 0,
+        transform: [{ translateX: p * ICON_ONLY_SEGMENT_WIDTH }],
+        width: ICON_ONLY_SEGMENT_WIDTH,
+      };
+    }
     const widths: number[] = [];
     for (let i = 0; i < count; i++) {
       const a = activeness(p, i);
       const pad = PAD_COLLAPSED + (PAD_EXPANDED - PAD_COLLAPSED) * a;
       widths.push(pad * 2 + (iconWidths[i] ?? 0) + ((labelWidths[i] ?? 0) + GAP) * a);
     }
-    const from = Math.min(count - 1, Math.floor(p));
-    const to = Math.min(count - 1, from + 1);
+    const from = Math.min(maxIndex, Math.floor(p));
+    const to = Math.min(maxIndex, from + 1);
     const t = p - from;
     let left = 0;
-    for (let i = 0; i < from; i++) left += widths[i];
+    for (let i = 0; i < from; i++) left += widths[i] ?? 0;
+    const fromW = widths[from] ?? 0;
+    const toW = widths[to] ?? fromW;
     return {
       opacity: iconWidths.length === count ? 1 : 0,
-      transform: [{ translateX: left + widths[from] * t }],
-      width: widths[from] * (1 - t) + widths[to] * t,
+      transform: [{ translateX: left + fromW * t }],
+      width: fromW * (1 - t) + toW * t,
     };
   });
 
@@ -113,17 +185,20 @@ export function SegmentedSwitch<T extends string>({
       // Android's native title container fills the available header width.
       // Keep the glass at the segments' natural width inside that container.
       style={Platform.OS === "android" ? styles.compact : undefined}
-      innerStyle={styles.track}
+      innerStyle={iconOnly ? styles.trackIconOnly : styles.track}
     >
-      <View style={styles.row}>
-        <Animated.View pointerEvents="none" style={[styles.thumb, thumbStyle]} />
+      <View style={iconOnly ? styles.rowIconOnly : styles.row}>
+        <Animated.View
+          pointerEvents="none"
+          style={[iconOnly ? styles.thumbIconOnly : styles.thumb, thumbStyle]}
+        />
         {segments.map((segment, index) => (
           <Segment
             key={segment.value}
             index={index}
             progress={progress}
-            label={segment.label}
-            icon={segment.icon}
+            segment={segment}
+            iconOnly={iconOnly}
             labelWidth={labelWidths[index] ?? 0}
             selected={index === selectedIndex}
             onIconLayout={measure(setIconWidths, index, iconKey(segment.value))}
@@ -146,11 +221,52 @@ function known(keys: string[]) {
   return widths.every((width) => width !== undefined) ? (widths as number[]) : [];
 }
 
-function Segment({
+function SegmentBadge({
+  count,
+  urgent,
+  selected,
+}: {
+  count: number;
+  urgent: boolean;
+  selected: boolean;
+}) {
+  const colors = useColors();
+  const scheme = useSafeScheme();
+  const styles = useStyles();
+  const neutralBg =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, selected ? 0.2 : 0.14)
+      : "rgba(235, 235, 235, 0.14)";
+  const urgentBg =
+    typeof withAlpha === "function" && colors.caution
+      ? withAlpha(colors.caution, 0.18)
+      : "rgba(245, 165, 36, 0.18)";
+  return (
+    <View
+      testID={urgent ? "segment-badge-urgent" : "segment-badge"}
+      style={[
+        styles.badge,
+        { backgroundColor: urgent ? urgentBg : neutralBg },
+      ]}
+    >
+      <Text
+        style={[
+          styles.badgeText,
+          { color: urgent ? (colors.caution ?? "#F5A524") : colors.content },
+        ]}
+        numberOfLines={1}
+      >
+        {formatBadge(count)}
+      </Text>
+    </View>
+  );
+}
+
+function Segment<T extends string>({
   index,
   progress,
-  label,
-  icon,
+  segment,
+  iconOnly,
   labelWidth,
   selected,
   onIconLayout,
@@ -159,8 +275,8 @@ function Segment({
 }: {
   index: number;
   progress: SharedValue<number>;
-  label: string;
-  icon: ReactNode;
+  segment: SegmentedSwitchItem<T>;
+  iconOnly: boolean;
   labelWidth: number;
   selected: boolean;
   onIconLayout: (event: LayoutChangeEvent) => void;
@@ -168,10 +284,13 @@ function Segment({
   onPress: () => void;
 }) {
   const styles = useStyles();
-  const segmentStyle = useAnimatedStyle(() => ({
-    paddingHorizontal:
-      PAD_COLLAPSED + (PAD_EXPANDED - PAD_COLLAPSED) * activeness(progress.get(), index),
-  }));
+  const segmentStyle = useAnimatedStyle(() => {
+    if (iconOnly) return {};
+    return {
+      paddingHorizontal:
+        PAD_COLLAPSED + (PAD_EXPANDED - PAD_COLLAPSED) * activeness(progress.get(), index),
+    };
+  });
   const iconStyle = useAnimatedStyle(() => ({
     opacity: interpolate(activeness(progress.get(), index), [0, 1], [ICON_DIMMED, 1]),
   }));
@@ -179,6 +298,7 @@ function Segment({
   // segment, so it's uncovered rather than squeezed. It fades in over the back
   // half of the opening, once there's room for it, and out over the front half.
   const labelStyle = useAnimatedStyle(() => {
+    if (iconOnly) return {};
     const a = activeness(progress.get(), index);
     return {
       width: (labelWidth + GAP) * a,
@@ -186,16 +306,42 @@ function Segment({
     };
   });
 
+  const hasBadge = typeof segment.badge === "number" && segment.badge > 0;
+  const a11yLabel = segmentAccessibilityLabel(segment);
+
+  if (iconOnly) {
+    return (
+      <Pressable
+        accessibilityRole="tab"
+        accessibilityLabel={a11yLabel}
+        accessibilityState={{ selected }}
+        hitSlop={{ top: 6, bottom: 6 }}
+        onPress={onPress}
+      >
+        <View style={styles.segmentIconOnly}>
+          <Animated.View style={iconStyle}>{segment.icon}</Animated.View>
+          {hasBadge ? (
+            <SegmentBadge
+              count={segment.badge!}
+              urgent={Boolean(segment.badgeUrgent)}
+              selected={selected}
+            />
+          ) : null}
+        </View>
+      </Pressable>
+    );
+  }
+
   return (
     <Pressable
       accessibilityRole="tab"
-      accessibilityLabel={label}
+      accessibilityLabel={a11yLabel}
       accessibilityState={{ selected }}
       onPress={onPress}
     >
       <Animated.View style={[styles.segment, segmentStyle]}>
         <Animated.View onLayout={onIconLayout} style={iconStyle}>
-          {icon}
+          {segment.icon}
         </Animated.View>
         <Animated.View style={[styles.labelWindow, labelStyle]}>
           <View style={styles.labelMeasure}>
@@ -205,10 +351,17 @@ function Segment({
               ellipsizeMode="tail"
               style={styles.label}
             >
-              {label}
+              {segment.label}
             </Animated.Text>
           </View>
         </Animated.View>
+        {hasBadge ? (
+          <SegmentBadge
+            count={segment.badge!}
+            urgent={Boolean(segment.badgeUrgent)}
+            selected={selected}
+          />
+        ) : null}
       </Animated.View>
     </Pressable>
   );
@@ -222,9 +375,17 @@ const useStyles = themedStyles((colors) => ({
     height: HEIGHT,
     padding: INSET,
   },
+  trackIconOnly: {
+    height: ICON_ONLY_HEIGHT,
+    padding: ICON_ONLY_INSET,
+  },
   row: {
     flexDirection: "row",
     height: HEIGHT - INSET * 2,
+  },
+  rowIconOnly: {
+    flexDirection: "row",
+    height: ICON_ONLY_THUMB,
   },
   thumb: {
     position: "absolute",
@@ -235,10 +396,27 @@ const useStyles = themedStyles((colors) => ({
     borderCurve: "continuous",
     backgroundColor: colors.thumb,
   },
+  thumbIconOnly: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    left: 0,
+    borderRadius: ICON_ONLY_THUMB / 2,
+    borderCurve: "continuous",
+    backgroundColor: colors.thumb,
+  },
   segment: {
     height: HEIGHT - INSET * 2,
     flexDirection: "row",
     alignItems: "center",
+  },
+  segmentIconOnly: {
+    width: ICON_ONLY_SEGMENT_WIDTH,
+    height: ICON_ONLY_THUMB,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
   },
   labelWindow: {
     height: "100%",
@@ -260,5 +438,18 @@ const useStyles = themedStyles((colors) => ({
     color: colors.content,
     fontSize: 15,
     fontWeight: "600",
+  },
+  badge: {
+    minWidth: 16,
+    height: 16,
+    paddingHorizontal: 4,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  badgeText: {
+    fontSize: 10,
+    fontWeight: "700",
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
 }));

@@ -286,8 +286,8 @@ describe("Chats screen components and WorkspaceIndex fallback", () => {
     act(() => root.unmount());
   });
 
-  it("labels the second header segment Chats when isChats is true", () => {
-    expect(projectSegments().map((s) => s.label)).toEqual(["New", "Sessions"]);
+  it("returns 3 segments for git projects and omits Changes when isChats is true", () => {
+    expect(projectSegments().map((s) => s.label)).toEqual(["New", "Sessions", "Changes"]);
     expect(projectSegments(true).map((s) => s.label)).toEqual(["New", "Chats"]);
   });
 

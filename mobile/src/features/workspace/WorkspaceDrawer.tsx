@@ -34,7 +34,15 @@ import { isModalRoute } from "@/ui/SceneFade";
 import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { useDrawerActions, useDrawerOpen } from "@/ui/ScenePager";
 import { Shimmer } from "@/ui/Shimmer";
-import { radii, themedStyles, useColors, useScheme, withAlpha } from "@/ui/theme";
+import {
+  contentAlpha,
+  radii,
+  TABULAR_NUMS,
+  themedStyles,
+  useColors,
+  useScheme,
+  withAlpha,
+} from "@/ui/theme";
 
 import { DrawerHostSelector } from "./DrawerHostSelector";
 import { useUnreadMonos } from "./monoSeen";
@@ -77,7 +85,12 @@ export function WorkspaceDrawer() {
   useWarmDitherLoading(open);
   const insets = useSafeAreaInsets();
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
+  const hairline =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.06)
+      : (colors.hairline ?? colors.stroke);
   const { chats, projects, monos: roster, sessions } = useWorkspace();
   const { pairing } = useConnection();
   const tools = useMonoTools();
@@ -235,6 +248,9 @@ export function WorkspaceDrawer() {
           ) : null}
           {listedMonos.length ? (
             <View style={[styles.list, showChats && styles.section]}>
+              {showChats ? (
+                <View style={[styles.sectionDivider, { backgroundColor: hairline }]} />
+              ) : null}
               <Text style={styles.sectionLabel}>Monos</Text>
               {listedMonos.map((mono) => (
                 <MonoRow
@@ -254,6 +270,9 @@ export function WorkspaceDrawer() {
                 (showChats || listedMonos.length > 0) && styles.section,
               ]}
             >
+              {showChats || listedMonos.length > 0 ? (
+                <View style={[styles.sectionDivider, { backgroundColor: hairline }]} />
+              ) : null}
               <Text style={styles.sectionLabel}>Projects</Text>
               {listedProjects.map((project) => (
                 <ProjectRow
@@ -308,7 +327,7 @@ export function WorkspaceDrawer() {
               onChangeText={setQuery}
               placeholder="Search"
               placeholderTextColor={colors.muted}
-              keyboardAppearance={useScheme()}
+              keyboardAppearance={scheme}
               returnKeyType="search"
               autoCorrect={false}
               clearButtonMode="while-editing"
@@ -449,7 +468,12 @@ const ChatsRow = memo(function ChatsRow({
   onPress: (id: string) => void;
 }) {
   const colors = useColors();
+  const scheme = useScheme();
   const styles = useStyles();
+  const hairline =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.06)
+      : (colors.hairline ?? colors.stroke);
   const shown = useDrawerOpen();
   const hostSubtitle = hostName ? `~ · ${hostName}` : "~";
   const workingLabel = workingCount > 1 ? `${workingCount} working` : "Working…";
@@ -477,7 +501,10 @@ const ChatsRow = memo(function ChatsRow({
         </View>
         <View style={styles.rowTop}>
           {!needsYou && working && shown ? (
-            <Shimmer style={[styles.rowDetail, styles.rowDetailFill, styles.chatsWorking]}>
+            <Shimmer
+              duration={2.8}
+              style={[styles.rowDetail, styles.rowDetailFill, styles.chatsWorking]}
+            >
               {detail}
             </Shimmer>
           ) : (
@@ -548,7 +575,9 @@ const MonoRow = memo(function MonoRow({
         </View>
         <View style={styles.rowTop}>
           {mono.status === "working" && shown ? (
-            <Shimmer style={[styles.rowDetail, styles.rowDetailFill]}>{detail}</Shimmer>
+            <Shimmer duration={2.8} style={[styles.rowDetail, styles.rowDetailFill]}>
+              {detail}
+            </Shimmer>
           ) : (
             <Text
               style={[styles.rowDetail, styles.rowDetailFill, mono.status === "needs-you" && styles.rowNeedsYou]}
@@ -668,15 +697,22 @@ const useStyles = themedStyles((colors) => ({
     right: 0,
   },
   section: {
-    marginTop: 18,
+    marginTop: 14,
+  },
+  sectionDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: ROW_INSET,
+    marginBottom: 12,
   },
   // Dimmed heading over each kind, inset like the rows' text.
   sectionLabel: {
     paddingHorizontal: ROW_INSET,
     marginBottom: 4,
     color: colors.muted,
-    fontSize: 13,
-    fontWeight: "500",
+    fontSize: 11.5,
+    fontWeight: "600",
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
   },
   pressed: {
     opacity: 0.6,
@@ -726,9 +762,9 @@ const useStyles = themedStyles((colors) => ({
     borderCurve: "continuous",
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: withAlpha(colors.accent, 0.16),
+    backgroundColor: colors.inkFill06 ?? withAlpha(colors.accent, 0.16),
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: withAlpha(colors.accent, 0.28),
+    borderColor: colors.inkFill10 ?? withAlpha(colors.accent, 0.28),
   },
   chatsWorking: {
     color: colors.accent,
@@ -754,8 +790,8 @@ const useStyles = themedStyles((colors) => ({
   },
   rowTime: {
     color: colors.muted,
-    fontSize: 14,
-    fontVariant: ["tabular-nums"],
+    fontSize: 13,
+    ...(TABULAR_NUMS ?? ({ fontVariant: ["tabular-nums"] } as typeof TABULAR_NUMS)),
   },
   rowTimeUnread: {
     color: colors.accent,
