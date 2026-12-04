@@ -55,6 +55,7 @@ import { GlassBlurTarget, GlassPresence, LiquidView } from "@/ui/LiquidView";
 import { DitherLoading } from "@/ui/DitherLoading";
 import { useDrawerActions, useSceneSwapping, useSceneSwitching } from "@/ui/ScenePager";
 import { UnreadDot, useAnyUnreadMono } from "@/features/workspace/UnreadDot";
+import { useSidebarExpanded } from "@/features/workspace/WorkspaceLayout";
 import { themedStyles, useColors } from "@/ui/theme";
 
 export const HEADER_HEIGHT = 44;
@@ -237,6 +238,8 @@ export type Chrome = {
   dockStyle?: StyleProp<AnimatedStyle<ViewStyle>>;
   /** Optional Layer 4 floating telemetry / triage pill docked centered above the home indicator. */
   telemetry?: ReactNode;
+  /** When false, the telemetry slot stays mounted without reserving resting bottom clearance. */
+  telemetryVisible?: boolean;
 };
 
 /** Publishes a screen's chrome, filed under its route. */
@@ -264,6 +267,7 @@ export function SessionScreen({
   composer,
   dockStyle,
   telemetry,
+  telemetryVisible,
 }: Chrome & {
   children: ReactNode;
 }) {
@@ -289,6 +293,7 @@ export function SessionScreen({
         composer,
         dockStyle,
         telemetry,
+        telemetryVisible,
       });
     },
     [
@@ -307,6 +312,7 @@ export function SessionScreen({
       composer,
       dockStyle,
       telemetry,
+      telemetryVisible,
     ],
   );
   return children;
@@ -459,6 +465,7 @@ export function SessionFrame({
         }));
   // The menu button opens the drawer of projects and monos.
   const drawer = useDrawerActions();
+  const sidebarExpanded = useSidebarExpanded();
   // Dotted while a mono has a reply the user hasn't seen.
   const unread = useAnyUnreadMono();
   const insets = useSafeAreaInsets();
@@ -518,7 +525,9 @@ export function SessionFrame({
       : headerBottom;
   const baseBottom = Math.max(insets.bottom, 12);
   const hasTelemetry = !covered && chrome?.telemetry != null;
-  const composerBottom = baseBottom + (hasTelemetry ? TELEMETRY_CLEARANCE : 0);
+  const telemetryReserve =
+    hasTelemetry && chrome?.telemetryVisible !== false ? TELEMETRY_CLEARANCE : 0;
+  const composerBottom = baseBottom + telemetryReserve;
   const telemetryBottom = Math.max(insets.bottom, 8);
   const keyboardOffset = composerBottom - KEYBOARD_GAP;
   const keyboardLift = useKeyboardLift(keyboardOffset);
@@ -649,14 +658,18 @@ export function SessionFrame({
                   ) : null,
               )}
               <View style={[styles.header, { top: headerTop }]}>
-                <View>
-                  <CircleButton
-                    icon="sidebar"
-                    label={unread ? "Projects and monos, new replies" : "Projects and monos"}
-                    onPress={drawer.open}
-                  />
-                  {unread ? <UnreadDot /> : null}
-                </View>
+                {sidebarExpanded ? (
+                  <View style={styles.headerSpacer} />
+                ) : (
+                  <View>
+                    <CircleButton
+                      icon="sidebar"
+                      label={unread ? "Projects and monos, new replies" : "Projects and monos"}
+                      onPress={drawer.open}
+                    />
+                    {unread ? <UnreadDot /> : null}
+                  </View>
+                )}
                 <View style={styles.titleBlock}>
                   {centerLayers.map((layer) => (
                     <HeaderPiece
@@ -911,7 +924,6 @@ function HeaderTitle({ chrome }: { chrome: Chrome }) {
         innerStyle={[styles.pill, !chrome.pill.icon && styles.pillTextOnly]}
         onPress={chrome.pill.onPress}
         accessibilityLabel={chrome.pill.onPress ? chrome.pill.label : undefined}
-        pressedScale={chrome.pill.onPress ? 1.04 : undefined}
       >
         {chrome.pill.icon}
         <View style={styles.pillText}>

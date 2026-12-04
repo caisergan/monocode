@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { createContext, use, useState, type ReactNode } from "react";
 import { StyleSheet, View } from "react-native";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -10,6 +10,13 @@ import { WorkspaceSidebar } from "./WorkspaceSidebar";
 // Leave a usable chat beside the sidebar, including the native header's actions.
 const SIDEBAR_WIDTH = 260;
 const MIN_CONTENT_WIDTH = 480;
+
+const SidebarExpandedContext = createContext(false);
+
+/** True when the persistent iPad/wide left rail is expanded beside the content pane. */
+export function useSidebarExpanded() {
+  return use(SidebarExpandedContext);
+}
 
 /** One navigator for both layouts. Resizing changes only its available space;
  * the connection, route, composer and transcript all keep their identities. */
@@ -35,7 +42,9 @@ export function WorkspaceLayout({ children, sidebar = true }: { children: ReactN
       <ContentPane>
         {/* Insets relative to the pane, so a sidebar consumes the left safe
             area while the chat still respects the right edge and system bars. */}
-        <SafeAreaProvider>{children}</SafeAreaProvider>
+        <SidebarExpandedContext value={expanded}>
+          <SafeAreaProvider>{children}</SafeAreaProvider>
+        </SidebarExpandedContext>
       </ContentPane>
     </View>
   );

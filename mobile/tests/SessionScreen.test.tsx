@@ -13,6 +13,9 @@ import {
 const layout = vi.hoisted(() => ({
   OS: "ios",
   windowHeight: 1000,
+  sidebarExpanded: false,
+  anyUnread: false,
+  lastLiquidPressedScale: undefined as number | undefined,
   frameHandler: undefined as undefined | ((event: { endCoordinates: { screenY: number; height: number } }) => void),
   keyboardHandler: undefined as undefined | {
     onStart: (event: { height: number; progress: number; target?: number }) => void;
@@ -23,10 +26,12 @@ const layout = vi.hoisted(() => ({
 }));
 vi.mock("expo-sqlite/kv-store", () => ({ default: { getItemSync: () => null } }));
 vi.mock("expo-blur", () => ({
-  BlurTargetView: forwardRef<HTMLDivElement, { children?: ReactNode; onLayout?: () => void }>(({ children, onLayout }, ref) => {
-    layout.onTargetLayout = onLayout;
-    return <div ref={ref} data-blur-target>{children}</div>;
-  }),
+  BlurTargetView: forwardRef<HTMLDivElement, { children?: ReactNode; onLayout?: () => void }>(
+    function MockBlurTargetView({ children, onLayout }, ref) {
+      layout.onTargetLayout = onLayout;
+      return <div ref={ref} data-blur-target>{children}</div>;
+    },
+  ),
 }));
 
 vi.mock("react-native", () => {
@@ -79,8 +84,15 @@ vi.mock("react-native-reanimated", () => ({
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 20, bottom: 0, left: 0, right: 0 }),
 }));
-vi.mock("@/ui/CircleButton", () => ({ CircleButton: () => null }));
+vi.mock("@/ui/CircleButton", () => ({
+  CircleButton: ({ icon, label, onPress }: { icon: string; label: string; onPress?: () => void }) => (
+    <button data-circle-button={icon} aria-label={label} onClick={onPress} />
+  ),
+}));
 vi.mock("@/ui/GradualBlur", () => ({ GradualBlur: () => null }));
+vi.mock("@/features/workspace/WorkspaceLayout", () => ({
+  useSidebarExpanded: () => layout.sidebarExpanded,
+}));
 // The drawer's pager and its loading cover reach native modules; here the
 // drawer is shut and no screen switch is under way.
 vi.mock("@/ui/ScenePager", () => ({
@@ -96,13 +108,22 @@ vi.mock("@/ui/ScenePager", () => ({
 }));
 vi.mock("@/ui/DitherLoading", () => ({ DitherLoading: () => null }));
 vi.mock("@/features/workspace/UnreadDot", () => ({
-  UnreadDot: () => null,
-  useAnyUnreadMono: () => false,
+  UnreadDot: () => <span data-unread-dot />,
+  useAnyUnreadMono: () => layout.anyUnread,
 }));
 vi.mock("@/ui/Icon", () => ({ Icon: () => null }));
 vi.mock("@/ui/LiquidView", async () => ({
   GlassBlurTarget: (await import("react")).createContext<unknown>(undefined),
-  LiquidView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  LiquidView: ({
+    children,
+    pressedScale,
+  }: {
+    children?: ReactNode;
+    pressedScale?: number;
+  }) => {
+    layout.lastLiquidPressedScale = pressedScale;
+    return <div>{children}</div>;
+  },
   GlassPresence: ({ children }: { children?: ReactNode }) => children,
 }));
 vi.mock("@/ui/SceneFade", () => ({
@@ -306,6 +327,80 @@ describe("persistent session frame", () => {
     } finally {
       act(() => root.unmount());
       layout.OS = "ios";
+    }
+  });
+
+  it("omits +44pt TELEMETRY_CLEARANCE when telemetryVisible is false while keeping the telemetry slot mounted", () => {
+    function Screen({ telemetryVisible }: { telemetryVisible?: boolean }) {
+      const { bottom, dockBottom, bareBottom, keyboardOffset } = useSessionLayout();
+      return (
+        <SessionScreen
+          composer={<span>Composer</span>}
+          telemetry={<span data-pill>Probe</span>}
+          telemetryVisible={telemetryVisible}
+        >
+          <output>{`${bottom}:${dockBottom}:${bareBottom}:${keyboardOffset}`}</output>
+        </SessionScreen>
+      );
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const render = (telemetryVisible?: boolean) =>
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <Screen telemetryVisible={telemetryVisible} />
+          </SessionFrame>,
+        ),
+      );
+    try {
+      // telemetryVisible={false}: slot stays mounted so probes run, zero +44pt phantom gap.
+      render(false);
+      expect(container.querySelector('[data-testid="session-telemetry-slot"]')).not.toBeNull();
+      expect(container.querySelector("output")?.textContent).toBe("28:12:52:4");
+
+      // telemetryVisible={true}: applies +44pt resting clearance.
+      render(true);
+      expect(container.querySelector('[data-testid="session-telemetry-slot"]')).not.toBeNull();
+      expect(container.querySelector("output")?.textContent).toBe("72:56:96:48");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("omits the non-native sidebar CircleButton and UnreadDot when iPad sidebar is expanded and uses default pill press compression", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const render = () =>
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <SessionScreen
+              pill={{ label: "Luna", onPress: () => {} }}
+            >
+              <span>Body</span>
+            </SessionScreen>
+          </SessionFrame>,
+        ),
+      );
+    try {
+      layout.sidebarExpanded = false;
+      layout.anyUnread = true;
+      layout.lastLiquidPressedScale = 999;
+      render();
+      expect(container.querySelector('[data-circle-button="sidebar"]')).not.toBeNull();
+      expect(container.querySelector("[data-unread-dot]")).not.toBeNull();
+      // HeaderTitle pill must not pass pressedScale=1.04 (uses LiquidView Obsidian default 0.97).
+      expect(layout.lastLiquidPressedScale).toBeUndefined();
+
+      layout.sidebarExpanded = true;
+      render();
+      expect(container.querySelector('[data-circle-button="sidebar"]')).toBeNull();
+      expect(container.querySelector("[data-unread-dot]")).toBeNull();
+    } finally {
+      layout.sidebarExpanded = false;
+      layout.anyUnread = false;
+      act(() => root.unmount());
     }
   });
 });

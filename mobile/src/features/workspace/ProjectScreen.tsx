@@ -22,7 +22,7 @@ import {
   type SessionSummary,
 } from "@/features/workspace/types";
 import { use, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Alert, Platform, Pressable, StyleSheet, View } from "react-native";
+import { Alert, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import Animated, {
   Easing,
   useAnimatedStyle,
@@ -34,6 +34,7 @@ import Animated, {
 import { scheduleOnRN } from "react-native-worklets";
 
 import { useEmptyBackground } from "@/features/background/useEmptyBackground";
+import { DEFAULT_ACCESS } from "@/features/models/access";
 import {
   effortLabel,
   effortSetting,
@@ -41,6 +42,7 @@ import {
   fastSetting,
   settingValue,
 } from "@/features/models/modelChoice";
+import type { RuntimeMode } from "@/features/models/types";
 import {
   FloatingTelemetryPill,
   type BlockedTelemetryItem,
@@ -108,16 +110,28 @@ import {
 } from "@/features/workspace/WorkspaceMenu";
 import { ComposerWorkspace } from "@/features/workspace/ComposerWorkspace";
 import { UnreadDot, useAnyUnreadMono } from "@/features/workspace/UnreadDot";
+import { useSidebarExpanded } from "@/features/workspace/WorkspaceLayout";
 import { Icon } from "@/ui/Icon";
 import { androidBackHeader } from "@/ui/AndroidHeader";
 import { GlassBlurTarget, LiquidView } from "@/ui/LiquidView";
-import { useDrawerActions, useDrawerSwipe } from "@/ui/ScenePager";
+import {
+  useDrawerActions,
+  useDrawerSwipe,
+  useScenePagerBlock,
+} from "@/ui/ScenePager";
 import { Timed } from "@/ui/Timed";
 import { useColors } from "@/ui/theme";
 import { usePushedIn, usePushStarted } from "@/ui/usePushedIn";
 
 const EMPTY_SESSIONS: SessionSummary[] = [];
 const EMPTY_CHANGED_FILES: ChangedFile[] = [];
+
+const COMPACT_ACCESS_LABELS: Record<RuntimeMode, string> = {
+  supervised: "Supervised",
+  "auto-accept-edits": "Auto-edit",
+  auto: "Auto",
+  "full-access": "Full",
+};
 
 function blockedKindRank(kind?: "approval" | "question"): number {
   if (kind === "approval") return 0;
@@ -277,11 +291,13 @@ export function ProjectScreen({
   const [openAfterStarting] = useOpenSessionAfterStarting();
   const colors = useColors();
   const drawer = useDrawerActions();
+  const sidebarExpanded = useSidebarExpanded();
+  const pagerBlocked = useScenePagerBlock();
   // Read here: the native header's buttons render outside this tree.
   const unread = useAnyUnreadMono();
   // A session is pushed over its project and swipes back; only the project
-  // itself swipes the drawer open.
-  useDrawerSwipe(!sessionId);
+  // itself swipes the drawer open, and never while iPad's split rail is pinned.
+  useDrawerSwipe(!sessionId && !sidebarExpanded);
   const blurTarget = use(GlassBlurTarget);
   // What it runs with, as the model picker, a route over it, sets it.
   const {
@@ -344,7 +360,10 @@ export function ProjectScreen({
     orchestratorModes && !agentParent && !orchestratorActive;
 
   // Strict "One Open Ledge at a Time" state machine (changes | agents | context | slash | quickModels)
-  // plus child agent Sibling Switcher & review-action busy state.
+  // plus child agent Sibling Switcher, telemetry pill visibility, & review-action busy state.
+  const hasLeadBlockingCard = Boolean(
+    conversation.approval || conversation.question,
+  );
   const [activeLedge, setActiveLedge] = useState<ActiveLedge>(
     initialOpenAgents ? "agents" : "none",
   );
@@ -352,8 +371,7 @@ export function ProjectScreen({
     null,
   );
   const [switcherOpen, setSwitcherOpen] = useState(false);
-  const agentsOpen = activeLedge === "agents";
-  const quickTrayOpen = activeLedge === "quickModels";
+  const [telemetryVisible, setTelemetryVisible] = useState(false);
 
   // Where a new session works, shared by the header and expanded composer.
   const [workspace, setWorkspace] = useState<Workspace>({ mode: "current" });
@@ -363,17 +381,33 @@ export function ProjectScreen({
   const [shownScope, setShownScope] = useState(scope);
   const [shownInitialOpenAgents, setShownInitialOpenAgents] =
     useState(initialOpenAgents);
+  const [prevBlockingCard, setPrevBlockingCard] = useState(hasLeadBlockingCard);
   if (shownScope !== scope) {
     setShownScope(scope);
     setShownInitialOpenAgents(initialOpenAgents);
+    setPrevBlockingCard(hasLeadBlockingCard);
     setWorkspace({ mode: "current" });
     setActiveLedge(initialOpenAgents ? "agents" : "none");
     setBusyReviewAction(null);
     setSwitcherOpen(false);
-  } else if (shownInitialOpenAgents !== initialOpenAgents) {
-    setShownInitialOpenAgents(initialOpenAgents);
-    if (initialOpenAgents) setActiveLedge("agents");
+    setTelemetryVisible(false);
+  } else {
+    if (shownInitialOpenAgents !== initialOpenAgents) {
+      setShownInitialOpenAgents(initialOpenAgents);
+      if (initialOpenAgents) setActiveLedge("agents");
+    }
+    if (prevBlockingCard !== hasLeadBlockingCard) {
+      setPrevBlockingCard(hasLeadBlockingCard);
+      if (hasLeadBlockingCard && activeLedge !== "none") {
+        setActiveLedge("none");
+      }
+    }
   }
+  if (sessionId && telemetryVisible) {
+    setTelemetryVisible(false);
+  }
+  const agentsOpen = activeLedge === "agents";
+  const quickTrayOpen = !hasLeadBlockingCard && activeLedge === "quickModels";
 
   // A session's reads from the desktop wait for its push, so their replies
   // don't re-render it as it slides in; meanwhile it shows the last ones.
@@ -475,7 +509,10 @@ export function ProjectScreen({
       activeFastSetting &&
       settingValue(effortPick, activeFastSetting.setting) === activeFastSetting.on,
   );
-  const fullAccess = harness !== "fx" && access === "full-access";
+  const resolvedAccess = access ?? DEFAULT_ACCESS;
+  const fullAccess = harness !== "fx" && resolvedAccess === "full-access";
+  const accessLabel =
+    harness === "fx" ? undefined : COMPACT_ACCESS_LABELS[resolvedAccess];
   const openModelPicker = () =>
     router.push({
       pathname: "/models",
@@ -608,6 +645,56 @@ export function ProjectScreen({
     const ids = catalog?.harnesses?.map((entry) => entry.id) ?? [];
     return ids.filter((id) => reportsProviderUsage(id));
   }, [catalog?.harnesses]);
+  const selectedAccounts = useMemo<
+    Partial<Record<Harness, string>> | undefined
+  >(() => {
+    const merged: Partial<Record<Harness, string>> = {
+      ...(catalog?.selectedAccounts ?? {}),
+    };
+    for (const [key, value] of Object.entries(accounts) as [
+      Harness,
+      string | undefined,
+    ][]) {
+      if (value !== undefined) merged[key] = value;
+    }
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  }, [catalog?.selectedAccounts, accounts]);
+  const activeModelId =
+    (effortPick?.harness === harness ? effortPick?.model : undefined) ??
+    session?.model ??
+    project.defaultModel;
+  const catalogCurrentHarness = catalog?.current?.harness;
+  const catalogCurrentModel = catalog?.current?.model;
+  const providerModels = useMemo<
+    Partial<Record<Harness, string>> | undefined
+  >(() => {
+    const map: Partial<Record<Harness, string>> = {};
+    if (project.defaultHarness && project.defaultModel) {
+      map[project.defaultHarness] = project.defaultModel;
+    }
+    if (catalogCurrentHarness && catalogCurrentModel) {
+      map[catalogCurrentHarness] = catalogCurrentModel;
+    }
+    if (session?.harness && session.model) {
+      map[session.harness] = session.model;
+    }
+    if (harness && activeModelId) {
+      map[harness] = activeModelId;
+    }
+    return Object.keys(map).length > 0 ? map : undefined;
+  }, [
+    project.defaultHarness,
+    project.defaultModel,
+    catalogCurrentHarness,
+    catalogCurrentModel,
+    session?.harness,
+    session?.model,
+    harness,
+    activeModelId,
+  ]);
+  const usageSupported = Boolean(
+    catalog && (catalog.accounts !== undefined || catalog.usage === true),
+  );
 
   const additions = useMemo(
     () => changes.reduce((sum, file) => sum + file.additions, 0),
@@ -756,11 +843,7 @@ export function ProjectScreen({
       onPress={drawer.open}
     >
       {/* The drawer's button, as on every screen it opens from. */}
-      <Icon
-        name={isChats ? "chat" : "sidebar"}
-        size={20}
-        color={colors.content}
-      />
+      <Icon name="sidebar" size={20} color={colors.content} />
       <View
         testID="drawer-status-dot"
         pointerEvents="none"
@@ -775,6 +858,39 @@ export function ProjectScreen({
       {unread ? <UnreadDot /> : null}
     </ProjectHeaderButton>
   );
+  const projectStatusLabel = isChats ? "Chats (~)" : project.name;
+  const projectStatusChip = (
+    <View
+      testID="project-status-chip"
+      accessibilityRole="text"
+      accessibilityLabel={projectStatusLabel}
+      style={[
+        styles.projectStatusChip,
+        {
+          backgroundColor: colors.inkFill06 ?? colors.fill,
+          borderColor:
+            colors.inkFill10 ?? colors.stroke ?? "rgba(235, 235, 235, 0.10)",
+        },
+      ]}
+    >
+      <View
+        testID="project-status-dot"
+        style={[
+          styles.projectStatusDot,
+          { backgroundColor: drawerStatusColor },
+        ]}
+      />
+      <Text
+        style={[styles.projectStatusLabel, { color: colors.content }]}
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        maxFontSizeMultiplier={1.35}
+      >
+        {projectStatusLabel}
+      </Text>
+    </View>
+  );
+  const leftHeaderControl = sidebarExpanded ? projectStatusChip : menuButton;
   const settingsButton = (
     <ProjectHeaderButton
       label="Settings"
@@ -928,12 +1044,16 @@ export function ProjectScreen({
       }
       // The composer, its blur and all, slides off with the new session's page.
       dockStyle={sessionId ? undefined : pages.slide}
+      telemetryVisible={telemetryVisible}
       telemetry={
         sessionId ? undefined : (
           <FloatingTelemetryPill
             projectId={project.id}
             activeProvider={harness}
             providers={usageCapableHarnesses}
+            providerModels={providerModels}
+            selectedAccounts={selectedAccounts}
+            usageSupported={usageSupported}
             blockedItems={blockedItems}
             onPressBlocked={handlePressBlocked}
             activeRunsCount={activeRunsCount}
@@ -943,6 +1063,8 @@ export function ProjectScreen({
             offline={offline}
             hostName={hostName || project.machine || undefined}
             onPressOffline={openSettings}
+            pagerBlocked={pagerBlocked ?? undefined}
+            onVisibleChange={setTelemetryVisible}
           />
         )
       }
@@ -953,9 +1075,7 @@ export function ProjectScreen({
               leadId={sessionId}
               orchestration={orchestration}
               requests={agentRequests}
-              hasLeadBlockingCard={Boolean(
-                conversation.approval || conversation.question,
-              )}
+              hasLeadBlockingCard={hasLeadBlockingCard}
               hideDeckTrigger
               open={agentsOpen}
               onOpenChange={(nextOpen) =>
@@ -986,9 +1106,7 @@ export function ProjectScreen({
               contextUsage={conversation.contextUsage}
               cacheHit={conversation.cacheHit}
               harness={harness}
-              hasBlockingCard={Boolean(
-                conversation.approval || conversation.question,
-              )}
+              hasBlockingCard={hasLeadBlockingCard}
               activeLedge={activeLedge}
               onActiveLedgeChange={setActiveLedge}
               busyReviewAction={busyReviewAction}
@@ -1016,6 +1134,8 @@ export function ProjectScreen({
             effortWarm={effortWarm}
             fast={fastActive}
             fullAccess={fullAccess}
+            accessLabel={accessLabel}
+            onAccessPress={accessLabel ? openModelPicker : undefined}
             harness={harness}
             canSteer={sessionId ? conversation.canSteer : undefined}
             orchestratorActive={sessionId ? orchestratorActive : false}
@@ -1025,7 +1145,9 @@ export function ProjectScreen({
             mode={showModeToggle ? activeMode : undefined}
             onModeChange={showModeToggle ? pickMode : undefined}
             onModelPress={openModelPicker}
-            onModelLongPress={() => setActiveLedge("quickModels")}
+            onModelLongPress={() => {
+              if (!hasLeadBlockingCard) setActiveLedge("quickModels");
+            }}
             {...(sessionId
               ? {
                   busy: conversation.busy,
@@ -1098,25 +1220,30 @@ export function ProjectScreen({
                 }
               : { headerTitle: "", headerBackVisible: !sheet }
             : {
-                headerTitle: () => (
-                  <ProjectSwitch
-                    pages={pages}
-                    isChats={isChats}
-                    sessionsBadge={needsYouCount > 0 ? needsYouCount : undefined}
-                    sessionsUrgent={needsYouCount > 0}
-                    changesCount={
-                      isChats || fresh
-                        ? undefined
-                        : changes.length > 0
-                          ? changes.length
-                          : undefined
-                    }
-                  />
-                ),
+                headerTitle: () => {
+                  const switchNode = (
+                    <ProjectSwitch
+                      pages={pages}
+                      isChats={isChats}
+                      sessionsBadge={needsYouCount > 0 ? needsYouCount : undefined}
+                      sessionsUrgent={needsYouCount > 0}
+                      changesCount={
+                        isChats || fresh
+                          ? undefined
+                          : changes.length > 0
+                            ? changes.length
+                            : undefined
+                      }
+                    />
+                  );
+                  return Platform.OS === "android"
+                    ? headerSurface(switchNode)
+                    : switchNode;
+                },
                 ...(Platform.OS === "android"
                   ? {
                       headerTitleAlign: "center" as const,
-                      headerLeft: () => headerSurface(menuButton),
+                      headerLeft: () => headerSurface(leftHeaderControl),
                       headerRight: () => headerSurface(settingsButton),
                       headerBackVisible: false,
                     }
@@ -1130,8 +1257,8 @@ export function ProjectScreen({
         )
       ) : Platform.OS === "android" ? null : (
         <Stack.Toolbar placement="left">
-          {/* The drawer's menu button in the bar's glass. */}
-          <Stack.Toolbar.View>{menuButton}</Stack.Toolbar.View>
+          {/* The drawer's menu button on phone, or compact project status chip on iPad. */}
+          <Stack.Toolbar.View>{leftHeaderControl}</Stack.Toolbar.View>
         </Stack.Toolbar>
       )}
       {sessionId ? (
@@ -1375,5 +1502,27 @@ const styles = StyleSheet.create({
     height: 11,
     borderRadius: 5.5,
     borderWidth: 2,
+  },
+  projectStatusChip: {
+    height: 32,
+    maxWidth: 180,
+    paddingHorizontal: 11,
+    borderRadius: 999,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth ?? 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  projectStatusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    flexShrink: 0,
+  },
+  projectStatusLabel: {
+    fontSize: 13,
+    fontWeight: "600",
+    flexShrink: 1,
   },
 });

@@ -152,7 +152,11 @@ export function SegmentedSwitch<T extends string>({
                 testID={urgent ? "segment-badge-urgent" : "segment-badge"}
                 style={[styles.badge, { backgroundColor: urgent ? urgentBg : neutralBg }]}
               >
-                <Text style={[styles.badgeText, { color: badgeColor }]} numberOfLines={1}>
+                <Text
+                  style={[styles.badgeText, { color: badgeColor }]}
+                  numberOfLines={1}
+                  maxFontSizeMultiplier={1.35}
+                >
                   {formatBadge(segment.badge!)}
                 </Text>
               </View>

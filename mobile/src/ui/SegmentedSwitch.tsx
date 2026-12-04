@@ -255,6 +255,7 @@ function SegmentBadge({
           { color: urgent ? (colors.caution ?? "#F5A524") : colors.content },
         ]}
         numberOfLines={1}
+        maxFontSizeMultiplier={1.35}
       >
         {formatBadge(count)}
       </Text>

@@ -44,13 +44,13 @@ const state = vi.hoisted(() => ({
   replace: vi.fn(),
   navigate: vi.fn(),
   alert: vi.fn(),
-  changesFiles: [] as Array<{
+  changesFiles: [] as {
     relative: string;
     status: "modified";
     additions: number;
     deletions: number;
     lines: never[];
-  }>,
+  }[],
   session: undefined as SessionSummary | undefined,
   leadSession: {
     id: "lead-1",
@@ -422,9 +422,13 @@ vi.mock("@/ui/LiquidView", async () => {
     ),
   };
 });
+vi.mock("@/features/workspace/WorkspaceLayout", () => ({
+  useSidebarExpanded: () => false,
+}));
 vi.mock("@/ui/ScenePager", () => ({
   useDrawerActions: () => ({ open: vi.fn() }),
   useDrawerSwipe: () => {},
+  useScenePagerBlock: () => null,
 }));
 vi.mock("@/ui/Timed", () => ({
   Timed: ({ children }: { children?: ReactNode }) => children,
@@ -788,7 +792,36 @@ describe("ProjectScreen orchestration AgentsDock, toolbar swap, child lineage & 
     expect(state.ledgeProps?.activeLedge).toBe("none");
     expect(state.quickTrayProps?.visible).toBe(false);
 
-    // 6) Navigating to another session resets activeLedge cleanly.
+    // 6) Blocking card appearing preempts open quickModels/agents ledges cleanly.
+    act(() => (state.composerProps?.onModelLongPress as () => void)());
+    expect(state.ledgeProps?.activeLedge).toBe("quickModels");
+    expect(state.quickTrayProps?.visible).toBe(true);
+    state.conversation.approval = { requestId: 9, title: "Approve deploy" };
+    act(() =>
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="lead-1"
+          initialOpenAgents={false}
+        />,
+      ),
+    );
+    expect(state.ledgeProps?.activeLedge).toBe("none");
+    expect(state.quickTrayProps?.visible).toBe(false);
+    act(() => (state.composerProps?.onModelLongPress as () => void)());
+    expect(state.quickTrayProps?.visible).toBe(false);
+    state.conversation.approval = null;
+
+    // 7) Navigating to another session resets activeLedge cleanly.
+    act(() =>
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="lead-1"
+          initialOpenAgents={false}
+        />,
+      ),
+    );
     act(() => state.ledgeProps?.onActiveLedgeChange?.("changes"));
     expect(state.ledgeProps?.activeLedge).toBe("changes");
     act(() =>

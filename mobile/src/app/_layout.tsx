@@ -21,7 +21,10 @@ import { SessionActivity } from "@/features/sessions/SessionActivity";
 import { SessionFrame } from "@/features/sessions/SessionScreen";
 import { WorkspaceDrawer } from "@/features/workspace/WorkspaceDrawer";
 import { WorkspaceProvider } from "@/features/workspace/WorkspaceProvider";
-import { WorkspaceLayout } from "@/features/workspace/WorkspaceLayout";
+import {
+  useSidebarExpanded,
+  WorkspaceLayout,
+} from "@/features/workspace/WorkspaceLayout";
 import { Timed } from "@/ui/Timed";
 import {
   codeScreenOptions,
@@ -32,7 +35,7 @@ import { applySavedAppearance } from "@/features/settings/appearance";
 import { modalSheetOptions } from "@/ui/ModalSheet";
 import { useLayoutChanging, useMonoOnlyLayout } from "@/features/settings/monoOnly";
 import { DitherLoading } from "@/ui/DitherLoading";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { ScenePagerHost } from "@/ui/ScenePager";
 import {
   paletteFor,
@@ -183,7 +186,7 @@ function LinkedWorkspace() {
       <SessionNotifications />
       <SessionActivity />
       <WorkspaceLayout sidebar={!monoOnly}>
-        <ScenePagerHost drawer={monoOnly ? undefined : <WorkspaceDrawer />}>
+        <WorkspaceSceneHost monoOnly={monoOnly}>
           <Timed id="persistent frame">
             <SessionFrame standAside={monoOnly}>
               {/* A native stack: sessions push over their project, and the
@@ -225,11 +228,30 @@ function LinkedWorkspace() {
               </Stack>
             </SessionFrame>
           </Timed>
-        </ScenePagerHost>
+        </WorkspaceSceneHost>
       </WorkspaceLayout>
       {covered ? (
         <DitherLoading leaving={!changing} onGone={() => setCovered(false)} />
       ) : null}
     </WorkspaceProvider>
+  );
+}
+
+/** Coordinates ScenePagerHost with the persistent iPad rail so expanded split-view
+ *  never mounts a duplicate phone drawer or accepts edge-swipe drawer drags. */
+function WorkspaceSceneHost({
+  monoOnly,
+  children,
+}: {
+  monoOnly: boolean;
+  children: ReactNode;
+}) {
+  const sidebarExpanded = useSidebarExpanded();
+  return (
+    <ScenePagerHost
+      drawer={monoOnly || sidebarExpanded ? undefined : <WorkspaceDrawer />}
+    >
+      {children}
+    </ScenePagerHost>
   );
 }
