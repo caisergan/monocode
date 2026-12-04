@@ -16,16 +16,15 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-#[cfg(test)]
-use std::{collections::HashMap, sync::OnceLock};
 use std::{
+    collections::HashMap,
     fmt,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -119,14 +118,28 @@ fn keyring_account(dir: &Path) -> String {
     format!("profile:{}", dir.display())
 }
 
-#[cfg(test)]
-fn test_secrets() -> &'static Mutex<HashMap<String, String>> {
+static USE_MEMORY_SECRET_STORE: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// Switch Antigravity API-key secret storage to an in-memory map for tests in
+/// downstream crates (e.g. `monocode-gpui`), preventing real OS keyring writes.
+#[doc(hidden)]
+pub fn use_memory_secret_store_for_tests() {
+    USE_MEMORY_SECRET_STORE.store(true, Ordering::Relaxed);
+}
+
+fn memory_secrets() -> &'static Mutex<HashMap<String, String>> {
     static SECRETS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     SECRETS.get_or_init(Default::default)
 }
 
-#[cfg(not(test))]
 fn set_secret(account: &str, secret: &str) -> Result<(), String> {
+    if USE_MEMORY_SECRET_STORE.load(Ordering::Relaxed) {
+        memory_secrets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format!("{KEYRING_SERVICE}:{account}"), secret.to_owned());
+        return Ok(());
+    }
     let entry = keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|e| format!("Could not access system keyring: {e}"))?;
     entry
@@ -134,17 +147,14 @@ fn set_secret(account: &str, secret: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not save Gemini API key in system keyring: {e}"))
 }
 
-#[cfg(test)]
-fn set_secret(account: &str, secret: &str) -> Result<(), String> {
-    test_secrets()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(format!("{KEYRING_SERVICE}:{account}"), secret.to_owned());
-    Ok(())
-}
-
-#[cfg(not(test))]
 fn get_secret(account: &str) -> Result<Option<String>, String> {
+    if USE_MEMORY_SECRET_STORE.load(Ordering::Relaxed) {
+        return Ok(memory_secrets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("{KEYRING_SERVICE}:{account}"))
+            .cloned());
+    }
     let entry = keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|e| format!("Could not access system keyring: {e}"))?;
     match entry.get_password() {
@@ -156,17 +166,14 @@ fn get_secret(account: &str) -> Result<Option<String>, String> {
     }
 }
 
-#[cfg(test)]
-fn get_secret(account: &str) -> Result<Option<String>, String> {
-    Ok(test_secrets()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&format!("{KEYRING_SERVICE}:{account}"))
-        .cloned())
-}
-
-#[cfg(not(test))]
 fn delete_secret(account: &str) -> Result<(), String> {
+    if USE_MEMORY_SECRET_STORE.load(Ordering::Relaxed) {
+        memory_secrets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&format!("{KEYRING_SERVICE}:{account}"));
+        return Ok(());
+    }
     let entry = keyring::Entry::new(KEYRING_SERVICE, account)
         .map_err(|e| format!("Could not access system keyring: {e}"))?;
     match entry.delete_credential() {
@@ -175,15 +182,6 @@ fn delete_secret(account: &str) -> Result<(), String> {
             "Could not remove Gemini API key from system keyring: {e}"
         )),
     }
-}
-
-#[cfg(test)]
-fn delete_secret(account: &str) -> Result<(), String> {
-    test_secrets()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&format!("{KEYRING_SERVICE}:{account}"));
-    Ok(())
 }
 
 fn trim_optional(value: Option<&str>) -> Option<String> {
@@ -291,6 +289,47 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_gemini_base_url(base_url: Option<&str>) -> Result<Option<String>, String> {
+    let base_url = trim_optional(base_url);
+    if let Some(ref raw_url) = base_url {
+        let parsed = url::Url::parse(raw_url).map_err(|_| {
+            "Gemini API base URL must be a valid http:// or https:// URL.".to_string()
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none_or(|host| host.is_empty())
+        {
+            return Err(
+                "Gemini API base URL must use http:// or https:// and include a host.".into(),
+            );
+        }
+    }
+    Ok(base_url)
+}
+
+/// Update only the optional `base_url` on an existing `GeminiApiKey` profile
+/// without replacing its stored keyring secret. Fails closed if no API key exists.
+pub fn update_gemini_base_url(
+    profile: &Profile,
+    base_url: Option<String>,
+) -> Result<AntigravityProfileConfig, String> {
+    if profile.id == super::DEFAULT {
+        return Err(DEFAULT_PROFILE_ERROR.into());
+    }
+    let dir = profile
+        .directory(Kind::Antigravity)?
+        .ok_or_else(|| DEFAULT_PROFILE_ERROR.to_string())?;
+    if load_api_key(profile)?.is_none() {
+        return Err("Gemini API key is required.".into());
+    }
+    let base_url = validate_gemini_base_url(base_url.as_deref())?;
+    let config = AntigravityProfileConfig::GeminiApiKey { base_url };
+    let serialized = serde_json::to_vec_pretty(&config)
+        .map_err(|e| format!("Could not encode Antigravity profile: {e}"))?;
+    ensure_private_dir(&dir)?;
+    write_private_file(&dir.join(PROFILE_FILE), &serialized)?;
+    Ok(config)
+}
+
 /// Persist an isolated Antigravity profile (`Google Cloud ADC` or `Gemini API Key`).
 /// API keys are written exclusively to MonoCode's OS keyring service and never to disk.
 pub fn save_profile(
@@ -329,20 +368,7 @@ pub fn save_profile(
             if api_key.is_empty() {
                 return Err("Gemini API key is required.".into());
             }
-            let base_url = trim_optional(base_url.as_deref());
-            if let Some(ref raw_url) = base_url {
-                let parsed = url::Url::parse(raw_url).map_err(|_| {
-                    "Gemini API base URL must be a valid http:// or https:// URL.".to_string()
-                })?;
-                if !matches!(parsed.scheme(), "http" | "https")
-                    || parsed.host_str().is_none_or(|host| host.is_empty())
-                {
-                    return Err(
-                        "Gemini API base URL must use http:// or https:// and include a host."
-                            .into(),
-                    );
-                }
-            }
+            let base_url = validate_gemini_base_url(base_url.as_deref())?;
             let config = AntigravityProfileConfig::GeminiApiKey { base_url };
             let serialized = serde_json::to_vec_pretty(&config)
                 .map_err(|e| format!("Could not encode Antigravity profile: {e}"))?;
@@ -1528,5 +1554,34 @@ for line in sys.stdin:
             ["initialize", "logout", "auth/logout", "authenticate"]
         );
         assert_eq!(recorded[3]["params"]["methodId"], "oauth-business");
+    }
+
+    #[test]
+    fn update_gemini_base_url_preserves_existing_secret_and_fails_closed_without_key() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::new("update-base-url", root.path());
+        assert!(update_gemini_base_url(&profile, Some("https://proxy.example.com".into())).is_err());
+
+        save_profile(
+            &profile,
+            &AntigravityProfileInput::GeminiApiKey {
+                api_key: "AIza-keep-me".into(),
+                base_url: None,
+            },
+        )
+        .unwrap();
+        let updated =
+            update_gemini_base_url(&profile, Some("https://proxy.example.com".into())).unwrap();
+        assert_eq!(
+            updated,
+            AntigravityProfileConfig::GeminiApiKey {
+                base_url: Some("https://proxy.example.com".into()),
+            }
+        );
+        assert_eq!(
+            load_api_key(&profile).unwrap().as_deref(),
+            Some("AIza-keep-me")
+        );
+        assert!(update_gemini_base_url(&profile, Some("ftp://invalid.example.com".into())).is_err());
     }
 }
