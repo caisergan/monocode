@@ -935,7 +935,6 @@ function AgentsPanelModal({
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (!hasClockedWorking) return;
-    setNowMs(Date.now());
     const interval = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(interval);
   }, [hasClockedWorking]);

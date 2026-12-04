@@ -161,7 +161,12 @@ export type ContextMeterPillProps = {
  * plus an optional subtle muted amber dot when a Claude idle turn's prompt
  * cache has expired. Returns null cleanly when window telemetry is absent.
  */
-export function ContextMeterPill({
+export function ContextMeterPill(props: ContextMeterPillProps) {
+  const ttlKey = `${props.cacheHit?.expiresAt ?? ""}:${props.cacheHit?.ttlSeconds ?? ""}`;
+  return <ContextMeterPillInner key={ttlKey} {...props} />;
+}
+
+function ContextMeterPillInner({
   contextUsage,
   cacheHit,
   harness,
@@ -174,14 +179,8 @@ export function ContextMeterPill({
   const styles = useStyles();
 
   const isClaudeIdle = harness === "claude" && !busy;
-  const [anchorMs, setAnchorMs] = useState(() => Date.now());
+  const [anchorMs] = useState(() => Date.now());
   const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    const now = Date.now();
-    setAnchorMs(now);
-    setNowMs(now);
-  }, [cacheHit?.expiresAt, cacheHit?.ttlSeconds]);
 
   const deadlineMs = isClaudeIdle ? resolveDeadlineMs(cacheHit, anchorMs) : null;
 
@@ -189,13 +188,10 @@ export function ContextMeterPill({
   useEffect(() => {
     if (!isClaudeIdle || deadlineMs === null) return;
     const remainingMs = deadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      setNowMs(Date.now());
-      return;
-    }
+    const delay = remainingMs <= 0 ? 0 : remainingMs + 50;
     const timer = setTimeout(() => {
       setNowMs(Date.now());
-    }, remainingMs + 50);
+    }, delay);
     return () => clearTimeout(timer);
   }, [isClaudeIdle, deadlineMs]);
 
@@ -265,7 +261,12 @@ export type ContextMeterPopoverProps = {
  * Compact obsidian popover anchored above ContextMeterPill showing token fill,
  * cache hit telemetry, and a live 1Hz Claude idle cache TTL countdown.
  */
-export function ContextMeterPopover({
+export function ContextMeterPopover(props: ContextMeterPopoverProps) {
+  const ttlKey = `${props.cacheHit?.expiresAt ?? ""}:${props.cacheHit?.ttlSeconds ?? ""}`;
+  return <ContextMeterPopoverAnchor key={ttlKey} {...props} />;
+}
+
+function ContextMeterPopoverAnchor({
   open,
   contextUsage,
   cacheHit,
@@ -273,28 +274,49 @@ export function ContextMeterPopover({
   busy = false,
   onDismiss,
 }: ContextMeterPopoverProps) {
+  const isClaudeIdle = harness === "claude" && !busy;
+  const [anchorMs] = useState(() => Date.now());
+  const deadlineMs = isClaudeIdle ? resolveDeadlineMs(cacheHit, anchorMs) : null;
+
+  const ratio = contextUsageRatio(contextUsage);
+  if (!open || ratio === null || !contextUsage?.window) return null;
+
+  return (
+    <ContextMeterPopoverCard
+      key={isClaudeIdle ? "idle" : "active"}
+      used={contextUsage.used}
+      window={contextUsage.window}
+      ratio={ratio}
+      cacheHit={cacheHit}
+      deadlineMs={deadlineMs}
+      onDismiss={onDismiss}
+    />
+  );
+}
+
+function ContextMeterPopoverCard({
+  used,
+  window,
+  ratio,
+  cacheHit,
+  deadlineMs,
+  onDismiss,
+}: {
+  used: number;
+  window: number;
+  ratio: number;
+  cacheHit?: CacheHitInfo | null;
+  deadlineMs: number | null;
+  onDismiss: () => void;
+}) {
   const scheme = useScheme();
   const colors = useColors();
   const styles = useStyles();
-
-  const isClaudeIdle = harness === "claude" && !busy;
-  const [anchorMs, setAnchorMs] = useState(() => Date.now());
   const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    const now = Date.now();
-    setAnchorMs(now);
-    setNowMs(now);
-  }, [cacheHit?.expiresAt, cacheHit?.ttlSeconds]);
-
-  const deadlineMs = isClaudeIdle ? resolveDeadlineMs(cacheHit, anchorMs) : null;
 
   // Live 1Hz countdown strictly while the popover is open on an idle Claude turn.
   useEffect(() => {
-    if (!open || !isClaudeIdle || deadlineMs === null) return;
-    const now = Date.now();
-    setNowMs(now);
-    if (now >= deadlineMs) return;
+    if (deadlineMs === null || Date.now() >= deadlineMs) return;
     const interval = setInterval(() => {
       const tick = Date.now();
       setNowMs(tick);
@@ -303,19 +325,16 @@ export function ContextMeterPopover({
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [open, isClaudeIdle, deadlineMs]);
-
-  const ratio = contextUsageRatio(contextUsage);
-  if (!open || ratio === null || !contextUsage?.window) return null;
+  }, [deadlineMs]);
 
   const pct = Math.round(ratio * 100);
   const tone = contextMeterTone(ratio);
   const { stroke } = resolveRingPalette(tone, scheme, colors);
-  const usedLabel = formatCompactTokens(contextUsage.used);
-  const windowLabel = formatCompactTokens(contextUsage.window);
+  const usedLabel = formatCompactTokens(used);
+  const windowLabel = formatCompactTokens(window);
 
   const remainingSeconds =
-    isClaudeIdle && deadlineMs !== null
+    deadlineMs !== null
       ? Math.max(0, Math.floor((deadlineMs - nowMs) / 1000))
       : null;
   const ttlWarn = remainingSeconds !== null && remainingSeconds < 60;

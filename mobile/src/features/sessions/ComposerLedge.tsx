@@ -134,8 +134,11 @@ export function ComposerLedge({
   const isControlled = controlledLedge !== undefined;
   const activeLedge = isControlled ? controlledLedge : internalLedge;
 
+  const prevNotifiedRef = useRef<ActiveLedge>(activeLedge);
+
   const setActiveLedge = useCallback(
     (next: ActiveLedge) => {
+      prevNotifiedRef.current = next;
       if (!isControlled) {
         setInternalLedge(next);
       }
@@ -156,81 +159,108 @@ export function ComposerLedge({
   );
 
   // 2-second Done linger after a running/blocked agent completes before folding away cleanly.
-  const prevLiveKeysRef = useRef<Set<string>>(new Set());
-  const [lingeringUntil, setLingeringUntil] = useState<Record<string, number>>(
-    {},
-  );
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  // Track live -> completed transitions in render-phase state so effects only manage timers.
+  const [prevSortedAgents, setPrevSortedAgents] = useState(sortedAgents);
+  const [prevLiveKeys, setPrevLiveKeys] = useState<Set<string>>(() => {
+    const initial = new Set<string>();
+    for (const agent of sortedAgents) {
+      if (agentNeedsYou(agent) || agentIsWorking(agent)) {
+        initial.add(agentChipKey(agent));
+      }
+    }
+    return initial;
+  });
+  const [lingering, setLingering] = useState<Record<string, number>>({});
+  const [lingerVersion, setLingerVersion] = useState(0);
 
-  useEffect(() => {
-    const now = Date.now();
-    const currentLive = new Set<string>();
+  if (prevSortedAgents !== sortedAgents) {
+    setPrevSortedAgents(sortedAgents);
+    const nextLive = new Set<string>();
     const newlyCompleted: string[] = [];
-    const inactiveOrRelive = new Set<string>();
+    const clearKeys = new Set<string>();
 
     for (const agent of sortedAgents) {
       const key = agentChipKey(agent);
       if (agentNeedsYou(agent) || agentIsWorking(agent)) {
-        currentLive.add(key);
-        inactiveOrRelive.add(key);
+        nextLive.add(key);
+        clearKeys.add(key);
       } else if (agent.status === "closed") {
-        inactiveOrRelive.add(key);
-      } else if (
-        agent.status === "completed" &&
-        prevLiveKeysRef.current.has(key)
-      ) {
+        clearKeys.add(key);
+      } else if (agent.status === "completed" && prevLiveKeys.has(key)) {
         newlyCompleted.push(key);
       }
     }
-    prevLiveKeysRef.current = currentLive;
 
-    if (newlyCompleted.length === 0 && inactiveOrRelive.size === 0) return;
+    setPrevLiveKeys(nextLive);
 
-    if (newlyCompleted.length > 0) {
-      setNowMs(now);
-    }
-    const expiry = now + DONE_LINGER_MS;
-    setLingeringUntil((prev) => {
+    if (newlyCompleted.length > 0 || clearKeys.size > 0) {
       let changed = false;
-      const next: Record<string, number> = { ...prev };
-      for (const key of inactiveOrRelive) {
-        if (key in next) {
-          delete next[key];
+      const nextLingering: Record<string, number> = { ...lingering };
+      for (const key of clearKeys) {
+        if (key in nextLingering) {
+          delete nextLingering[key];
           changed = true;
         }
       }
+      const nextBatch = lingerVersion + 1;
       for (const key of newlyCompleted) {
-        next[key] = expiry;
+        nextLingering[key] = nextBatch;
         changed = true;
       }
-      return changed ? next : prev;
-    });
-  }, [sortedAgents]);
-
-  // Schedule expiry independently of sortedAgents so snapshot updates never cancel Done linger.
-  useEffect(() => {
-    const deadlines = Object.values(lingeringUntil);
-    if (deadlines.length === 0) return;
-    const earliest = Math.min(...deadlines);
-    const delay = Math.max(0, earliest - Date.now());
-    const timer = setTimeout(() => {
-      const finishedAt = Date.now();
-      setNowMs(finishedAt);
-      setLingeringUntil((prev) => {
-        let changed = false;
-        const next: Record<string, number> = {};
-        for (const [key, until] of Object.entries(prev)) {
-          if (until > finishedAt) {
-            next[key] = until;
-          } else {
-            changed = true;
-          }
+      if (changed) {
+        setLingering(nextLingering);
+        if (newlyCompleted.length > 0) {
+          setLingerVersion(nextBatch);
         }
-        return changed ? next : prev;
-      });
-    }, delay);
-    return () => clearTimeout(timer);
-  }, [lingeringUntil]);
+      }
+    }
+  }
+
+  // Schedule per-key expiry timers independently so snapshot re-renders never cancel Done linger.
+  const lingerTimersRef = useRef<
+    Map<string, { batch: number; timer: ReturnType<typeof setTimeout> }>
+  >(new Map());
+
+  useEffect(() => {
+    const timers = lingerTimersRef.current;
+
+    // Clear timers for keys removed from lingering (e.g. restarted or closed).
+    for (const [key, entry] of timers.entries()) {
+      if (!(key in lingering)) {
+        clearTimeout(entry.timer);
+        timers.delete(key);
+      }
+    }
+
+    // Schedule timers for newly lingering keys (or refreshed batches).
+    for (const [key, batch] of Object.entries(lingering)) {
+      const existing = timers.get(key);
+      if (existing && existing.batch === batch) continue;
+      if (existing) {
+        clearTimeout(existing.timer);
+      }
+      const timer = setTimeout(() => {
+        timers.delete(key);
+        setLingering((prev) => {
+          if (prev[key] !== batch) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }, DONE_LINGER_MS);
+      timers.set(key, { batch, timer });
+    }
+  }, [lingering]);
+
+  useEffect(() => {
+    const timers = lingerTimersRef.current;
+    return () => {
+      for (const entry of timers.values()) {
+        clearTimeout(entry.timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
   // Select agents visible in SubagentDock chips: blocked, working, failed, and 2s-lingering Done.
   const visibleAgents = useMemo(() => {
@@ -245,17 +275,15 @@ export function ComposerLedge({
         out.push(agent);
         continue;
       }
-      if (agent.status === "completed") {
-        const until = lingeringUntil[agentChipKey(agent)];
-        if (until !== undefined && until > nowMs) {
-          out.push(agent);
-        }
+      if (agent.status === "completed" && agentChipKey(agent) in lingering) {
+        out.push(agent);
       }
     }
     return out;
-  }, [sortedAgents, lingeringUntil, nowMs]);
+  }, [sortedAgents, lingering]);
 
   // Single 1Hz clock strictly when at least one running chip reports startedAt.
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const hasClockedRunningAgent = useMemo(
     () =>
       !hasBlockingCard &&
@@ -267,7 +295,6 @@ export function ComposerLedge({
 
   useEffect(() => {
     if (!hasClockedRunningAgent) return;
-    setNowMs(Date.now());
     const interval = setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
@@ -280,22 +307,30 @@ export function ComposerLedge({
   const hasContext = contextUsageRatio(contextUsage) !== null;
 
   // Automatically fold non-blocking ledges when a blocking card preempts or data disappears.
+  const shouldFoldLedge =
+    (hasBlockingCard &&
+      (activeLedge === "changes" || activeLedge === "context")) ||
+    (!hasChanges && activeLedge === "changes") ||
+    (!hasContext && activeLedge === "context");
+
+  if (!isControlled && shouldFoldLedge && internalLedge !== "none") {
+    setInternalLedge("none");
+  }
+
+  const effectiveLedge: ActiveLedge = shouldFoldLedge ? "none" : activeLedge;
+
   useEffect(() => {
-    if (
-      hasBlockingCard &&
-      (activeLedge === "changes" || activeLedge === "context")
+    if (isControlled && shouldFoldLedge) {
+      onActiveLedgeChange?.("none");
+    } else if (
+      !isControlled &&
+      prevNotifiedRef.current !== effectiveLedge &&
+      effectiveLedge === "none"
     ) {
-      setActiveLedge("none");
-      return;
+      onActiveLedgeChange?.("none");
     }
-    if (!hasChanges && activeLedge === "changes") {
-      setActiveLedge("none");
-      return;
-    }
-    if (!hasContext && activeLedge === "context") {
-      setActiveLedge("none");
-    }
-  }, [hasBlockingCard, hasChanges, hasContext, activeLedge, setActiveLedge]);
+    prevNotifiedRef.current = effectiveLedge;
+  }, [isControlled, shouldFoldLedge, effectiveLedge, onActiveLedgeChange]);
 
   const totals = useMemo(() => {
     const additions =
@@ -405,8 +440,8 @@ export function ComposerLedge({
     .slice(maxChips)
     .some((agent) => agentNeedsYou(agent));
 
-  const changesOpen = activeLedge === "changes" && hasChanges;
-  const contextOpen = activeLedge === "context" && hasContext;
+  const changesOpen = effectiveLedge === "changes" && hasChanges;
+  const contextOpen = effectiveLedge === "context" && hasContext;
 
   const toggleChanges = () => {
     setActiveLedge(changesOpen ? "none" : "changes");

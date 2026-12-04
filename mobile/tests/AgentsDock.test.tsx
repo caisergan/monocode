@@ -978,7 +978,9 @@ describe("AgentsDock", () => {
     });
     expect(host.innerHTML).toBe("");
 
-    // Settled handoff pill still triggers when agents complete while folded
+    // Settled handoff pill still triggers on a fresh round when an agent completes while folded
+    act(() => root.unmount());
+    root = createRoot(host);
     mocks.keyboardVisible = false;
     renderDock({
       orchestration: makeOrch([makeAgent("w1", "running")]),

@@ -202,12 +202,19 @@ export function ChangesShelfCard({
 
   const [mounted, setMounted] = useState(open);
   const [confirmingUndo, setConfirmingUndo] = useState(false);
+  const [prevFileCount, setPrevFileCount] = useState(files.length);
 
   if (open && !mounted) {
     setMounted(true);
   }
   if (!open && confirmingUndo) {
     setConfirmingUndo(false);
+  }
+  if (prevFileCount !== files.length) {
+    setPrevFileCount(files.length);
+    if (confirmingUndo) {
+      setConfirmingUndo(false);
+    }
   }
 
   const progress = useSharedValue(open ? 1 : 0);
@@ -281,11 +288,6 @@ export function ChangesShelfCard({
       );
     }
   }, [open, reducedMotion, progress, isOpenRef]);
-
-  // Reset pending Undo confirmation if the file set changes underneath.
-  useEffect(() => {
-    setConfirmingUndo(false);
-  }, [files.length]);
 
   const containerAnimatedStyle = useAnimatedStyle(() => {
     const p = progress.get();
