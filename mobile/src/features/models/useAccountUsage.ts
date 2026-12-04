@@ -101,6 +101,12 @@ function hasCheckingSnapshot(
   );
 }
 
+function hasStaleSnapshot(
+  accounts: Record<string, AccountUsageSnapshot>,
+): boolean {
+  return Object.values(accounts).some((snapshot) => snapshot?.stale === true);
+}
+
 function hasAnyAccounts(
   accounts: Record<string, AccountUsageSnapshot>,
 ): boolean {
@@ -112,6 +118,7 @@ function isCacheFresh(entry: CachedProviderUsage | undefined): boolean {
   if (entry.error !== null) return false;
   if (entry.cachedAt <= 0) return false;
   if (hasCheckingSnapshot(entry.accounts)) return false;
+  if (hasStaleSnapshot(entry.accounts)) return false;
   return Date.now() - entry.cachedAt < USAGE_CACHE_FRESH_MS;
 }
 
@@ -372,6 +379,13 @@ export function useMultiProviderUsage(
   const settledAtRef = useRef<Map<string, number>>(new Map());
   const lastDesktopRef = useRef<string | undefined>(desktop);
   const lastCommandRef = useRef(command);
+  const deckOpenRef = useRef(deckOpen);
+  const primaryProviderRef = useRef(primaryProvider);
+
+  useEffect(() => {
+    deckOpenRef.current = deckOpen;
+    primaryProviderRef.current = primaryProvider;
+  }, [deckOpen, primaryProvider]);
 
   const clearPollTimer = useCallback((key: string) => {
     const timer = pollTimersRef.current.get(key);
@@ -485,8 +499,13 @@ export function useMultiProviderUsage(
           }
 
           const stillChecking = hasCheckingSnapshot(response.accounts);
+          const stale = hasStaleSnapshot(response.accounts);
+          const isHiddenBackground =
+            deckOpenRef.current === false &&
+            provider !== primaryProviderRef.current;
           const attempt = checkingRetriesRef.current.get(key) ?? 0;
-          const willRetry = stillChecking && attempt < MAX_CHECKING_POLLS;
+          const willRetry =
+            stillChecking && !isHiddenBackground && attempt < MAX_CHECKING_POLLS;
 
           if (stillChecking) {
             // Do not mark checking snapshots as fresh so reopening re-checks immediately.
@@ -495,7 +514,9 @@ export function useMultiProviderUsage(
               error: null,
               cachedAt: 0,
             });
-            if (!willRetry) {
+            if (isHiddenBackground) {
+              checkingRetriesRef.current.delete(key);
+            } else if (!willRetry) {
               settledAtRef.current.set(key, Date.now());
             }
           } else {
@@ -505,7 +526,7 @@ export function useMultiProviderUsage(
             setUsageCache(key, {
               accounts: response.accounts,
               error: null,
-              cachedAt: now,
+              cachedAt: stale ? 0 : now,
             });
           }
 
@@ -534,8 +555,35 @@ export function useMultiProviderUsage(
               ) {
                 return;
               }
+              if (
+                deckOpenRef.current === false &&
+                provider !== primaryProviderRef.current
+              ) {
+                checkingRetriesRef.current.delete(key);
+                setStore((previous) => {
+                  if (previous.desktop !== desktop) return previous;
+                  const existing = previous.entries[key];
+                  if (!existing?.refreshing) return previous;
+                  return {
+                    desktop,
+                    entries: {
+                      ...previous.entries,
+                      [key]: { ...existing, refreshing: false },
+                    },
+                  };
+                });
+                return;
+              }
               // Poll without `refresh: true` so we pick up the finished backend probe cache.
-              void fetchProvider(provider, false, true);
+              if (provider === primaryProviderRef.current) {
+                void fetchProvider(provider, false, true);
+              } else {
+                queueRef.current = [
+                  { provider, key, refresh: false, isPollRetry: true },
+                  ...queueRef.current.filter((item) => item.key !== key),
+                ];
+                drainQueueRef.current();
+              }
             }, CHECKING_POLL_DELAY_MS);
             pollTimersRef.current.set(key, timer);
           }
@@ -664,10 +712,16 @@ export function useMultiProviderUsage(
     if (!loadAll && primaryProvider) {
       // Deck closed: cancel unstarted background queue items and non-active checking polls.
       const primaryKey = scopeFor(primaryProvider).key;
+      const cancelledPollKeys: string[] = [];
+      for (const item of queueRef.current) {
+        if (item.key !== primaryKey && item.isPollRetry) {
+          checkingRetriesRef.current.delete(item.key);
+          cancelledPollKeys.push(item.key);
+        }
+      }
       queueRef.current = queueRef.current.filter(
         (item) => item.key === primaryKey,
       );
-      const cancelledPollKeys: string[] = [];
       for (const key of Array.from(pollTimersRef.current.keys())) {
         if (key !== primaryKey) {
           clearPollTimer(key);
@@ -715,6 +769,11 @@ export function useMultiProviderUsage(
 
     if (loadAll) {
       // Rebuild the pending background queue ordered nearest to the active provider.
+      const existingPollRetryKeys = new Set(
+        queueRef.current
+          .filter((item) => item.isPollRetry)
+          .map((item) => item.key),
+      );
       const nextQueue: QueuedFetch[] = [];
       for (const provider of orderedProviders) {
         if (provider === primaryProvider) continue;
@@ -724,7 +783,7 @@ export function useMultiProviderUsage(
           provider,
           key,
           refresh: false,
-          isPollRetry: false,
+          isPollRetry: existingPollRetryKeys.has(key),
         });
       }
       queueRef.current = nextQueue;

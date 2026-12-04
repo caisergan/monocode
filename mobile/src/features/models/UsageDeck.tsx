@@ -80,6 +80,53 @@ function activeness(progress: number, index: number) {
   return Math.max(0, 1 - Math.abs(progress - index));
 }
 
+/**
+ * Smoothly interpolates deck viewport height across measured slides, scanning
+ * outward to the nearest measured neighbors when jumping over unmounted slides.
+ */
+export function interpolateMeasuredHeight(
+  heights: readonly (number | undefined)[],
+  progressValue: number,
+  total: number,
+): number | null {
+  "worklet";
+  if (!heights.length) return null;
+  const maxIdx = Math.max(0, total - 1);
+  const clamped = Math.max(0, Math.min(maxIdx, progressValue));
+  const lo = Math.floor(clamped);
+  const hi = Math.min(maxIdx, lo + 1);
+
+  let leftIdx = -1;
+  for (let i = lo; i >= 0; i -= 1) {
+    const val = heights[i];
+    if (val !== undefined && val > 20) {
+      leftIdx = i;
+      break;
+    }
+  }
+
+  let rightIdx = -1;
+  for (let i = hi; i <= maxIdx; i += 1) {
+    const val = heights[i];
+    if (val !== undefined && val > 20) {
+      rightIdx = i;
+      break;
+    }
+  }
+
+  if (leftIdx === -1 && rightIdx === -1) return null;
+  if (leftIdx === -1) return heights[rightIdx] ?? null;
+  if (rightIdx === -1) return heights[leftIdx] ?? null;
+
+  const hLeft = heights[leftIdx]!;
+  const hRight = heights[rightIdx]!;
+  if (leftIdx === rightIdx) return hLeft;
+
+  const t = (clamped - leftIdx) / (rightIdx - leftIdx);
+  const h = hLeft * (1 - t) + hRight * t;
+  return h > 20 ? h : null;
+}
+
 /** Summarizes a provider's live usage for the compact header radial-ring pill and status dots. */
 /**
  * As the desktop and host rate usage when they send no status: running low
@@ -315,15 +362,18 @@ export function UsageDeck({
   const countSV = useSharedValue(count);
   const measuredWidthRef = useRef(0);
   const [measuredWidth, setMeasuredWidth] = useState(0);
-  const pageHeightsRef = useRef<number[]>([]);
-  const heightsSV = useSharedValue<number[]>([]);
+  const pageHeightsByIdRef = useRef<Map<Harness, number>>(new Map());
+  const heightsSV = useSharedValue<(number | undefined)[]>([]);
 
   // Tab measurements for MonoCode SegmentedSwitch-style expanding active label + sliding thumb.
-  // Stored in refs + SharedValues directly so layout passes never trigger cascading React re-renders.
-  const tabLayoutsRef = useRef<({ x: number; width: number } | undefined)[]>([]);
-  const tabLayoutsSV = useSharedValue<({ x: number; width: number } | undefined)[]>(
-    [],
+  // Stored in ID-keyed Maps + SharedValues directly so layout passes never trigger cascading
+  // React re-renders and surviving slides keep their measurements when `slidesSignature` changes.
+  const tabLayoutsByIdRef = useRef<Map<Harness, { x: number; width: number }>>(
+    new Map(),
   );
+  const tabLayoutsSV = useSharedValue<
+    ({ x: number; width: number } | undefined)[]
+  >([]);
 
   // Lazily mount full UsageSlidePage subtrees only for the active slide, its
   // immediate neighbors (|idx - activeIndex| <= 1), and slides already visited.
@@ -364,15 +414,31 @@ export function UsageDeck({
     setVisitedSlideIds(nextVisited);
   }
 
+  const syncMeasurements = useCallback(
+    (ids: readonly Harness[]) => {
+      const idSet = new Set<Harness>(ids);
+      for (const existingId of Array.from(pageHeightsByIdRef.current.keys())) {
+        if (!idSet.has(existingId)) {
+          pageHeightsByIdRef.current.delete(existingId);
+        }
+      }
+      for (const existingId of Array.from(tabLayoutsByIdRef.current.keys())) {
+        if (!idSet.has(existingId)) {
+          tabLayoutsByIdRef.current.delete(existingId);
+        }
+      }
+      heightsSV.set(ids.map((id) => pageHeightsByIdRef.current.get(id)));
+      tabLayoutsSV.set(ids.map((id) => tabLayoutsByIdRef.current.get(id)));
+    },
+    [heightsSV, tabLayoutsSV],
+  );
+
   const prevSlidesSignatureRef = useRef(slidesSignature);
   useEffect(() => {
     if (prevSlidesSignatureRef.current === slidesSignature) return;
     prevSlidesSignatureRef.current = slidesSignature;
-    pageHeightsRef.current = [];
-    heightsSV.set([]);
-    tabLayoutsRef.current = [];
-    tabLayoutsSV.set([]);
-  }, [slidesSignature, heightsSV, tabLayoutsSV]);
+    syncMeasurements(slideIds);
+  }, [slidesSignature, slideIds, syncMeasurements]);
 
   useEffect(() => {
     countSV.set(count);
@@ -519,19 +585,12 @@ export function UsageDeck({
   }));
 
   const viewportStyle = useAnimatedStyle(() => {
-    const heights = heightsSV.get();
-    if (!heights.length) return {};
-    const total = Math.max(1, countSV.get());
-    const clamped = Math.max(0, Math.min(total - 1, progress.get()));
-    const lo = Math.floor(clamped);
-    const hi = Math.min(total - 1, lo + 1);
-    const frac = clamped - lo;
-    const rawLo = heights[lo] ?? 0;
-    const rawHi = heights[hi] ?? 0;
-    const hLo = rawLo > 0 ? rawLo : rawHi;
-    const hHi = rawHi > 0 ? rawHi : rawLo;
-    const h = hLo * (1 - frac) + hHi * frac;
-    return h > 20 ? { height: h } : {};
+    const h = interpolateMeasuredHeight(
+      heightsSV.get(),
+      progress.get(),
+      Math.max(1, countSV.get()),
+    );
+    return h !== null ? { height: h } : {};
   });
 
   const indicatorStyle = useAnimatedStyle(() => {
@@ -581,33 +640,47 @@ export function UsageDeck({
   );
 
   const handleTabLayout = useCallback(
-    (idx: number, x: number, width: number) => {
+    (id: Harness, idx: number, x: number, width: number) => {
+      if (slideIds[idx] !== id) return;
       const rx = Math.round(x * 2) / 2;
       const rw = Math.round(width * 2) / 2;
-      const cur = tabLayoutsRef.current[idx];
+      const cur = tabLayoutsByIdRef.current.get(id);
       if (cur && Math.abs(cur.x - rx) < 0.5 && Math.abs(cur.width - rw) < 0.5) {
         return;
       }
-      const next = [...tabLayoutsRef.current];
-      next[idx] = { x: rx, width: rw };
-      tabLayoutsRef.current = next;
-      tabLayoutsSV.set(next);
+      const idSet = new Set<Harness>(slideIds);
+      for (const existingId of Array.from(tabLayoutsByIdRef.current.keys())) {
+        if (!idSet.has(existingId)) {
+          tabLayoutsByIdRef.current.delete(existingId);
+        }
+      }
+      tabLayoutsByIdRef.current.set(id, { x: rx, width: rw });
+      tabLayoutsSV.set(
+        slideIds.map((slideId) => tabLayoutsByIdRef.current.get(slideId)),
+      );
     },
-    [tabLayoutsSV],
+    [slideIds, tabLayoutsSV],
   );
 
   const handleMeasureHeight = useCallback(
-    (idx: number, height: number) => {
+    (id: Harness, idx: number, height: number) => {
+      if (slideIds[idx] !== id) return;
       const h = Math.round(height);
       if (h <= 20) return;
-      const prev = pageHeightsRef.current[idx];
+      const prev = pageHeightsByIdRef.current.get(id);
       if (prev !== undefined && Math.abs(prev - h) < 0.5) return;
-      const next = [...pageHeightsRef.current];
-      next[idx] = h;
-      pageHeightsRef.current = next;
-      heightsSV.set(next);
+      const idSet = new Set<Harness>(slideIds);
+      for (const existingId of Array.from(pageHeightsByIdRef.current.keys())) {
+        if (!idSet.has(existingId)) {
+          pageHeightsByIdRef.current.delete(existingId);
+        }
+      }
+      pageHeightsByIdRef.current.set(id, h);
+      heightsSV.set(
+        slideIds.map((slideId) => pageHeightsByIdRef.current.get(slideId)),
+      );
     },
-    [heightsSV],
+    [slideIds, heightsSV],
   );
 
   return (
@@ -770,7 +843,7 @@ const UsageProviderTab = memo(function UsageProviderTab({
   index: number;
   progress: SharedValue<number>;
   selected: boolean;
-  onTabLayout: (index: number, x: number, width: number) => void;
+  onTabLayout: (id: Harness, index: number, x: number, width: number) => void;
   onPressIndex: (index: number) => void;
 }) {
   const colors = useColors();
@@ -813,6 +886,7 @@ const UsageProviderTab = memo(function UsageProviderTab({
       onPress={() => onPressIndex(index)}
       onLayout={(event) =>
         onTabLayout(
+          slide.id,
           index,
           event.nativeEvent.layout.x,
           event.nativeEvent.layout.width,
@@ -900,7 +974,7 @@ const UsageSlidePage = memo(function UsageSlidePage({
   reducedMotion: boolean;
   isActiveModelProvider: boolean;
   existingSession: boolean;
-  onMeasureHeight: (index: number, height: number) => void;
+  onMeasureHeight: (id: Harness, index: number, height: number) => void;
   onPickAccount: (provider: Harness, accountId: string) => void;
   onBrowseModels: (provider: Harness) => void;
 }) {
@@ -936,7 +1010,7 @@ const UsageSlidePage = memo(function UsageSlidePage({
       ]}
       onLayout={(event) => {
         const h = Math.round(event.nativeEvent.layout.height);
-        if (h > 20) onMeasureHeight(index, h);
+        if (h > 20) onMeasureHeight(slide.id, index, h);
       }}
     >
       <View style={styles.pageSubhead}>

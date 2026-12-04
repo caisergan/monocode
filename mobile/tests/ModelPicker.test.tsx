@@ -14,12 +14,28 @@ import {
   type AccountUsageSnapshot,
 } from "@/features/models/useAccountUsage";
 import {
+  interpolateMeasuredHeight,
   summarizeProviderUsage,
+  UsageDeck,
   type UsageProviderSlide,
 } from "@/features/models/UsageDeck";
 import { setShowUsageBar } from "@/features/settings/usageBar";
 import type { Project } from "@/features/workspace/types";
 
+const mockLayoutHandlers = vi.hoisted(
+  () =>
+    new WeakMap<
+      Element,
+      (event: {
+        nativeEvent: {
+          layout: { x: number; y: number; width: number; height: number };
+        };
+      }) => void
+    >(),
+);
+const mockAnimatedStyleFns = vi.hoisted(
+  () => new WeakMap<Element, (() => Record<string, unknown>)[]>(),
+);
 const desktop = vi.hoisted(() => ({
   fingerprint: "model-picker-desktop",
   deviceId: "model-picker-device",
@@ -104,6 +120,7 @@ vi.mock("react-native", () => ({
   Pressable: ({
     children,
     onPress,
+    onLayout,
     accessibilityLabel,
     accessibilityRole,
     accessibilityState,
@@ -111,6 +128,11 @@ vi.mock("react-native", () => ({
   }: {
     children?: ReactNode;
     onPress?: () => void;
+    onLayout?: (event: {
+      nativeEvent: {
+        layout: { x: number; y: number; width: number; height: number };
+      };
+    }) => void;
     accessibilityLabel?: string;
     accessibilityRole?: string;
     accessibilityState?: {
@@ -121,6 +143,9 @@ vi.mock("react-native", () => ({
     disabled?: boolean;
   }) => (
     <button
+      ref={(el) => {
+        if (el && onLayout) mockLayoutHandlers.set(el, onLayout);
+      }}
       onClick={onPress}
       disabled={disabled}
       aria-label={accessibilityLabel}
@@ -157,16 +182,50 @@ vi.mock("react-native-reanimated", () => {
   const anim = {
     duration: () => ({ reduceMotion: () => ({}) }),
   };
+  const collectStyleFns = (
+    style: unknown,
+    out: (() => Record<string, unknown>)[],
+  ) => {
+    if (!style) return;
+    if (Array.isArray(style)) {
+      for (const entry of style) collectStyleFns(entry, out);
+      return;
+    }
+    if (
+      typeof style === "object" &&
+      "__eval" in style &&
+      typeof (style as { __eval?: unknown }).__eval === "function"
+    ) {
+      out.push((style as { __eval: () => Record<string, unknown> }).__eval);
+    }
+  };
   return {
     default: {
       View: ({
         children,
         accessibilityElementsHidden,
+        onLayout,
+        style,
       }: {
         children?: ReactNode;
         accessibilityElementsHidden?: boolean;
+        onLayout?: (event: {
+          nativeEvent: {
+            layout: { x: number; y: number; width: number; height: number };
+          };
+        }) => void;
+        style?: unknown;
       }) => (
-        <div aria-hidden={accessibilityElementsHidden || undefined}>
+        <div
+          ref={(el) => {
+            if (!el) return;
+            if (onLayout) mockLayoutHandlers.set(el, onLayout);
+            const fns: (() => Record<string, unknown>)[] = [];
+            collectStyleFns(style, fns);
+            if (fns.length > 0) mockAnimatedStyleFns.set(el, fns);
+          }}
+          aria-hidden={accessibilityElementsHidden || undefined}
+        >
           {children}
         </div>
       ),
@@ -183,7 +242,7 @@ vi.mock("react-native-reanimated", () => {
     ReduceMotion: { System: "system" },
     interpolate: (v: number) => v,
     useAnimatedReaction: () => {},
-    useAnimatedStyle: () => ({}),
+    useAnimatedStyle: (fn: () => Record<string, unknown>) => ({ __eval: fn }),
     useReducedMotion: () => true,
     useSharedValue: <T,>(initial: T) => {
       let current = initial;
@@ -865,5 +924,160 @@ describe("model picker command deck and multi-provider usage", () => {
     await render(undefined, true);
     expect(container.textContent).toContain("30%");
     expect(desktop.usage).not.toHaveBeenCalled();
+  });
+
+  it("preserves surviving tab and slide measurements across slidesSignature changes and smoothly interpolates across unmounted slides", () => {
+    const makeSlide = (
+      id: UsageProviderSlide["id"],
+      label: string,
+      shortLabel: string,
+    ): UsageProviderSlide => ({
+      id,
+      label,
+      shortLabel,
+      accounts: [],
+      selectedAccountId: "default",
+      usage: {
+        accounts: {
+          default: {
+            status: { tone: "ready", label: "Ready", detail: null },
+            updatedAt: 1,
+            stale: false,
+            meters: [],
+          },
+        },
+        error: null,
+        refreshing: false,
+      },
+    });
+
+    const codexSlide = makeSlide("codex", "Codex", "Codex");
+    const claudeSlide = makeSlide("claude", "Claude Code", "Claude");
+    const agySlide = makeSlide("antigravity", "Antigravity", "Agy");
+
+    const fireLayout = (
+      el: Element | null,
+      layout: { x: number; y: number; width: number; height: number },
+    ) => {
+      expect(el).not.toBeNull();
+      const handler = mockLayoutHandlers.get(el!);
+      expect(handler).toBeDefined();
+      act(() => {
+        handler!({ nativeEvent: { layout } });
+      });
+    };
+
+    const evalAnimatedStyles = () =>
+      [...container.querySelectorAll("div")].flatMap((el) =>
+        (mockAnimatedStyleFns.get(el) ?? []).map((fn) => fn()),
+      );
+
+    const renderDeck = (
+      slides: UsageProviderSlide[],
+      activeProviderId: UsageProviderSlide["id"],
+    ) =>
+      act(() => {
+        root.render(
+          <UsageDeck
+            slides={slides}
+            activeProviderId={activeProviderId}
+            activeModelHarness={activeProviderId}
+            existingSession={false}
+            onChangeProvider={() => {}}
+            onPickAccount={() => {}}
+            onRefreshProvider={() => {}}
+            onBrowseProviderModels={() => {}}
+          />,
+        );
+      });
+
+    renderDeck([codexSlide, claudeSlide], "codex");
+
+    // Measure initial tabs and slides.
+    fireLayout(container.querySelector('[aria-label="Codex usage"]'), {
+      x: 2.5,
+      y: 0,
+      width: 80,
+      height: 28,
+    });
+    fireLayout(container.querySelector('[aria-label="Claude Code usage"]'), {
+      x: 82.5,
+      y: 0,
+      width: 40,
+      height: 28,
+    });
+
+    // Slide pages are Animated.Views with onLayout inside the pager track.
+    const slidePages = [...container.querySelectorAll("div")].filter(
+      (el) =>
+        mockLayoutHandlers.has(el) &&
+        (el.textContent?.includes("Codex") ||
+          el.textContent?.includes("Claude Code")) &&
+        !el.querySelector('[role="tab"]'),
+    );
+    // Filter out the viewport wrapper (which contains both slides).
+    const codexPage = slidePages.find(
+      (el) =>
+        el.textContent?.includes("Codex") &&
+        !el.textContent?.includes("Claude Code"),
+    );
+    const claudePage = slidePages.find(
+      (el) =>
+        el.textContent?.includes("Claude Code") &&
+        !el.textContent?.includes("Codex"),
+    );
+    fireLayout(codexPage ?? null, { x: 0, y: 0, width: 320, height: 220 });
+    fireLayout(claudePage ?? null, { x: 0, y: 0, width: 320, height: 180 });
+
+    let styles = evalAnimatedStyles();
+    expect(styles).toContainEqual({
+      opacity: 1,
+      transform: [{ translateX: 2.5 }],
+      width: 80,
+    });
+    expect(styles).toContainEqual({ height: 220 });
+
+    // Append a new provider slide (changing slidesSignature) WITHOUT re-firing
+    // onLayout on surviving codex/claude tabs or slides.
+    renderDeck([codexSlide, claudeSlide, agySlide], "codex");
+
+    styles = evalAnimatedStyles();
+    // Active tab pill stays visible with preserved layout (does NOT vanish to opacity: 0).
+    expect(styles).toContainEqual({
+      opacity: 1,
+      transform: [{ translateX: 2.5 }],
+      width: 80,
+    });
+    // Surviving slide height is preserved.
+    expect(styles).toContainEqual({ height: 220 });
+
+    // Remove codex so claude shifts from index 1 -> index 0 without re-firing onLayout.
+    renderDeck([claudeSlide, agySlide], "claude");
+
+    styles = evalAnimatedStyles();
+    expect(styles).toContainEqual({
+      opacity: 1,
+      transform: [{ translateX: 82.5 }],
+      width: 40,
+    });
+    expect(styles).toContainEqual({ height: 180 });
+
+    // Multi-slide jump across unmounted placeholder slides smoothly interpolates
+    // across the nearest measured neighbors instead of dropping to empty styles.
+    const sparseHeights = [200, 220, undefined, undefined, undefined, 260, 300];
+    expect(interpolateMeasuredHeight(sparseHeights, 0, 7)).toBe(200);
+    expect(interpolateMeasuredHeight(sparseHeights, 1, 7)).toBe(220);
+    expect(interpolateMeasuredHeight(sparseHeights, 2, 7)).toBe(230);
+    expect(interpolateMeasuredHeight(sparseHeights, 3, 7)).toBe(240);
+    expect(interpolateMeasuredHeight(sparseHeights, 4, 7)).toBe(250);
+    expect(interpolateMeasuredHeight(sparseHeights, 5, 7)).toBe(260);
+    expect(interpolateMeasuredHeight(sparseHeights, 6, 7)).toBe(300);
+    expect(interpolateMeasuredHeight([200, undefined, undefined], 2, 3)).toBe(
+      200,
+    );
+    expect(interpolateMeasuredHeight([undefined, undefined, 260], 0, 3)).toBe(
+      260,
+    );
+    expect(interpolateMeasuredHeight([undefined, undefined], 0.5, 2)).toBeNull();
   });
 });
