@@ -127,6 +127,36 @@ vi.mock("react-native-reanimated", async () => {
   };
 });
 vi.mock("react-native-svg", () => ({ default: () => null, Path: () => null }));
+vi.mock("@/ui/Icon", () => ({
+  Icon: ({ name, color }: { name: string; color?: string }) => (
+    <span data-icon={name} data-color={color} />
+  ),
+}));
+vi.mock("@/ui/OrbitalRing", () => ({
+  OrbitalRing: ({
+    size,
+    strokeWidth,
+    tone,
+  }: {
+    size?: number;
+    strokeWidth?: number;
+    tone?: string;
+  }) => (
+    <span
+      data-orbital-ring
+      data-size={size}
+      data-stroke={strokeWidth}
+      data-tone={tone}
+    />
+  ),
+}));
+vi.mock("@/ui/Shimmer", () => ({
+  Shimmer: ({ children, duration }: { children: string; duration?: number }) => (
+    <span data-shimmer data-duration={duration}>
+      {children}
+    </span>
+  ),
+}));
 vi.mock("@/ui/SceneFade", () => ({ GLASS_MIN_OPACITY: 0.03 }));
 vi.mock("@/ui/theme", () => {
   const colors = {
@@ -134,13 +164,22 @@ vi.mock("@/ui/theme", () => {
     muted: "gray",
     faint: "gray",
     accent: "blue",
+    caution: "#F5A524",
+    signalGreen: "#18E642",
+    orchFg: "rgba(246, 207, 255, 0.92)",
+    orchFill: "rgba(246, 207, 255, 0.11)",
+    orchBorder: "rgba(246, 207, 255, 0.28)",
+    inkFill06: "rgba(235, 235, 235, 0.06)",
+    inkFill10: "rgba(235, 235, 235, 0.10)",
     fill: "gray",
     background: "black",
   };
   return {
     useColors: () => colors,
-    withAlpha: (color: string) => color,
-    radii: { pill: 999 },
+    withAlpha: (color: string, alpha?: number) =>
+      alpha !== undefined ? `${color}/${alpha}` : color,
+    radii: { pill: 999, chip: 8 },
+    TABULAR_NUMS: { fontVariant: ["tabular-nums"] },
     themedStyles: (create: (value: typeof colors) => object) => () =>
       create(colors),
   };
@@ -149,8 +188,29 @@ vi.mock("@/ui/LiquidView", async () => {
   const { createContext, useState, useEffect } = await import("react");
   return {
     GlassPresence: createContext(null),
-    LiquidView: ({ children }: { children?: ReactNode }) => (
-      <div>{children}</div>
+    LiquidView: ({
+      children,
+      onPress,
+      pressedScale,
+      accessibilityLabel,
+    }: {
+      children?: ReactNode;
+      onPress?: () => void;
+      pressedScale?: number;
+      accessibilityLabel?: string;
+    }) => (
+      <div
+        data-liquid
+        data-pressed-scale={pressedScale}
+        aria-label={accessibilityLabel}
+        onClick={(event) => {
+          if (!(event.target as HTMLElement).closest("button")) {
+            onPress?.();
+          }
+        }}
+      >
+        {children}
+      </div>
     ),
     usePopStyle: () => ({}),
     useGlassEntrance: (shown: boolean, duration: number) => {
@@ -468,5 +528,66 @@ describe("working-to-finished pill handoff", () => {
     act(() => stopSolo.click());
     expect(activity.stop).toHaveBeenCalledTimes(1);
     expect(activity.stop).toHaveBeenLastCalledWith("lead-solo");
+  });
+
+  it("renders OrbitalRing, Shimmer working status, and share-icon orchestrated agent chips across NowWorking and MiniPills", () => {
+    const leadWorking: SessionSummary = {
+      ...session("Lead alpha"),
+      orchestration: {
+        enabled: true,
+        live: true,
+        agents: [
+          {
+            sessionId: "a1",
+            name: "api",
+            title: "Refactor",
+            harness: "claude",
+            status: "running",
+          },
+          {
+            sessionId: "a2",
+            name: "tests",
+            title: "Specs",
+            harness: "claude",
+            status: "running",
+          },
+        ],
+        runningCount: 2,
+        blockedCount: 0,
+        failedCount: 0,
+      },
+    };
+    const waitingSession: SessionSummary = {
+      ...session("Needs review"),
+      waiting: "approval",
+    };
+
+    activity.working = [leadWorking, waitingSession];
+    activity.arrivals = {};
+    render();
+
+    // NowWorking uses non-blinking OrbitalRing (44pt, working tone), tactile 0.97 press, Shimmer 2.8s, and #F6CFFF share chip.
+    const pill = container.querySelector<HTMLElement>("[data-liquid]")!;
+    expect(pill.getAttribute("data-pressed-scale")).toBe("0.97");
+    const mainRing = container.querySelector("[data-orbital-ring]")!;
+    expect(mainRing.getAttribute("data-size")).toBe("44");
+    expect(mainRing.getAttribute("data-tone")).toBe("working");
+    const shimmer = container.querySelector("[data-shimmer]")!;
+    expect(shimmer.getAttribute("data-duration")).toBe("2.8");
+    const shareIcon = container.querySelector('[data-icon="share"]')!;
+    expect(shareIcon.getAttribute("data-color")).toBe("rgba(246, 207, 255, 0.92)");
+    expect(container.textContent).toContain("2 agents");
+
+    // Tapping NowWorking with 2 sessions fans out staggered MiniPills with 36pt OrbitalRings (working + caution).
+    act(() => pill.click());
+    const rings = [...container.querySelectorAll("[data-orbital-ring]")];
+    expect(rings.map((r) => `${r.getAttribute("data-size")}:${r.getAttribute("data-tone")}`)).toEqual(
+      expect.arrayContaining(["36:working", "36:caution", "44:working"]),
+    );
+    // Caution session switches NowWorking ring tone to caution and renders static status (no shimmer).
+    act(() => activity.activate(1));
+    expect(
+      container.querySelector('[data-orbital-ring][data-size="44"]')?.getAttribute("data-tone"),
+    ).toBe("caution");
   });
 });

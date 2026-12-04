@@ -261,7 +261,28 @@ vi.mock("@/ui/Collapsible", () => ({
 }));
 
 vi.mock("@/ui/Icon", () => ({
-  Icon: ({ name }: { name: string }) => <span data-icon={name} />,
+  Icon: ({ name, color }: { name: string; color?: string }) => (
+    <span data-icon={name} data-color={color} />
+  ),
+}));
+
+vi.mock("@/ui/OrbitalRing", () => ({
+  OrbitalRing: ({
+    size,
+    tone,
+    active,
+  }: {
+    size?: number;
+    tone?: string;
+    active?: boolean;
+  }) => (
+    <span
+      data-orbital-ring
+      data-size={size}
+      data-tone={tone}
+      data-active={String(active)}
+    />
+  ),
 }));
 
 vi.mock("@/ui/SceneFade", () => ({ GLASS_MIN_OPACITY: 0.03 }));
@@ -271,7 +292,8 @@ vi.mock("@/ui/theme", () => {
     get: (_target, prop) => String(prop),
   });
   return {
-    radii: { card: 22, row: 12, pill: 999 },
+    radii: { card: 20, row: 12, pill: 999, panel: 30 },
+    TABULAR_NUMS: { fontVariant: ["tabular-nums"] },
     useColors: () => colors,
     themedStyles: (build: (c: typeof colors) => object) => () => build(colors),
     withAlpha: (hex: string, alpha: number) => `${hex}/${alpha}`,
@@ -920,5 +942,90 @@ describe("AgentsDock", () => {
       open: true,
     });
     expect(host.textContent).toContain("Host offline");
+  });
+
+  it("hides folded deck, coexistence strip, and urgent pill when hideDeckTrigger is true while preserving AgentsPanelModal and settled handoff", () => {
+    vi.useFakeTimers();
+
+    // Folded with running + blocked agents -> hidden when ComposerLedge owns the triggers
+    renderDock({
+      orchestration: makeOrch([
+        makeAgent("appr-1", "blocked", { waiting: "approval" }),
+        makeAgent("work-1", "running"),
+      ]),
+      hideDeckTrigger: true,
+      open: false,
+    });
+    expect(host.innerHTML).toBe("");
+
+    // Coexistence strip also suppressed when hideDeckTrigger is true
+    renderDock({
+      orchestration: makeOrch([makeAgent("work-1", "running")]),
+      hasLeadBlockingCard: true,
+      hideDeckTrigger: true,
+      open: false,
+    });
+    expect(host.innerHTML).toBe("");
+
+    // Keyboard-up urgent pill also suppressed when hideDeckTrigger is true
+    mocks.keyboardVisible = true;
+    renderDock({
+      orchestration: makeOrch([
+        makeAgent("appr-1", "blocked", { waiting: "approval" }),
+      ]),
+      hideDeckTrigger: true,
+      open: false,
+    });
+    expect(host.innerHTML).toBe("");
+
+    // Settled handoff pill still triggers when agents complete while folded
+    mocks.keyboardVisible = false;
+    renderDock({
+      orchestration: makeOrch([makeAgent("w1", "running")]),
+      hideDeckTrigger: true,
+      open: false,
+    });
+    renderDock({
+      orchestration: makeOrch([makeAgent("w1", "completed")]),
+      hideDeckTrigger: true,
+      open: false,
+    });
+    expect(host.textContent).toContain("1 agent done");
+
+    // Floating AgentsPanelModal still opens normally when open={true}
+    renderDock({
+      orchestration: makeOrch([makeAgent("w1", "running")]),
+      hideDeckTrigger: true,
+      open: true,
+    });
+    expect(host.querySelector("[data-modal]")).not.toBeNull();
+    expect(host.textContent).toContain("Agents");
+  });
+
+  it("uses share icon with orchFg tint in panel header, OrbitalRing on working avatars, and ticks 1Hz elapsed clock when startedAt is present", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-04T12:00:00Z"));
+    const startedAt = Date.now() - 74_000; // 1m 14s ago
+
+    renderDock({
+      orchestration: makeOrch([
+        makeAgent("clocked", "running", { startedAt }),
+        makeAgent("legacy", "running"),
+      ]),
+      open: true,
+    });
+
+    const shareIcons = host.querySelectorAll('[data-icon="share"]');
+    expect(shareIcons.length).toBeGreaterThan(0);
+    expect(shareIcons[0].getAttribute("data-color")).toBe("orchFg");
+
+    const rings = host.querySelectorAll('[data-orbital-ring]');
+    expect(rings).toHaveLength(2);
+    expect(rings[0].getAttribute("data-tone")).toBe("working");
+    expect(rings[0].getAttribute("data-size")).toBe("36");
+
+    expect(host.textContent).toContain("1m 14s");
+    act(() => vi.advanceTimersByTime(1000));
+    expect(host.textContent).toContain("1m 15s");
   });
 });

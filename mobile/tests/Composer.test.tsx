@@ -51,7 +51,7 @@ vi.mock("react-native", () => {
     Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
     Image: () => null,
     Alert: { alert: vi.fn() },
-    StyleSheet: { absoluteFill: {} },
+    StyleSheet: { absoluteFill: {}, hairlineWidth: 1 },
     Modal: ({
       visible,
       children,
@@ -135,6 +135,8 @@ vi.mock("react-native-reanimated", () => {
     Easing: { out: () => null, cubic: null },
     FadeIn: transition,
     FadeOut: transition,
+    ReduceMotion: { System: "system" },
+    useReducedMotion: () => false,
     interpolate: (
       value: number,
       [a, b]: number[],
@@ -164,6 +166,7 @@ vi.mock("react-native-reanimated", () => {
       }
       return ref.current;
     },
+    withSpring: (value: unknown) => value,
     withTiming: (value: unknown) => value,
   };
 });
@@ -227,13 +230,46 @@ vi.mock("@/features/sessions/attachments", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/ui/Icon", () => ({ Icon: () => null }));
-vi.mock("@/ui/LiquidView", () => ({ LiquidView: () => null }));
-vi.mock("@/ui/theme", () => ({
-  useColors: () => ({}),
-  useScheme: () => "dark",
-  themedStyles: (fn: (colors: object) => object) => () => fn({}),
+vi.mock("@/ui/Icon", () => ({
+  Icon: ({ name, color }: { name: string; color?: string }) => (
+    <span data-icon={name} data-color={color} />
+  ),
 }));
+vi.mock("@/ui/LiquidView", () => ({ LiquidView: () => null }));
+vi.mock("@/ui/theme", () => {
+  const colors = {
+    content: "#EBEBEB",
+    muted: "#A1A6B2",
+    faint: "#737782",
+    sheet: "#121318",
+    surfaceRaised: "#1A1C22",
+    accent: "#F4F5F7",
+    caution: "#F5A524",
+    thermalUltra: "#B78BFA",
+    orchFg: "rgba(246, 207, 255, 0.92)",
+    orchFill: "rgba(246, 207, 255, 0.11)",
+    orchBorder: "rgba(246, 207, 255, 0.28)",
+    inkFill03: "rgba(235, 235, 235, 0.03)",
+    inkFill06: "rgba(235, 235, 235, 0.06)",
+    inkFill10: "rgba(235, 235, 235, 0.10)",
+    inkFill20: "rgba(235, 235, 235, 0.20)",
+    fill: "rgba(235, 235, 235, 0.06)",
+    stroke: "rgba(235, 235, 235, 0.08)",
+    selection: "rgba(235, 235, 235, 0.10)",
+    inverse: "#07080A",
+    inverseSurface: "#F4F5F7",
+    deletions: "#FF6467",
+  };
+  return {
+    useColors: () => colors,
+    useScheme: () => "dark",
+    radii: { pill: 999, card: 20, ledge: 14, row: 12, chip: 8, sheet: 28, panel: 30 },
+    contentAlpha: (scheme: string, alpha: number) =>
+      scheme === "dark" ? `rgba(235, 235, 235, ${alpha})` : `rgba(14, 16, 21, ${alpha})`,
+    withAlpha: (hex: string, alpha: number) => `${hex}/${alpha}`,
+    themedStyles: (fn: (c: typeof colors) => object) => () => fn(colors),
+  };
+});
 
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
@@ -628,4 +664,70 @@ it("announces fast mode and full access on the model pill and fires long-press q
     pill.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
   });
   expect(onModelLongPress).toHaveBeenCalledOnce();
+  // Negative constraints: ZERO Fast toggle control and ZERO automation flash icon inside Composer.
+  expect(container.querySelector('[data-icon="automation"]')).toBeNull();
+  expect(container.textContent).not.toContain("/btw");
+});
+
+it("shows the inline resting Model Selector pill left of Mic/Send, supports tap and long-press, and hides in compact mode", () => {
+  const onModelLongPress = vi.fn();
+  render(true, { busy: false, model: "Opus 5.5", onModelLongPress });
+
+  const inlinePill = button("Current model: Opus 5.5");
+  expect(inlinePill).toBeTruthy();
+  // Resting capsule (progress === 0) permits touches on Android.
+  expect(inlinePill.parentElement!.style.pointerEvents).toBe("box-none");
+
+  act(() => inlinePill.click());
+  expect(model).toHaveBeenCalledOnce();
+
+  act(() => {
+    inlinePill.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  });
+  expect(onModelLongPress).toHaveBeenCalledOnce();
+
+  // Focusing expands Composer and blocks touches on the faded inline resting pill on Android.
+  const input = container.querySelector("textarea")!;
+  act(() => input.focus());
+  render(true, { busy: false, model: "Opus 5.5", onModelLongPress });
+  expect(button("Current model: Opus 5.5").parentElement!.style.pointerEvents).toBe("none");
+
+  // Compact mode omits the inline model pill completely.
+  render(true, { busy: false, model: "Opus 5.5", compact: true });
+  expect(container.querySelector('[aria-label^="Current model:"]')).toBeNull();
+});
+
+it("renders expanded top collapse chevron, optional slash trigger, access lock pill, and fuchsia-tinted Orchestrator share icon with zero duplicate ContextMeter", () => {
+  const onSlashPress = vi.fn();
+  const onAccessPress = vi.fn();
+  const onOrchestratorPress = vi.fn();
+  render(true, {
+    busy: false,
+    onSlashPress,
+    slashOpen: true,
+    accessLabel: "Auto-edit",
+    onAccessPress,
+    fullAccess: false,
+    orchestratorActive: true,
+    onOrchestratorPress,
+  });
+
+  // Top context strip has Git branch icon and collapse chevron only (no duplicate ContextMeter).
+  expect(button("Collapse composer")).toBeTruthy();
+  expect(container.querySelector('[data-icon="branch"]')).not.toBeNull();
+  expect(container.textContent).not.toContain("context");
+
+  // Optional [/] slash trigger fires onSlashPress.
+  act(() => button("Slash commands").click());
+  expect(onSlashPress).toHaveBeenCalledOnce();
+
+  // Access pill renders lock icon and fires onAccessPress.
+  expect(container.querySelector('[data-icon="lock"]')).not.toBeNull();
+  act(() => button("Access: Auto-edit").click());
+  expect(onAccessPress).toHaveBeenCalledOnce();
+
+  // Orchestrator active badge uses exact `share` icon tinted in #F6CFFF orchFg.
+  const shareIcon = container.querySelector('[data-icon="share"]');
+  expect(shareIcon).not.toBeNull();
+  expect(shareIcon!.getAttribute("data-color")).toBe("rgba(246, 207, 255, 0.92)");
 });

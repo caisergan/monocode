@@ -3,7 +3,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Pressable, Text, View } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import Animated, {
-  cancelAnimation,
   Easing,
   FadeIn,
   FadeInDown,
@@ -16,7 +15,6 @@ import Animated, {
   useReducedMotion,
   useSharedValue,
   withDelay,
-  withRepeat,
   withSequence,
   withSpring,
   withTiming,
@@ -26,15 +24,24 @@ import Svg, { Path } from "react-native-svg";
 
 import type { SessionSummary } from "@/features/workspace/types";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
+import { Icon } from "@/ui/Icon";
 import {
   GlassPresence,
   LiquidView,
   useGlassEntrance,
   usePopStyle,
 } from "@/ui/LiquidView";
+import { OrbitalRing } from "@/ui/OrbitalRing";
 import { GLASS_MIN_OPACITY } from "@/ui/SceneFade";
+import { Shimmer } from "@/ui/Shimmer";
 import { Ticker, type TickerHandle } from "@/ui/Ticker";
-import { radii, themedStyles, useColors, withAlpha } from "@/ui/theme";
+import {
+  radii,
+  TABULAR_NUMS,
+  themedStyles,
+  useColors,
+  withAlpha,
+} from "@/ui/theme";
 
 import {
   leadAgentCountLabel,
@@ -286,7 +293,7 @@ function NowWorking({
                     setOpen((was) => !was);
                   } else openSession(session);
                 }}
-                pressedScale={1.02}
+                pressedScale={0.97}
                 accessibilityLabel={
                   displayed.length > 1
                     ? `${displayed.length} working sessions. ${open ? "Hide" : "Show"} them`
@@ -410,7 +417,7 @@ function MiniPill({
   const agents = leadAgentCountLabel(session.orchestration);
   const detail = waiting
     ? statusLabel(session)
-    : [agents, model, session.branch].filter(Boolean).join(" · ") || "Working";
+    : [model, session.branch].filter(Boolean).join(" · ") || "Working";
 
   const rise = useSharedValue(0);
   useEffect(() => {
@@ -453,32 +460,65 @@ function MiniPill({
         borderRadius={radii.pill}
         innerStyle={styles.mini}
         onPress={onPress}
-        pressedScale={1.03}
+        pressedScale={0.97}
         accessibilityLabel={`${session.title}, ${statusLabel(session)}. Open`}
       >
-        <View style={styles.miniArt}>
-          <ProviderLogo
-            harness={session.harness}
-            size={16}
-            color={colors.content}
+        <View style={styles.miniArtWrap}>
+          <OrbitalRing
+            size={36}
+            strokeWidth={1.5}
+            tone={waiting ? "caution" : "working"}
+            style={styles.orbitalOverlay}
           />
-          <View
-            style={[
-              styles.miniDot,
-              { backgroundColor: waiting ? colors.caution : colors.accent },
-            ]}
-          />
+          <View style={styles.miniArt}>
+            <ProviderLogo
+              harness={session.harness}
+              size={16}
+              color={colors.content}
+            />
+          </View>
         </View>
         <View style={styles.text}>
           <Text style={styles.miniTitle} numberOfLines={1}>
             {session.title}
           </Text>
-          <Text
-            style={[styles.miniMeta, waiting && { color: colors.caution }]}
-            numberOfLines={1}
-          >
-            {detail}
-          </Text>
+          <View style={styles.miniSubRow}>
+            {agents ? (
+              <View
+                style={[
+                  styles.agentChip,
+                  waiting && styles.agentChipCaution,
+                ]}
+              >
+                <Icon
+                  name="share"
+                  size={10}
+                  color={waiting ? colors.caution : (colors.orchFg ?? "#F6CFFF")}
+                />
+                <Text
+                  style={[
+                    styles.agentChipText,
+                    waiting && styles.agentChipTextCaution,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {agents}
+                </Text>
+              </View>
+            ) : null}
+            {waiting ? (
+              <Text
+                style={[styles.miniMeta, { color: colors.caution }]}
+                numberOfLines={1}
+              >
+                {detail}
+              </Text>
+            ) : (
+              <Shimmer style={styles.miniMeta} duration={2.8}>
+                {detail}
+              </Shimmer>
+            )}
+          </View>
         </View>
         <StopButton onPress={onStop} />
       </LiquidView>
@@ -497,8 +537,9 @@ function statusLabel(session: SessionSummary) {
 }
 
 /**
- * The agent's mark in a circle, ringed in a slow glow while it works. A new
- * agent flips in like a coin; `pulse` going up throws a ring out from it.
+ * The agent's mark in a circle, traced by a calm non-blinking orbital specular
+ * arc sweep while it works. A new agent flips in like a coin; `pulse` going up
+ * throws a ring out from it.
  */
 function Artwork({
   session,
@@ -510,25 +551,10 @@ function Artwork({
   const colors = useColors();
   const styles = useStyles();
   const waiting = sessionNeedsYou(session);
-  const tone = waiting ? colors.caution : colors.accent;
+  const burstColor = waiting
+    ? colors.caution
+    : (colors.signalGreen ?? colors.accent);
   const reduceMotion = useReducedMotion();
-  const glow = useSharedValue(0.6);
-  useEffect(() => {
-    if (reduceMotion) return;
-    // Waiting pulses quicker, to catch the eye.
-    const half = waiting ? 520 : 1100;
-    glow.set(
-      withRepeat(
-        withSequence(
-          withTiming(1, { duration: half, easing: Easing.inOut(Easing.sin) }),
-          withTiming(0.2, { duration: half, easing: Easing.inOut(Easing.sin) }),
-        ),
-        -1,
-      ),
-    );
-    return () => cancelAnimation(glow);
-  }, [waiting, reduceMotion, glow]);
-  const ring = useAnimatedStyle(() => ({ opacity: glow.get() }));
 
   // A ring thrown out and fading, for a session that just arrived.
   const burst = useSharedValue(1);
@@ -553,32 +579,32 @@ function Artwork({
   }));
 
   return (
-    <Animated.View style={[styles.art, popStyle]}>
+    <Animated.View style={[styles.artWrap, popStyle]}>
       <Animated.View
         pointerEvents="none"
-        style={[styles.ring, { borderColor: tone }, burstStyle]}
+        style={[styles.burstRing, { borderColor: burstColor }, burstStyle]}
       />
-      {/* Keyed by agent, so only a different one flips in. */}
-      <Animated.View
-        key={session.harness}
-        style={styles.logo}
-        entering={FlipInEasyY.duration(420).delay(120)}
-        exiting={FlipOutEasyY.duration(240)}
-      >
-        <ProviderLogo
-          harness={session.harness}
-          size={22}
-          color={colors.content}
-        />
-      </Animated.View>
-      <Animated.View
-        pointerEvents="none"
-        style={[
-          styles.ring,
-          { borderColor: tone, backgroundColor: withAlpha(tone, 0.1) },
-          ring,
-        ]}
+      <OrbitalRing
+        size={ART + 4}
+        strokeWidth={1.75}
+        tone={waiting ? "caution" : "working"}
+        style={styles.orbitalOverlay}
       />
+      <View style={styles.art}>
+        {/* Keyed by agent, so only a different one flips in. */}
+        <Animated.View
+          key={session.harness}
+          style={styles.logo}
+          entering={FlipInEasyY.duration(420).delay(120)}
+          exiting={FlipOutEasyY.duration(240)}
+        >
+          <ProviderLogo
+            harness={session.harness}
+            size={22}
+            color={colors.content}
+          />
+        </Animated.View>
+      </View>
     </Animated.View>
   );
 }
@@ -603,21 +629,52 @@ function Subtitle({
   const agents = leadAgentCountLabel(session.orchestration);
   const detail = waiting
     ? statusLabel(session)
-    : [arrived ? "From desktop" : null, agents, model, session.branch]
+    : [arrived ? "From desktop" : null, model, session.branch]
         .filter(Boolean)
         .join(" · ") || "Working";
   return (
     <View style={styles.subtitle}>
       {waiting ? null : <TerminalSpinner style={styles.spinner} />}
-      <Animated.Text
-        key={`${session.id}:${detail}`}
-        style={[styles.meta, waiting && { color: colors.caution }]}
-        numberOfLines={1}
-        entering={FadeIn.duration(260)}
-        exiting={FadeOut.duration(140)}
-      >
-        {detail}
-      </Animated.Text>
+      {agents ? (
+        <View style={[styles.agentChip, waiting && styles.agentChipCaution]}>
+          <Icon
+            name="share"
+            size={10}
+            color={waiting ? colors.caution : (colors.orchFg ?? "#F6CFFF")}
+          />
+          <Text
+            style={[
+              styles.agentChipText,
+              waiting && styles.agentChipTextCaution,
+            ]}
+            numberOfLines={1}
+          >
+            {agents}
+          </Text>
+        </View>
+      ) : null}
+      {waiting ? (
+        <Animated.Text
+          key={`${session.id}:${detail}`}
+          style={[styles.meta, { color: colors.caution }]}
+          numberOfLines={1}
+          entering={FadeIn.duration(260)}
+          exiting={FadeOut.duration(140)}
+        >
+          {detail}
+        </Animated.Text>
+      ) : (
+        <Animated.View
+          key={`${session.id}:${detail}`}
+          style={styles.metaSlot}
+          entering={FadeIn.duration(260)}
+          exiting={FadeOut.duration(140)}
+        >
+          <Shimmer style={styles.meta} duration={2.8}>
+            {detail}
+          </Shimmer>
+        </Animated.View>
+      )}
       {count > 1 ? (
         <View
           style={styles.position}
@@ -705,60 +762,73 @@ const useStyles = themedStyles((colors) => ({
     paddingRight: 6,
     alignItems: "center",
   },
+  miniArtWrap: {
+    width: 36,
+    height: 36,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   miniArt: {
     width: 32,
     height: 32,
     alignItems: "center",
     justifyContent: "center",
     borderRadius: 16,
-    backgroundColor: colors.fill,
-  },
-  miniDot: {
-    position: "absolute",
-    right: -1,
-    bottom: -1,
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    borderWidth: 2,
-    borderColor: colors.background,
+    backgroundColor: colors.inkFill06 ?? colors.fill,
   },
   miniTitle: {
     color: colors.content,
     fontSize: 14,
     fontWeight: "600",
   },
+  miniSubRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    minWidth: 0,
+  },
   miniMeta: {
+    flexShrink: 1,
     color: colors.muted,
     fontSize: 12,
   },
   pill: {
     gap: 4,
-    paddingLeft: 10,
+    paddingLeft: 8,
     paddingRight: 8,
     paddingVertical: PILL_PADDING_VERTICAL,
+  },
+  artWrap: {
+    width: ART + 4,
+    height: ART + 4,
+    marginRight: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   art: {
     width: ART,
     height: ART,
-    marginRight: 8,
     alignItems: "center",
     justifyContent: "center",
     borderRadius: ART / 2,
-    backgroundColor: colors.fill,
+    backgroundColor: colors.inkFill06 ?? colors.fill,
   },
   logo: {
     alignItems: "center",
     justifyContent: "center",
   },
-  ring: {
+  orbitalOverlay: {
     position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
+  },
+  burstRing: {
+    position: "absolute",
+    top: 2,
+    left: 2,
+    right: 2,
+    bottom: 2,
     borderRadius: ART / 2,
-    // No shadow: one without a set path is redrawn every frame it moves.
     borderWidth: 1.5,
   },
   text: {
@@ -774,7 +844,37 @@ const useStyles = themedStyles((colors) => ({
   subtitle: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 5,
+    minWidth: 0,
+  },
+  agentChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
+    borderRadius: radii.chip ?? 8,
+    backgroundColor: colors.orchFill ?? colors.fill,
+    borderWidth: 0.5,
+    borderColor: colors.orchBorder ?? colors.fill,
+    flexShrink: 0,
+  },
+  agentChipCaution: {
+    backgroundColor: withAlpha(colors.caution ?? "#F5A524", 0.14),
+    borderColor: withAlpha(colors.caution ?? "#F5A524", 0.34),
+  },
+  agentChipText: {
+    color: colors.orchFg ?? "#F6CFFF",
+    fontSize: 11,
+    fontWeight: "600",
+    ...TABULAR_NUMS,
+  },
+  agentChipTextCaution: {
+    color: colors.caution ?? "#F5A524",
+  },
+  metaSlot: {
+    flexShrink: 1,
+    minWidth: 0,
   },
   meta: {
     flexShrink: 1,
@@ -784,6 +884,7 @@ const useStyles = themedStyles((colors) => ({
   position: {
     flexDirection: "row",
     alignItems: "center",
+    flexShrink: 0,
   },
   digit: {
     height: 16,
@@ -794,12 +895,12 @@ const useStyles = themedStyles((colors) => ({
     color: colors.faint,
     fontSize: 12,
     lineHeight: 16,
-    fontVariant: ["tabular-nums"],
+    ...TABULAR_NUMS,
   },
   spinner: {
     width: 12,
     flexShrink: 0,
-    color: colors.accent,
+    color: colors.signalGreen ?? colors.accent,
     fontSize: 13,
     lineHeight: 16,
     textAlign: "center",
@@ -812,7 +913,7 @@ const useStyles = themedStyles((colors) => ({
     borderRadius: 20,
   },
   pressed: {
-    backgroundColor: colors.fill,
+    backgroundColor: colors.inkFill10 ?? colors.fill,
   },
   stop: {
     width: 15,

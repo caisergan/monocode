@@ -1,0 +1,759 @@
+import * as Haptics from "expo-haptics";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
+
+import type {
+  AgentEntry,
+  AgentRequest,
+  CacheHitInfo,
+  ChangedFile,
+  ContextUsage,
+  Harness,
+  OrchestrationInfo,
+  SessionReview,
+} from "@/features/workspace/types";
+import { Icon } from "@/ui/Icon";
+import {
+  contentAlpha,
+  radii,
+  TABULAR_NUMS,
+  themedStyles,
+  useColors,
+  useScheme,
+  withAlpha,
+} from "@/ui/theme";
+
+import { agentIsWorking, agentNeedsYou } from "./agents";
+import { mergeAgentsWithRequests } from "./AgentsDock";
+import { ChangesShelfCard, ChangesShelfPill } from "./ChangesShelf";
+import {
+  ContextMeterPill,
+  ContextMeterPopover,
+  contextUsageRatio,
+} from "./ContextMeterPopover";
+import { TerminalSpinner } from "./TerminalSpinner";
+
+export type ActiveLedge =
+  | "none"
+  | "changes"
+  | "agents"
+  | "context"
+  | "slash"
+  | "quickModels";
+
+const DONE_LINGER_MS = 2000;
+const WIDE_BREAKPOINT_WIDTH = 400;
+const EMPTY_REQUESTS: readonly AgentRequest[] = [];
+const EMPTY_FILES: readonly ChangedFile[] = [];
+
+const agentChipKey = (agent: AgentEntry) =>
+  agent.sessionId ?? `name:${agent.name}`;
+
+/** Formats elapsed seconds as `42s` or `1m 14s` for SubagentDock chips. */
+export function formatElapsedClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  if (safe < 60) return `${safe}s`;
+  const minutes = Math.floor(safe / 60);
+  const seconds = safe % 60;
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+export type ComposerLedgeProps = {
+  /** Turn-scoped review changes (or fallback read-only project changes). */
+  review?: SessionReview | null;
+  /** True while the active session turn is streaming. */
+  busy?: boolean;
+  /** Lead orchestration roster for SubagentDock chips. */
+  orchestration?: OrchestrationInfo | null;
+  /** Pending child-agent approval/question requests. */
+  agentRequests?: readonly AgentRequest[];
+  /** Context window consumption telemetry; omit on older hosts. */
+  contextUsage?: ContextUsage | null;
+  /** Prompt cache hit telemetry & optional Claude TTL countdown. */
+  cacheHit?: CacheHitInfo | null;
+  /** Active session harness (gates Claude idle TTL countdown). */
+  harness?: Harness;
+  /** True when ApprovalCard or QuestionCard is visible above the composer. */
+  hasBlockingCard?: boolean;
+  /** Controlled active ledge; omit to manage internally. */
+  activeLedge?: ActiveLedge;
+  /** Called whenever the active ledge opens or folds ("One Open Ledge at a Time"). */
+  onActiveLedgeChange?: (next: ActiveLedge) => void;
+  /** ChangesShelf actions. */
+  busyReviewAction?: "keep" | "undo" | null;
+  onReviewChanges?: () => void;
+  onKeepAllChanges?: () => void | Promise<void>;
+  onUndoAllChanges?: () => void | Promise<void>;
+  onOpenChangedFile?: (file: ChangedFile) => void;
+  /** Opens floating AgentsPanelModal from any SubagentDock chip or +N overflow. */
+  onOpenAgents?: (agent?: AgentEntry) => void;
+};
+
+/**
+ * Single 34pt horizontal Composer Ledge Trigger Row hosting MonoCode Native's
+ * 3 balanced session instruments:
+ *   1. Left:   ChangesShelfPill (hidden while busy or when no changed files)
+ *   2. Center: SubagentDock chips (2 chips <400pt / 3 chips >=400pt + `+N`, 1Hz clocks, 2s Done linger)
+ *   3. Right:  ContextMeterPill (single location across the entire app)
+ *
+ * Enforces "One Open Ledge at a Time": opening any peer folds the previous one,
+ * and blocking Approval/Question cards preempt non-blocking ledges while
+ * folding SubagentDock into a compact 36pt coexistence strip.
+ */
+export function ComposerLedge({
+  review,
+  busy = false,
+  orchestration,
+  agentRequests = EMPTY_REQUESTS,
+  contextUsage,
+  cacheHit,
+  harness,
+  hasBlockingCard = false,
+  activeLedge: controlledLedge,
+  onActiveLedgeChange,
+  busyReviewAction = null,
+  onReviewChanges,
+  onKeepAllChanges,
+  onUndoAllChanges,
+  onOpenChangedFile,
+  onOpenAgents,
+}: ComposerLedgeProps) {
+  const colors = useColors();
+  const scheme = useScheme();
+  const styles = useStyles();
+  const { width } = useWindowDimensions();
+
+  const [internalLedge, setInternalLedge] = useState<ActiveLedge>("none");
+  const isControlled = controlledLedge !== undefined;
+  const activeLedge = isControlled ? controlledLedge : internalLedge;
+
+  const setActiveLedge = useCallback(
+    (next: ActiveLedge) => {
+      if (!isControlled) {
+        setInternalLedge(next);
+      }
+      onActiveLedgeChange?.(next);
+    },
+    [isControlled, onActiveLedgeChange],
+  );
+
+  // Merge orchestration roster with pending requests so blocked agents always surface first.
+  const sortedAgents = useMemo(
+    () =>
+      orchestration
+        ? mergeAgentsWithRequests(orchestration.agents, agentRequests)
+        : agentRequests.length > 0
+          ? mergeAgentsWithRequests([], agentRequests)
+          : [],
+    [orchestration, agentRequests],
+  );
+
+  // 2-second Done linger after a running/blocked agent completes before folding away cleanly.
+  const prevLiveKeysRef = useRef<Set<string>>(new Set());
+  const [lingeringUntil, setLingeringUntil] = useState<Record<string, number>>(
+    {},
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const now = Date.now();
+    const currentLive = new Set<string>();
+    const newlyCompleted: string[] = [];
+    const inactiveOrRelive = new Set<string>();
+
+    for (const agent of sortedAgents) {
+      const key = agentChipKey(agent);
+      if (agentNeedsYou(agent) || agentIsWorking(agent)) {
+        currentLive.add(key);
+        inactiveOrRelive.add(key);
+      } else if (agent.status === "closed") {
+        inactiveOrRelive.add(key);
+      } else if (
+        agent.status === "completed" &&
+        prevLiveKeysRef.current.has(key)
+      ) {
+        newlyCompleted.push(key);
+      }
+    }
+    prevLiveKeysRef.current = currentLive;
+
+    if (newlyCompleted.length === 0 && inactiveOrRelive.size === 0) return;
+
+    if (newlyCompleted.length > 0) {
+      setNowMs(now);
+    }
+    const expiry = now + DONE_LINGER_MS;
+    setLingeringUntil((prev) => {
+      let changed = false;
+      const next: Record<string, number> = { ...prev };
+      for (const key of inactiveOrRelive) {
+        if (key in next) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      for (const key of newlyCompleted) {
+        next[key] = expiry;
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [sortedAgents]);
+
+  // Schedule expiry independently of sortedAgents so snapshot updates never cancel Done linger.
+  useEffect(() => {
+    const deadlines = Object.values(lingeringUntil);
+    if (deadlines.length === 0) return;
+    const earliest = Math.min(...deadlines);
+    const delay = Math.max(0, earliest - Date.now());
+    const timer = setTimeout(() => {
+      const finishedAt = Date.now();
+      setNowMs(finishedAt);
+      setLingeringUntil((prev) => {
+        let changed = false;
+        const next: Record<string, number> = {};
+        for (const [key, until] of Object.entries(prev)) {
+          if (until > finishedAt) {
+            next[key] = until;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [lingeringUntil]);
+
+  // Select agents visible in SubagentDock chips: blocked, working, failed, and 2s-lingering Done.
+  const visibleAgents = useMemo(() => {
+    const out: AgentEntry[] = [];
+    for (const agent of sortedAgents) {
+      if (agent.status === "closed") continue;
+      if (
+        agentNeedsYou(agent) ||
+        agentIsWorking(agent) ||
+        agent.status === "failed"
+      ) {
+        out.push(agent);
+        continue;
+      }
+      if (agent.status === "completed") {
+        const until = lingeringUntil[agentChipKey(agent)];
+        if (until !== undefined && until > nowMs) {
+          out.push(agent);
+        }
+      }
+    }
+    return out;
+  }, [sortedAgents, lingeringUntil, nowMs]);
+
+  // Single 1Hz clock strictly when at least one running chip reports startedAt.
+  const hasClockedRunningAgent = useMemo(
+    () =>
+      !hasBlockingCard &&
+      visibleAgents.some(
+        (agent) => agent.status === "running" && agent.startedAt != null,
+      ),
+    [hasBlockingCard, visibleAgents],
+  );
+
+  useEffect(() => {
+    if (!hasClockedRunningAgent) return;
+    setNowMs(Date.now());
+    const interval = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [hasClockedRunningAgent]);
+
+  const reviewFiles = review?.files ?? EMPTY_FILES;
+  const hasChanges = reviewFiles.length > 0 && !busy;
+  const hasAgents = visibleAgents.length > 0;
+  const hasContext = contextUsageRatio(contextUsage) !== null;
+
+  // Automatically fold non-blocking ledges when a blocking card preempts or data disappears.
+  useEffect(() => {
+    if (
+      hasBlockingCard &&
+      (activeLedge === "changes" || activeLedge === "context")
+    ) {
+      setActiveLedge("none");
+      return;
+    }
+    if (!hasChanges && activeLedge === "changes") {
+      setActiveLedge("none");
+      return;
+    }
+    if (!hasContext && activeLedge === "context") {
+      setActiveLedge("none");
+    }
+  }, [hasBlockingCard, hasChanges, hasContext, activeLedge, setActiveLedge]);
+
+  const totals = useMemo(() => {
+    const additions =
+      review?.additions ??
+      reviewFiles.reduce((sum, file) => sum + Math.max(0, file.additions), 0);
+    const deletions =
+      review?.deletions ??
+      reviewFiles.reduce((sum, file) => sum + Math.max(0, file.deletions), 0);
+    return { additions, deletions };
+  }, [review?.additions, review?.deletions, reviewFiles]);
+
+  // Blocking ApprovalCard / QuestionCard preempts non-blocking ledges and collapses
+  // SubagentDock into a compact 36pt coexistence strip.
+  if (hasBlockingCard) {
+    if (!hasAgents) return null;
+    const blockedCount = visibleAgents.filter(agentNeedsYou).length;
+    const workingCount = visibleAgents.filter(agentIsWorking).length;
+    const failedCount = visibleAgents.filter(
+      (agent) => agent.status === "failed",
+    ).length;
+
+    const parts: string[] = [];
+    if (blockedCount > 0) {
+      parts.push(
+        blockedCount === 1
+          ? "1 agent needs you"
+          : `${blockedCount} agents need you`,
+      );
+    }
+    if (workingCount > 0) {
+      parts.push(
+        blockedCount > 0
+          ? `${workingCount} working`
+          : workingCount === 1
+            ? "1 agent working"
+            : `${workingCount} agents working`,
+      );
+    }
+    if (parts.length === 0 && failedCount > 0) {
+      parts.push(
+        failedCount === 1 ? "1 agent failed" : `${failedCount} agents failed`,
+      );
+    }
+    if (parts.length === 0) {
+      parts.push(
+        visibleAgents.length === 1
+          ? "1 agent done"
+          : `${visibleAgents.length} agents done`,
+      );
+    }
+    const summary = parts.join(" · ");
+
+    return (
+      <View style={styles.coexistWrap}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${summary}. Open agents panel`}
+          onPress={() => {
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            setActiveLedge("agents");
+            onOpenAgents?.();
+          }}
+          style={({ pressed }) => [
+            styles.coexistStrip,
+            {
+              backgroundColor: colors.inkFill03,
+              borderColor:
+                blockedCount > 0
+                  ? withAlpha(colors.caution, 0.34)
+                  : contentAlpha(scheme, 0.10),
+            },
+            pressed && styles.pressed,
+          ]}
+        >
+          <Icon
+            name="share"
+            size={14}
+            color={blockedCount > 0 ? colors.caution : colors.orchFg}
+          />
+          <Text
+            style={[
+              styles.coexistText,
+              blockedCount > 0 && { color: colors.caution },
+            ]}
+            numberOfLines={1}
+          >
+            {summary}
+          </Text>
+          <View style={styles.coexistRight}>
+            <Text style={styles.coexistCta}>Agents</Text>
+            <Icon name="chevronUp" size={13} color={colors.muted} />
+          </View>
+        </Pressable>
+      </View>
+    );
+  }
+
+  // Hide completely when none of the 3 instruments has data (empty session / older host).
+  if (!hasChanges && !hasAgents && !hasContext) {
+    return null;
+  }
+
+  const maxChips = width < WIDE_BREAKPOINT_WIDTH ? 2 : 3;
+  const shownChips = visibleAgents.slice(0, maxChips);
+  const overflowCount = Math.max(0, visibleAgents.length - maxChips);
+  const overflowHasBlocked = visibleAgents
+    .slice(maxChips)
+    .some((agent) => agentNeedsYou(agent));
+
+  const changesOpen = activeLedge === "changes" && hasChanges;
+  const contextOpen = activeLedge === "context" && hasContext;
+
+  const toggleChanges = () => {
+    setActiveLedge(changesOpen ? "none" : "changes");
+  };
+
+  const toggleContext = () => {
+    setActiveLedge(contextOpen ? "none" : "context");
+  };
+
+  const openAgents = (agent?: AgentEntry) => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setActiveLedge("agents");
+    onOpenAgents?.(agent);
+  };
+
+  return (
+    <View style={styles.root} pointerEvents="box-none">
+      {/* Docked ChangesShelf Card growing upward directly above the trigger row */}
+      <ChangesShelfCard
+        open={changesOpen}
+        files={reviewFiles}
+        canKeepAll={review?.canKeepAll}
+        canUndoAll={review?.canUndoAll}
+        busyAction={busyReviewAction}
+        onClose={() => setActiveLedge("none")}
+        onReview={onReviewChanges}
+        onKeepAll={onKeepAllChanges}
+        onUndoAll={onUndoAllChanges}
+        onOpenFile={onOpenChangedFile}
+      />
+
+      {/* Anchored ContextMeter + CacheHit Popover above the right ring */}
+      <ContextMeterPopover
+        open={contextOpen}
+        contextUsage={contextUsage}
+        cacheHit={cacheHit}
+        harness={harness}
+        busy={busy}
+        onDismiss={() => setActiveLedge("none")}
+      />
+
+      {/* Single calm 34pt horizontal Ledge Trigger Row */}
+      <View
+        style={[
+          styles.ledgeRow,
+          {
+            backgroundColor: colors.inkFill03,
+            borderTopColor: contentAlpha(scheme, 0.08),
+          },
+        ]}
+      >
+        {/* Slot 1 (Left): ChangesShelfPill */}
+        {hasChanges ? (
+          <ChangesShelfPill
+            fileCount={reviewFiles.length}
+            additions={totals.additions}
+            deletions={totals.deletions}
+            open={changesOpen}
+            onPress={toggleChanges}
+          />
+        ) : null}
+
+        {/* Slot 2 (Center): SubagentDock Chips */}
+        <View style={styles.centerSlot}>
+          {shownChips.map((agent) => (
+            <SubagentChip
+              key={agentChipKey(agent)}
+              agent={agent}
+              nowMs={nowMs}
+              onPress={() => openAgents(agent)}
+            />
+          ))}
+          {overflowCount > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${overflowCount} more ${overflowCount === 1 ? "agent" : "agents"}. Open agents panel`}
+              hitSlop={8}
+              onPress={() => openAgents()}
+              style={({ pressed }) => [
+                styles.overflowChip,
+                {
+                  backgroundColor: overflowHasBlocked
+                    ? withAlpha(colors.caution, 0.14)
+                    : contentAlpha(scheme, 0.06),
+                  borderColor: overflowHasBlocked
+                    ? withAlpha(colors.caution, 0.34)
+                    : contentAlpha(scheme, 0.10),
+                },
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.overflowText,
+                  overflowHasBlocked && { color: colors.caution },
+                ]}
+              >
+                {`+${overflowCount}`}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        {/* Slot 3 (Right): Single ContextMeterPill across the entire app */}
+        {hasContext ? (
+          <ContextMeterPill
+            contextUsage={contextUsage}
+            cacheHit={cacheHit}
+            harness={harness}
+            busy={busy}
+            open={contextOpen}
+            onPress={toggleContext}
+          />
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+function SubagentChip({
+  agent,
+  nowMs,
+  onPress,
+}: {
+  agent: AgentEntry;
+  nowMs: number;
+  onPress: () => void;
+}) {
+  const colors = useColors();
+  const scheme = useScheme();
+  const styles = useStyles();
+
+  const isBlocked = agentNeedsYou(agent);
+  const isRunning = agent.status === "running";
+  const isQueued = agent.status === "queued";
+  const isFailed = agent.status === "failed";
+  const isDone = agent.status === "completed";
+
+  const elapsedLabel =
+    isRunning && agent.startedAt != null
+      ? formatElapsedClock((nowMs - agent.startedAt) / 1000)
+      : null;
+
+  const stateA11y = isBlocked
+    ? "Needs you"
+    : isFailed
+      ? "Failed"
+      : isDone
+        ? "Done"
+        : elapsedLabel
+          ? `Working ${elapsedLabel}`
+          : isQueued
+            ? "Queued"
+            : "Working";
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Agent ${agent.name}, ${stateA11y}. Open agents panel`}
+      hitSlop={8}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.agentChip,
+        {
+          backgroundColor: isBlocked
+            ? withAlpha(colors.caution, 0.12)
+            : isFailed
+              ? withAlpha(colors.signalCrimson, 0.12)
+              : isRunning || isQueued
+                ? colors.orchFill
+                : contentAlpha(scheme, 0.06),
+          borderColor: isBlocked
+            ? withAlpha(colors.caution, 0.34)
+            : isFailed
+              ? withAlpha(colors.signalCrimson, 0.34)
+              : isRunning || isQueued
+                ? colors.orchBorder
+                : contentAlpha(scheme, 0.10),
+        },
+        pressed && styles.pressed,
+      ]}
+    >
+      <Icon
+        name="share"
+        size={12}
+        color={
+          isBlocked
+            ? colors.caution
+            : isFailed
+              ? colors.signalCrimson
+              : isDone
+                ? contentAlpha(scheme, 0.45)
+                : colors.orchFg
+        }
+      />
+
+      <Text
+        style={[
+          styles.agentName,
+          isDone && { color: contentAlpha(scheme, 0.55) },
+        ]}
+        numberOfLines={1}
+      >
+        {agent.name}
+      </Text>
+
+      {isBlocked ? (
+        <Text style={styles.blockedMark} accessibilityElementsHidden>
+          ⚠
+        </Text>
+      ) : isFailed ? (
+        <Text style={styles.failedMark} accessibilityElementsHidden>
+          !
+        </Text>
+      ) : isDone ? (
+        <Icon name="check" size={11} color={contentAlpha(scheme, 0.45)} />
+      ) : isRunning ? (
+        elapsedLabel ? (
+          <Text style={styles.elapsedClock}>{elapsedLabel}</Text>
+        ) : (
+          <TerminalSpinner style={styles.spinner} />
+        )
+      ) : isQueued ? (
+        <TerminalSpinner style={styles.spinner} />
+      ) : null}
+    </Pressable>
+  );
+}
+
+const useStyles = themedStyles((colors) => ({
+  root: {
+    marginHorizontal: 12,
+    marginBottom: 4,
+  },
+  ledgeRow: {
+    height: 34,
+    paddingHorizontal: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopLeftRadius: radii.ledge,
+    borderTopRightRadius: radii.ledge,
+    borderCurve: "continuous",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  centerSlot: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  agentChip: {
+    height: 28,
+    maxWidth: 136,
+    flexShrink: 1,
+    paddingHorizontal: 7,
+    borderRadius: radii.chip,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  agentName: {
+    flexShrink: 1,
+    minWidth: 0,
+    color: colors.content,
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  elapsedClock: {
+    color: colors.muted,
+    fontSize: 10.5,
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+    flexShrink: 0,
+    ...TABULAR_NUMS,
+  },
+  spinner: {
+    width: 11,
+    flexShrink: 0,
+    color: colors.orchFg,
+    fontSize: 11,
+    lineHeight: 14,
+    textAlign: "center",
+  },
+  blockedMark: {
+    color: colors.caution,
+    fontSize: 11,
+    fontWeight: "700",
+    flexShrink: 0,
+  },
+  failedMark: {
+    color: colors.signalCrimson,
+    fontSize: 11.5,
+    fontWeight: "800",
+    flexShrink: 0,
+  },
+  overflowChip: {
+    height: 28,
+    paddingHorizontal: 7,
+    borderRadius: radii.chip,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  overflowText: {
+    color: colors.muted,
+    fontSize: 11,
+    fontWeight: "600",
+    ...TABULAR_NUMS,
+  },
+  coexistWrap: {
+    marginHorizontal: 12,
+    marginBottom: 6,
+  },
+  coexistStrip: {
+    height: 36,
+    paddingHorizontal: 12,
+    borderRadius: 18,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  coexistText: {
+    flex: 1,
+    color: colors.content,
+    fontSize: 12.5,
+    fontWeight: "600",
+    ...TABULAR_NUMS,
+  },
+  coexistRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    flexShrink: 0,
+  },
+  coexistCta: {
+    color: colors.muted,
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  pressed: {
+    opacity: 0.65,
+  },
+}));
