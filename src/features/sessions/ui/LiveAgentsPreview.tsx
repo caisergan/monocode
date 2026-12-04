@@ -156,7 +156,7 @@ function LiveAgentCard({
       aria-current={selected ? "true" : undefined}
       data-live-agent-card={agent.id}
       onClick={() => onSelect?.(agent.id)}
-      className={`relative flex w-full flex-col rounded-md px-2 py-1 text-left ${
+      className={`relative flex w-full shrink-0 flex-col rounded-md px-2 py-1.5 text-left ${
         selected ? "bg-selection" : "hover:bg-content/8"
       }`}
     >
@@ -165,47 +165,43 @@ function LiveAgentCard({
           project={seed}
           color={color}
           name={resolveTabGroupMascot(key, groupMascots)}
-          className="size-2.5 shrink-0"
+          className="size-2 shrink-0"
           active={live}
         />
         {live ? (
-          <p className="min-w-0 flex-1 truncate text-[12.5px] font-semibold leading-snug">
+          <p className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-snug">
             {agent.title}
           </p>
         ) : (
-          <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold leading-snug">
+          <span className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-snug">
             {agent.title}
           </span>
         )}
-        {elapsed ? (
-          <span className="shrink-0 text-[10.5px] tabular-nums text-content/40">
-            {elapsed}
-          </span>
-        ) : null}
       </span>
-      <span className="mt-0.5 flex min-w-0 items-center gap-1.5 pl-[18px] text-[11px] leading-tight">
-        <span
-          className={`flex min-w-0 flex-1 items-center gap-1.5 ${
-            agent.needsApproval
-              ? "text-amber-400"
-              : agent.done
-                ? "text-emerald-400"
-                : "text-content/50"
-          }`}
-        >
-          {agent.needsApproval ? (
-            <CircleAlert className="size-3 shrink-0" strokeWidth={1.75} />
-          ) : agent.done ? (
-            <Check className="size-3 shrink-0" strokeWidth={2.25} />
-          ) : (
-            <TerminalSpinner className="inline-block w-3 shrink-0 select-none text-center text-[11px] leading-none" />
-          )}
-          <span className="min-w-0 truncate">{activity}</span>
-        </span>
-        <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-content/45">
-          <HarnessIcon harness={agent.harness} className="size-3 shrink-0" />
-          <span className="max-w-[76px] truncate">{project}</span>
-        </span>
+      <span
+        className={`mt-1 flex min-w-0 items-center gap-1.5 pl-4 text-[11px] leading-tight ${
+          agent.needsApproval
+            ? "text-amber-400"
+            : agent.done
+              ? "text-emerald-400"
+              : "text-content/50"
+        }`}
+      >
+        {agent.needsApproval ? (
+          <CircleAlert className="size-3 shrink-0" strokeWidth={1.75} />
+        ) : agent.done ? (
+          <Check className="size-3 shrink-0" strokeWidth={2.25} />
+        ) : (
+          <TerminalSpinner className="inline-block w-3 shrink-0 select-none text-center text-[11px] leading-none" />
+        )}
+        <span className="min-w-0 truncate">{activity}</span>
+      </span>
+      <span className="mt-1 flex min-w-0 items-center gap-1.5 pl-4 text-[11px] leading-tight text-content/45">
+        <HarnessIcon harness={agent.harness} className="size-3 shrink-0" />
+        <span className="min-w-0 flex-1 truncate">{project}</span>
+        {elapsed ? (
+          <span className="shrink-0 tabular-nums">{elapsed}</span>
+        ) : null}
       </span>
     </button>
   );

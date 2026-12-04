@@ -80,6 +80,10 @@ describe("LiveAgentsPreview", () => {
     expect(cards[0].textContent).toContain("Alpha");
     expect(cards[1].textContent).toContain("Beta");
     expect(cards[0].querySelector(".mascot-active")).not.toBeNull();
+    expect(cards[0].children).toHaveLength(3);
+    expect(cards[0].children[0].textContent).toContain("Agent a-1");
+    expect(cards[0].children[1].textContent).toContain("Working");
+    expect(cards[0].children[2].textContent).toContain("Alpha");
     expect(container.textContent).not.toContain("1 more");
   });
 
