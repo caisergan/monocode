@@ -67,6 +67,10 @@ pub(crate) struct ProjectRailGroup {
 pub(crate) const DONE_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
 /// Safety cap on persisted finished turns inside the 24-hour window.
 pub(crate) const DONE_KEEP: usize = 200;
+/// Sidebar activity dock viewport height bounds and default (Proposal A segmented dock).
+pub(crate) const ACTIVITY_DOCK_HEIGHT_MIN: f32 = 152.;
+pub(crate) const ACTIVITY_DOCK_HEIGHT_MAX: f32 = 420.;
+pub(crate) const ACTIVITY_DOCK_HEIGHT_DEFAULT: f32 = 258.;
 
 /// A session's latest finished turn, for the activity card's Done list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +133,8 @@ pub(crate) struct Workspace {
     pub sidebar_activity_visible: bool,
     /// The activity card's Done list stays folded until it is opened.
     pub sidebar_done_open: bool,
+    /// User-resizable height of the activity card's scrollable viewport.
+    pub activity_dock_height: f32,
     /// Finished turns for the activity card's Done list, newest first.
     pub recent_done: Vec<DoneTurn>,
     /// Unix milliseconds when the user last cleared the Done list; backfilled
@@ -367,6 +373,7 @@ impl Default for Workspace {
             sidebar_inbox_visible: true,
             sidebar_activity_visible: true,
             sidebar_done_open: false,
+            activity_dock_height: ACTIVITY_DOCK_HEIGHT_DEFAULT,
             recent_done: Vec::new(),
             done_cleared_at: 0,
             right_panel_open: false,
@@ -615,6 +622,10 @@ impl Workspace {
             state.open(*id);
         }
         state.sidebar_width = state.sidebar_width.clamp(200., 560.);
+        state.activity_dock_height = state
+            .activity_dock_height
+            .clamp(ACTIVITY_DOCK_HEIGHT_MIN, ACTIVITY_DOCK_HEIGHT_MAX)
+            .round();
         state.right_panel_width = state
             .right_panel_width
             .clamp(crate::right_panel::WIDTH_MIN, crate::right_panel::WIDTH_MAX)

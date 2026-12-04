@@ -744,7 +744,12 @@ pub(crate) struct Shell {
     tab_marks: HashMap<i64, Entity<SessionMark>>,
     /// The live agents card's spinners, apart from the sidebar rows' marks.
     live_marks: HashMap<i64, Entity<SessionMark>>,
-    live_agents_expanded: bool,
+    /// Active segment inside the activity dock when both Working and Done are present.
+    activity_tab: live_agents::ActivityTab,
+    /// Active drag of the activity dock's top resize handle: `(start_y, start_height)`.
+    activity_resize: Option<(Pixels, f32)>,
+    activity_working_scroll: ScrollHandle,
+    activity_done_scroll: ScrollHandle,
     /// Orchestrator leads unfolded inside the activity card's Done list.
     activity_expanded_done_leads: HashSet<i64>,
     /// Orchestrator leads explicitly folded inside the activity card's Working list.
@@ -1193,7 +1198,10 @@ impl Shell {
             session_marks: HashMap::new(),
             tab_marks: HashMap::new(),
             live_marks: HashMap::new(),
-            live_agents_expanded: false,
+            activity_tab: live_agents::ActivityTab::Working,
+            activity_resize: None,
+            activity_working_scroll: ScrollHandle::new(),
+            activity_done_scroll: ScrollHandle::new(),
             activity_expanded_done_leads: HashSet::new(),
             activity_collapsed_working_leads: HashSet::new(),
             live_tick: None,
@@ -3276,6 +3284,7 @@ impl Shell {
             || self.pane_sash.is_some()
             || self.dock_resize.is_some()
             || self.project_resize.is_some()
+            || self.activity_resize.is_some()
         {
             return;
         }
@@ -4336,10 +4345,12 @@ impl Shell {
             self.project_resize.take().is_some(),
             self.right_resize.take().is_some(),
             self.dock_resize.take().is_some(),
+            self.activity_resize.take().is_some(),
         ]
         .contains(&true);
         if any {
             self.persist(cx);
+            self.notify_sidebar(cx);
             cx.notify();
         }
         any
@@ -9518,6 +9529,22 @@ impl Render for Shell {
                     if event.pressed_button == Some(MouseButton::Left) {
                         let width = width + (event.position.x - start).as_f32();
                         this.drag_resize(ResizeTarget::Sidebar, width, cx);
+                    } else {
+                        this.release_resizes(cx);
+                    }
+                }
+                if let Some((start, height)) = this.activity_resize {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        let next = (height + (start - event.position.y).as_f32())
+                            .clamp(
+                                crate::workspace::ACTIVITY_DOCK_HEIGHT_MIN,
+                                crate::workspace::ACTIVITY_DOCK_HEIGHT_MAX,
+                            )
+                            .round();
+                        if (this.workspace.activity_dock_height - next).abs() > f32::EPSILON {
+                            this.workspace.activity_dock_height = next;
+                            this.notify_sidebar(cx);
+                        }
                     } else {
                         this.release_resizes(cx);
                     }
