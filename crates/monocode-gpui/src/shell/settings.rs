@@ -308,6 +308,11 @@ impl Shell {
         }
     }
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(center) = crate::accounts::get(cx) {
+            center.update(cx, |center, cx| {
+                center.cancel_editor_for_surface(crate::accounts::Surface::Settings, None, cx);
+            });
+        }
         self.settings = None;
         self.settings_events = None;
         self.settings_overlay_watch = None;
@@ -1021,6 +1026,92 @@ mod tests {
                     shell.settings.is_some(),
                     "reset restores the native default shortcut"
                 )
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn settings_escape_section_change_and_close_cancel_pending_account_editor(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(super::super::bind_keys);
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open_settings(Section::Providers, w, cx)
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let center = visual.update(|_, cx| crate::accounts::get(cx).unwrap());
+
+        // 1. Escape cancels the open Settings account editor first without closing Settings.
+        window
+            .update(visual, |_, w, cx| {
+                center.update(cx, |center, cx| {
+                    center.start_edit(
+                        Kind::Antigravity,
+                        None,
+                        crate::accounts::Surface::Settings,
+                        w,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert!(
+                    shell.settings.is_some(),
+                    "first Escape should cancel the account editor, not close Settings"
+                );
+                assert!(!center.update(cx, |center, cx| {
+                    center.cancel_editor_for_surface(crate::accounts::Surface::Settings, None, cx)
+                }));
+            })
+            .unwrap();
+
+        // 2. Switching Settings section cancels an open Settings account editor.
+        window
+            .update(visual, |shell, w, cx| {
+                center.update(cx, |center, cx| {
+                    center.start_edit(
+                        Kind::Antigravity,
+                        None,
+                        crate::accounts::Surface::Settings,
+                        w,
+                        cx,
+                    );
+                });
+                shell.select_settings(Section::General, cx);
+                assert!(!center.update(cx, |center, cx| {
+                    center.cancel_editor_for_surface(crate::accounts::Surface::Settings, None, cx)
+                }));
+            })
+            .unwrap();
+
+        // 3. Closing Settings cancels an open Settings account editor.
+        window
+            .update(visual, |shell, w, cx| {
+                shell.select_settings(Section::Providers, cx);
+                center.update(cx, |center, cx| {
+                    center.start_edit(
+                        Kind::Antigravity,
+                        None,
+                        crate::accounts::Surface::Settings,
+                        w,
+                        cx,
+                    );
+                });
+                shell.close_settings(w, cx);
+                assert!(shell.settings.is_none());
+                assert!(!center.update(cx, |center, cx| {
+                    center.cancel_editor_for_surface(crate::accounts::Surface::Settings, None, cx)
+                }));
             })
             .unwrap();
     }

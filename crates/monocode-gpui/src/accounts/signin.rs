@@ -212,6 +212,7 @@ mod tests {
                 kind: Kind::Codex,
                 profile: Profile::default(),
                 action: AuthAction::SignIn,
+                antigravity_switch: None,
                 surface: Surface::InlineSettings,
                 cancel: Arc::new(AtomicBool::new(false)),
                 complete: false,
@@ -245,6 +246,7 @@ mod tests {
                     kind: Kind::Codex,
                     profile: Profile::default(),
                     action: AuthAction::SignIn,
+                    antigravity_switch: None,
                     surface: Surface::Footer,
                     cancel: Arc::new(AtomicBool::new(false)),
                     complete: false,
@@ -304,6 +306,7 @@ mod tests {
             kind: Kind::Claude,
             profile: Profile::default(),
             action: AuthAction::SignIn,
+            antigravity_switch: None,
             surface: Surface::Footer,
             cancel: Arc::new(AtomicBool::new(false)),
             complete,
@@ -331,5 +334,56 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(6));
         cx.run_until_parked();
         view.update(cx, |accounts, _| assert!(accounts.signin.is_some()));
+    }
+
+    #[gpui::test]
+    fn antigravity_switch_modal_renders_and_cancels_on_app_reactivation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Accounts::new(PathBuf::from("/fixture"), Book::default(), store, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |accounts, _, cx| {
+                accounts.working = true;
+                accounts.signin = Some(SignIn {
+                    kind: Kind::Antigravity,
+                    profile: Profile::default(),
+                    action: AuthAction::SignIn,
+                    antigravity_switch: Some(
+                        accounts::antigravity::AntigravityOAuthKind::Business,
+                    ),
+                    surface: Surface::Settings,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    complete: false,
+                    error: None,
+                    adding: None,
+                    started: std::time::Instant::now() - std::time::Duration::from_secs(30),
+                });
+                assert!(accounts.has_modal_auth());
+                cx.notify();
+            })
+            .unwrap();
+        cx.refresh().unwrap();
+        window
+            .update(cx, |accounts, _, cx| {
+                accounts.app_reactivated(cx);
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(6));
+        cx.run_until_parked();
+        window
+            .update(cx, |accounts, _, _| {
+                assert!(accounts.signin.is_none());
+                assert!(!accounts.working);
+            })
+            .unwrap();
     }
 }

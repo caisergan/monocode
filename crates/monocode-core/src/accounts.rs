@@ -1,4 +1,5 @@
 //! Provider-owned sign-ins. Metadata never contains credentials.
+pub mod antigravity;
 mod desktop;
 mod identity;
 pub(crate) use desktop::DesktopOverrides;
@@ -32,7 +33,7 @@ pub fn set_claude_entrypoint(on: bool) {
 pub fn claude_entrypoint() -> bool {
     CLAUDE_ENTRYPOINT.load(std::sync::atomic::Ordering::Relaxed)
 }
-pub const PROVIDERS: [Kind; 3] = [Kind::Claude, Kind::Codex, Kind::Devin];
+pub const PROVIDERS: [Kind; 4] = [Kind::Claude, Kind::Codex, Kind::Devin, Kind::Antigravity];
 fn default_id() -> String {
     DEFAULT.into()
 }
@@ -119,6 +120,55 @@ impl Profile {
         let Some(dir) = self.directory(kind)? else {
             return Ok(());
         };
+        if kind == Kind::Antigravity {
+            let config = antigravity::load_profile(self)?.ok_or_else(|| {
+                "Antigravity profile is not configured. Configure Google Cloud ADC or a Gemini API key in Providers settings.".to_string()
+            })?;
+            match config {
+                antigravity::AntigravityProfileConfig::Adc {
+                    credentials_path,
+                    quota_project,
+                    location,
+                } => {
+                    let project = quota_project.or_else(|| {
+                        antigravity::adc_quota_project_from_file(Path::new(&credentials_path))
+                    });
+                    command
+                        .env("AGY_ADC_AUTH", "true")
+                        .env("GOOGLE_APPLICATION_CREDENTIALS", &credentials_path)
+                        .env(
+                            "GOOGLE_CLOUD_LOCATION",
+                            location.as_deref().unwrap_or("global"),
+                        )
+                        .env_remove("GEMINI_API_KEY")
+                        .env_remove("GOOGLE_GEMINI_BASE_URL");
+                    if let Some(project) = project {
+                        command
+                            .env("GOOGLE_CLOUD_QUOTA_PROJECT", &project)
+                            .env("GOOGLE_CLOUD_PROJECT", &project);
+                    } else {
+                        command
+                            .env_remove("GOOGLE_CLOUD_QUOTA_PROJECT")
+                            .env_remove("GOOGLE_CLOUD_PROJECT");
+                    }
+                }
+                antigravity::AntigravityProfileConfig::GeminiApiKey { base_url } => {
+                    command
+                        .env_remove("AGY_ADC_AUTH")
+                        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+                        .env_remove("GOOGLE_CLOUD_QUOTA_PROJECT")
+                        .env_remove("GOOGLE_CLOUD_PROJECT")
+                        .env_remove("GOOGLE_CLOUD_LOCATION")
+                        .env_remove("GEMINI_API_KEY");
+                    if let Some(url) = base_url {
+                        command.env("GOOGLE_GEMINI_BASE_URL", url);
+                    } else {
+                        command.env_remove("GOOGLE_GEMINI_BASE_URL");
+                    }
+                }
+            }
+            return Ok(());
+        }
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Could not create the account directory: {e}"))?;
         #[cfg(unix)]
@@ -161,6 +211,9 @@ impl Profile {
         if kind == Kind::Claude {
             crate::usage::claude::delete_keychain(&dir)?;
         }
+        if kind == Kind::Antigravity {
+            antigravity::delete_profile_secret(&dir)?;
+        }
         match std::fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.to_string()),
@@ -178,7 +231,13 @@ pub fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 pub fn supports_profiles(kind: Kind) -> bool {
-    matches!(kind, Kind::Codex | Kind::Claude)
+    matches!(kind, Kind::Codex | Kind::Claude | Kind::Antigravity)
+}
+pub fn supports_auth(kind: Kind, profile: &Profile, action: AuthAction) -> bool {
+    match kind {
+        Kind::Antigravity => profile.id == DEFAULT,
+        _ => login::arguments(kind, action).is_some(),
+    }
 }
 pub fn supports_accounts(kind: Kind) -> bool {
     PROVIDERS.contains(&kind)

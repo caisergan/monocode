@@ -25,20 +25,447 @@ fn account_button(
 }
 
 impl Accounts {
+    fn antigravity_editor(&self, editor: &Editor, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ag) = &editor.antigravity else {
+            return div().into_any_element();
+        };
+        let adding = editor.id.is_none();
+        let footer = editor.surface == Surface::Footer;
+        let gcloud_running = ag.gcloud_cancel.is_some();
+        let busy = self.working || gcloud_running || ag.loading_profile;
+        let submit_disabled = busy || editor.input.read(cx).content.trim().is_empty();
+        let field_label = |text: &'static str| {
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(content(0.55))
+                .child(text)
+        };
+        let field_box = |input: Entity<Input>, disabled: bool| {
+            div()
+                .h_8()
+                .w_full()
+                .min_w_0()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded_lg()
+                .bg(content(0.04))
+                .border_1()
+                .border_color(content(0.1))
+                .text_size(px(11.))
+                .when(disabled, |d| d.opacity(0.55))
+                .child(input)
+        };
+        let mode_pill = |id: &'static str,
+                         text: &'static str,
+                         target: AntigravityEditorMode,
+                         cx: &mut Context<Self>| {
+            let selected = ag.mode == target;
+            div()
+                .id(id)
+                .role(Role::RadioButton)
+                .aria_label(text)
+                .aria_selected(selected)
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .rounded(px(5.))
+                .px(px(10.))
+                .py(px(4.))
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .when(busy, |d| d.opacity(0.5))
+                .when(!busy, |d| d.cursor_pointer())
+                .map(|d| {
+                    if selected {
+                        d.bg(content(0.12))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(content(1.))
+                    } else {
+                        d.text_color(content(0.55))
+                            .when(!busy, |d| d.hover(|s| s.text_color(content(1.))))
+                    }
+                })
+                .child(text)
+                .when(!busy, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_antigravity_mode(target, cx);
+                    }))
+                })
+        };
+        let mode_switcher = div()
+            .id("antigravity-profile-mode")
+            .role(Role::RadioGroup)
+            .aria_label("Antigravity authentication mode")
+            .grid()
+            .grid_cols(2)
+            .gap(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(content(0.1))
+            .bg(content(0.03))
+            .p(px(2.))
+            .child(mode_pill(
+                "antigravity-mode-adc",
+                "Google Cloud ADC",
+                AntigravityEditorMode::Adc,
+                cx,
+            ))
+            .child(mode_pill(
+                "antigravity-mode-api-key",
+                "Gemini API Key",
+                AntigravityEditorMode::GeminiApiKey,
+                cx,
+            ));
+
+        let name_field = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(field_label("Account name"))
+            .child(field_box(editor.input.clone(), busy));
+
+        let mode_fields = match ag.mode {
+            AntigravityEditorMode::Adc => {
+                let gcloud_label = if gcloud_running {
+                    if footer {
+                        "Waiting…"
+                    } else {
+                        "Waiting for browser…"
+                    }
+                } else {
+                    "Sign in with gcloud"
+                };
+                let gcloud_button = secondary_button(
+                    "antigravity-gcloud-signin",
+                    if gcloud_running {
+                        "Waiting for browser…"
+                    } else {
+                        "Sign in with gcloud"
+                    },
+                    false,
+                    busy,
+                )
+                .h(if footer { px(26.) } else { px(32.) })
+                .px(if footer { px(8.) } else { px(10.) })
+                .py_0()
+                .text_size(px(11.))
+                .when(gcloud_running, |d| {
+                    d.child(crate::pulse::looping(
+                        "antigravity-gcloud-spinner",
+                        std::time::Duration::from_secs(1),
+                        crate::pulse::Rate::Smooth,
+                        move |delta| {
+                            icon("refresh-cw", 12.).with_transformation(
+                                gpui::Transformation::rotate(gpui::percentage(delta)),
+                            )
+                        },
+                    ))
+                })
+                .child(gcloud_label)
+                .when(!busy, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| this.start_gcloud_adc(cx)))
+                });
+                let gcloud_cancel = gcloud_running.then(|| {
+                    secondary_button(
+                        "antigravity-gcloud-cancel",
+                        "Cancel gcloud sign-in",
+                        false,
+                        false,
+                    )
+                    .h(if footer { px(26.) } else { px(32.) })
+                    .px(px(8.))
+                    .py_0()
+                    .text_size(px(11.))
+                    .child("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_gcloud_adc(cx)))
+                });
+                let credentials_section = if footer {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(field_label("ADC credentials JSON").min_w_0().truncate())
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(gcloud_button)
+                                        .children(gcloud_cancel),
+                                ),
+                        )
+                        .child(field_box(ag.adc_path.clone(), busy))
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(field_label("ADC credentials JSON"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(field_box(
+                                    ag.adc_path.clone(),
+                                    busy,
+                                )))
+                                .child(gcloud_button)
+                                .children(gcloud_cancel),
+                        )
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(credentials_section)
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(field_label("Quota project"))
+                                    .child(field_box(ag.adc_project.clone(), busy)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(field_label("Location"))
+                                    .child(field_box(ag.adc_location.clone(), busy)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(14.))
+                            .text_color(content(0.4))
+                            .child("Isolated per session via AGY_ADC_AUTH."),
+                    )
+            }
+            AntigravityEditorMode::GeminiApiKey => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(field_label("Gemini API key"))
+                        .child(field_box(ag.api_key.clone(), busy)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(field_label("Base URL"))
+                        .child(field_box(ag.base_url.clone(), busy)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .line_height(px(14.))
+                        .text_color(content(0.4))
+                        .child("Stored in your OS keyring, never written to profile.json."),
+                ),
+        };
+
+        let error_view = self.error.as_ref().map(|error| {
+            div()
+                .id("antigravity-editor-error")
+                .role(Role::Alert)
+                .text_size(px(10.))
+                .line_height(px(16.))
+                .text_color(gpui::rgb(0xf87171))
+                .child(error.clone())
+        });
+
+        if footer {
+            let back = cx.listener(|this, _: &(), window, cx| {
+                if !this.working {
+                    this.cancel_editor(Some(window), cx);
+                }
+            });
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(back_header(
+                    "cancel-account-edit",
+                    "Back to accounts",
+                    "Add Antigravity account".into(),
+                    move |window, cx| back(&(), window, cx),
+                ))
+                .child(
+                    div()
+                        .px_1()
+                        .text_size(px(10.))
+                        .line_height(px(15.))
+                        .text_color(content(0.4))
+                        .child("Configure an isolated Google Cloud ADC or Gemini API key profile."),
+                )
+                .child(mode_switcher)
+                .child(name_field)
+                .child(mode_fields)
+                .child(
+                    primary_button("save-account-edit", "Add account", submit_disabled)
+                        .mt_1()
+                        .h_8()
+                        .w_full()
+                        .rounded_lg()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .when(self.working, |d| {
+                            d.child(crate::pulse::looping(
+                                "footer-account-spinner",
+                                std::time::Duration::from_secs(1),
+                                crate::pulse::Rate::Smooth,
+                                move |delta| {
+                                    icon("refresh-cw", 14.).with_transformation(
+                                        gpui::Transformation::rotate(gpui::percentage(delta)),
+                                    )
+                                },
+                            ))
+                        })
+                        .child(if self.working {
+                            "Saving…"
+                        } else {
+                            "Add account"
+                        })
+                        .when(!submit_disabled, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| this.submit_editor(cx)))
+                        }),
+                )
+                .children(error_view)
+                .into_any_element();
+        }
+
+        div()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(content(0.05))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(content(0.9))
+                            .child(if adding {
+                                "Add Antigravity profile"
+                            } else {
+                                "Edit Antigravity profile"
+                            }),
+                    )
+                    .child(mode_switcher),
+            )
+            .child(name_field)
+            .child(mode_fields)
+            .children(error_view)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        secondary_button("cancel-account-edit", "Cancel", false, self.working)
+                            .h_7()
+                            .px(px(10.))
+                            .py_0()
+                            .text_size(px(11.))
+                            .child("Cancel")
+                            .when(!self.working, |d| {
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_editor(Some(window), cx);
+                                }))
+                            }),
+                    )
+                    .child(
+                        primary_button(
+                            "save-account-edit",
+                            if adding {
+                                "Add profile"
+                            } else {
+                                "Save profile"
+                            },
+                            submit_disabled,
+                        )
+                        .h_7()
+                        .px(px(12.))
+                        .py_0()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .when(self.working, |d| {
+                            d.child(crate::pulse::looping(
+                                "account-editor-spinner",
+                                std::time::Duration::from_secs(1),
+                                crate::pulse::Rate::Smooth,
+                                move |delta| {
+                                    icon("refresh-cw", 12.).with_transformation(
+                                        gpui::Transformation::rotate(gpui::percentage(delta)),
+                                    )
+                                },
+                            ))
+                        })
+                        .child(if self.working {
+                            "Saving…"
+                        } else if adding {
+                            "Add profile"
+                        } else {
+                            "Save"
+                        })
+                        .when(!submit_disabled, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| this.submit_editor(cx)))
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn editor_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = &self.editor else {
             return div().into_any_element();
         };
+        if editor.antigravity.is_some() {
+            return self.antigravity_editor(editor, cx);
+        }
         if editor.surface == Surface::Footer {
             let back = cx.listener(|this, _: &(), window, cx| {
-                if this.working {
-                    this.cancel_auth(cx);
-                }
-                if let Some(focus) = this.editor.take().and_then(|e| e.previous_focus) {
-                    window.focus(&focus, cx);
-                }
-                this.error = None;
-                cx.notify();
+                this.cancel_editor(Some(window), cx);
             });
             return div()
                 .child(back_header(
@@ -165,17 +592,7 @@ impl Accounts {
                             .text_color(content(0.45))
                             .child("Cancel")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if this.working {
-                                    this.cancel_auth(cx);
-                                }
-                                if let Some(focus) =
-                                    this.editor.take().and_then(|e| e.previous_focus)
-                                {
-                                    window.focus(&focus, cx);
-                                }
-                                this.error = None;
-                                this.signin = None;
-                                cx.notify();
+                                this.cancel_editor(Some(window), cx);
                             })),
                     )
                     .child(
@@ -325,13 +742,34 @@ impl Accounts {
                 let org = identity
                     .and_then(|i| i.organization.as_ref().or(i.plan.as_ref()))
                     .cloned();
+                let show_switch = kind == Kind::Antigravity && account.is_default();
                 let mut controls = div()
-                    .w(px(96.))
+                    .when(!show_switch, |d| d.w(px(96.)))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_end()
                     .gap_1();
+                if show_switch {
+                    controls = controls.child(
+                        secondary_button(
+                            "switch-default-antigravity",
+                            "Switch Antigravity Google account",
+                            false,
+                            self.working,
+                        )
+                        .h_6()
+                        .px(px(8.))
+                        .py_0()
+                        .text_size(px(11.))
+                        .child("Switch")
+                        .when(!self.working, |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| {
+                                this.prompt_switch_antigravity_account(window, cx);
+                            }))
+                        }),
+                    );
+                }
                 if account.is_default() {
                     controls = controls.child(
                         div()
@@ -341,10 +779,15 @@ impl Accounts {
                             .child("DEFAULT"),
                     );
                 }
+                let edit_verb = if kind == Kind::Antigravity && !account.is_default() {
+                    "Edit"
+                } else {
+                    "Rename"
+                };
                 controls = controls.child(
                     account_button(
                         SharedString::from(format!("rename-{id}-{}", kind.id())),
-                        SharedString::from(format!("Rename {}", account.label)),
+                        SharedString::from(format!("{edit_verb} {}", account.label)),
                         "pencil-edit-02",
                     )
                     .size_7()
@@ -462,7 +905,11 @@ impl Accounts {
                     .into_any_element(),
             );
         }
-        if let Some(error) = &self.error {
+        let inline_error = self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.antigravity.is_some() && e.surface == Surface::Settings);
+        if !inline_error && let Some(error) = &self.error {
             rows.push(
                 div()
                     .id("account-settings-error")
@@ -948,20 +1395,36 @@ impl Render for Accounts {
         let complete = signin.complete;
         let failed = signin.error.is_some();
         let action = signin.action;
+        let antigravity_switch = signin.antigravity_switch;
         let title = if complete {
-            format!(
-                "Signed {} {}",
-                if action == AuthAction::SignIn {
-                    "in to"
-                } else {
-                    "out of"
-                },
-                kind.label()
-            )
+            if antigravity_switch.is_some() {
+                "Switched Antigravity account".into()
+            } else {
+                format!(
+                    "Signed {} {}",
+                    if action == AuthAction::SignIn {
+                        "in to"
+                    } else {
+                        "out of"
+                    },
+                    kind.label()
+                )
+            }
         } else if failed {
             "Authentication required".into()
         } else {
             "Waiting for browser…".into()
+        };
+        let subtitle = if complete {
+            if antigravity_switch.is_some() {
+                "Your Default Antigravity account has been updated."
+            } else {
+                "You can retry your last message now."
+            }
+        } else if antigravity_switch.is_some() {
+            "Antigravity opens your browser to sign into a new Google account."
+        } else {
+            "The provider CLI opens its browser to complete sign-in."
         };
         let error = signin.error.clone();
         let retry_id = signin.profile.id.clone();
@@ -1036,11 +1499,7 @@ impl Render for Accounts {
                             .mt_1()
                             .text_size(px(11.))
                             .text_color(content(0.45))
-                            .child(if complete {
-                                "You can retry your last message now."
-                            } else {
-                                "The provider CLI opens its browser to complete sign-in."
-                            }),
+                            .child(subtitle),
                     )
                     .child(
                         secondary_button(
@@ -1068,11 +1527,42 @@ impl Render for Accounts {
                                 if complete {
                                     this.close_auth(window, cx);
                                 } else if failed {
-                                    this.begin_auth(kind, &retry_id, action, adding.clone(), cx);
+                                    if let Some(oauth_kind) = antigravity_switch {
+                                        this.begin_antigravity_switch(oauth_kind, cx);
+                                    } else {
+                                        this.begin_auth(
+                                            kind,
+                                            &retry_id,
+                                            action,
+                                            adding.clone(),
+                                            cx,
+                                        );
+                                    }
                                 }
                             },
                         )),
                     )
+                    .when(!complete && !failed, |d| {
+                        d.child(
+                            div()
+                                .id("provider-signin-cancel")
+                                .role(Role::Button)
+                                .aria_label("Cancel sign-in")
+                                .mt(px(8.))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(content(0.5))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(content(0.8)))
+                                .child("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_auth(window, cx);
+                                })),
+                        )
+                    })
                     .children(error.map(|error| {
                         div()
                             .id("provider-signin-error")
@@ -1090,6 +1580,9 @@ impl Render for Accounts {
 impl Accounts {
     fn close_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_auth(cx);
+        if self.editor.is_none() {
+            self.error = None;
+        }
         if let Some(focus) = self.previous_focus.take() {
             window.focus(&focus, cx);
         }
@@ -1099,10 +1592,14 @@ impl Accounts {
     /// that its browser tab was closed and would otherwise wait 10 minutes,
     /// leaving every Sign in button disabled until then.
     pub(crate) fn cancel_auth(&mut self, cx: &mut Context<Self>) {
+        let mut invalidate_antigravity_default = false;
         if let Some(signin) = self.signin.take() {
             signin.cancel.store(true, Ordering::Relaxed);
             if !signin.complete {
                 self.working = false;
+                if signin.antigravity_switch.is_some() && signin.error.is_none() {
+                    invalidate_antigravity_default = true;
+                }
                 if signin.adding.is_some() {
                     cx.background_executor()
                         .spawn(async move {
@@ -1113,11 +1610,10 @@ impl Accounts {
                 }
             }
         }
-        if let Some(editor) = &self.editor {
-            editor
-                .input
-                .update(cx, |input, _| input.set_read_only(false));
+        if invalidate_antigravity_default {
+            self.invalidate(Kind::Antigravity, accounts::DEFAULT, cx);
         }
+        self.sync_editor_read_only(cx);
         cx.notify();
     }
 }

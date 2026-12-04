@@ -324,7 +324,11 @@ impl Protocol {
         self.acp.stage = stage;
         self.acp.prompt_open = method == "session/prompt";
         self.acp.pending_method = method;
-        self.acp.pending_params = params.clone();
+        self.acp.pending_params = if stage == Stage::Authenticate {
+            Value::Null
+        } else {
+            params.clone()
+        };
         let seconds = if self.probe {
             match (self.request.kind, stage) {
                 (Kind::Devin, Stage::ThoughtProbe) => Some(5),
@@ -342,6 +346,7 @@ impl Protocol {
                 (Kind::Hermes, Stage::Initialize | Stage::Configure) => Some(60),
                 (Kind::Devin | Kind::Dsh, Stage::Initialize) => Some(20),
                 (Kind::Grok, Stage::Authenticate) => Some(15),
+                (Kind::Antigravity, Stage::Authenticate) => Some(20),
                 (Kind::Devin, Stage::Authenticate) => {
                     Some(if params["_meta"]["api_key"].is_string() {
                         20
@@ -1376,6 +1381,38 @@ impl Protocol {
                             return Err("Devin is not logged in. Run devin auth login in a terminal, then retry.".into());
                         }
                         Some(params)
+                    }
+                    Kind::Antigravity => {
+                        if self.request.settings.account.id == crate::accounts::DEFAULT {
+                            None
+                        } else {
+                            match crate::accounts::antigravity::load_profile(
+                                &self.request.settings.account,
+                            )? {
+                                Some(
+                                    crate::accounts::antigravity::AntigravityProfileConfig::GeminiApiKey {
+                                        ..
+                                    },
+                                ) => {
+                                    let key = crate::accounts::antigravity::load_api_key(
+                                        &self.request.settings.account,
+                                    )?
+                                    .filter(|k| !k.trim().is_empty())
+                                    .ok_or_else(|| {
+                                        "Gemini API key is missing for this Antigravity account. Update or recreate the account in Providers settings.".to_string()
+                                    })?;
+                                    Some(
+                                        json!({"methodId": "gemini-api-key", "_meta": {"apiKey": key}}),
+                                    )
+                                }
+                                Some(
+                                    crate::accounts::antigravity::AntigravityProfileConfig::Adc {
+                                        ..
+                                    },
+                                ) => None,
+                                None => return Err("Antigravity profile is not configured.".into()),
+                            }
+                        }
                     }
                     _ => None,
                 };
@@ -6053,5 +6090,128 @@ mod tests {
             assert_eq!(reply["id"], json!("12"));
             assert_eq!(reply["error"]["code"], -32601);
         }
+    }
+
+    #[test]
+    fn antigravity_initialize_authenticates_only_gemini_api_key_profiles() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Default profile never sends interactive OAuth authenticate (normal or probe).
+        for probe in [false, true] {
+            let mut p = protocol(Kind::Antigravity);
+            p.probe = probe;
+            let mut out = Vec::new();
+            p.acp_start(&mut out).unwrap();
+            let init = last(&mut out);
+            p.frame(json!({"id": init["id"], "result": {}}), &mut out)
+                .unwrap();
+            let next = last(&mut out);
+            assert_eq!(next["method"], "session/new", "probe={probe}");
+        }
+
+        // 2. ADC profile skips ACP authenticate (AGY_ADC_AUTH=true handles auth at launch).
+        let adc_file = root.path().join("adc.json");
+        std::fs::write(&adc_file, r#"{"type":"authorized_user"}"#).unwrap();
+        let adc_profile = crate::accounts::Profile::new("acp-adc", root.path());
+        crate::accounts::antigravity::save_profile(
+            &adc_profile,
+            &crate::accounts::antigravity::AntigravityProfileInput::Adc {
+                credentials_path: adc_file.to_string_lossy().into_owned(),
+                quota_project: None,
+                location: None,
+            },
+        )
+        .unwrap();
+        for probe in [false, true] {
+            let mut p = protocol(Kind::Antigravity);
+            p.probe = probe;
+            p.request.settings.account = adc_profile.clone();
+            let mut out = Vec::new();
+            p.acp_start(&mut out).unwrap();
+            let init = last(&mut out);
+            p.frame(json!({"id": init["id"], "result": {}}), &mut out)
+                .unwrap();
+            let next = last(&mut out);
+            assert_eq!(next["method"], "session/new", "adc probe={probe}");
+        }
+
+        // 3. GeminiApiKey profile sends authenticate with _meta.apiKey (both normal and probe),
+        //    sets a bounded deadline, does not retain the secret in pending_params, and then opens session.
+        let key_profile = crate::accounts::Profile::new("acp-key", root.path());
+        crate::accounts::antigravity::save_profile(
+            &key_profile,
+            &crate::accounts::antigravity::AntigravityProfileInput::GeminiApiKey {
+                api_key: "AIza-test-secret".into(),
+                base_url: None,
+            },
+        )
+        .unwrap();
+        for probe in [false, true] {
+            let mut p = protocol(Kind::Antigravity);
+            p.probe = probe;
+            p.request.settings.account = key_profile.clone();
+            let mut out = Vec::new();
+            p.acp_start(&mut out).unwrap();
+            let init = last(&mut out);
+            p.frame(json!({"id": init["id"], "result": {}}), &mut out)
+                .unwrap();
+            assert!(p.acp.stage == Stage::Authenticate);
+            assert!(p.acp.deadline.is_some());
+            assert_eq!(p.acp.pending_params, Value::Null);
+            let auth = last(&mut out);
+            assert_eq!(auth["method"], "authenticate");
+            assert_eq!(
+                auth["params"],
+                json!({"methodId": "gemini-api-key", "_meta": {"apiKey": "AIza-test-secret"}})
+            );
+            p.frame(json!({"id": auth["id"], "result": {}}), &mut out)
+                .unwrap();
+            let next = last(&mut out);
+            assert_eq!(next["method"], "session/new", "key probe={probe}");
+        }
+
+        // 4. Failed authenticate for GeminiApiKey fails closed (never falls back to default).
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.account = key_profile.clone();
+        let mut out = Vec::new();
+        p.acp_start(&mut out).unwrap();
+        let init = last(&mut out);
+        p.frame(json!({"id": init["id"], "result": {}}), &mut out)
+            .unwrap();
+        let auth = last(&mut out);
+        let err = p
+            .frame(
+                json!({"id": auth["id"], "error": {"code": -32000, "message": "Invalid API key"}}),
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(err.contains("Invalid API key"));
+        assert!(out.is_empty());
+
+        // 5. Missing secret in keyring fails with a clear error before opening a session.
+        let dir = key_profile.directory(Kind::Antigravity).unwrap().unwrap();
+        crate::accounts::antigravity::delete_profile_secret(&dir).unwrap();
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.account = key_profile;
+        let mut out = Vec::new();
+        p.acp_start(&mut out).unwrap();
+        let init = last(&mut out);
+        let err = p
+            .frame(json!({"id": init["id"], "result": {}}), &mut out)
+            .unwrap_err();
+        assert!(err.contains("Gemini API key is missing"));
+        assert!(out.is_empty());
+
+        // 6. Unconfigured isolated profile fails with a clear error.
+        let mut p = protocol(Kind::Antigravity);
+        p.request.settings.account = crate::accounts::Profile::new("acp-unconfigured", root.path());
+        let mut out = Vec::new();
+        p.acp_start(&mut out).unwrap();
+        let init = last(&mut out);
+        let err = p
+            .frame(json!({"id": init["id"], "result": {}}), &mut out)
+            .unwrap_err();
+        assert_eq!(err, "Antigravity profile is not configured.");
+        assert!(out.is_empty());
     }
 }

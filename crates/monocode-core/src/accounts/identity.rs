@@ -16,6 +16,7 @@ pub(super) fn read(profile: &Profile, kind: Kind) -> Option<Identity> {
     match kind {
         Kind::Claude => claude_identity(dir),
         Kind::Codex => codex_identity(dir),
+        Kind::Antigravity => antigravity_identity(profile),
         _ => None,
     }
 }
@@ -105,6 +106,46 @@ fn parse_codex_identity(auth: &Value) -> Option<Identity> {
             .map(|plan| capitalize(&plan)),
         organization,
     })
+}
+
+fn antigravity_identity(profile: &Profile) -> Option<Identity> {
+    if profile.id == super::DEFAULT {
+        return Some(Identity {
+            email: None,
+            name: None,
+            plan: Some("Google Account".into()),
+            organization: None,
+        });
+    }
+    let config = super::antigravity::load_profile(profile).ok()??;
+    match config {
+        super::antigravity::AntigravityProfileConfig::Adc {
+            credentials_path,
+            quota_project,
+            location,
+        } => {
+            let project = quota_project.or_else(|| {
+                super::antigravity::adc_quota_project_from_file(Path::new(&credentials_path))
+            });
+            let loc = location.unwrap_or_else(|| "global".into());
+            let name = match &project {
+                Some(project) => format!("{project} · {loc}"),
+                None => loc,
+            };
+            Some(Identity {
+                email: None,
+                name: Some(name),
+                plan: Some("Google Cloud ADC".into()),
+                organization: project,
+            })
+        }
+        super::antigravity::AntigravityProfileConfig::GeminiApiKey { base_url } => Some(Identity {
+            email: None,
+            name: Some(base_url.unwrap_or_else(|| "Google AI Studio".into())),
+            plan: Some("Gemini API Key".into()),
+            organization: None,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -218,6 +259,115 @@ mod tests {
         assert_eq!(
             parse_codex_identity(&json!({ "OPENAI_API_KEY": "sk-x" })),
             None
+        );
+    }
+
+    #[test]
+    fn antigravity_identity_covers_default_adc_api_key_and_unconfigured() {
+        let root = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            Profile::default().identity(Kind::Antigravity),
+            identity(None, None, Some("Google Account"), None)
+        );
+
+        let unconfigured = Profile::new("empty-agy", root.path());
+        assert_eq!(unconfigured.identity(Kind::Antigravity), None);
+
+        let adc_file = root.path().join("adc.json");
+        std::fs::write(
+            &adc_file,
+            r#"{"type":"authorized_user","quota_project_id":"file-proj"}"#,
+        )
+        .unwrap();
+        let adc_explicit = Profile::new("adc-explicit", root.path());
+        super::super::antigravity::save_profile(
+            &adc_explicit,
+            &super::super::antigravity::AntigravityProfileInput::Adc {
+                credentials_path: adc_file.to_string_lossy().into_owned(),
+                quota_project: Some("override-proj".into()),
+                location: Some("us-central1".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            adc_explicit.identity(Kind::Antigravity),
+            identity(
+                None,
+                Some("override-proj · us-central1"),
+                Some("Google Cloud ADC"),
+                Some("override-proj")
+            )
+        );
+
+        let adc_inferred = Profile::new("adc-inferred", root.path());
+        super::super::antigravity::save_profile(
+            &adc_inferred,
+            &super::super::antigravity::AntigravityProfileInput::Adc {
+                credentials_path: adc_file.to_string_lossy().into_owned(),
+                quota_project: None,
+                location: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            adc_inferred.identity(Kind::Antigravity),
+            identity(
+                None,
+                Some("file-proj · global"),
+                Some("Google Cloud ADC"),
+                Some("file-proj")
+            )
+        );
+
+        let adc_bare_file = root.path().join("adc-bare.json");
+        std::fs::write(&adc_bare_file, r#"{"type":"authorized_user"}"#).unwrap();
+        let adc_bare = Profile::new("adc-bare", root.path());
+        super::super::antigravity::save_profile(
+            &adc_bare,
+            &super::super::antigravity::AntigravityProfileInput::Adc {
+                credentials_path: adc_bare_file.to_string_lossy().into_owned(),
+                quota_project: None,
+                location: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            adc_bare.identity(Kind::Antigravity),
+            identity(None, Some("global"), Some("Google Cloud ADC"), None)
+        );
+
+        let api_default_url = Profile::new("key-default", root.path());
+        super::super::antigravity::save_profile(
+            &api_default_url,
+            &super::super::antigravity::AntigravityProfileInput::GeminiApiKey {
+                api_key: "secret".into(),
+                base_url: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            api_default_url.identity(Kind::Antigravity),
+            identity(None, Some("Google AI Studio"), Some("Gemini API Key"), None)
+        );
+
+        let api_custom_url = Profile::new("key-custom", root.path());
+        super::super::antigravity::save_profile(
+            &api_custom_url,
+            &super::super::antigravity::AntigravityProfileInput::GeminiApiKey {
+                api_key: "secret".into(),
+                base_url: Some("https://proxy.example.test".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            api_custom_url.identity(Kind::Antigravity),
+            identity(
+                None,
+                Some("https://proxy.example.test"),
+                Some("Gemini API Key"),
+                None
+            )
         );
     }
 }

@@ -3351,7 +3351,7 @@ impl Shell {
         };
         let hidden = hidden_providers(&self.workspace.preferences, &cwd);
         let center = crate::accounts::get(cx).map(|c| c.read(cx));
-        let account_kinds = [Kind::Claude, Kind::Codex];
+        let account_kinds = [Kind::Claude, Kind::Codex, Kind::Antigravity];
         let accounts: Vec<Value> = center
             .map(|center| {
                 account_kinds

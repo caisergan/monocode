@@ -6,14 +6,43 @@ use super::{FetchError, Snapshot, Window, WindowGroup, now_ms, timestamp};
 use crate::provider::Kind;
 use serde_json::Value;
 
-pub(super) fn fetch() -> Result<Snapshot, FetchError> {
+pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, FetchError> {
+    if profile.id != crate::accounts::DEFAULT {
+        match crate::accounts::antigravity::load_profile(profile) {
+            Ok(Some(
+                crate::accounts::antigravity::AntigravityProfileConfig::GeminiApiKey { .. },
+            )) => {
+                return Err(FetchError::unavailable(
+                    "Gemini API key profiles bill through Google AI Studio.",
+                ));
+            }
+            Ok(None) => {
+                return Err(FetchError::unavailable(
+                    "Antigravity profile is not configured.",
+                ));
+            }
+            Err(error) => return Err(FetchError::failed(error)),
+            Ok(Some(crate::accounts::antigravity::AntigravityProfileConfig::Adc { .. })) => {}
+        }
+    }
+    if crate::provider::resolve(Kind::Antigravity).is_none() {
+        return Err(FetchError::unavailable("Antigravity CLI not found"));
+    }
     let output = crate::accounts::login::cli_output(
         Kind::Antigravity,
         &["-p", "/usage", "--output-format", "json"],
-        &Default::default(),
+        profile,
     )
-    .map_err(FetchError::unavailable)?;
+    .map_err(map_cli_error)?;
     parse(&output)
+}
+
+fn map_cli_error(error: String) -> FetchError {
+    if error.to_ascii_lowercase().contains("cli not found") {
+        FetchError::unavailable(error)
+    } else {
+        FetchError::failed(error)
+    }
 }
 
 fn parse(output: &str) -> Result<Snapshot, FetchError> {
@@ -133,5 +162,171 @@ mod tests {
         let error = parse(r#"{"response":"","command":{"data":{"groups":[]}}}"#).unwrap_err();
         assert!(error.unavailable);
         assert!(!parse("").unwrap_err().unavailable);
+    }
+
+    #[test]
+    fn api_key_and_unconfigured_profiles_skip_cli_and_report_unavailable() {
+        let _lock = crate::accounts::antigravity::lock_antigravity_binary_test();
+        let root = tempfile::tempdir().unwrap();
+
+        let api_profile = crate::accounts::Profile::new("usage-key", root.path());
+        crate::accounts::antigravity::save_profile(
+            &api_profile,
+            &crate::accounts::antigravity::AntigravityProfileInput::GeminiApiKey {
+                api_key: "test-key".into(),
+                base_url: None,
+            },
+        )
+        .unwrap();
+        let err = fetch_for(&api_profile).unwrap_err();
+        assert!(err.unavailable);
+        assert_eq!(
+            err.message,
+            "Gemini API key profiles bill through Google AI Studio."
+        );
+
+        let unconfigured = crate::accounts::Profile::new("usage-empty", root.path());
+        let err = fetch_for(&unconfigured).unwrap_err();
+        assert!(err.unavailable);
+        assert_eq!(err.message, "Antigravity profile is not configured.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adc_profile_forwards_adc_environment_to_agy_usage_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::accounts::antigravity::lock_antigravity_binary_test();
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(v) = &self.1 {
+                        std::env::set_var(self.0, v);
+                    } else {
+                        std::env::remove_var(self.0);
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let adc_file = dir.path().join("adc.json");
+        std::fs::write(
+            &adc_file,
+            r#"{"type":"authorized_user","quota_project_id":"usage-proj"}"#,
+        )
+        .unwrap();
+        let profile = crate::accounts::Profile::new("usage-adc", dir.path());
+        crate::accounts::antigravity::save_profile(
+            &profile,
+            &crate::accounts::antigravity::AntigravityProfileInput::Adc {
+                credentials_path: adc_file.to_string_lossy().into_owned(),
+                quota_project: None,
+                location: Some("us-east1".into()),
+            },
+        )
+        .unwrap();
+
+        let fake_agy = dir.path().join("agy");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:] == ['-p', '/usage', '--output-format', 'json']
+assert os.environ.get('AGY_ADC_AUTH') == 'true'
+assert os.environ.get('GOOGLE_APPLICATION_CREDENTIALS') == {:?}
+assert os.environ.get('GOOGLE_CLOUD_QUOTA_PROJECT') == 'usage-proj'
+assert os.environ.get('GOOGLE_CLOUD_PROJECT') == 'usage-proj'
+assert os.environ.get('GOOGLE_CLOUD_LOCATION') == 'us-east1'
+assert 'GEMINI_API_KEY' not in os.environ
+print(json.dumps({{
+    'command': {{
+        'name': 'usage',
+        'data': {{
+            'groups': [{{
+                'name': 'Gemini Models',
+                'buckets': [{{'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': 0.75, 'reset_time': '2026-12-04T15:04:49Z'}}]
+            }}]
+        }}
+    }}
+}}))
+"#,
+                adc_file.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _guard = EnvGuard(
+            "MONOCODE_ANTIGRAVITY_BINARY",
+            std::env::var_os("MONOCODE_ANTIGRAVITY_BINARY"),
+        );
+        unsafe {
+            std::env::set_var("MONOCODE_ANTIGRAVITY_BINARY", &fake_agy);
+        }
+
+        let snapshot = fetch_for(&profile).unwrap();
+        assert_eq!(snapshot.windows.len(), 1);
+        assert_eq!(snapshot.windows[0].minutes, 300);
+        assert!((snapshot.windows[0].used_percent - 25.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cli_errors_map_timeouts_and_exec_failures_to_failed_not_unavailable() {
+        let missing = map_cli_error("Antigravity CLI not found".into());
+        assert!(missing.unavailable);
+        assert_eq!(missing.message, "Antigravity CLI not found");
+
+        for transient in [
+            "Provider request timed out",
+            "Provider output exceeded its limit",
+            "Permission denied (os error 13)",
+        ] {
+            let err = map_cli_error(transient.into());
+            assert!(
+                !err.unavailable,
+                "expected `{transient}` to map to FetchError::failed"
+            );
+            assert_eq!(err.message, transient);
+        }
+
+        let _lock = crate::accounts::antigravity::lock_antigravity_binary_test();
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(v) = &self.1 {
+                        std::env::set_var(self.0, v);
+                    } else {
+                        std::env::remove_var(self.0);
+                    }
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let adc_file = dir.path().join("adc.json");
+        std::fs::write(&adc_file, r#"{"type":"authorized_user"}"#).unwrap();
+        let profile = crate::accounts::Profile::new("usage-adc-spawn-err", dir.path());
+        crate::accounts::antigravity::save_profile(
+            &profile,
+            &crate::accounts::antigravity::AntigravityProfileInput::Adc {
+                credentials_path: adc_file.to_string_lossy().into_owned(),
+                quota_project: None,
+                location: None,
+            },
+        )
+        .unwrap();
+        // Point MONOCODE_ANTIGRAVITY_BINARY to a non-executable directory so spawn fails.
+        let _guard = EnvGuard(
+            "MONOCODE_ANTIGRAVITY_BINARY",
+            std::env::var_os("MONOCODE_ANTIGRAVITY_BINARY"),
+        );
+        unsafe {
+            std::env::set_var("MONOCODE_ANTIGRAVITY_BINARY", dir.path());
+        }
+        let err = fetch_for(&profile).unwrap_err();
+        assert!(!err.unavailable);
     }
 }

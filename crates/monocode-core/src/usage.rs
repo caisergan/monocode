@@ -170,7 +170,7 @@ fn fetch_unordered(
         return fetch_hermes(model);
     }
     if kind == Kind::Antigravity {
-        return antigravity::fetch();
+        return antigravity::fetch_for(profile);
     }
     if !kind.subscription_usage() {
         return Err(FetchError::unavailable(format!(
