@@ -816,7 +816,7 @@ impl Accounts {
                     );
                 }
                 let row = div()
-                    .h_12()
+                    .min_h_12()
                     .border_b_1()
                     .border_color(content(0.05))
                     .px_4()
@@ -929,53 +929,82 @@ impl Accounts {
         let Some(snapshot) = self.usage.get(&key).and_then(|s| s.snapshot.as_ref()) else {
             return div().into_any_element();
         };
+        let now = usage::now_ms();
+        let window_bar = |w: &usage::Window| {
+            let used = if w.resets_at.is_some_and(|at| at <= now) {
+                0.
+            } else {
+                w.used_percent.clamp(0., 100.)
+            };
+            let percent = if self.show_remaining {
+                100. - used
+            } else {
+                used
+            };
+            div()
+                .w(px(64.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_size(px(9.))
+                        .text_color(content(0.4))
+                        .child(w.label())
+                        .child(format!("{percent:.0}%")),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .h(px(3.))
+                        .overflow_hidden()
+                        .rounded_full()
+                        .bg(content(0.08))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(64. * percent as f32 / 100.))
+                                .rounded_full()
+                                .bg(if used >= 100. {
+                                    gpui::rgb(0xf87171).into()
+                                } else if used >= 80. {
+                                    gpui::rgb(0xfbbf24).into()
+                                } else {
+                                    content(0.55)
+                                }),
+                        ),
+                )
+        };
+        if snapshot.groups.len() > 1 {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(4.))
+                .children(snapshot.groups.iter().map(|group| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(44.))
+                                .flex_shrink_0()
+                                .text_size(px(9.))
+                                .text_color(content(0.45))
+                                .truncate()
+                                .child(short_group_label(&group.name)),
+                        )
+                        .children(group.windows.iter().map(&window_bar))
+                }))
+                .into_any_element();
+        }
         div()
             .flex()
             .items_center()
+            .flex_shrink_0()
             .gap_3()
-            .children(snapshot.windows.iter().map(|w| {
-                let used = if w.resets_at.is_some_and(|at| at <= usage::now_ms()) {
-                    0.
-                } else {
-                    w.used_percent
-                };
-                let percent = if self.show_remaining {
-                    100. - used
-                } else {
-                    used
-                };
-                div()
-                    .w(px(64.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .text_size(px(9.))
-                            .text_color(content(0.4))
-                            .child(w.label())
-                            .child(format!("{percent:.0}%")),
-                    )
-                    .child(
-                        div()
-                            .mt_1()
-                            .h(px(3.))
-                            .rounded_full()
-                            .bg(content(0.08))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(px(64. * percent as f32 / 100.))
-                                    .rounded_full()
-                                    .bg(if used >= 100. {
-                                        gpui::rgb(0xf87171).into()
-                                    } else if used >= 80. {
-                                        gpui::rgb(0xfbbf24).into()
-                                    } else {
-                                        content(0.55)
-                                    }),
-                            ),
-                    )
-            }))
+            .children(snapshot.windows.iter().map(window_bar))
             .into_any_element()
     }
     /// ProviderAccountSubtitle: "Pro · email", the email blurred until clicked.
@@ -1057,10 +1086,16 @@ impl Accounts {
                 .identities
                 .get(&(kind, id.clone()))
                 .and_then(organization_tag);
-            let windows = self
+            let snapshot = self
                 .usage
                 .get(&Key::new(kind, self.profile(&id), None))
-                .and_then(|s| s.snapshot.as_ref())
+                .and_then(|s| s.snapshot.as_ref());
+            let groups = snapshot
+                .filter(|s| s.groups.len() > 1)
+                .map(|s| s.groups.clone())
+                .unwrap_or_default();
+            let windows = snapshot
+                .filter(|s| s.groups.len() <= 1)
                 .map(|s| s.windows.clone())
                 .unwrap_or_default();
             let highlighted = self
@@ -1071,6 +1106,67 @@ impl Accounts {
                 accent(if highlighted { 0.14 } else { 0.1 })
             } else {
                 content(if highlighted { 0.075 } else { 0.035 })
+            };
+            let usage_row = if !groups.is_empty() {
+                div()
+                    .mt_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .text_size(px(10.))
+                    .child(status_label(&status).min_w_0())
+                    .children(groups.iter().map(|group| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(40.))
+                                    .flex_shrink_0()
+                                    .text_size(px(9.))
+                                    .text_color(content(0.45))
+                                    .truncate()
+                                    .child(short_group_label(&group.name)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(10.))
+                                    .children(
+                                        group
+                                            .windows
+                                            .iter()
+                                            .map(|w| meter(w, now, self.show_remaining)),
+                                    ),
+                            )
+                    }))
+            } else {
+                div()
+                    .mt_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .text_size(px(10.))
+                    .child(status_label(&status).map(|d| {
+                        if windows.is_empty() {
+                            d.min_w_0()
+                        } else {
+                            d.flex_shrink_0()
+                        }
+                    }))
+                    .when(!windows.is_empty(), |d| {
+                        d.child(
+                            div().flex().flex_1().min_w_0().gap(px(10.)).children(
+                                windows.iter().map(|w| meter(w, now, self.show_remaining)),
+                            ),
+                        )
+                    })
             };
             rows = rows.child(
                 div()
@@ -1121,31 +1217,7 @@ impl Accounts {
                                             .child(org)
                                     })),
                             )
-                            .child(
-                                div()
-                                    .mt_1()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .min_w_0()
-                                    .text_size(px(10.))
-                                    .child(status_label(&status).map(|d| {
-                                        if windows.is_empty() {
-                                            d.min_w_0()
-                                        } else {
-                                            d.flex_shrink_0()
-                                        }
-                                    }))
-                                    .when(!windows.is_empty(), |d| {
-                                        d.child(
-                                            div().flex().flex_1().min_w_0().gap(px(10.)).children(
-                                                windows
-                                                    .iter()
-                                                    .map(|w| meter(w, now, self.show_remaining)),
-                                            ),
-                                        )
-                                    }),
-                            ),
+                            .child(usage_row),
                     )
                     .children(active.then(|| icon("check", 14.).text_color(accent(1.))))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1246,6 +1318,25 @@ fn back_header(
                 .font_weight(FontWeight::MEDIUM)
                 .child(title),
         )
+}
+
+/// Compact label for a quota group row (e.g. "Gemini Models" -> "Gemini",
+/// "Claude and GPT models" -> "Claude").
+pub(crate) fn short_group_label(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("gemini") {
+        return "Gemini".into();
+    }
+    if lower.contains("claude") {
+        return "Claude".into();
+    }
+    if lower.ends_with(" models") && trimmed.len() > " models".len() {
+        return trimmed[..trimmed.len() - " models".len()]
+            .trim_end()
+            .to_owned();
+    }
+    trimmed.to_owned()
 }
 
 /// identityOrganizationTag: "Jane's Organization" is a personal workspace.

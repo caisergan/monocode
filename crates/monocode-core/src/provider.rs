@@ -358,6 +358,12 @@ impl Protocol {
         let claude_settings_switch = (request.kind == Kind::Claude)
             .then(|| claude_settings::settings_switch(&request.prompt))
             .flatten();
+        let mut acp = acp::State::default();
+        acp.antigravity_tier_generation = if request.kind == Kind::Antigravity {
+            crate::accounts::antigravity::tier_generation(&request.settings.account)
+        } else {
+            0
+        };
         Self {
             request,
             initialized: false,
@@ -388,7 +394,7 @@ impl Protocol {
             approvals: HashMap::new(),
             metrics: TurnMetrics::default(),
             usage_total: 0,
-            acp: Default::default(),
+            acp,
             pi: Default::default(),
             probe: false,
             catalog_result: None,
@@ -1579,6 +1585,11 @@ fn run_operation(
             request.kind.label()
         ));
     }
+    let antigravity_tier_generation = if request.kind == Kind::Antigravity {
+        crate::accounts::antigravity::tier_generation(&request.settings.account)
+    } else {
+        0
+    };
     let mut command = Command::new(&request.binary);
     crate::scm::shell::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
@@ -1784,9 +1795,11 @@ fn run_operation(
             // any cancelled process still draining for this provider binding.
             parked::discard_session(&request);
         }
+        let mut protocol = Protocol::new(request);
+        protocol.acp.antigravity_tier_generation = antigravity_tier_generation;
         (
-            parked::Wire::spawn(&mut command, &request)?,
-            Protocol::new(request),
+            parked::Wire::spawn(&mut command, &protocol.request)?,
+            protocol,
             false,
         )
     };

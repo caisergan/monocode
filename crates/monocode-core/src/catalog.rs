@@ -717,6 +717,8 @@ fn probe_models_for(
     kind: Kind,
     account: &crate::accounts::Profile,
 ) -> Result<Vec<Model>, String> {
+    let tier_gen = (kind == Kind::Antigravity)
+        .then(|| crate::accounts::antigravity::tier_generation(account));
     let value = if kind == Kind::Fx {
         cli_json(kind, &["models", "--json"])?
     } else if kind.is_acp() || kind.is_pi() {
@@ -736,6 +738,12 @@ fn probe_models_for(
     } else if kind.is_acp() {
         let mut models = acp_models(&value);
         if kind == Kind::Antigravity {
+            if let (Some(tier_gen), Some(tier)) = (
+                tier_gen,
+                crate::accounts::antigravity::parse_acp_tier(&value),
+            ) {
+                crate::accounts::antigravity::remember_tier_if_current(account, tier_gen, &tier);
+            }
             narrow_antigravity_efforts(&mut models, &value);
         }
         if kind == Kind::Hermes {
