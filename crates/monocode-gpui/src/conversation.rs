@@ -1030,6 +1030,7 @@ impl Conversation {
                 .unwrap_or_default();
             let attachments = std::mem::take(&mut self.attachments);
             if !text.trim().is_empty() || !attachments.is_empty() {
+                self.shake_snow(cx);
                 cx.emit(mono::Submitted { text, attachments });
                 cx.notify();
             }
@@ -1083,6 +1084,7 @@ impl Conversation {
         if prompt.trim().is_empty() && self.attachments.is_empty() {
             return;
         }
+        self.shake_snow(cx);
         self.completion
             .update(cx, |completion, cx| completion.dismiss(cx));
         let mode = if self.settings.orchestrator {
@@ -3143,11 +3145,18 @@ impl Conversation {
             self.hide_snow_hovered = false;
             return None;
         }
-        if self.snow.is_none() {
+        let has_backdrop = !self.summary.has_messages && self.settings.mono.is_none();
+        let snow = self.snow.get_or_insert_with(|| {
             let seed = (self.summary.id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2026_1225;
-            self.snow = Some(cx.new(|_| crate::composer_snow::ComposerSnow::new(seed)));
+            cx.new(|cx| crate::composer_snow::ComposerSnow::new(seed, cx))
+        });
+        snow.update(cx, |snow, _| snow.set_has_backdrop(has_backdrop));
+        Some(snow.clone())
+    }
+    fn shake_snow(&mut self, cx: &mut Context<Self>) {
+        if let Some(snow) = self.snow.clone() {
+            snow.update(cx, |snow, cx| snow.shake(cx));
         }
-        self.snow.clone()
     }
     fn hide_snow_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !(self.composer_hovered || self.hide_snow_hovered) {
@@ -3224,7 +3233,7 @@ impl Conversation {
             .update(cx, |input, cx| input.selected_command(command, cx));
         let runner = self.composer_runner(cx);
         let snow = self.composer_snow(cx);
-        let snow_frost = snow.as_ref().map(|s| s.read(cx).frost_handle());
+        let snow_frost = snow.as_ref().map(|s| s.read(cx).frost_view());
         let hide_snow = snow.as_ref().and_then(|_| self.hide_snow_pill(cx));
         let beside = cx
             .try_global::<crate::settings::Preferences>()
@@ -3376,9 +3385,9 @@ impl Conversation {
                     .child(self.completion.read(cx).composer_probe())
                     .child(self.btw_home.0.probe())
                     .child(composer_surface(radius))
-                    .children(
-                        snow_frost.map(|frost| crate::composer_snow::frost_overlay(radius, frost)),
-                    )
+                    .children(snow_frost.map(|frost| {
+                        frost.cached(crate::composer_snow::ComposerSnow::frost_placement(radius))
+                    }))
                     .children(self.attachment_chips(cx))
                     .when_some(
                         self.settings
@@ -3996,6 +4005,11 @@ impl Conversation {
             ),
             _ => None,
         };
+        let snow_backdrop = self.composer_snow(cx).map(|snow| {
+            snow.read(cx)
+                .backdrop_view()
+                .cached(crate::composer_snow::ComposerSnow::backdrop_placement())
+        });
         let this = cx.entity().downgrade();
         let narrow = self.narrow;
         let docked = narrow && self.beside_pane;
@@ -4005,6 +4019,7 @@ impl Conversation {
             .flex()
             .justify_center()
             .children(canvas_fill)
+            .children(snow_backdrop)
             .child(
                 canvas(
                     move |bounds, _, cx| {

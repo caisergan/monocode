@@ -1007,7 +1007,7 @@ impl Conversation {
             || self.mono_ui.models.is_some();
         let kind = Kind::from_id(&self.summary.provider);
         let snow = self.composer_snow(cx);
-        let snow_frost = snow.as_ref().map(|s| s.read(cx).frost_handle());
+        let snow_frost = snow.as_ref().map(|s| s.read(cx).frost_view());
         let hide_snow = snow.as_ref().and_then(|_| self.hide_snow_pill(cx));
         div()
             .id("mono-composer")
@@ -1042,7 +1042,9 @@ impl Conversation {
             })
             .child(self.composer_anchor.probe())
             .child(composer_surface(radius))
-            .children(snow_frost.map(|frost| crate::composer_snow::frost_overlay(radius, frost)))
+            .children(snow_frost.map(|frost| {
+                frost.cached(crate::composer_snow::ComposerSnow::frost_placement(radius))
+            }))
             .children(self.attachment_chips(cx))
             .child(
                 div()
