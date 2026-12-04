@@ -12,23 +12,26 @@ const EMERALD: u32 = 0x34d399;
 const ROSE: u32 = 0xf87171;
 const LEAD_TINT: u32 = 0xa78bfa;
 
-// Icon sizing and alignment grid shared across all Activity card row variants.
-const TITLE_ICON_SIZE: f32 = 16.;
-const TITLE_ICON_GAP: f32 = 8.;
+// Icon sizing and alignment grid shared across all Activity card row variants
+// (Match Dock 12px scale: matches the 12px project mascots in the bottom dock).
+const TITLE_ICON_SIZE: f32 = 12.;
+const TITLE_ICON_GAP: f32 = 7.;
 const TITLE_CONTENT_INDENT: f32 = TITLE_ICON_SIZE + TITLE_ICON_GAP;
-const META_ICON_SIZE: f32 = 16.;
-const SECONDARY_LINE_HEIGHT: f32 = 16.;
-const STATUS_ICON_SIZE: f32 = 14.;
-const ORCHESTRATOR_ICON_SIZE: f32 = 14.;
-const DONE_CHECK_ICON_SIZE: f32 = 13.;
-const SUB_PROVIDER_ICON_SIZE: f32 = 14.;
-const SUB_STATUS_ICON_SIZE: f32 = 12.;
+const META_ICON_SIZE: f32 = 12.;
+const SECONDARY_LINE_HEIGHT: f32 = 14.;
+const STATUS_ICON_SIZE: f32 = 12.;
+const ORCHESTRATOR_ICON_SIZE: f32 = 12.;
+const DONE_CHECK_ICON_SIZE: f32 = 11.;
+const SUB_PROVIDER_ICON_SIZE: f32 = 12.;
+const SUB_STATUS_ICON_SIZE: f32 = 11.;
 const SUB_ROW_LINE_HEIGHT: f32 = 16.;
 const PILL_ALERT_ICON_SIZE: f32 = 11.;
-const PILL_CHEVRON_ICON_SIZE: f32 = 10.;
-/// Aligns `rail_branch_at`'s 6px vertical spine under the 16px title icon center
-/// (`px_2()` = 8px + 16/2 = 16px; `10 + 6 = 16px`).
-const TREE_RAIL_OFFSET_X: f32 = 10.;
+const PILL_CHEVRON_ICON_SIZE: f32 = 9.5;
+const CARD_PADDING_Y: f32 = 5.5;
+const ROW_META_GAP: f32 = 3.;
+/// Aligns `rail_branch_at`'s 6px vertical spine under the 12px title icon center
+/// (`px_2()` = 8px + 12/2 = 14px; `8 + 6 = 14px`).
+const TREE_RAIL_OFFSET_X: f32 = 8.;
 /// `rail_branch_at`'s horizontal arm sits at `y = 6 + offset + 8 = 14 + offset`
 /// (`tool-branch.svg` terminates at `y = 8`). Sub-agent rows render `24px` tall
 /// (`py(3.5)` rounded to 4px + `16px` line height), so `14 + (-2) = 12` centers
@@ -1500,7 +1503,7 @@ impl Shell {
             .flex_col()
             .rounded_md()
             .px_2()
-            .py_1p5()
+            .py(px(CARD_PADDING_Y))
             .when(selected, |d| d.bg(content(0.1)))
             .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
             .child(
@@ -1531,7 +1534,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(ROW_META_GAP))
                     .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
@@ -1556,7 +1559,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(ROW_META_GAP))
                     .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
@@ -2022,7 +2025,7 @@ impl Shell {
             .flex_col()
             .rounded_md()
             .px_2()
-            .py_1p5()
+            .py(px(CARD_PADDING_Y))
             .when(selected, |d| d.bg(content(0.1)))
             .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
             .child(
@@ -2092,7 +2095,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(ROW_META_GAP))
                     .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
@@ -2304,7 +2307,7 @@ impl Shell {
             .flex_col()
             .rounded_md()
             .px_2()
-            .py_1p5()
+            .py(px(CARD_PADDING_Y))
             .when(selected, |d| d.bg(content(0.1)))
             .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
             .child(
@@ -2368,7 +2371,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(ROW_META_GAP))
                     .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
@@ -2491,7 +2494,7 @@ impl Shell {
             .flex_col()
             .rounded_md()
             .px_2()
-            .py_1p5()
+            .py(px(CARD_PADDING_Y))
             .when(selected, |d| d.bg(content(0.1)))
             .when(!selected, |d| d.hover(|s| s.bg(content(0.08))))
             .child(
@@ -2534,7 +2537,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(ROW_META_GAP))
                     .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
@@ -2559,7 +2562,7 @@ impl Shell {
             )
             .child(
                 div()
-                    .mt_1()
+                    .mt(px(ROW_META_GAP))
                     .pl(px(TITLE_CONTENT_INDENT))
                     .min_w_0()
                     .flex()
@@ -2990,12 +2993,12 @@ mod tests {
         assert_eq!(
             direct_title_mark.size,
             gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
-            "direct working card title project mark renders at 16x16"
+            "direct working card title project mark renders at 12x12"
         );
         assert_eq!(
             lead_title_mark.size,
             gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
-            "orchestrator working card title project mark renders at 16x16"
+            "orchestrator working card title project mark renders at 12x12"
         );
         assert_eq!(
             lead_title_mark.left(),
@@ -3005,22 +3008,22 @@ mod tests {
         assert_eq!(
             direct_status_mark.size,
             gpui::size(px(super::STATUS_ICON_SIZE), px(super::STATUS_ICON_SIZE)),
-            "direct working card status icon renders at 14x14"
+            "direct working card status icon renders at 12x12"
         );
         assert_eq!(
             lead_status_mark.size,
             gpui::size(px(super::STATUS_ICON_SIZE), px(super::STATUS_ICON_SIZE)),
-            "orchestrator working card status icon renders at 14x14"
+            "orchestrator working card status icon renders at 12x12"
         );
         assert_eq!(
             direct_meta_mark.size,
             gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "direct working card provider icon renders at 16x16"
+            "direct working card provider icon renders at 12x12"
         );
         assert_eq!(
             lead_meta_mark.size,
             gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "orchestrator working card provider icon renders at 16x16"
+            "orchestrator working card provider icon renders at 12x12"
         );
         assert_eq!(
             lead_orch_mark.size,
@@ -3028,7 +3031,7 @@ mod tests {
                 px(super::ORCHESTRATOR_ICON_SIZE),
                 px(super::ORCHESTRATOR_ICON_SIZE)
             ),
-            "orchestrator working card share icon renders at 14x14 next to elapsed time"
+            "orchestrator working card share icon renders at 12x12 next to elapsed time"
         );
         assert!(
             lead_orch_mark.top() >= lead_meta_mark.top()
@@ -3047,12 +3050,12 @@ mod tests {
         assert_eq!(
             direct_title.left(),
             lead_title.left(),
-            "direct and orchestrator Working titles share the 24px alignment axis"
+            "direct and orchestrator Working titles share the 19px alignment axis"
         );
         assert_eq!(
             direct_title.left() - direct_card.left(),
             px(8. + super::TITLE_CONTENT_INDENT),
-            "title starts at card px_2 (8px) + 16px icon + 8px gap"
+            "title starts at card px_2 (8px) + 12px icon + 7px gap"
         );
         assert_eq!(
             direct_status_mark.left(),
@@ -3085,7 +3088,7 @@ mod tests {
         assert_eq!(
             working_sub.left() - lead_card.left(),
             px(super::TREE_RAIL_OFFSET_X + 18.),
-            "working sub-agent rail spine sits centered under the 16px project icon"
+            "working sub-agent rail spine sits centered under the 12px project icon"
         );
         assert_eq!(
             working_sub.size.height,
@@ -3147,12 +3150,12 @@ mod tests {
         assert_eq!(
             direct_done_title_mark.size,
             gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
-            "direct done card title project mark renders at 16x16"
+            "direct done card title project mark renders at 12x12"
         );
         assert_eq!(
             lead_done_title_mark.size,
             gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
-            "orchestrator done card title project mark renders at 16x16"
+            "orchestrator done card title project mark renders at 12x12"
         );
         assert_eq!(
             lead_done_title_mark.left(),
@@ -3162,12 +3165,12 @@ mod tests {
         assert_eq!(
             direct_done_meta_mark.size,
             gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "direct done card provider icon renders at 16x16"
+            "direct done card provider icon renders at 12x12"
         );
         assert_eq!(
             lead_done_meta_mark.size,
             gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "orchestrator done card provider icon renders at 16x16"
+            "orchestrator done card provider icon renders at 12x12"
         );
         assert_eq!(
             lead_done_orch_mark.size,
@@ -3175,7 +3178,7 @@ mod tests {
                 px(super::ORCHESTRATOR_ICON_SIZE),
                 px(super::ORCHESTRATOR_ICON_SIZE)
             ),
-            "orchestrator done card share icon renders at 14x14 next to age"
+            "orchestrator done card share icon renders at 12x12 next to age"
         );
         assert!(
             lead_done_orch_mark.right() < lead_done_age.left()
@@ -3186,12 +3189,12 @@ mod tests {
         assert_eq!(
             direct_done_title.left(),
             lead_done_title.left(),
-            "direct and orchestrator Done titles share the 24px alignment axis"
+            "direct and orchestrator Done titles share the 19px alignment axis"
         );
         assert_eq!(
             direct_done_title.left() - direct_done_card.left(),
             px(8. + super::TITLE_CONTENT_INDENT),
-            "done title starts at card px_2 (8px) + 16px icon + 8px gap"
+            "done title starts at card px_2 (8px) + 12px icon + 7px gap"
         );
         assert_eq!(
             direct_done_meta_mark.left(),
@@ -3214,7 +3217,7 @@ mod tests {
         assert_eq!(
             done_sub.left() - lead_done_card.left(),
             px(super::TREE_RAIL_OFFSET_X + 18.),
-            "done sub-agent rail spine sits centered under the 16px project icon"
+            "done sub-agent rail spine sits centered under the 12px project icon"
         );
         assert_eq!(
             done_sub.size.height,
@@ -3346,16 +3349,16 @@ mod tests {
             "done list stays bounded by default dock height"
         );
 
-        // Direct 2-row Done cards: py_1p5 (12px) + title row (18px) + mt_1 (4px) + meta row (16px) = 50px.
-        // Orchestrator 2-row Done cards with the 17px sub-agent pill render 51px tall.
+        // Direct 2-row Done cards: py(5.5) (11px) + title row (18px) + mt(3) (3px) + meta row (14px) = 46px.
+        // Orchestrator 2-row Done cards with the 17px sub-agent pill render 49px tall.
         for &id in direct_project_ids.iter().chain(direct_chat_ids.iter()) {
             let row = visual
                 .debug_bounds(selector(format!("done-agent-{id}")))
                 .unwrap_or_else(|| panic!("expected done card for session {id}"));
             assert_eq!(
                 row.size.height,
-                px(50.),
-                "direct done card {id} must never flex-shrink below 50px when overflowing"
+                px(46.),
+                "direct done card {id} must never flex-shrink below 46px when overflowing"
             );
         }
         for &id in &lead_ids {
@@ -3364,13 +3367,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected done orchestrator card for session {id}"));
             assert_eq!(
                 row.size.height,
-                px(51.),
-                "orchestrator done card {id} must never flex-shrink below 51px when overflowing"
+                px(49.),
+                "orchestrator done card {id} must never flex-shrink below 49px when overflowing"
             );
         }
 
         // First two items (i = 0: project, i = 1: Chats `~`) are consecutive direct cards
-        // in the Last hour bucket and must keep an exact 51px pitch (50px card + 1px gap).
+        // in the Last hour bucket and must keep an exact 47px pitch (46px card + 1px gap).
         let first_project = direct_project_ids[0];
         let first_chat = direct_chat_ids[0];
         let row1 = visual
@@ -3381,11 +3384,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             row2.top() - row1.top(),
-            px(51.),
-            "consecutive direct done cards keep exact 50px + 1px = 51px vertical pitch"
+            px(47.),
+            "consecutive direct done cards keep exact 46px + 1px = 47px vertical pitch"
         );
 
-        // Both project mascots and Chats (`~`) icons render at uniform 16x16 on Row 1 and Row 2.
+        // Both project mascots and Chats (`~`) icons render at uniform 12x12 on Row 1 and Row 2.
         let project_mark = visual
             .debug_bounds(selector(format!("done-agent-title-mark-{first_project}")))
             .unwrap();
@@ -3395,12 +3398,12 @@ mod tests {
         assert_eq!(
             project_mark.size,
             gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
-            "project done card leading icon renders at 16x16"
+            "project done card leading icon renders at 12x12"
         );
         assert_eq!(
             project_meta.size,
             gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "project done card provider icon renders at 16x16"
+            "project done card provider icon renders at 12x12"
         );
 
         let chat_mark = visual
@@ -3412,12 +3415,12 @@ mod tests {
         assert_eq!(
             chat_mark.size,
             gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
-            "Chats (~) done card leading icon renders at 16x16"
+            "Chats (~) done card leading icon renders at 12x12"
         );
         assert_eq!(
             chat_meta.size,
             gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "Chats (~) done card provider icon renders at 16x16"
+            "Chats (~) done card provider icon renders at 12x12"
         );
     }
 
@@ -3467,7 +3470,8 @@ mod tests {
             "Done does not stack underneath Working in the segmented dock"
         );
         // All 5 working sessions mount directly for continuous scrolling (no 4-item cap)
-        // and keep their full 3-row 70px height without flex-shrink squishing.
+        // and keep their full 3-row 63px height (py 5.5 + 18 + 3 + 14 + 3 + 14 + py 5.5)
+        // without flex-shrink squishing.
         let first_working = visual
             .debug_bounds(selector(format!("live-agent-{working_a}")))
             .unwrap();
@@ -3476,13 +3480,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             first_working.size.height,
-            px(70.),
-            "working card keeps its full 3-row 70px height when overflowing"
+            px(63.),
+            "working card keeps its full 3-row 63px height when overflowing"
         );
         assert_eq!(
             fifth_working.size.height,
-            px(70.),
-            "fifth working agent renders at full 70px height in the scrollable list without a more button"
+            px(63.),
+            "fifth working agent renders at full 63px height in the scrollable list without a more button"
         );
 
         // Switch to Done segment inside the same slot.
