@@ -107,6 +107,9 @@ pub(super) struct State {
     /// without OS terminal sandbox), so later `FullAccess` turns on the same
     /// live process skip the failing `"auto"` probe and select the fallback.
     antigravity_auto_unavailable: bool,
+    /// `TierCache` generation captured before launching Antigravity ACP so a
+    /// stale session cannot re-populate a tier after invalidation.
+    pub(super) antigravity_tier_generation: u64,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), String> {
@@ -1449,8 +1452,9 @@ impl Protocol {
                     .into();
                 if self.request.kind == Kind::Antigravity {
                     if let Some(tier) = crate::accounts::antigravity::parse_acp_tier(result) {
-                        crate::accounts::antigravity::remember_tier(
+                        crate::accounts::antigravity::remember_tier_if_current(
                             &self.request.settings.account,
+                            self.acp.antigravity_tier_generation,
                             &tier,
                         );
                     }
@@ -6244,9 +6248,18 @@ mod tests {
             (true, "Gemini Enterprise", "gemini-enterprise-tier"),
         ] {
             crate::accounts::antigravity::invalidate_tier(&adc_profile);
-            let mut p = protocol(Kind::Antigravity);
+            let mut settings = Settings::default();
+            settings.account = adc_profile.clone();
+            let mut p = Protocol::new(Request {
+                kind: Kind::Antigravity,
+                binary: "unused".into(),
+                cwd: "/tmp".into(),
+                prompt: "Hello".into(),
+                provider_id: None,
+                model: None,
+                settings,
+            });
             p.probe = probe;
-            p.request.settings.account = adc_profile.clone();
             let mut out = Vec::new();
             p.acp_start(&mut out).unwrap();
             let init = last(&mut out);
@@ -6280,5 +6293,65 @@ mod tests {
             );
         }
         crate::accounts::antigravity::invalidate_tier(&adc_profile);
+    }
+
+    #[test]
+    fn stale_antigravity_protocol_does_not_repopulate_tier_after_invalidation() {
+        let root = tempfile::tempdir().unwrap();
+        let adc_file = root.path().join("adc.json");
+        std::fs::write(&adc_file, r#"{"type":"authorized_user"}"#).unwrap();
+        let adc_profile = crate::accounts::Profile::new("acp-tier-stale", root.path());
+        crate::accounts::antigravity::save_profile(
+            &adc_profile,
+            &crate::accounts::antigravity::AntigravityProfileInput::Adc {
+                credentials_path: adc_file.to_string_lossy().into_owned(),
+                quota_project: None,
+                location: None,
+            },
+        )
+        .unwrap();
+
+        let mut settings = Settings::default();
+        settings.account = adc_profile.clone();
+        let mut p = Protocol::new(Request {
+            kind: Kind::Antigravity,
+            binary: "unused".into(),
+            cwd: "/tmp".into(),
+            prompt: "Hello".into(),
+            provider_id: None,
+            model: None,
+            settings,
+        });
+        let mut out = Vec::new();
+        p.acp_start(&mut out).unwrap();
+        let init = last(&mut out);
+        p.frame(json!({"id": init["id"], "result": {}}), &mut out)
+            .unwrap();
+        let new_req = last(&mut out);
+        assert_eq!(new_req["method"], "session/new");
+
+        // Account is invalidated while `session/new` is still in flight.
+        crate::accounts::antigravity::invalidate_tier(&adc_profile);
+
+        p.frame(
+            json!({
+                "id": new_req["id"],
+                "result": {
+                    "sessionId": "agy-stale-sess",
+                    "_meta": {
+                        "antigravity": {
+                            "tier": {
+                                "name": "Stale Ultra",
+                                "id": "g1-ultra-tier",
+                                "upgradeUri": ""
+                            }
+                        }
+                    }
+                }
+            }),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(crate::accounts::antigravity::cached_tier(&adc_profile), None);
     }
 }

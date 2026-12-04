@@ -943,6 +943,7 @@ impl Accounts {
             };
             div()
                 .w(px(64.))
+                .flex_shrink_0()
                 .child(
                     div()
                         .flex()
@@ -956,6 +957,7 @@ impl Accounts {
                     div()
                         .mt_1()
                         .h(px(3.))
+                        .overflow_hidden()
                         .rounded_full()
                         .bg(content(0.08))
                         .child(
@@ -977,6 +979,7 @@ impl Accounts {
             return div()
                 .flex()
                 .flex_col()
+                .flex_shrink_0()
                 .gap(px(4.))
                 .children(snapshot.groups.iter().map(|group| {
                     div()
@@ -999,6 +1002,7 @@ impl Accounts {
         div()
             .flex()
             .items_center()
+            .flex_shrink_0()
             .gap_3()
             .children(snapshot.windows.iter().map(window_bar))
             .into_any_element()

@@ -3071,6 +3071,17 @@ for line in sys.stdin:
             let key = (Kind::Antigravity, accounts::DEFAULT.to_owned());
             let adc = accounts.book.add(Kind::Antigravity, "Work ADC").unwrap();
             let adc_profile = accounts.profile(&adc.id);
+            let adc_file = dir.path().join("adc.json");
+            std::fs::write(&adc_file, r#"{"type":"authorized_user"}"#).unwrap();
+            accounts::antigravity::save_profile(
+                &adc_profile,
+                &accounts::antigravity::AntigravityProfileInput::Adc {
+                    credentials_path: adc_file.to_string_lossy().into_owned(),
+                    quota_project: None,
+                    location: None,
+                },
+            )
+            .unwrap();
 
             // 1. When identities already holds a richer tier from snapshot.identity,
             //    a slower profile.identity() fallback must NOT clobber it.
