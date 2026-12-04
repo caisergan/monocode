@@ -19,6 +19,7 @@ const TITLE_CONTENT_INDENT: f32 = TITLE_ICON_SIZE + TITLE_ICON_GAP;
 const META_ICON_SIZE: f32 = 16.;
 const SECONDARY_LINE_HEIGHT: f32 = 16.;
 const STATUS_ICON_SIZE: f32 = 14.;
+const ORCHESTRATOR_ICON_SIZE: f32 = 14.;
 const DONE_CHECK_ICON_SIZE: f32 = 13.;
 const SUB_PROVIDER_ICON_SIZE: f32 = 14.;
 const SUB_STATUS_ICON_SIZE: f32 = 12.;
@@ -1512,7 +1513,7 @@ impl Shell {
                         div()
                             .debug_selector(move || format!("live-agent-title-mark-{id}"))
                             .flex_shrink_0()
-                            .child(icon("share", TITLE_ICON_SIZE).text_color(rgb(LEAD_TINT))),
+                            .child(self.project_mark(&lead.cwd, TITLE_ICON_SIZE)),
                     )
                     .child(
                         div()
@@ -1568,16 +1569,34 @@ impl Shell {
                         div()
                             .debug_selector(move || format!("live-agent-meta-mark-{id}"))
                             .flex_shrink_0()
-                            .child(self.project_mark(&lead.cwd, META_ICON_SIZE)),
+                            .child(provider_icon(&lead.provider, META_ICON_SIZE)),
                     )
-                    .child(provider_icon(&lead.provider, META_ICON_SIZE))
                     .child(div().flex_1().min_w_0().truncate().child(project))
-                    .children(elapsed.map(|elapsed| {
+                    .child(
                         div()
                             .flex_shrink_0()
-                            .font_features(crate::right_panel::tabular())
-                            .child(elapsed)
-                    })),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("live-agent-orch-mark-{id}"))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        icon("share", ORCHESTRATOR_ICON_SIZE)
+                                            .text_color(rgb(LEAD_TINT)),
+                                    ),
+                            )
+                            .children(elapsed.map(|elapsed| {
+                                div()
+                                    .debug_selector(move || format!("live-agent-elapsed-{id}"))
+                                    .flex_shrink_0()
+                                    .font_features(crate::right_panel::tabular())
+                                    .child(elapsed)
+                            })),
+                    ),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_from_activity(id, window, cx);
@@ -2016,7 +2035,7 @@ impl Shell {
                         div()
                             .debug_selector(move || format!("done-agent-title-mark-{id}"))
                             .flex_shrink_0()
-                            .child(icon("share", TITLE_ICON_SIZE).text_color(rgb(LEAD_TINT))),
+                            .child(self.project_mark(&lead.cwd, TITLE_ICON_SIZE)),
                     )
                     .child(
                         div()
@@ -2046,10 +2065,29 @@ impl Shell {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(11.))
-                            .font_features(crate::right_panel::tabular())
-                            .text_color(content(0.4))
-                            .child(age),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("done-agent-orch-mark-{id}"))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        icon("share", ORCHESTRATOR_ICON_SIZE)
+                                            .text_color(rgb(LEAD_TINT)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("done-agent-age-{id}"))
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .font_features(crate::right_panel::tabular())
+                                    .text_color(content(0.4))
+                                    .child(age),
+                            ),
                     ),
             )
             .child(
@@ -2067,7 +2105,7 @@ impl Shell {
                         div()
                             .debug_selector(move || format!("done-agent-meta-mark-{id}"))
                             .flex_shrink_0()
-                            .child(self.project_mark(&lead.cwd, META_ICON_SIZE)),
+                            .child(provider_icon(&lead.provider, META_ICON_SIZE)),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(project))
                     .children(pill),
@@ -2942,6 +2980,9 @@ mod tests {
         let lead_meta_mark = visual
             .debug_bounds(selector(format!("live-agent-meta-mark-{lead}")))
             .unwrap();
+        let lead_orch_mark = visual
+            .debug_bounds(selector(format!("live-agent-orch-mark-{lead}")))
+            .unwrap();
         let working_sub = visual
             .debug_bounds(selector(format!("live-subagent-{worker}")))
             .unwrap();
@@ -2954,7 +2995,12 @@ mod tests {
         assert_eq!(
             lead_title_mark.size,
             gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
-            "orchestrator working card share icon renders at 16x16"
+            "orchestrator working card title project mark renders at 16x16"
+        );
+        assert_eq!(
+            lead_title_mark.left(),
+            direct_title_mark.left(),
+            "direct and orchestrator working project icons share the same leading position"
         );
         assert_eq!(
             direct_status_mark.size,
@@ -2974,8 +3020,30 @@ mod tests {
         assert_eq!(
             lead_meta_mark.size,
             gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "orchestrator working card meta project mark renders at 16x16"
+            "orchestrator working card provider icon renders at 16x16"
         );
+        assert_eq!(
+            lead_orch_mark.size,
+            gpui::size(
+                px(super::ORCHESTRATOR_ICON_SIZE),
+                px(super::ORCHESTRATOR_ICON_SIZE)
+            ),
+            "orchestrator working card share icon renders at 14x14 next to elapsed time"
+        );
+        assert!(
+            lead_orch_mark.top() >= lead_meta_mark.top()
+                && lead_orch_mark.bottom() <= lead_meta_mark.bottom()
+                && lead_orch_mark.left() > lead_meta_mark.right(),
+            "orchestrator working share icon sits on the right side of the meta/time row"
+        );
+        if let Some(lead_elapsed) =
+            visual.debug_bounds(selector(format!("live-agent-elapsed-{lead}")))
+        {
+            assert!(
+                lead_orch_mark.right() < lead_elapsed.left(),
+                "orchestrator working share icon sits to the left of the elapsed timer"
+            );
+        }
         assert_eq!(
             direct_title.left(),
             lead_title.left(),
@@ -3012,12 +3080,12 @@ mod tests {
         );
         assert!(
             lead_meta_mark.top() > lead_status_mark.bottom(),
-            "orchestrator working card keeps a dedicated third row for project, provider, and elapsed"
+            "orchestrator working card keeps a dedicated third row for provider, project, orchestrator badge, and elapsed"
         );
         assert_eq!(
             working_sub.left() - lead_card.left(),
             px(super::TREE_RAIL_OFFSET_X + 18.),
-            "working sub-agent rail spine sits centered under the 16px share icon"
+            "working sub-agent rail spine sits centered under the 16px project icon"
         );
         assert_eq!(
             working_sub.size.height,
@@ -3066,6 +3134,12 @@ mod tests {
         let lead_done_meta_mark = visual
             .debug_bounds(selector(format!("done-agent-meta-mark-{lead}")))
             .unwrap();
+        let lead_done_orch_mark = visual
+            .debug_bounds(selector(format!("done-agent-orch-mark-{lead}")))
+            .unwrap();
+        let lead_done_age = visual
+            .debug_bounds(selector(format!("done-agent-age-{lead}")))
+            .unwrap();
         let done_sub = visual
             .debug_bounds(selector(format!("done-subagent-{worker}")))
             .unwrap();
@@ -3078,7 +3152,12 @@ mod tests {
         assert_eq!(
             lead_done_title_mark.size,
             gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
-            "orchestrator done card share icon renders at 16x16"
+            "orchestrator done card title project mark renders at 16x16"
+        );
+        assert_eq!(
+            lead_done_title_mark.left(),
+            direct_done_title_mark.left(),
+            "direct and orchestrator done project icons share the same leading position"
         );
         assert_eq!(
             direct_done_meta_mark.size,
@@ -3088,7 +3167,21 @@ mod tests {
         assert_eq!(
             lead_done_meta_mark.size,
             gpui::size(px(super::META_ICON_SIZE), px(super::META_ICON_SIZE)),
-            "orchestrator done card meta project mark renders at 16x16"
+            "orchestrator done card provider icon renders at 16x16"
+        );
+        assert_eq!(
+            lead_done_orch_mark.size,
+            gpui::size(
+                px(super::ORCHESTRATOR_ICON_SIZE),
+                px(super::ORCHESTRATOR_ICON_SIZE)
+            ),
+            "orchestrator done card share icon renders at 14x14 next to age"
+        );
+        assert!(
+            lead_done_orch_mark.right() < lead_done_age.left()
+                && lead_done_orch_mark.top() >= lead_done_title.top()
+                && lead_done_orch_mark.bottom() <= lead_done_title.bottom(),
+            "orchestrator done share icon sits immediately left of the age on the title row"
         );
         assert_eq!(
             direct_done_title.left(),
@@ -3116,12 +3209,12 @@ mod tests {
         );
         assert!(
             lead_done_meta_mark.top() > lead_done_title.bottom(),
-            "orchestrator done card keeps a dedicated second row for project and sub-agent pill"
+            "orchestrator done card keeps a dedicated second row for provider, project, and sub-agent pill"
         );
         assert_eq!(
             done_sub.left() - lead_done_card.left(),
             px(super::TREE_RAIL_OFFSET_X + 18.),
-            "done sub-agent rail spine sits centered under the 16px share icon"
+            "done sub-agent rail spine sits centered under the 16px project icon"
         );
         assert_eq!(
             done_sub.size.height,
