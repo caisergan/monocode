@@ -477,7 +477,10 @@ impl SettingsView {
     pub(crate) fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if self.section != section {
             if let Some(center) = crate::accounts::get(cx) {
-                center.update(cx, |center, _| center.hide_emails());
+                center.update(cx, |center, cx| {
+                    center.hide_emails();
+                    center.cancel_editor_for_surface(crate::accounts::Surface::Settings, None, cx);
+                });
             }
             self.management = None;
             self.management_generation += 1;
@@ -530,6 +533,22 @@ impl SettingsView {
             self.search
                 .update(cx, |i, cx| i.set_text(String::new(), cx));
             window.focus(&self.focus, cx);
+            cx.notify();
+            return true;
+        }
+        let before_focus = window.focused(cx);
+        if let Some(center) = crate::accounts::get(cx)
+            && center.update(cx, |center, cx| {
+                center.cancel_editor_for_surface(
+                    crate::accounts::Surface::Settings,
+                    Some(window),
+                    cx,
+                )
+            })
+        {
+            if window.focused(cx) == before_focus {
+                window.focus(&self.focus, cx);
+            }
             cx.notify();
             return true;
         }

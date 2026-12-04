@@ -488,6 +488,9 @@ pub fn authenticate_gcloud_adc(
         "Google Cloud CLI (`gcloud`) not found. Install Google Cloud SDK or select an existing ADC JSON file."
             .to_string()
     })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Sign-in cancelled".into());
+    }
     ensure_private_dir(&dir)?;
     let gcloud_dir = dir.join("gcloud");
     ensure_private_dir(&gcloud_dir)?;
@@ -555,11 +558,11 @@ pub fn authenticate_gcloud_adc(
             Ok(None) => thread::sleep(Duration::from_millis(50)),
         }
     };
+    drop(rx);
     if !exited {
         process::terminate(&mut child);
+        let _ = reader.join();
     }
-    drop(rx);
-    let _ = reader.join();
     result?;
 
     let adc_path = gcloud_dir.join("application_default_credentials.json");
@@ -876,6 +879,9 @@ pub fn authenticate_default(
     }
     let binary = provider::resolve(Kind::Antigravity)
         .ok_or_else(|| format!("{} CLI not installed", Kind::Antigravity.label()))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancel_message(action).into());
+    }
     let mut command = Command::new(binary);
     crate::scm::shell::apply_gui_env(&mut command);
     Profile::default().apply(Kind::Antigravity, &mut command)?;
@@ -936,12 +942,12 @@ pub fn authenticate_default(
             thread::sleep(Duration::from_millis(20));
         }
     }
+    drop(stdout_rx);
     if !exited {
         process::terminate(&mut child);
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
     }
-    drop(stdout_rx);
-    let _ = stdout_reader.join();
-    let _ = stderr_reader.join();
 
     result.map_err(|error| {
         if error == ACP_EOF_SENTINEL {
@@ -1387,6 +1393,7 @@ mod tests {
     fn authenticate_gcloud_adc_isolates_cloudsdk_config_and_returns_adc_path() {
         use std::os::unix::fs::PermissionsExt;
 
+        let _lock = lock_antigravity_binary_test();
         struct EnvGuard(&'static str, Option<std::ffi::OsString>);
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -1583,5 +1590,133 @@ for line in sys.stdin:
             Some("AIza-keep-me")
         );
         assert!(update_gemini_base_url(&profile, Some("ftp://invalid.example.com".into())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exited_auth_helpers_do_not_hang_when_descendant_inherits_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = lock_antigravity_binary_test();
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(v) = &self.1 {
+                        std::env::set_var(self.0, v);
+                    } else {
+                        std::env::remove_var(self.0);
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // Warm up the process-wide GUI login-shell env cache before timing auth calls.
+        let mut warmup = Command::new("true");
+        crate::scm::shell::apply_gui_env(&mut warmup);
+
+        // 1. gcloud exits successfully while a background helper (e.g. browser) inherits stderr.
+        let fake_gcloud = dir.path().join("gcloud-browser");
+        let gcloud_pid = dir.path().join("gcloud-helper.pid");
+        std::fs::write(
+            &fake_gcloud,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess
+cfg = pathlib.Path(os.environ['CLOUDSDK_CONFIG'])
+cfg.mkdir(parents=True, exist_ok=True)
+(cfg / 'application_default_credentials.json').write_text(
+    json.dumps({{'type': 'authorized_user', 'quota_project_id': 'pipe-proj'}})
+)
+helper = subprocess.Popen(['sleep', '10'], close_fds=False)
+pathlib.Path({:?}).write_text(str(helper.pid))
+"#,
+                gcloud_pid.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gcloud, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _gcloud_guard = EnvGuard(
+            "MONOCODE_GCLOUD_BINARY",
+            std::env::var_os("MONOCODE_GCLOUD_BINARY"),
+        );
+        unsafe {
+            std::env::set_var("MONOCODE_GCLOUD_BINARY", &fake_gcloud);
+        }
+        let profile = Profile::new("adc-pipe-test", dir.path());
+        let started = Instant::now();
+        let adc_path =
+            authenticate_gcloud_adc(&profile, Arc::new(AtomicBool::new(false))).unwrap();
+        let elapsed = started.elapsed();
+        if let Ok(pid) = std::fs::read_to_string(&gcloud_pid)
+            .unwrap_or_default()
+            .trim()
+            .parse::<i32>()
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(adc_path.is_file());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "authenticate_gcloud_adc hung waiting for inherited stderr pipe: {elapsed:?}"
+        );
+
+        // 2. agy acp exits cleanly after authenticate while a background helper inherits stdout/stderr.
+        let fake_agy = dir.path().join("agy-browser");
+        let agy_pid = dir.path().join("agy-helper.pid");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, pathlib, subprocess, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get('id')
+    m = req.get('method')
+    if m == 'initialize':
+        print(json.dumps({{'jsonrpc':'2.0','id':rid,'result':{{'protocolVersion':1}}}}), flush=True)
+    elif m == 'authenticate':
+        helper = subprocess.Popen(['sleep', '10'], close_fds=False)
+        pathlib.Path({:?}).write_text(str(helper.pid))
+        print(json.dumps({{'jsonrpc':'2.0','id':rid,'result':{{}}}}), flush=True)
+        break
+"#,
+                agy_pid.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _agy_guard = EnvGuard(
+            "MONOCODE_ANTIGRAVITY_BINARY",
+            std::env::var_os("MONOCODE_ANTIGRAVITY_BINARY"),
+        );
+        unsafe {
+            std::env::set_var("MONOCODE_ANTIGRAVITY_BINARY", &fake_agy);
+        }
+        let started = Instant::now();
+        authenticate_default(
+            AntigravityAcpAuthAction::SignIn(AntigravityOAuthKind::Personal),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        if let Ok(pid) = std::fs::read_to_string(&agy_pid)
+            .unwrap_or_default()
+            .trim()
+            .parse::<i32>()
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "authenticate_default hung waiting for inherited stdout/stderr pipes: {elapsed:?}"
+        );
     }
 }

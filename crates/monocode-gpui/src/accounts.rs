@@ -159,6 +159,7 @@ struct AntigravityEditor {
     loading_profile: bool,
     load_generation: u64,
     initial_config: Option<accounts::antigravity::AntigravityProfileConfig>,
+    gcloud_refreshed: bool,
     adc_path: Entity<Input>,
     adc_project: Entity<Input>,
     adc_location: Entity<Input>,
@@ -222,6 +223,8 @@ pub(crate) struct Accounts {
 impl EventEmitter<AccountEvent> for Accounts {}
 impl Accounts {
     fn new(root: PathBuf, book: Book, store: Database, cx: &mut Context<Self>) -> Self {
+        #[cfg(test)]
+        accounts::antigravity::use_memory_secret_store_for_tests();
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -397,7 +400,8 @@ impl Accounts {
         if key.kind == Kind::Antigravity
             && key.profile.id != accounts::DEFAULT
             && state.snapshot.is_none()
-            && state.error.as_ref().is_some_and(|e| e.unavailable)
+            && let Some(error) = &state.error
+            && error.unavailable
             && let Some(identity) = self
                 .identities
                 .get(&(Kind::Antigravity, key.profile.id.clone()))
@@ -410,7 +414,9 @@ impl Accounts {
                         detail: Some("AI Studio billing".into()),
                     };
                 }
-                Some("Google Cloud ADC") => {
+                Some("Google Cloud ADC")
+                    if !error.message.to_ascii_lowercase().contains("cli not found") =>
+                {
                     return Status {
                         tone: Tone::Ready,
                         label: "Ready".into(),
@@ -545,7 +551,13 @@ impl Accounts {
         })
         .detach();
     }
-    fn set_editor_read_only(&self, read_only: bool, cx: &mut Context<Self>) {
+    pub(super) fn sync_editor_read_only(&self, cx: &mut Context<Self>) {
+        let read_only = self.working
+            || self
+                .editor
+                .as_ref()
+                .and_then(|e| e.antigravity.as_ref())
+                .is_some_and(|ag| ag.loading_profile || ag.gcloud_cancel.is_some());
         if let Some(editor) = &self.editor {
             editor
                 .input
@@ -600,6 +612,31 @@ impl Accounts {
         }
         cx.notify();
     }
+    pub(crate) fn cancel_editor_for_surface(
+        &mut self,
+        surface: Surface,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.working
+            || !self
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.surface == surface)
+        {
+            return false;
+        }
+        if let Some(editor) = self.editor.take() {
+            let focus = editor.previous_focus.clone();
+            self.cleanup_antigravity_editor(editor, cx);
+            if let (Some(window), Some(focus)) = (window, focus) {
+                window.focus(&focus, cx);
+            }
+        }
+        self.error = None;
+        cx.notify();
+        true
+    }
     pub(crate) fn set_antigravity_mode(
         &mut self,
         mode: AntigravityEditorMode,
@@ -645,7 +682,7 @@ impl Accounts {
         }
         let profile = self.profile(&target_id);
         self.error = None;
-        self.set_editor_read_only(true, cx);
+        self.sync_editor_read_only(cx);
         let work = cx.background_executor().spawn(async move {
             accounts::antigravity::authenticate_gcloud_adc(&profile, cancel).map(|path| {
                 let quota_project = accounts::antigravity::adc_quota_project_from_file(&path);
@@ -669,11 +706,13 @@ impl Accounts {
                     ag.gcloud_cancel = None;
                     (ag.adc_path.clone(), ag.adc_project.clone())
                 };
-                if !this.working {
-                    this.set_editor_read_only(false, cx);
-                }
+                this.sync_editor_read_only(cx);
                 match result {
                     Ok((path, quota_project)) => {
+                        if let Some(ag) = this.editor.as_mut().and_then(|e| e.antigravity.as_mut())
+                        {
+                            ag.gcloud_refreshed = true;
+                        }
                         adc_path.update(cx, |input, cx| {
                             input.set_text(path.to_string_lossy().into_owned(), cx);
                         });
@@ -701,15 +740,13 @@ impl Accounts {
             .and_then(|ag| ag.gcloud_cancel.take());
         if let Some(cancel) = cancelled {
             cancel.store(true, Ordering::Relaxed);
-            if !self.working {
-                self.set_editor_read_only(false, cx);
-            }
+            self.sync_editor_read_only(cx);
             cx.notify();
         }
     }
     fn persist(&mut self, book: Book, cx: &mut Context<Self>) {
         self.working = true;
-        self.set_editor_read_only(true, cx);
+        self.sync_editor_read_only(cx);
         self.error = None;
         let store = self.store.clone();
         let saved = book.clone();
@@ -720,7 +757,7 @@ impl Accounts {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.working = false;
-                this.set_editor_read_only(false, cx);
+                this.sync_editor_read_only(cx);
                 match result {
                     Ok(()) => {
                         let added: Vec<_> = book
@@ -910,6 +947,7 @@ impl Accounts {
                 loading_profile: id.is_some(),
                 load_generation,
                 initial_config: None,
+                gcloud_refreshed: false,
                 adc_path,
                 adc_project,
                 adc_location,
@@ -930,7 +968,7 @@ impl Accounts {
             _changed: changed,
         });
         if isolated_antigravity && let Some(edit_id) = id {
-            self.set_editor_read_only(true, cx);
+            self.sync_editor_read_only(cx);
             let profile = self.profile(&edit_id);
             let work = cx
                 .background_executor()
@@ -957,9 +995,7 @@ impl Accounts {
                             ag.base_url.clone(),
                         )
                     };
-                    if !this.working {
-                        this.set_editor_read_only(false, cx);
-                    }
+                    this.sync_editor_read_only(cx);
                     match loaded {
                         Ok(Some(config)) => {
                             let ag = this.editor.as_mut().unwrap().antigravity.as_mut().unwrap();
@@ -1091,7 +1127,8 @@ impl Accounts {
                         location: old_location,
                     }),
                 ) => {
-                    credentials_path.trim() != old_path
+                    ag.gcloud_refreshed
+                        || credentials_path.trim() != old_path
                         || quota_project != old_project
                         || location != old_location
                 }
@@ -1115,22 +1152,25 @@ impl Accounts {
 
         self.working = true;
         self.error = None;
-        self.set_editor_read_only(true, cx);
+        self.sync_editor_read_only(cx);
         let profile = self.profile(&target_id);
         let store = self.store.clone();
         let saved_book = book.clone();
+        let save_credentials = !is_edit || credentials_changed;
         let work = cx.background_executor().spawn(async move {
-            match save_op {
-                SaveOp::Save(input) => {
-                    accounts::antigravity::save_profile(&profile, &input)?;
+            if save_credentials {
+                match save_op {
+                    SaveOp::Save(input) => {
+                        accounts::antigravity::save_profile(&profile, &input)?;
+                    }
+                    SaveOp::UpdateGeminiBaseUrl(base_url) => {
+                        accounts::antigravity::update_gemini_base_url(&profile, base_url)?;
+                    }
                 }
-                SaveOp::UpdateGeminiBaseUrl(base_url) => {
-                    accounts::antigravity::update_gemini_base_url(&profile, base_url)?;
+                if is_edit {
+                    accounts::stop_processes(Kind::Antigravity, &profile);
+                    monocode_core::catalog::invalidate(Kind::Antigravity, &profile);
                 }
-            }
-            if is_edit {
-                accounts::stop_processes(Kind::Antigravity, &profile);
-                monocode_core::catalog::invalidate(Kind::Antigravity, &profile);
             }
             locked(&store)?.save_provider_accounts(&saved_book)
         });
@@ -1149,11 +1189,13 @@ impl Accounts {
                                 target_id.clone(),
                             ));
                         }
-                        this.invalidate(Kind::Antigravity, &target_id, cx);
+                        if save_credentials {
+                            this.invalidate(Kind::Antigravity, &target_id, cx);
+                        }
                         cx.emit(AccountEvent::Updated);
                     }
                     Err(error) => {
-                        this.set_editor_read_only(false, cx);
+                        this.sync_editor_read_only(cx);
                         this.error = Some(error);
                     }
                 }
@@ -1284,7 +1326,7 @@ impl Accounts {
         if self.has_modal_auth() {
             cx.emit(AccountEvent::AuthStarted);
         }
-        self.set_editor_read_only(true, cx);
+        self.sync_editor_read_only(cx);
         let work = cx
             .background_executor()
             .spawn(async move { accounts::antigravity::switch_account(oauth_kind, cancel) });
@@ -1300,8 +1342,8 @@ impl Accounts {
                 this.working = false;
                 match result {
                     Err(error) => {
-                        signin.error = Some(error.clone());
-                        this.error = Some(error);
+                        signin.error = Some(error);
+                        this.invalidate(Kind::Antigravity, accounts::DEFAULT, cx);
                     }
                     Ok(()) => {
                         signin.complete = true;
@@ -1312,7 +1354,7 @@ impl Accounts {
                         ));
                     }
                 }
-                this.set_editor_read_only(false, cx);
+                this.sync_editor_read_only(cx);
                 cx.notify();
             });
         })
@@ -1387,7 +1429,7 @@ impl Accounts {
         if self.has_modal_auth() {
             cx.emit(AccountEvent::AuthStarted);
         }
-        self.set_editor_read_only(true, cx);
+        self.sync_editor_read_only(cx);
         let work = cx.background_executor().spawn(async move {
             if action == AuthAction::SignOut {
                 accounts::stop_processes(kind, &profile);
@@ -1429,9 +1471,7 @@ impl Accounts {
                         cx.emit(AccountEvent::Authenticated(kind, id));
                     }
                 }
-                if !this.working {
-                    this.set_editor_read_only(false, cx);
-                }
+                this.sync_editor_read_only(cx);
                 cx.notify();
             });
         })
@@ -1475,6 +1515,7 @@ impl Accounts {
                     return;
                 }
                 this.working = true;
+                this.sync_editor_read_only(cx);
                 cx.emit(AccountEvent::Removing(kind, account.id.clone()));
                 let store = this.store.clone();
                 let saved = book.clone();
@@ -1487,6 +1528,7 @@ impl Accounts {
                     let result = work.await;
                     let _ = this.update(cx, |this, cx| {
                         this.working = false;
+                        this.sync_editor_read_only(cx);
                         match result {
                             Ok(()) => {
                                 this.book = book;
@@ -1547,13 +1589,17 @@ impl Drop for Accounts {
         if let Some(signin) = &self.signin {
             signin.cancel.store(true, Ordering::Relaxed);
         }
-        if let Some(cancel) = self
-            .editor
-            .as_ref()
-            .and_then(|e| e.antigravity.as_ref())
-            .and_then(|ag| ag.gcloud_cancel.as_ref())
-        {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(ag) = self.editor.as_ref().and_then(|e| e.antigravity.as_ref()) {
+            if let Some(cancel) = &ag.gcloud_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(pending_id) = &ag.pending_id
+                && !self.book.exists(Kind::Antigravity, pending_id)
+            {
+                let profile = self.profile(pending_id);
+                accounts::stop_processes(Kind::Antigravity, &profile);
+                let _ = profile.remove_credentials(Kind::Antigravity);
+            }
         }
     }
 }
@@ -1816,6 +1862,27 @@ mod tests {
             assert!(adc_status.tone == Tone::Ready);
             assert_eq!(adc_status.label, "Ready");
             assert_eq!(adc_status.detail.as_deref(), Some("Google Cloud ADC"));
+
+            // Missing agy CLI or transient /usage timeout on an ADC profile must NOT show Ready.
+            let adc_key = Key::new(Kind::Antigravity, accounts.profile(&adc.id), None);
+            accounts
+                .usage
+                .get_mut(&adc_key)
+                .unwrap()
+                .complete(Err(unavailable_error("Antigravity CLI not found")));
+            let adc_missing_cli = accounts.status(Kind::Antigravity, &adc.id);
+            assert!(adc_missing_cli.tone == Tone::Unknown);
+            assert_eq!(adc_missing_cli.label, "Antigravity CLI not found");
+            assert_eq!(adc_missing_cli.detail, None);
+
+            accounts.usage.get_mut(&adc_key).unwrap().complete(Err(FetchError {
+                message: "Provider request timed out".into(),
+                unavailable: false,
+            }));
+            let adc_timeout = accounts.status(Kind::Antigravity, &adc.id);
+            assert!(adc_timeout.tone == Tone::Unknown);
+            assert_eq!(adc_timeout.label, "Provider request timed out");
+            assert_eq!(adc_timeout.detail, None);
 
             // Isolated ADC profile with valid quota windows uses normal quota status.
             let adc_quota_status = accounts.status(Kind::Antigravity, &adc_quota.id);
@@ -2211,5 +2278,608 @@ mod tests {
             })
             .unwrap();
         visual.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn antigravity_label_only_rename_skips_credentials_and_gcloud_refresh_marks_changed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let root = dir.path().to_path_buf();
+        let store_for_view = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Accounts::new(root.clone(), Book::default(), store_for_view, cx))
+            })
+            .unwrap()
+        });
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = events.clone();
+        window
+            .update(cx, |_, _, cx| {
+                let entity = cx.entity();
+                cx.subscribe(&entity, move |_, _, event: &AccountEvent, _| {
+                    let tag = match event {
+                        AccountEvent::Removing(kind, id) => format!("removing:{}:{id}", kind.id()),
+                        AccountEvent::Authenticated(kind, id) => {
+                            format!("authenticated:{}:{id}", kind.id())
+                        }
+                        AccountEvent::Updated => "updated".into(),
+                        _ => return,
+                    };
+                    recorded.lock().unwrap().push(tag);
+                })
+                .detach();
+            })
+            .unwrap();
+
+        // 1. Seed a Gemini API Key profile, then remove its keyring secret so any
+        //    accidental credential/keyring touch during a label-only rename would fail closed.
+        let api_id = window
+            .update(cx, |accounts, _, _| {
+                let account = accounts.book.add(Kind::Antigravity, "AI Studio").unwrap();
+                let profile = accounts.profile(&account.id);
+                accounts::antigravity::save_profile(
+                    &profile,
+                    &accounts::antigravity::AntigravityProfileInput::GeminiApiKey {
+                        api_key: "AIza-initial-secret".into(),
+                        base_url: Some("https://proxy.example.com/v1".into()),
+                    },
+                )
+                .unwrap();
+                let profile_dir = profile.directory(Kind::Antigravity).unwrap().unwrap();
+                accounts::antigravity::delete_profile_secret(&profile_dir).unwrap();
+                let key = Key::new(Kind::Antigravity, profile, None);
+                let mut cached = Cached::default();
+                cached.complete(Ok(snapshot_with_used(20.)));
+                accounts.usage.insert(key, cached);
+                account.id
+            })
+            .unwrap();
+
+        window
+            .update(cx, |accounts, window, cx| {
+                accounts.start_edit(
+                    Kind::Antigravity,
+                    Some(api_id.clone()),
+                    Surface::Settings,
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        events.lock().unwrap().clear();
+        window
+            .update(cx, |accounts, _, cx| {
+                let input = accounts.editor.as_ref().unwrap().input.clone();
+                input.update(cx, |i, cx| i.set_text("AI Studio Renamed".into(), cx));
+                accounts.submit_editor(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |accounts, _, _| {
+                assert!(accounts.editor.is_none());
+                assert!(accounts.error.is_none());
+                let renamed = accounts
+                    .book
+                    .list(Kind::Antigravity)
+                    .into_iter()
+                    .find(|a| a.id == api_id)
+                    .unwrap();
+                assert_eq!(renamed.label, "AI Studio Renamed");
+                let key = Key::new(Kind::Antigravity, accounts.profile(&api_id), None);
+                assert!(
+                    accounts.usage.get(&key).unwrap().snapshot.is_some(),
+                    "pure label rename must not invalidate cached usage"
+                );
+                assert_eq!(*events.lock().unwrap(), vec!["updated".to_string()]);
+            })
+            .unwrap();
+
+        // 2. Existing ADC profile: in-place gcloud refresh overwrites the same path,
+        //    sets gcloud_refreshed = true, and marks credentials_changed = true.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+            impl Drop for EnvGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        if let Some(v) = &self.1 {
+                            std::env::set_var(self.0, v);
+                        } else {
+                            std::env::remove_var(self.0);
+                        }
+                    }
+                }
+            }
+
+            let (adc_id, adc_path) = window
+                .update(cx, |accounts, _, _| {
+                    let account = accounts.book.add(Kind::Antigravity, "Work GCP").unwrap();
+                    let profile = accounts.profile(&account.id);
+                    let gcloud_dir = profile
+                        .directory(Kind::Antigravity)
+                        .unwrap()
+                        .unwrap()
+                        .join("gcloud");
+                    std::fs::create_dir_all(&gcloud_dir).unwrap();
+                    let adc_path = gcloud_dir.join("application_default_credentials.json");
+                    std::fs::write(
+                        &adc_path,
+                        r#"{"type":"authorized_user","quota_project_id":"proj-1"}"#,
+                    )
+                    .unwrap();
+                    accounts::antigravity::save_profile(
+                        &profile,
+                        &accounts::antigravity::AntigravityProfileInput::Adc {
+                            credentials_path: adc_path.to_string_lossy().into_owned(),
+                            quota_project: Some("proj-1".into()),
+                            location: None,
+                        },
+                    )
+                    .unwrap();
+                    let key = Key::new(Kind::Antigravity, profile, None);
+                    let mut cached = Cached::default();
+                    cached.complete(Ok(snapshot_with_used(35.)));
+                    accounts.usage.insert(key, cached);
+                    (account.id, adc_path)
+                })
+                .unwrap();
+
+            let fake_gcloud = dir.path().join("fake-gcloud");
+            std::fs::write(
+                &fake_gcloud,
+                r#"#!/usr/bin/env python3
+import json, os, pathlib
+cfg = pathlib.Path(os.environ['CLOUDSDK_CONFIG'])
+cfg.mkdir(parents=True, exist_ok=True)
+(cfg / 'application_default_credentials.json').write_text(
+    json.dumps({'type': 'authorized_user', 'quota_project_id': 'proj-1', 'refreshed': True})
+)
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_gcloud, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let _guard = EnvGuard(
+                "MONOCODE_GCLOUD_BINARY",
+                std::env::var_os("MONOCODE_GCLOUD_BINARY"),
+            );
+            unsafe {
+                std::env::set_var("MONOCODE_GCLOUD_BINARY", &fake_gcloud);
+            }
+
+            window
+                .update(cx, |accounts, window, cx| {
+                    accounts.start_edit(
+                        Kind::Antigravity,
+                        Some(adc_id.clone()),
+                        Surface::Settings,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |accounts, _, cx| {
+                    assert!(
+                        !accounts
+                            .editor
+                            .as_ref()
+                            .unwrap()
+                            .antigravity
+                            .as_ref()
+                            .unwrap()
+                            .gcloud_refreshed
+                    );
+                    accounts.start_gcloud_adc(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            events.lock().unwrap().clear();
+            window
+                .update(cx, |accounts, _, cx| {
+                    let ag = accounts
+                        .editor
+                        .as_ref()
+                        .unwrap()
+                        .antigravity
+                        .as_ref()
+                        .unwrap();
+                    assert!(ag.gcloud_refreshed);
+                    assert_eq!(
+                        ag.adc_path.read(cx).content.as_ref(),
+                        adc_path.to_string_lossy().as_ref()
+                    );
+                    // Submit without editing any fields: gcloud_refreshed forces credentials_changed.
+                    accounts.submit_editor(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |accounts, _, _| {
+                    assert!(accounts.editor.is_none());
+                    assert!(accounts.error.is_none());
+                    let key = Key::new(Kind::Antigravity, accounts.profile(&adc_id), None);
+                    assert!(accounts.usage.get(&key).unwrap().snapshot.is_none());
+                    let log = events.lock().unwrap();
+                    assert_eq!(
+                        *log,
+                        vec![
+                            format!("removing:antigravity:{adc_id}"),
+                            format!("authenticated:antigravity:{adc_id}"),
+                            "updated".to_string(),
+                        ]
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn cancel_editor_for_surface_and_drop_clean_up_pending_antigravity_dirs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let root = dir.path().to_path_buf();
+        let store_for_view = store.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Accounts::new(root.clone(), Book::default(), store_for_view, cx))
+            })
+            .unwrap()
+        });
+
+        let (pending_dir, gcloud_cancel) = window
+            .update(cx, |accounts, window, cx| {
+                let prev = cx.focus_handle();
+                window.focus(&prev, cx);
+                accounts.start_edit(Kind::Antigravity, None, Surface::Settings, window, cx);
+                let cancel = Arc::new(AtomicBool::new(false));
+                let pending_id = {
+                    let ag = accounts
+                        .editor
+                        .as_mut()
+                        .unwrap()
+                        .antigravity
+                        .as_mut()
+                        .unwrap();
+                    ag.gcloud_cancel = Some(cancel.clone());
+                    ag.pending_id.clone().unwrap()
+                };
+                let profile_dir = accounts
+                    .profile(&pending_id)
+                    .directory(Kind::Antigravity)
+                    .unwrap()
+                    .unwrap();
+                std::fs::create_dir_all(profile_dir.join("gcloud")).unwrap();
+                std::fs::write(profile_dir.join("gcloud/tmp.json"), "{}").unwrap();
+                accounts.error = Some("temporary error".into());
+
+                // Mismatched surface does nothing.
+                assert!(!accounts.cancel_editor_for_surface(Surface::Footer, Some(window), cx));
+                assert!(accounts.editor.is_some());
+                assert!(!cancel.load(Ordering::Relaxed));
+
+                // Active save (working == true) refuses to cancel.
+                accounts.working = true;
+                assert!(!accounts.cancel_editor_for_surface(Surface::Settings, Some(window), cx));
+                assert!(accounts.editor.is_some());
+                accounts.working = false;
+
+                // Matching surface cleans up pending dir, cancels gcloud, restores focus & clears error.
+                assert!(accounts.cancel_editor_for_surface(Surface::Settings, Some(window), cx));
+                assert!(accounts.editor.is_none());
+                assert!(accounts.error.is_none());
+                assert!(prev.is_focused(window));
+                (profile_dir, cancel)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(gcloud_cancel.load(Ordering::Relaxed));
+        assert!(!pending_dir.exists());
+
+        // Dropping Accounts directly cleans up any unpersisted pending_id dir & cancels gcloud.
+        let (drop_dir, drop_cancel) = {
+            let standalone =
+                cx.new(|cx| Accounts::new(root.clone(), Book::default(), store.clone(), cx));
+            let res = window
+                .update(cx, |_, window, cx| {
+                    standalone.update(cx, |accounts, cx| {
+                        accounts.start_edit(Kind::Antigravity, None, Surface::Footer, window, cx);
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let pending_id = {
+                            let ag = accounts
+                                .editor
+                                .as_mut()
+                                .unwrap()
+                                .antigravity
+                                .as_mut()
+                                .unwrap();
+                            ag.gcloud_cancel = Some(cancel.clone());
+                            ag.pending_id.clone().unwrap()
+                        };
+                        let profile_dir = accounts
+                            .profile(&pending_id)
+                            .directory(Kind::Antigravity)
+                            .unwrap()
+                            .unwrap();
+                        std::fs::create_dir_all(profile_dir.join("gcloud")).unwrap();
+                        std::fs::write(profile_dir.join("gcloud/tmp.json"), "{}").unwrap();
+                        assert!(profile_dir.exists());
+                        (profile_dir, cancel)
+                    })
+                })
+                .unwrap();
+            drop(standalone);
+            res
+        };
+        cx.update(|_| {});
+        assert!(drop_cancel.load(Ordering::Relaxed));
+        assert!(!drop_dir.exists());
+    }
+
+    #[gpui::test]
+    fn sync_editor_read_only_keeps_inputs_locked_during_loading_or_gcloud(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let root = dir.path().to_path_buf();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Accounts::new(root.clone(), Book::default(), store, cx))
+            })
+            .unwrap()
+        });
+
+        window
+            .update(cx, |accounts, window, cx| {
+                accounts.start_edit(Kind::Antigravity, None, Surface::Settings, window, cx);
+                let all_read_only = |accounts: &Accounts, cx: &Context<Accounts>| {
+                    let editor = accounts.editor.as_ref().unwrap();
+                    let ag = editor.antigravity.as_ref().unwrap();
+                    [
+                        &editor.input,
+                        &ag.adc_path,
+                        &ag.adc_project,
+                        &ag.adc_location,
+                        &ag.api_key,
+                        &ag.base_url,
+                    ]
+                    .into_iter()
+                    .all(|input| input.read(cx).is_read_only())
+                };
+                let any_read_only = |accounts: &Accounts, cx: &Context<Accounts>| {
+                    let editor = accounts.editor.as_ref().unwrap();
+                    let ag = editor.antigravity.as_ref().unwrap();
+                    [
+                        &editor.input,
+                        &ag.adc_path,
+                        &ag.adc_project,
+                        &ag.adc_location,
+                        &ag.api_key,
+                        &ag.base_url,
+                    ]
+                    .into_iter()
+                    .any(|input| input.read(cx).is_read_only())
+                };
+
+                assert!(!any_read_only(accounts, cx));
+
+                // While loading_profile is true, finishing another operation (e.g. cancel_auth)
+                // must NOT unlock editor inputs.
+                accounts
+                    .editor
+                    .as_mut()
+                    .unwrap()
+                    .antigravity
+                    .as_mut()
+                    .unwrap()
+                    .loading_profile = true;
+                accounts.sync_editor_read_only(cx);
+                assert!(all_read_only(accounts, cx));
+                accounts.cancel_auth(cx);
+                assert!(all_read_only(accounts, cx));
+
+                // While gcloud_cancel is active, cancel_auth must NOT unlock editor inputs.
+                {
+                    let ag = accounts
+                        .editor
+                        .as_mut()
+                        .unwrap()
+                        .antigravity
+                        .as_mut()
+                        .unwrap();
+                    ag.loading_profile = false;
+                    ag.gcloud_cancel = Some(Arc::new(AtomicBool::new(false)));
+                }
+                accounts.cancel_auth(cx);
+                assert!(all_read_only(accounts, cx));
+
+                // Clearing gcloud_cancel unlocks inputs when working is false.
+                accounts.cancel_gcloud_adc(cx);
+                assert!(!any_read_only(accounts, cx));
+
+                accounts.cancel_editor(Some(window), cx);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn antigravity_switch_failure_and_cancel_invalidate_default_usage_without_duplicating_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let (accounts, _) = test_accounts(dir.path().to_path_buf(), cx);
+        let default_key = Key::new(Kind::Antigravity, Profile::default(), None);
+
+        // 1. Failing switch records error ONLY on signin modal (not this.error) and clears default usage.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+            impl Drop for EnvGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        if let Some(v) = &self.1 {
+                            std::env::set_var(self.0, v);
+                        } else {
+                            std::env::remove_var(self.0);
+                        }
+                    }
+                }
+            }
+
+            let fake_agy = dir.path().join("agy-fail-switch");
+            std::fs::write(
+                &fake_agy,
+                r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get('id')
+    m = req.get('method')
+    if m in ('initialize', 'logout'):
+        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{}}), flush=True)
+    elif m == 'authenticate':
+        print(json.dumps({'jsonrpc':'2.0','id':rid,'error':{'code':-32000,'message':'Browser closed'}}), flush=True)
+        break
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _guard = EnvGuard(
+                "MONOCODE_ANTIGRAVITY_BINARY",
+                std::env::var_os("MONOCODE_ANTIGRAVITY_BINARY"),
+            );
+            unsafe {
+                std::env::set_var("MONOCODE_ANTIGRAVITY_BINARY", &fake_agy);
+            }
+
+            accounts.update(cx, |accounts, cx| {
+                let mut cached = Cached::default();
+                cached.complete(Ok(snapshot_with_used(55.)));
+                accounts.usage.insert(default_key.clone(), cached);
+                accounts.begin_antigravity_switch(
+                    accounts::antigravity::AntigravityOAuthKind::Personal,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            accounts.update(cx, |accounts, _| {
+                assert_eq!(
+                    accounts.signin.as_ref().unwrap().error.as_deref(),
+                    Some("Browser closed")
+                );
+                assert!(
+                    accounts.error.is_none(),
+                    "switch failure must not duplicate modal error onto Accounts::error"
+                );
+                assert!(
+                    accounts.usage.get(&default_key).unwrap().snapshot.is_none(),
+                    "switch failure must invalidate cached Default Antigravity usage"
+                );
+            });
+        }
+
+        // 2. Cancelling an in-flight switch invalidates cached Default Antigravity usage.
+        accounts.update(cx, |accounts, cx| {
+            let mut cached = Cached::default();
+            cached.complete(Ok(snapshot_with_used(40.)));
+            accounts.usage.insert(default_key.clone(), cached);
+            let cancel = Arc::new(AtomicBool::new(false));
+            accounts.signin = Some(SignIn {
+                kind: Kind::Antigravity,
+                profile: Profile::default(),
+                action: AuthAction::SignIn,
+                antigravity_switch: Some(accounts::antigravity::AntigravityOAuthKind::Business),
+                surface: Surface::Settings,
+                cancel: cancel.clone(),
+                complete: false,
+                error: None,
+                adding: None,
+                started: Instant::now(),
+            });
+            accounts.working = true;
+            accounts.cancel_auth(cx);
+            assert!(cancel.load(Ordering::Relaxed));
+            assert!(accounts.signin.is_none());
+            assert!(!accounts.working);
+            assert!(
+                accounts.usage.get(&default_key).unwrap().snapshot.is_none(),
+                "cancelling in-flight switch must invalidate cached Default Antigravity usage"
+            );
+        });
+    }
+
+    struct FooterEditorHarness(Entity<Accounts>);
+    impl Render for FooterEditorHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let picker = self.0.update(cx, |accounts, cx| {
+                accounts.picker(Kind::Antigravity, accounts::DEFAULT, "/fixture", None, |_, _| {}, cx)
+            });
+            gpui::div().w(gpui::px(320.)).child(picker)
+        }
+    }
+
+    #[gpui::test]
+    fn footer_antigravity_editor_renders_cleanly_while_gcloud_running_at_320px(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = TestDir::new();
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let root = dir.path().to_path_buf();
+        let mut entity = None;
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                let accounts = cx.new(|cx| Accounts::new(root.clone(), Book::default(), store, cx));
+                entity = Some(accounts.clone());
+                cx.new(|_| FooterEditorHarness(accounts))
+            })
+            .unwrap()
+        });
+        let accounts = entity.unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                accounts.update(cx, |accounts, cx| {
+                    accounts.start_edit(Kind::Antigravity, None, Surface::Footer, window, cx);
+                    accounts
+                        .editor
+                        .as_mut()
+                        .unwrap()
+                        .antigravity
+                        .as_mut()
+                        .unwrap()
+                        .gcloud_cancel = Some(Arc::new(AtomicBool::new(false)));
+                    accounts.sync_editor_read_only(cx);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        window
+            .update(visual, |_, window, cx| {
+                accounts.update(cx, |accounts, cx| accounts.cancel_editor(Some(window), cx));
+            })
+            .unwrap();
     }
 }

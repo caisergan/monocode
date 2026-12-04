@@ -471,6 +471,10 @@ impl Input {
     pub(crate) fn set_read_only(&mut self, value: bool) {
         self.read_only = value;
     }
+    #[cfg(test)]
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
     pub(crate) fn set_max_chars(&mut self, value: usize) {
         self.max_chars = Some(value);
     }

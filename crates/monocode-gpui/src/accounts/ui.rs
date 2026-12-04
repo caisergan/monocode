@@ -130,6 +130,15 @@ impl Accounts {
 
         let mode_fields = match ag.mode {
             AntigravityEditorMode::Adc => {
+                let gcloud_label = if gcloud_running {
+                    if footer {
+                        "Waiting…"
+                    } else {
+                        "Waiting for browser…"
+                    }
+                } else {
+                    "Sign in with gcloud"
+                };
                 let gcloud_button = secondary_button(
                     "antigravity-gcloud-signin",
                     if gcloud_running {
@@ -141,7 +150,7 @@ impl Accounts {
                     busy,
                 )
                 .h(if footer { px(26.) } else { px(32.) })
-                .px(px(10.))
+                .px(if footer { px(8.) } else { px(10.) })
                 .py_0()
                 .text_size(px(11.))
                 .when(gcloud_running, |d| {
@@ -156,11 +165,7 @@ impl Accounts {
                         },
                     ))
                 })
-                .child(if gcloud_running {
-                    "Waiting for browser…"
-                } else {
-                    "Sign in with gcloud"
-                })
+                .child(gcloud_label)
                 .when(!busy, |d| {
                     d.on_click(cx.listener(|this, _, _, cx| this.start_gcloud_adc(cx)))
                 });
@@ -185,13 +190,15 @@ impl Accounts {
                         .gap(px(4.))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .child(field_label("ADC credentials JSON"))
+                                .child(field_label("ADC credentials JSON").min_w_0().truncate())
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .gap_1()
@@ -1585,10 +1592,14 @@ impl Accounts {
     /// that its browser tab was closed and would otherwise wait 10 minutes,
     /// leaving every Sign in button disabled until then.
     pub(crate) fn cancel_auth(&mut self, cx: &mut Context<Self>) {
+        let mut invalidate_antigravity_default = false;
         if let Some(signin) = self.signin.take() {
             signin.cancel.store(true, Ordering::Relaxed);
             if !signin.complete {
                 self.working = false;
+                if signin.antigravity_switch.is_some() && signin.error.is_none() {
+                    invalidate_antigravity_default = true;
+                }
                 if signin.adding.is_some() {
                     cx.background_executor()
                         .spawn(async move {
@@ -1599,7 +1610,10 @@ impl Accounts {
                 }
             }
         }
-        self.set_editor_read_only(false, cx);
+        if invalidate_antigravity_default {
+            self.invalidate(Kind::Antigravity, accounts::DEFAULT, cx);
+        }
+        self.sync_editor_read_only(cx);
         cx.notify();
     }
 }

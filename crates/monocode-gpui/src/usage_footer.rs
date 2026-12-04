@@ -82,6 +82,11 @@ impl UsageFooter {
             self.open = false;
             self.show_accounts = false;
             self.confirm_reset = None;
+            if let Some(center) = crate::accounts::get(cx) {
+                center.update(cx, |center, cx| {
+                    center.cancel_editor_for_surface(crate::accounts::Surface::Footer, None, cx);
+                });
+            }
             self.cache[index(kind)] = Default::default();
             self.refresh(false, cx);
             cx.notify();
@@ -286,7 +291,13 @@ impl UsageFooter {
             return;
         }
         self.open = false;
+        self.show_accounts = false;
         self.confirm_reset = None;
+        if let Some(center) = crate::accounts::get(cx) {
+            center.update(cx, |center, cx| {
+                center.cancel_editor_for_surface(crate::accounts::Surface::Footer, None, cx);
+            });
+        }
         window.focus(self.previous_focus.as_ref().unwrap_or(&self.trigger), cx);
         cx.notify();
     }
@@ -308,10 +319,14 @@ impl UsageFooter {
     fn empty_state_heading(&self, loading: bool, state: &CachedUsage, cx: &App) -> &'static str {
         if loading {
             "Loading usage…"
-        } else if state.error.as_ref().is_some_and(|e| e.unavailable) {
+        } else if let Some(error) = state.error.as_ref().filter(|e| e.unavailable) {
             match self.isolated_antigravity_plan(cx).as_deref() {
                 Some("Gemini API Key") => "Billed via Google AI Studio",
-                Some("Google Cloud ADC") => "Billed via Google Cloud ADC",
+                Some("Google Cloud ADC")
+                    if !error.message.to_ascii_lowercase().contains("cli not found") =>
+                {
+                    "Billed via Google Cloud ADC"
+                }
                 _ => "Not connected",
             }
         } else {
@@ -895,10 +910,14 @@ impl Render for UsageFooter {
                 .join(" · ")
         } else if state.fetching || state.error.is_none() {
             "···".into()
-        } else if state.error.as_ref().is_some_and(|e| e.unavailable) {
+        } else if let Some(error) = state.error.as_ref().filter(|e| e.unavailable) {
             match self.isolated_antigravity_plan(cx).as_deref() {
                 Some("Gemini API Key") => "AI Studio".into(),
-                Some("Google Cloud ADC") => "Google Cloud".into(),
+                Some("Google Cloud ADC")
+                    if !error.message.to_ascii_lowercase().contains("cli not found") =>
+                {
+                    "Google Cloud".into()
+                }
                 _ => "not connected".into(),
             }
         } else {
@@ -1197,10 +1216,101 @@ mod tests {
                     footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
                     "Billed via Google Cloud ADC"
                 );
+                // Missing agy CLI and transient timeout must NOT masquerade as Google Cloud ADC ready.
+                footer.cache[index(Kind::Antigravity)].complete(Err(FetchError {
+                    message: "Antigravity CLI not found".into(),
+                    unavailable: true,
+                }));
+                assert_eq!(
+                    footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
+                    "Not connected"
+                );
+                footer.cache[index(Kind::Antigravity)].complete(Err(FetchError {
+                    message: "Provider request timed out".into(),
+                    unavailable: false,
+                }));
+                assert_eq!(
+                    footer.empty_state_heading(false, &footer.cache[index(Kind::Antigravity)], cx),
+                    "Usage unavailable"
+                );
                 footer.open = true;
                 cx.notify();
             })
             .unwrap();
         cx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn footer_dismiss_and_context_change_cancel_pending_antigravity_editor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        cx.update(|cx| {
+            bind(cx);
+            crate::accounts::install(store, cx);
+        });
+        let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| UsageFooter::new(Kind::Antigravity, cx))
+            })
+            .unwrap()
+        });
+
+        // 1. Dismissing an open footer popover cancels the Footer account editor.
+        window
+            .update(cx, |footer, window, cx| {
+                footer.open = true;
+                footer.show_accounts = true;
+                center.update(cx, |center, cx| {
+                    center.start_edit(
+                        Kind::Antigravity,
+                        None,
+                        crate::accounts::Surface::Footer,
+                        window,
+                        cx,
+                    );
+                });
+                footer.dismiss(window, cx);
+                assert!(!footer.open);
+                assert!(!footer.show_accounts);
+                // Calling cancel_editor_for_surface again returns false since dismiss already cleared it.
+                assert!(!center.update(cx, |center, cx| {
+                    center.cancel_editor_for_surface(crate::accounts::Surface::Footer, None, cx)
+                }));
+            })
+            .unwrap();
+
+        // 2. Switching provider context while footer editor is open cancels it too.
+        window
+            .update(cx, |footer, window, cx| {
+                footer.open = true;
+                footer.show_accounts = true;
+                center.update(cx, |center, cx| {
+                    center.start_edit(
+                        Kind::Antigravity,
+                        None,
+                        crate::accounts::Surface::Footer,
+                        window,
+                        cx,
+                    );
+                });
+                footer.context(
+                    Kind::Claude,
+                    Default::default(),
+                    None,
+                    "/fixture".into(),
+                    None,
+                    cx,
+                );
+                assert!(!footer.open);
+                assert!(!footer.show_accounts);
+                assert!(!center.update(cx, |center, cx| {
+                    center.cancel_editor_for_surface(crate::accounts::Surface::Footer, None, cx)
+                }));
+            })
+            .unwrap();
     }
 }

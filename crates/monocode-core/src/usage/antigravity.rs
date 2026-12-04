@@ -25,13 +25,24 @@ pub(super) fn fetch_for(profile: &crate::accounts::Profile) -> Result<Snapshot, 
             Ok(Some(crate::accounts::antigravity::AntigravityProfileConfig::Adc { .. })) => {}
         }
     }
+    if crate::provider::resolve(Kind::Antigravity).is_none() {
+        return Err(FetchError::unavailable("Antigravity CLI not found"));
+    }
     let output = crate::accounts::login::cli_output(
         Kind::Antigravity,
         &["-p", "/usage", "--output-format", "json"],
         profile,
     )
-    .map_err(FetchError::unavailable)?;
+    .map_err(map_cli_error)?;
     parse(&output)
+}
+
+fn map_cli_error(error: String) -> FetchError {
+    if error.to_ascii_lowercase().contains("cli not found") {
+        FetchError::unavailable(error)
+    } else {
+        FetchError::failed(error)
+    }
 }
 
 fn parse(output: &str) -> Result<Snapshot, FetchError> {
@@ -260,5 +271,62 @@ print(json.dumps({{
         assert_eq!(snapshot.windows.len(), 1);
         assert_eq!(snapshot.windows[0].minutes, 300);
         assert!((snapshot.windows[0].used_percent - 25.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cli_errors_map_timeouts_and_exec_failures_to_failed_not_unavailable() {
+        let missing = map_cli_error("Antigravity CLI not found".into());
+        assert!(missing.unavailable);
+        assert_eq!(missing.message, "Antigravity CLI not found");
+
+        for transient in [
+            "Provider request timed out",
+            "Provider output exceeded its limit",
+            "Permission denied (os error 13)",
+        ] {
+            let err = map_cli_error(transient.into());
+            assert!(
+                !err.unavailable,
+                "expected `{transient}` to map to FetchError::failed"
+            );
+            assert_eq!(err.message, transient);
+        }
+
+        let _lock = crate::accounts::antigravity::lock_antigravity_binary_test();
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(v) = &self.1 {
+                        std::env::set_var(self.0, v);
+                    } else {
+                        std::env::remove_var(self.0);
+                    }
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let adc_file = dir.path().join("adc.json");
+        std::fs::write(&adc_file, r#"{"type":"authorized_user"}"#).unwrap();
+        let profile = crate::accounts::Profile::new("usage-adc-spawn-err", dir.path());
+        crate::accounts::antigravity::save_profile(
+            &profile,
+            &crate::accounts::antigravity::AntigravityProfileInput::Adc {
+                credentials_path: adc_file.to_string_lossy().into_owned(),
+                quota_project: None,
+                location: None,
+            },
+        )
+        .unwrap();
+        // Point MONOCODE_ANTIGRAVITY_BINARY to a non-executable directory so spawn fails.
+        let _guard = EnvGuard(
+            "MONOCODE_ANTIGRAVITY_BINARY",
+            std::env::var_os("MONOCODE_ANTIGRAVITY_BINARY"),
+        );
+        unsafe {
+            std::env::set_var("MONOCODE_ANTIGRAVITY_BINARY", dir.path());
+        }
+        let err = fetch_for(&profile).unwrap_err();
+        assert!(!err.unavailable);
     }
 }

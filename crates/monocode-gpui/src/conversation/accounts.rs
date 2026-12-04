@@ -25,18 +25,7 @@ impl Conversation {
         {
             return None;
         }
-        let status = self.status.to_ascii_lowercase();
-        if ![
-            "not signed in",
-            "not authenticated",
-            "authentication required",
-            "please log in",
-            "please login",
-            "no longer signed in",
-        ]
-        .iter()
-        .any(|s| status.contains(s))
-        {
+        if !is_auth_status(&self.status) {
             return None;
         }
         let id = self.settings.account.id.clone();
@@ -356,6 +345,9 @@ impl Conversation {
     }
     pub(crate) fn account_authenticated(&mut self, cx: &mut Context<Self>) {
         self.attach_account(cx);
+        if !self.busy && is_auth_status(&self.status) {
+            self.status = "Ready".into();
+        }
         self.refresh_catalog(cx);
         cx.notify();
     }
@@ -572,6 +564,20 @@ impl Conversation {
                 .into_any_element()
         })
     }
+}
+
+fn is_auth_status(status: &str) -> bool {
+    let status = status.to_ascii_lowercase();
+    [
+        "not signed in",
+        "not authenticated",
+        "authentication required",
+        "please log in",
+        "please login",
+        "no longer signed in",
+    ]
+    .iter()
+    .any(|s| status.contains(s))
 }
 
 fn usage_button(
@@ -936,6 +942,48 @@ mod tests {
             assert!(view.auth_notice(cx).is_some());
             view.settings.account = Profile::new("api-key-1", Path::new("/fixture"));
             assert!(view.auth_notice(cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn account_authenticated_clears_stale_signed_out_status_and_hides_auth_notice(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(
+            monocode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store)
+            .unwrap()
+            .create("antigravity", "/fixture")
+            .unwrap();
+        let view = cx.new(|cx| Conversation::new(summary, store, cx));
+        view.update(cx, |view, cx| {
+            view.account_unavailable(cx);
+            assert!(
+                view.status
+                    .to_ascii_lowercase()
+                    .contains("no longer signed in")
+            );
+            assert!(view.auth_notice(cx).is_some());
+
+            view.account_authenticated(cx);
+            assert_eq!(view.status, "Ready");
+            assert!(view.auth_notice(cx).is_none());
+
+            // Non-auth errors are preserved across account_authenticated.
+            view.status = "Network timeout".into();
+            view.account_authenticated(cx);
+            assert_eq!(view.status, "Network timeout");
+
+            // Busy turns do not have their status overwritten.
+            view.busy = true;
+            view.status = "This provider account is no longer signed in.".into();
+            view.account_authenticated(cx);
+            assert!(
+                view.status
+                    .to_ascii_lowercase()
+                    .contains("no longer signed in")
+            );
         });
     }
 }
