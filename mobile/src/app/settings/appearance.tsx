@@ -26,6 +26,7 @@ import {
 } from "@/features/background/useEmptyBackground";
 import {
   useAppearancePreference,
+  useAsciiMonochrome,
   type AppearancePreference,
 } from "@/features/settings/appearance";
 import { SettingsPage, SettingsRow } from "@/features/settings/SettingsUI";
@@ -75,6 +76,7 @@ export default function AppearanceScreen() {
       <SchemeControl />
       <ThemeList />
       <AccentPicker />
+      <WaveFieldSection />
       <TranscriptSection />
     </SettingsPage>
   );
@@ -267,6 +269,42 @@ function AccentPicker() {
           ? `Using ${THEMES[theme].label}'s own accent.`
           : `${ACCENTS[shown].label} over every theme.`}{" "}
         Buttons, links and your messages in a Mono chat take it.
+      </Text>
+    </>
+  );
+}
+
+/** Ambient ASCII wave field behind empty sessions: tinted by default, or monochrome ink. */
+function WaveFieldSection() {
+  const colors = useColors();
+  const scheme = useScheme();
+  const styles = useStyles();
+  const [monochrome, setMonochrome] = useAsciiMonochrome();
+  const rim =
+    typeof contentAlpha === "function"
+      ? contentAlpha(scheme, 0.1)
+      : (colors.inkFill10 ?? colors.stroke);
+  return (
+    <>
+      <Text style={styles.heading}>Empty screen</Text>
+      <View style={[styles.card, { borderColor: rim }]}>
+        <SettingsRow
+          icon="sparkle"
+          label="Monochrome wave field"
+          onPress={() => setMonochrome(!monochrome)}
+          accessory={
+            <Switch
+              value={monochrome}
+              onValueChange={setMonochrome}
+              trackColor={{ false: colors.inkFill10, true: colors.accent }}
+              thumbColor={monochrome ? colors.inverse : undefined}
+            />
+          }
+        />
+      </View>
+      <Text style={styles.note}>
+        Draw the ambient ASCII wave field in neutral ink instead of the cool
+        atmospheric sweep.
       </Text>
     </>
   );

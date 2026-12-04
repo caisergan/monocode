@@ -55,7 +55,6 @@ export function SessionErrorSheet({
           <LiquidView
             onPress={onDismiss}
             accessibilityLabel="Got it"
-            pressedScale={1.03}
             style={styles.button}
             innerStyle={styles.buttonSurface}
           >

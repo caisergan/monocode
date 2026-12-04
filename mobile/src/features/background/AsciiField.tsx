@@ -5,7 +5,7 @@ import { useReducedMotion } from "react-native-reanimated";
 
 import { MONO } from "@/features/changes/diffTheme";
 import { AnimationsPaused } from "@/ui/AnimationsPaused";
-import { useColors, withAlpha } from "@/ui/theme";
+import { useColors, useScheme, withAlpha, type Scheme } from "@/ui/theme";
 
 /** Characters from empty to dense. */
 const RAMP = " .·:-=+*#%@";
@@ -21,6 +21,12 @@ const CHAR_WIDTH = FONT_SIZE * 0.602;
  */
 const HUES = ["#8EB8F8", "#B794F6", "#D2A8E8", "#C8D6E8", "#74E2B8"] as const;
 
+/**
+ * Alabaster Light-calibrated atmospheric sweep colours deepened for contrast
+ * over `#F6F7F9`.
+ */
+const LIGHT_HUES = ["#3B6EC8", "#6B4EC7", "#9A4EA8", "#4D647D", "#1E8F6B"] as const;
+
 /** Frames a second: enough to drift smoothly, few enough to stay cheap. */
 const FPS = 10;
 
@@ -32,6 +38,9 @@ const INITIAL_TIME = 1.8;
 
 const useSafeReducedMotion: () => boolean =
   typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
+const useSafeScheme: () => Scheme =
+  typeof useScheme === "function" ? useScheme : () => "dark";
 
 /**
  * Interfering waves drawn in characters, drifting slowly: densest at the top
@@ -51,6 +60,8 @@ export function AsciiField({
   monochrome?: boolean;
 }) {
   const colors = useColors();
+  const scheme = useSafeScheme();
+  const palette = scheme === "light" ? LIGHT_HUES : HUES;
   const reduceMotion = useSafeReducedMotion();
   const paused = use(AnimationsPaused);
   const frozen = reduceMotion || still || paused;
@@ -80,10 +91,12 @@ export function AsciiField({
 
   const onLayout = (event: LayoutChangeEvent) => {
     const { width, height } = event.nativeEvent.layout;
-    setSize({
-      cols: Math.ceil(width / CHAR_WIDTH),
-      rows: Math.ceil((height * REACH) / LINE_HEIGHT),
-    });
+    if (width <= 0 || height <= 0) return;
+    const cols = Math.ceil(width / CHAR_WIDTH);
+    const rows = Math.ceil((height * REACH) / LINE_HEIGHT);
+    setSize((prev) =>
+      prev && prev.cols === cols && prev.rows === rows ? prev : { cols, rows },
+    );
   };
 
   return (
@@ -101,7 +114,7 @@ export function AsciiField({
           {runs.map((run, index) => (
             <Text
               key={index}
-              style={{ color: monochrome ? colors.content : HUES[run.hue] }}
+              style={{ color: monochrome ? colors.content : palette[run.hue] }}
             >
               {run.text}
             </Text>

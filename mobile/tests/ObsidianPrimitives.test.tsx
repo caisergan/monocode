@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const runtime = vi.hoisted(() => ({
   scheme: "dark" as "dark" | "light",
   reducedMotion: false,
+  kvStore: new Map<string, string>(),
   withRepeat: vi.fn((animation: unknown, reps?: number, reverse?: boolean) => ({
     animation,
     reps,
@@ -27,8 +28,11 @@ const runtime = vi.hoisted(() => ({
 
 vi.mock("expo-sqlite/kv-store", () => ({
   default: {
-    getItemSync: () => null,
-    setItem: () => Promise.resolve(),
+    getItemSync: (key: string) => runtime.kvStore.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      runtime.kvStore.set(key, value);
+      return Promise.resolve();
+    },
   },
 }));
 vi.mock("@react-native-masked-view/masked-view", () => ({
@@ -65,6 +69,7 @@ vi.mock("react-native-svg", () => ({
   },
 }));
 vi.mock("react-native", () => ({
+  Appearance: { setColorScheme: vi.fn() },
   Platform: {
     OS: "ios",
     select: (map: Record<string, unknown>) => map.ios ?? map.default,
@@ -125,6 +130,10 @@ vi.mock("react-native-reanimated", () => ({
 
 import { AsciiField } from "@/features/background/AsciiField";
 import { useDiffTheme } from "@/features/changes/diffTheme";
+import {
+  setAsciiMonochrome,
+  useAsciiMonochrome,
+} from "@/features/settings/appearance";
 import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { Icon } from "@/ui/Icon";
 import { OrbitalRing } from "@/ui/OrbitalRing";
@@ -149,6 +158,7 @@ beforeEach(() => {
   ).IS_REACT_ACT_ENVIRONMENT = true;
   runtime.scheme = "dark";
   runtime.reducedMotion = false;
+  runtime.kvStore.clear();
   runtime.withRepeat.mockClear();
   runtime.withTiming.mockClear();
   runtime.cancelAnimation.mockClear();
@@ -232,6 +242,7 @@ describe("theme.ts Obsidian Dark & Alabaster Light tokens", () => {
       deletions: "#BE123C",
       caution: "#C27600",
       rail: mix("#F6F7F9", "#0E1015", 0.14),
+      bubble: "rgba(14, 16, 21, 0.10)",
       inkFill14: mix("#F6F7F9", "#0E1015", 0.14),
       signalGreen: "#08A82F",
       signalGreenGlow: "rgba(8, 168, 47, 0.18)",
@@ -457,5 +468,61 @@ describe("AsciiField.tsx Obsidian wave backdrop", () => {
       vi.advanceTimersByTime(1000);
     });
     expect(container.textContent).toBe(frozenText);
+  });
+
+  it("ignores 0x0 layouts without spinning an interval and uses Alabaster Light hues in light mode", () => {
+    vi.useFakeTimers();
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+
+    act(() => root.render(<AsciiField />));
+    act(() => {
+      runtime.textLayouts[0]?.({ nativeEvent: { layout: { width: 0, height: 0 } } });
+    });
+    expect(container.querySelector('[data-testid="text"]')).toBeNull();
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+
+    runtime.scheme = "light";
+    act(() => root.render(<AsciiField />));
+    act(() => {
+      runtime.textLayouts.at(-1)?.({
+        nativeEvent: { layout: { width: 120, height: 240 } },
+      });
+    });
+
+    const lightHues = new Set([
+      "#3B6EC8",
+      "#6B4EC7",
+      "#9A4EA8",
+      "#4D647D",
+      "#1E8F6B",
+    ]);
+    const runColors = Array.from(container.querySelectorAll('[data-testid="text"]'))
+      .slice(1)
+      .map((el) => JSON.parse(el.getAttribute("data-style") ?? "{}").color);
+    expect(runColors.length).toBeGreaterThan(0);
+    expect(runColors.every((c) => lightHues.has(c))).toBe(true);
+
+    setIntervalSpy.mockRestore();
+  });
+
+  it("persists monochrome wave field preference via useAsciiMonochrome and setAsciiMonochrome", () => {
+    let current = false;
+    function Probe() {
+      const [mono] = useAsciiMonochrome();
+      current = mono;
+      return <span data-testid="mono">{String(mono)}</span>;
+    }
+
+    setAsciiMonochrome(false);
+    act(() => root.render(<Probe />));
+    expect(current).toBe(false);
+
+    act(() => setAsciiMonochrome(true));
+    expect(current).toBe(true);
+    expect(runtime.kvStore.get("asciiField.monochrome")).toBe("true");
+
+    act(() => setAsciiMonochrome(false));
+    expect(current).toBe(false);
+    expect(runtime.kvStore.get("asciiField.monochrome")).toBe("false");
   });
 });

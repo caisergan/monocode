@@ -574,7 +574,10 @@ describe("Wave 2D: ProjectHeader, SegmentedSwitch, ProjectPages, ChangesView, Co
     expect(cta.getAttribute("aria-label")).toBe("Commit 1 file");
     expect(cta.getAttribute("data-tint")).toBe("#F4F5F7");
 
-    // Circular stage toggle triggers Medium haptic and git.run({ action: "stage", paths }).
+    // Zero nested <Pressable> (<button> inside <button>) across section headers and file rows.
+    expect(container.querySelectorAll("button button")).toHaveLength(0);
+
+    // Circular stage toggle triggers Medium haptic and git.run({ action: "stage", paths }) without opening diff.
     const stageCheckbox = container.querySelector<HTMLButtonElement>('[aria-label="Stage index.tsx"]')!;
     await act(async () => {
       stageCheckbox.click();
@@ -584,6 +587,18 @@ describe("Wave 2D: ProjectHeader, SegmentedSwitch, ProjectPages, ChangesView, Co
     expect(mocks.gitRun).toHaveBeenCalledWith({
       action: "stage",
       paths: ["src/app/index.tsx"],
+    });
+    expect(mocks.routerPush).not.toHaveBeenCalled();
+
+    // Tapping sibling open-diff pressable opens /diff without triggering stage.
+    const openDiffBtn = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Open diff for src/ui/badge.tsx"]',
+    )!;
+    expect(openDiffBtn).not.toBeNull();
+    act(() => openDiffBtn.click());
+    expect(mocks.routerPush).toHaveBeenCalledWith({
+      pathname: "/diff",
+      params: { id: expect.any(String) },
     });
 
     // Collapsing section hides its rows.

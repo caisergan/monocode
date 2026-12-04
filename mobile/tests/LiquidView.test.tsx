@@ -26,6 +26,7 @@ const runtime = vi.hoisted(() => ({
   } | null,
   gradient: null as {
     colors?: readonly string[];
+    locations?: readonly number[];
     start?: { x: number; y: number };
     end?: { x: number; y: number };
   } | null,
@@ -169,6 +170,7 @@ it("enables Android blur against an explicit target at intensity 34 with specula
     "rgba(255, 255, 255, 0.02)",
     "rgba(255, 255, 255, 0.10)",
   ]);
+  expect(runtime.gradient?.locations).toEqual([0, 0.45, 0.7, 1]);
   expect(runtime.gradient?.start).toEqual({ x: 0, y: 0 });
   expect(runtime.gradient?.end).toEqual({ x: 1, y: 1 });
 });
@@ -304,6 +306,45 @@ it("renders opaque obsidian/alabaster surface with 1px rim under reduced transpa
     backgroundColor: "#FFFFFF",
     borderColor: "rgba(14, 16, 21, 0.12)",
     borderWidth: 1,
+  });
+
+  // Translucent rgba()/hsla() tintColor must NOT overwrite opaque reduced-transparency surface.
+  runtime.scheme = "dark";
+  await act(async () => {
+    root.render(
+      <LiquidView tintColor="rgba(255, 100, 103, 0.12)">
+        <span>Opaque Over Translucent Tint</span>
+      </LiquidView>,
+    );
+    await Promise.resolve();
+  });
+  expect(runtime.viewStyles.at(-1)).not.toContainEqual({
+    backgroundColor: "rgba(255, 100, 103, 0.12)",
+  });
+
+  await act(async () => {
+    root.render(
+      <LiquidView tintColor="hsla(210, 50%, 50%, 0.25)">
+        <span>Opaque Over HSLA Tint</span>
+      </LiquidView>,
+    );
+    await Promise.resolve();
+  });
+  expect(runtime.viewStyles.at(-1)).not.toContainEqual({
+    backgroundColor: "hsla(210, 50%, 50%, 0.25)",
+  });
+
+  // Opaque hex tintColor (e.g. #F4F5F7 primary CTA) IS preserved under reduced transparency.
+  await act(async () => {
+    root.render(
+      <LiquidView tintColor="#F4F5F7">
+        <span>Opaque Hex CTA</span>
+      </LiquidView>,
+    );
+    await Promise.resolve();
+  });
+  expect(runtime.viewStyles.at(-1)).toContainEqual({
+    backgroundColor: "#F4F5F7",
   });
 
   act(() => root.unmount());

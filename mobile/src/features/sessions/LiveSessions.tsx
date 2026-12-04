@@ -73,6 +73,9 @@ const MINI_GAP = 8;
 const MINI_STAGGER = 45;
 const MINI_SPRING = { damping: 17, stiffness: 210, mass: 0.8 };
 
+const useSafeReducedMotion: () => boolean =
+  typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
 /**
  * A project's sessions at work, resting on the composer: the finished ones
  * stacked above (see FinishedSessions), and those still working in a
@@ -554,7 +557,7 @@ function Artwork({
   const burstColor = waiting
     ? colors.caution
     : (colors.signalGreen ?? colors.accent);
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = useSafeReducedMotion();
 
   // A ring thrown out and fading, for a session that just arrived.
   const burst = useSharedValue(1);
@@ -595,8 +598,8 @@ function Artwork({
         <Animated.View
           key={session.harness}
           style={styles.logo}
-          entering={FlipInEasyY.duration(420).delay(120)}
-          exiting={FlipOutEasyY.duration(240)}
+          entering={reduceMotion ? undefined : FlipInEasyY.duration(420).delay(120)}
+          exiting={reduceMotion ? undefined : FlipOutEasyY.duration(240)}
         >
           <ProviderLogo
             harness={session.harness}
@@ -624,6 +627,7 @@ function Subtitle({
 }) {
   const colors = useColors();
   const styles = useStyles();
+  const reduceMotion = useSafeReducedMotion();
   const model = session.modelName || session.model;
   const waiting = sessionNeedsYou(session);
   const agents = leadAgentCountLabel(session.orchestration);
@@ -685,8 +689,8 @@ function Subtitle({
             <Animated.Text
               key={index}
               style={styles.positionText}
-              entering={FadeInDown.duration(240)}
-              exiting={FadeOutUp.duration(240)}
+              entering={reduceMotion ? undefined : FadeInDown.duration(240)}
+              exiting={reduceMotion ? undefined : FadeOutUp.duration(240)}
             >
               {index + 1}
             </Animated.Text>

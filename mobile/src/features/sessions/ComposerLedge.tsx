@@ -411,6 +411,7 @@ export function ComposerLedge({
             color={blockedCount > 0 ? colors.caution : colors.orchFg}
           />
           <Text
+            maxFontSizeMultiplier={1.35}
             style={[
               styles.coexistText,
               blockedCount > 0 && { color: colors.caution },
@@ -420,7 +421,7 @@ export function ComposerLedge({
             {summary}
           </Text>
           <View style={styles.coexistRight}>
-            <Text style={styles.coexistCta}>Agents</Text>
+            <Text maxFontSizeMultiplier={1.35} style={styles.coexistCta}>Agents</Text>
             <Icon name="chevronUp" size={13} color={colors.muted} />
           </View>
         </Pressable>
@@ -534,6 +535,7 @@ export function ComposerLedge({
               ]}
             >
               <Text
+                maxFontSizeMultiplier={1.35}
                 style={[
                   styles.overflowText,
                   overflowHasBlocked && { color: colors.caution },
@@ -639,6 +641,7 @@ function SubagentChip({
       />
 
       <Text
+        maxFontSizeMultiplier={1.35}
         style={[
           styles.agentName,
           isDone && { color: contentAlpha(scheme, 0.55) },
@@ -649,18 +652,28 @@ function SubagentChip({
       </Text>
 
       {isBlocked ? (
-        <Text style={styles.blockedMark} accessibilityElementsHidden>
+        <Text
+          maxFontSizeMultiplier={1.35}
+          style={styles.blockedMark}
+          accessibilityElementsHidden
+        >
           ⚠
         </Text>
       ) : isFailed ? (
-        <Text style={styles.failedMark} accessibilityElementsHidden>
+        <Text
+          maxFontSizeMultiplier={1.35}
+          style={styles.failedMark}
+          accessibilityElementsHidden
+        >
           !
         </Text>
       ) : isDone ? (
         <Icon name="check" size={11} color={contentAlpha(scheme, 0.45)} />
       ) : isRunning ? (
         elapsedLabel ? (
-          <Text style={styles.elapsedClock}>{elapsedLabel}</Text>
+          <Text maxFontSizeMultiplier={1.35} style={styles.elapsedClock}>
+            {elapsedLabel}
+          </Text>
         ) : (
           <TerminalSpinner style={styles.spinner} />
         )

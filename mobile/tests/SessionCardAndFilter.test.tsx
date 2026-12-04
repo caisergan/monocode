@@ -16,7 +16,25 @@ const runtime = vi.hoisted(() => ({ os: "android" as "android" | "ios" }));
 
 vi.mock("react-native", () => ({
   Platform: { get OS() { return runtime.os; } },
-  View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  View: ({
+    children,
+    style,
+  }: {
+    children?: ReactNode;
+    style?: object | object[];
+  }) => {
+    const merged = Array.isArray(style)
+      ? Object.assign({}, ...style.filter(Boolean))
+      : style;
+    return (
+      <div
+        data-style={merged ? JSON.stringify(merged) : undefined}
+        style={merged}
+      >
+        {children}
+      </div>
+    );
+  },
   ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Modal: ({ visible, children }: { visible: boolean; children?: ReactNode }) =>
     visible ? <section>{children}</section> : null,
@@ -28,15 +46,18 @@ vi.mock("react-native", () => ({
     onPress,
     accessibilityLabel,
     accessibilityState,
+    hitSlop,
   }: {
     children?: ReactNode;
     onPress?: (event?: { stopPropagation?: () => void }) => void;
     accessibilityLabel?: string;
     accessibilityState?: { selected?: boolean };
+    hitSlop?: unknown;
   }) => (
     <button
       aria-label={accessibilityLabel}
       aria-selected={accessibilityState?.selected}
+      data-hitslop={hitSlop ? JSON.stringify(hitSlop) : undefined}
       onClick={(event) => onPress?.(event)}
     >
       {children}
@@ -223,6 +244,11 @@ describe("SessionCard waiting, lead badges, and sameRow", () => {
     );
     expect(host.textContent).toContain("Needs approval");
     expect(host.textContent).not.toContain("Working...");
+    const cautionPillEl = [...host.querySelectorAll<HTMLElement>("[data-style]")].find(
+      (el) => (el.dataset.style ?? "").includes("#F5A524/0.14"),
+    );
+    expect(cautionPillEl).toBeTruthy();
+    expect(cautionPillEl?.dataset.style).toContain("#F5A524/0.32");
     expect(host.querySelector("button")?.getAttribute("aria-label")).toBe(
       "Ship mobile orchestration, Needs approval",
     );
@@ -295,6 +321,9 @@ describe("SessionCard waiting, lead badges, and sameRow", () => {
     const openAgentsBtn = [...host.querySelectorAll("button")].find((el) =>
       el.getAttribute("aria-label")?.startsWith("Open agents"),
     )!;
+    expect(openAgentsBtn.dataset.hitslop).toBe(
+      JSON.stringify({ top: 11, bottom: 11, left: 8, right: 8 }),
+    );
     act(() => openAgentsBtn.click());
     expect(onOpenAgents).toHaveBeenCalledOnce();
     expect(onPress).not.toHaveBeenCalled();
@@ -368,6 +397,7 @@ describe("SessionCard waiting, lead badges, and sameRow", () => {
       ),
     );
     expect(host.textContent).toContain("Working...");
+    expect(host.querySelector("[data-shimmer]")?.textContent).toBe("Working...");
     expect(host.textContent).not.toContain("1 working");
 
     // 3) Lead idle with running child agents shows "N working"

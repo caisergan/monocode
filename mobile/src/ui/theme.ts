@@ -139,7 +139,7 @@ const light: Palette = {
   thumb: "rgba(14, 16, 21, 0.10)",
   mark: "#0E1015",
   rail: LIGHT_RAIL,
-  bubble: "rgba(14, 16, 21, 0.08)",
+  bubble: "rgba(14, 16, 21, 0.10)",
   listCard: "#FFFFFF",
   listDivider: "rgba(14, 16, 21, 0.06)",
   signalGreen: "#08A82F",

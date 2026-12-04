@@ -13,6 +13,7 @@ import Animated, {
 import { relativeTime } from "@/features/workspace/relativeTime";
 import { CHATS_PROJECT_ID, type SessionSummary } from "@/features/workspace/types";
 import { Icon, type IconName } from "@/ui/Icon";
+import { Shimmer } from "@/ui/Shimmer";
 import { radii, withAlpha, themedStyles, useColors } from "@/ui/theme";
 
 import {
@@ -31,30 +32,12 @@ const ACTION_GAP = 8;
 
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
 
-type ShimmerComponent = typeof import("@/ui/Shimmer").Shimmer;
-
-const ShimmerView: ShimmerComponent | null = (() => {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return (require("../../ui/Shimmer") as typeof import("@/ui/Shimmer")).Shimmer;
-  } catch {
-    return null;
-  }
-})();
-
 function WorkingShimmer({ children }: { children: string }) {
   const styles = useStyles();
-  if (ShimmerView) {
-    return (
-      <ShimmerView style={styles.workingLabel} duration={2.8}>
-        {children}
-      </ShimmerView>
-    );
-  }
   return (
-    <Text style={styles.workingLabel} numberOfLines={1}>
+    <Shimmer style={styles.workingLabel} duration={2.8}>
       {children}
-    </Text>
+    </Shimmer>
   );
 }
 
@@ -326,7 +309,7 @@ function SessionDetails({
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`Open agents for ${session.title}, ${agentsLabel}${blockedLabel ? `, ${blockedLabel}` : ""}`}
-                    hitSlop={6}
+                    hitSlop={{ top: 11, bottom: 11, left: 8, right: 8 }}
                     onPress={(event) => {
                       event?.stopPropagation?.();
                       onOpenAgents();
@@ -535,9 +518,9 @@ const useStyles = themedStyles((colors) => ({
     paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: radii.pill,
-    backgroundColor: "rgba(245, 165, 36, 0.14)",
+    backgroundColor: withAlpha(colors.caution, 0.14),
     borderWidth: 1,
-    borderColor: "rgba(245, 165, 36, 0.32)",
+    borderColor: withAlpha(colors.caution, 0.32),
   },
   statusDot: {
     width: 6,

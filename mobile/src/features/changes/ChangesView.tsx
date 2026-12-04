@@ -2,7 +2,7 @@ import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
 import { Fragment, useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import Animated, { FadeIn } from "react-native-reanimated";
+import Animated, { FadeIn, ReduceMotion, useReducedMotion } from "react-native-reanimated";
 
 import { useProjectGit, type GitStatus } from "@/features/connection/useProjectGit";
 import { PageBottomBlur, useSessionLayout } from "@/features/sessions/SessionScreen";
@@ -36,6 +36,16 @@ const LEAD = 22;
 const LEAD_GAP = 10;
 /** A file's type icon before its name. */
 const TYPE_ICON = 14;
+
+const useSafeReducedMotion: () => boolean =
+  typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
+const SECTION_ENTER = (() => {
+  const anim = FadeIn.duration(180);
+  return typeof anim?.reduceMotion === "function" && ReduceMotion?.System !== undefined
+    ? anim.reduceMotion(ReduceMotion.System)
+    : anim;
+})();
 
 /**
  * The project's uncommitted changes, styled as collapsible `#121318` Obsidian
@@ -287,6 +297,7 @@ function Section({
   const colors = useColors();
   const scheme = useScheme();
   const styles = useStyles();
+  const reducedMotion = useSafeReducedMotion();
   const empty = count === 0;
   const rim =
     typeof contentAlpha === "function"
@@ -295,28 +306,37 @@ function Section({
 
   return (
     <View testID={testID} style={[styles.card, { borderColor: rim }]}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${title}, ${formatCount(count)}`}
-        accessibilityState={{ expanded: open, disabled: !onToggle }}
-        disabled={!onToggle}
-        onPress={onToggle}
-        style={({ pressed }) => [styles.section, pressed && styles.fileRowPressed]}
-      >
-        <View style={styles.sectionHeading}>
-          <Text style={styles.sectionTitle} numberOfLines={1}>
-            {title}
-          </Text>
-          {loading ? (
-            <ActivityIndicator size="small" color={colors.muted} />
-          ) : (
-            <View style={[styles.badge, empty && styles.badgeEmpty]}>
-              <Text style={[styles.badgeLabel, empty && styles.badgeLabelEmpty]}>
-                {formatCount(count)}
-              </Text>
-            </View>
-          )}
-        </View>
+      <View style={styles.section}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${title}, ${formatCount(count)}`}
+          accessibilityState={{ expanded: open, disabled: !onToggle }}
+          disabled={!onToggle}
+          onPress={onToggle}
+          style={({ pressed }) => [styles.sectionToggle, pressed && styles.fileRowPressed]}
+        >
+          <View style={styles.chevron}>
+            <Icon
+              name={open ? "chevronDown" : "chevronRight"}
+              size={16}
+              color={onToggle ? colors.muted : colors.faint}
+            />
+          </View>
+          <View style={styles.sectionHeading}>
+            <Text style={styles.sectionTitle} numberOfLines={1}>
+              {title}
+            </Text>
+            {loading ? (
+              <ActivityIndicator size="small" color={colors.muted} />
+            ) : (
+              <View style={[styles.badge, empty && styles.badgeEmpty]}>
+                <Text style={[styles.badgeLabel, empty && styles.badgeLabelEmpty]}>
+                  {formatCount(count)}
+                </Text>
+              </View>
+            )}
+          </View>
+        </Pressable>
         {action ? (
           <Pressable
             accessibilityRole="button"
@@ -328,16 +348,9 @@ function Section({
             <Icon name={action.icon} size={18} color={colors.muted} />
           </Pressable>
         ) : null}
-        <View style={styles.chevron}>
-          <Icon
-            name={open ? "chevronDown" : "chevronRight"}
-            size={16}
-            color={onToggle ? colors.muted : colors.faint}
-          />
-        </View>
-      </Pressable>
+      </View>
       {open ? (
-        <Animated.View entering={FadeIn.duration(180)}>
+        <Animated.View entering={reducedMotion ? undefined : SECTION_ENTER}>
           <View style={styles.cardDivider} />
           {children}
         </Animated.View>
@@ -389,18 +402,13 @@ function FileChange({
   const openable = file.lines.length > 0;
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={!openable}
-      onPress={onPress}
-      style={({ pressed }) => [styles.fileRow, pressed && styles.fileRowPressed]}
-    >
+    <View style={styles.fileRow}>
       <Pressable
         accessibilityRole="checkbox"
         accessibilityLabel={staged ? `Unstage ${name}` : `Stage ${name}`}
         accessibilityState={{ checked: staged ? true : partly ? "mixed" : false }}
         onPress={onToggle}
-        hitSlop={{ top: 12, bottom: 12, left: 14, right: 8 }}
+        hitSlop={{ top: 12, bottom: 12, left: 14, right: 6 }}
         style={[styles.check, staged && styles.checkOn, partly && styles.checkPartly]}
       >
         {staged ? (
@@ -409,36 +417,44 @@ function FileChange({
           <Icon name="minus" size={13} color={colors.content} />
         ) : null}
       </Pressable>
-      <View style={styles.fileText}>
-        <View style={styles.cardLine}>
-          <View style={styles.typeIcon}>
-            <FileTypeIcon name={name} isDir={false} size={TYPE_ICON} />
-          </View>
-          <Text style={styles.fileName} numberOfLines={1}>
-            {name}
-          </Text>
-          {file.additions > 0 ? (
-            <Text style={[styles.count, { color: diff.add.fg }]}>+{formatCount(file.additions)}</Text>
-          ) : null}
-          {file.deletions > 0 ? (
-            <Text style={[styles.count, { color: diff.del.fg }]}>-{formatCount(file.deletions)}</Text>
-          ) : null}
-        </View>
-        <View style={styles.cardLine}>
-          <View style={styles.dirRow}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={openable ? `Open diff for ${file.relative}` : file.relative}
+        disabled={!openable}
+        onPress={onPress}
+        style={({ pressed }) => [styles.fileOpenHit, pressed && styles.fileRowPressed]}
+      >
+        <View style={styles.fileText}>
+          <View style={styles.cardLine}>
             <View style={styles.typeIcon}>
-              <Icon name="folder" size={12} color={colors.faint} />
+              <FileTypeIcon name={name} isDir={false} size={TYPE_ICON} />
             </View>
-            <Text style={styles.dir} numberOfLines={1}>
-              {dir || "/"}
+            <Text style={styles.fileName} numberOfLines={1}>
+              {name}
+            </Text>
+            {file.additions > 0 ? (
+              <Text style={[styles.count, { color: diff.add.fg }]}>+{formatCount(file.additions)}</Text>
+            ) : null}
+            {file.deletions > 0 ? (
+              <Text style={[styles.count, { color: diff.del.fg }]}>-{formatCount(file.deletions)}</Text>
+            ) : null}
+          </View>
+          <View style={styles.cardLine}>
+            <View style={styles.dirRow}>
+              <View style={styles.typeIcon}>
+                <Icon name="folder" size={12} color={colors.faint} />
+              </View>
+              <Text style={styles.dir} numberOfLines={1}>
+                {dir || "/"}
+              </Text>
+            </View>
+            <Text style={[styles.status, { color: diff.status[file.status] }]}>
+              {STATUS_LETTER[file.status]}
             </Text>
           </View>
-          <Text style={[styles.status, { color: diff.status[file.status] }]}>
-            {STATUS_LETTER[file.status]}
-          </Text>
         </View>
-      </View>
-    </Pressable>
+      </Pressable>
+    </View>
   );
 }
 
@@ -470,9 +486,16 @@ const useStyles = themedStyles((colors) => ({
   section: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
     height: 48,
-    paddingHorizontal: INSET,
+  },
+  sectionToggle: {
+    flex: 1,
+    height: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingLeft: INSET,
+    paddingRight: 8,
   },
   sectionHeading: {
     flex: 1,
@@ -512,6 +535,7 @@ const useStyles = themedStyles((colors) => ({
   sectionAction: {
     width: 36,
     height: 36,
+    marginRight: INSET - 8,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -521,6 +545,7 @@ const useStyles = themedStyles((colors) => ({
   check: {
     width: LEAD,
     height: LEAD,
+    marginLeft: INSET,
     borderRadius: LEAD / 2,
     borderWidth: 1.5,
     borderColor: colors.faint,
@@ -589,8 +614,11 @@ const useStyles = themedStyles((colors) => ({
   fileRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: LEAD_GAP,
-    paddingHorizontal: INSET,
+  },
+  fileOpenHit: {
+    flex: 1,
+    paddingLeft: LEAD_GAP,
+    paddingRight: INSET,
     paddingVertical: 12,
   },
   fileText: {

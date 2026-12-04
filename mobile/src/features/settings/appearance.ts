@@ -49,3 +49,44 @@ export function useAppearancePreference() {
   };
   return [preference, set] as const;
 }
+
+const ASCII_MONOCHROME_KEY = "asciiField.monochrome";
+
+function loadAsciiMonochrome(): boolean {
+  try {
+    return Storage.getItemSync(ASCII_MONOCHROME_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+let asciiMonochrome: boolean | null = null;
+const asciiMonochromeListeners = new Set<() => void>();
+const subscribeAsciiMonochrome = (listener: () => void) => {
+  asciiMonochromeListeners.add(listener);
+  return () => {
+    asciiMonochromeListeners.delete(listener);
+  };
+};
+
+/** Persists whether the empty-session ASCII wave field renders in monochrome ink. */
+export function setAsciiMonochrome(next: boolean) {
+  const previous = (asciiMonochrome ??= loadAsciiMonochrome());
+  if (next === previous) return;
+  asciiMonochrome = next;
+  try {
+    void Storage.setItem(ASCII_MONOCHROME_KEY, String(next));
+  } catch {
+    // Ignore storage write errors in restricted/mocked environments.
+  }
+  asciiMonochromeListeners.forEach((listener) => listener());
+}
+
+/** Whether the empty-session ASCII wave field uses monochrome content ink (default false = tinted). */
+export function useAsciiMonochrome() {
+  const value = useSyncExternalStore(
+    subscribeAsciiMonochrome,
+    () => (asciiMonochrome ??= loadAsciiMonochrome()),
+  );
+  return [value, setAsciiMonochrome] as const;
+}

@@ -40,6 +40,7 @@ const mocks = vi.hoisted(() => ({
   impactAsync: vi.fn(async () => {}),
   selectionAsync: vi.fn(async () => {}),
   notificationAsync: vi.fn(async () => {}),
+  cancelAnimation: vi.fn(),
 }));
 
 vi.mock("react-native", () => {
@@ -57,6 +58,7 @@ vi.mock("react-native", () => {
       <div
         data-bg={flat.backgroundColor ? String(flat.backgroundColor) : undefined}
         data-height={flat.height ? String(flat.height) : undefined}
+        data-bottom={flat.bottom !== undefined ? String(flat.bottom) : undefined}
       >
         {children}
       </div>
@@ -64,6 +66,20 @@ vi.mock("react-native", () => {
   };
   return {
     Platform: { OS: "ios", select: (o: { ios?: unknown }) => o.ios },
+    Modal: ({
+      visible,
+      transparent,
+      children,
+    }: {
+      visible?: boolean;
+      transparent?: boolean;
+      children?: ReactNode;
+    }) =>
+      visible ? (
+        <section role="dialog" data-transparent={String(Boolean(transparent))}>
+          {children}
+        </section>
+      ) : null,
     View,
     ScrollView: View,
     Text: ({ children, style }: { children?: ReactNode; style?: unknown }) => {
@@ -121,6 +137,7 @@ vi.mock("react-native-reanimated", async () => {
       cubic: (v: number) => v,
     },
     ReduceMotion: { System: "system" },
+    cancelAnimation: (...args: unknown[]) => mocks.cancelAnimation(...args),
     useReducedMotion: () => mocks.reducedMotion,
     useAnimatedStyle: (fn: () => Record<string, unknown>) => {
       try {
@@ -157,6 +174,10 @@ vi.mock("react-native-reanimated", async () => {
     },
   };
 });
+
+vi.mock("react-native-safe-area-context", () => ({
+  useSafeAreaInsets: () => ({ top: 44, right: 0, bottom: 34, left: 0 }),
+}));
 
 vi.mock("react-native-worklets", () => ({
   scheduleOnRN: (fn: (...args: unknown[]) => void, ...args: unknown[]) =>
@@ -449,6 +470,11 @@ describe("ChangesShelf pure helpers & UI", () => {
       pathname: "/diff",
       params: { id: "diff-src/ChangesShelf.tsx" },
     });
+
+    // Unmounting ChangesShelfCard cancels in-flight progress animation cleanly.
+    act(() => root.unmount());
+    expect(mocks.cancelAnimation).toHaveBeenCalled();
+    root = createRoot(host);
   });
 });
 
@@ -566,6 +592,19 @@ describe("ContextMeterPill & ContextMeterPopover", () => {
     expect(host.textContent).toContain("94% cache hit");
     expect(host.textContent).toContain("Latest turn · 68% this session");
     expect(host.textContent).toContain("Cache expires in 4m 12s");
+
+    // Renders in a full-screen transparent Modal respecting safe-area bottom inset (34 + 104 = 138)
+    // and tapping the full-screen backdrop dismisses it reliably.
+    const modal = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(modal).not.toBeNull();
+    expect(modal.getAttribute("data-transparent")).toBe("true");
+    expect(host.querySelector('[data-bottom="138"]')).not.toBeNull();
+    const dismissBtn = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Dismiss context details"]',
+    )!;
+    expect(dismissBtn).not.toBeNull();
+    act(() => dismissBtn.click());
+    expect(onDismiss).toHaveBeenCalledOnce();
 
     act(() => vi.advanceTimersByTime(1000));
     expect(host.textContent).toContain("Cache expires in 4m 11s");

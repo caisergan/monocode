@@ -1,5 +1,6 @@
 import { ChoiceMenu } from "@/ui/ChoiceMenu";
 import { Button, Host, HStack, Menu, Spacer } from "@expo/ui/swift-ui";
+import * as Haptics from "expo-haptics";
 import { useNavigation } from "expo-router";
 import { accessibilityLabel, contentShape, frame, shapes } from "@expo/ui/swift-ui/modifiers";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -347,7 +348,7 @@ export function Composer({
     ...(Platform.OS === "android"
       ? {
           pointerEvents:
-            progress.get() === 0 && dictation.get() === 0 && !blocked
+            progress.get() < 0.05 && dictation.get() < 0.05 && !blocked
               ? ("box-none" as const)
               : ("none" as const),
         }
@@ -355,13 +356,13 @@ export function Composer({
   }));
   // Android still hit-tests transparent views. These absolute rows overlap the
   // collapsed input, so only their children may receive touches once the card
-  // has finished opening. Keep this on the UI thread with the morph (no focus
-  // state/React commit that would interrupt the iOS keyboard animation).
+  // has nearly settled open (spring tail < 5%). Keep this on the UI thread with
+  // the morph (no focus state/React commit that would interrupt iOS keyboard animation).
   const expandedOnly = useAnimatedStyle(() => ({
     opacity:
       interpolate(progress.get(), [0.35, 1], [0, 1], "clamp") * (1 - dictation.get()),
     ...(Platform.OS === "android" ? {
-      pointerEvents: progress.get() === 1 && dictation.get() === 0
+      pointerEvents: progress.get() > 0.95 && dictation.get() < 0.05
         ? "box-none" as const
         : "none" as const,
     } : {}),
@@ -372,7 +373,7 @@ export function Composer({
   const undictated = useAnimatedStyle(() => ({
     opacity: 1 - dictation.get(),
     ...(Platform.OS === "android" ? {
-      pointerEvents: dictation.get() === 0 && !blocked ? "auto" as const : "none" as const,
+      pointerEvents: dictation.get() < 0.05 && !blocked ? "auto" as const : "none" as const,
     } : {}),
   }));
   const fieldShown = useAnimatedStyle(() => ({
@@ -668,17 +669,31 @@ export function Composer({
                 : "Choose model"
             }
             disabled={blocked}
+            hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
             onPress={onModelPress}
             onLongPress={onModelLongPress}
             delayLongPress={320}
             onPressIn={() => {
+              if (reducedMotion) return;
               inlineModelPressScale.set(
-                withTiming(0.97, { duration: 100, easing: Easing.out(Easing.cubic) }),
+                withTiming(0.97, {
+                  duration: 100,
+                  easing: Easing.out(Easing.cubic),
+                  ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+                }),
               );
             }}
             onPressOut={() => {
+              if (reducedMotion) {
+                inlineModelPressScale.set(1);
+                return;
+              }
               inlineModelPressScale.set(
-                withTiming(1, { duration: 160, easing: Easing.out(Easing.cubic) }),
+                withTiming(1, {
+                  duration: 160,
+                  easing: Easing.out(Easing.cubic),
+                  ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+                }),
               );
             }}
           >
@@ -743,13 +758,26 @@ export function Composer({
           onLongPress={onModelLongPress}
           delayLongPress={320}
           onPressIn={() => {
+            if (reducedMotion) return;
             modelPressScale.set(
-              withTiming(0.97, { duration: 100, easing: Easing.out(Easing.cubic) }),
+              withTiming(0.97, {
+                duration: 100,
+                easing: Easing.out(Easing.cubic),
+                ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+              }),
             );
           }}
           onPressOut={() => {
+            if (reducedMotion) {
+              modelPressScale.set(1);
+              return;
+            }
             modelPressScale.set(
-              withTiming(1, { duration: 160, easing: Easing.out(Easing.cubic) }),
+              withTiming(1, {
+                duration: 160,
+                easing: Easing.out(Easing.cubic),
+                ...(ReduceMotion?.System !== undefined ? { reduceMotion: ReduceMotion.System } : {}),
+              }),
             );
           }}
           style={styles.modelPillHit}
@@ -902,7 +930,17 @@ export function Composer({
             disabled={offline}
           />
         ) : busy && onStop ? (
-          <RoundButton label="Stop" onPress={() => { void onStop().catch(reason => Alert.alert("Could not stop", String(reason))); }} primary disabled={offline}>
+          <RoundButton
+            label="Stop"
+            onPress={() => {
+              if (typeof Haptics?.impactAsync === "function" && Haptics.ImpactFeedbackStyle) {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              }
+              void onStop().catch((reason) => Alert.alert("Could not stop", String(reason)));
+            }}
+            primary
+            disabled={offline}
+          >
             <View style={styles.stop} />
           </RoundButton>
         ) : (

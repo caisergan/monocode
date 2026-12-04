@@ -19,6 +19,11 @@ const runtime = vi.hoisted(() => ({
   files: vi.fn(async () => []),
   paste: vi.fn(async () => [] as object[]),
   clipboard: null as ((hasImage: boolean) => void) | null,
+  impactAsync: vi.fn(async () => {}),
+}));
+vi.mock("expo-haptics", () => ({
+  impactAsync: runtime.impactAsync,
+  ImpactFeedbackStyle: { Light: "light", Medium: "medium", Heavy: "heavy" },
 }));
 vi.mock("react-native", () => {
   const View = ({
@@ -66,6 +71,7 @@ vi.mock("react-native", () => {
       accessibilityLabel,
       accessibilityHint,
       disabled,
+      hitSlop,
     }: {
       children?: ReactNode;
       onPress?: () => void;
@@ -73,10 +79,12 @@ vi.mock("react-native", () => {
       accessibilityLabel?: string;
       accessibilityHint?: string;
       disabled?: boolean;
+      hitSlop?: unknown;
     }) => (
       <button
         aria-label={accessibilityLabel}
         data-hint={accessibilityHint}
+        data-hitslop={hitSlop ? JSON.stringify(hitSlop) : undefined}
         onClick={onPress}
         onContextMenu={(event) => {
           event.preventDefault();
@@ -353,14 +361,19 @@ it("excludes the hidden model from Android touches, then permits only its contro
   expect(modelTouches()).toBe("none");
 });
 
-it("blocks model hits throughout a morph and dictation, and preserves the stop action", () => {
+it("blocks model hits throughout a morph and dictation, settles on spring tail, and fires Medium haptic on Stop", () => {
   render();
   // Shared values: focused, morph progress, dictation progress.
-  for (const progress of [0, 0.2, 0.8, 0.999]) {
+  for (const progress of [0, 0.2, 0.8, 0.94]) {
     runtime.values[1].set(progress);
     render();
     expect(modelTouches()).toBe("none");
   }
+  // Asymptotic spring tail (> 0.95) permits touches immediately so early taps aren't swallowed.
+  runtime.values[1].set(0.96);
+  render();
+  expect(modelTouches()).toBe("box-none");
+
   runtime.values[1].set(1);
   runtime.values[2].set(0.2);
   render();
@@ -368,6 +381,7 @@ it("blocks model hits throughout a morph and dictation, and preserves the stop a
   runtime.values[2].set(0);
   render();
   act(() => button("Stop").click());
+  expect(runtime.impactAsync).toHaveBeenCalledWith("medium");
   expect(stop).toHaveBeenCalledOnce();
 });
 
@@ -675,7 +689,10 @@ it("shows the inline resting Model Selector pill left of Mic/Send, supports tap 
 
   const inlinePill = button("Current model: Opus 5.5");
   expect(inlinePill).toBeTruthy();
-  // Resting capsule (progress === 0) permits touches on Android.
+  expect(inlinePill.dataset.hitslop).toBe(
+    JSON.stringify({ top: 7, bottom: 7, left: 4, right: 4 }),
+  );
+  // Resting capsule (progress < 0.05) permits touches on Android.
   expect(inlinePill.parentElement!.style.pointerEvents).toBe("box-none");
 
   act(() => inlinePill.click());

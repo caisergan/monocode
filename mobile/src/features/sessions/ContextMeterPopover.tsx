@@ -1,6 +1,7 @@
 import * as Haptics from "expo-haptics";
 import { useEffect, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Circle } from "react-native-svg";
 
 import type {
@@ -22,6 +23,12 @@ export type ContextMeterTone = "neutral" | "caution" | "danger";
 
 const RING_SIZE = 14;
 const RING_STROKE = 2;
+const COMPOSER_CLEARANCE = 104;
+
+const useSafeInsets: () => { bottom: number } =
+  typeof useSafeAreaInsets === "function"
+    ? useSafeAreaInsets
+    : () => ({ bottom: 0 });
 
 /** Formats token counts compactly (e.g., `292000` -> `292k`, `1000000` -> `1M`). */
 export function formatCompactTokens(tokens: number): string {
@@ -243,7 +250,12 @@ function ContextMeterPillInner({
           ]}
         />
       ) : null}
-      <Text style={[styles.pctText, { color: pctColor }]}>{`${pct}%`}</Text>
+      <Text
+        maxFontSizeMultiplier={1.35}
+        style={[styles.pctText, { color: pctColor }]}
+      >
+        {`${pct}%`}
+      </Text>
     </Pressable>
   );
 }
@@ -284,6 +296,7 @@ function ContextMeterPopoverAnchor({
   return (
     <ContextMeterPopoverCard
       key={isClaudeIdle ? "idle" : "active"}
+      open={open}
       used={contextUsage.used}
       window={contextUsage.window}
       ratio={ratio}
@@ -295,6 +308,7 @@ function ContextMeterPopoverAnchor({
 }
 
 function ContextMeterPopoverCard({
+  open,
   used,
   window,
   ratio,
@@ -302,6 +316,7 @@ function ContextMeterPopoverCard({
   deadlineMs,
   onDismiss,
 }: {
+  open: boolean;
   used: number;
   window: number;
   ratio: number;
@@ -312,6 +327,7 @@ function ContextMeterPopoverCard({
   const scheme = useScheme();
   const colors = useColors();
   const styles = useStyles();
+  const insets = useSafeInsets();
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Live 1Hz countdown strictly while the popover is open on an idle Claude turn.
@@ -339,19 +355,24 @@ function ContextMeterPopoverCard({
       : null;
   const ttlWarn = remainingSeconds !== null && remainingSeconds < 60;
 
-  return (
-    <View style={styles.popoverWrap} pointerEvents="box-none">
+  const bottomOffset = (insets?.bottom ?? 0) + COMPOSER_CLEARANCE;
+
+  const content = (
+    <View style={styles.modalOverlay} pointerEvents="box-none">
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="Dismiss context popover"
+        accessibilityLabel="Dismiss context details"
         onPress={onDismiss}
-        style={styles.dismissBackdrop}
+        style={StyleSheet.absoluteFill}
       />
       <View
+        accessibilityViewIsModal
         accessibilityRole="summary"
         style={[
           styles.popoverCard,
           {
+            bottom: bottomOffset,
+            right: 16,
             backgroundColor: colors.sheet,
             borderColor: contentAlpha(scheme, 0.10),
           },
@@ -414,6 +435,22 @@ function ContextMeterPopoverCard({
       </View>
     </View>
   );
+
+  if (Modal) {
+    return (
+      <Modal
+        visible={open}
+        transparent
+        animationType="none"
+        statusBarTranslucent
+        onRequestClose={onDismiss}
+      >
+        {content}
+      </Modal>
+    );
+  }
+
+  return content;
 }
 
 const useStyles = themedStyles((colors) => ({
@@ -438,17 +475,13 @@ const useStyles = themedStyles((colors) => ({
     fontWeight: "600",
     ...TABULAR_NUMS,
   },
-  popoverWrap: {
-    alignItems: "flex-end",
-    marginBottom: 6,
-    position: "relative",
-  },
-  dismissBackdrop: {
-    ...StyleSheet.absoluteFill,
+  modalOverlay: {
+    flex: 1,
   },
   popoverCard: {
+    position: "absolute",
     width: 256,
-    maxWidth: "100%",
+    maxWidth: "90%",
     borderRadius: radii.ledge,
     borderCurve: "continuous",
     borderWidth: 1,

@@ -313,7 +313,6 @@ function MonoTitle({ mono, onPress }: { mono: Mono; onPress?: () => void }) {
       innerStyle={styles.pill}
       onPress={onPress}
       accessibilityLabel={onPress ? mono.name : undefined}
-      pressedScale={onPress ? 1.04 : undefined}
     >
       <PixelMascot name={mono.mascot} color={mono.color} status={headerStatus(mono)} size={28} />
       <Text style={styles.label} numberOfLines={1}>

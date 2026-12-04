@@ -117,7 +117,13 @@ export function InlineFileDiffCard({
               badgeColor ? { backgroundColor: badgeColor } : styles.badgeNeutral,
             ]}
           >
-            <Text style={styles.badgeText} numberOfLines={1}>
+            <Text
+              style={[
+                styles.badgeText,
+                { color: badgeColor ? "#FFFFFF" : colors.content },
+              ]}
+              numberOfLines={1}
+            >
               {badge}
             </Text>
           </View>
@@ -246,7 +252,7 @@ const useStyles = themedStyles((colors) => ({
     backgroundColor: colors.inkFill10 ?? withAlpha(colors.content, 0.14),
   },
   badgeText: {
-    color: "#FFFFFF",
+    color: colors.content,
     fontSize: 9,
     fontWeight: "800",
     letterSpacing: -0.2,

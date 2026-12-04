@@ -11,6 +11,7 @@ import {
   View,
 } from "react-native";
 import Animated, {
+  cancelAnimation,
   Easing,
   ReduceMotion,
   useAnimatedStyle,
@@ -40,6 +41,7 @@ export type DiffSquare = "add" | "del" | "empty";
 const DIFF_SQUARES_COUNT = 5;
 const REVEAL_DURATION_MS = 240;
 const REDUCED_FADE_MS = 120;
+const HEADER_ACTION_HIT_SLOP = { top: 9, bottom: 9, left: 6, right: 6 } as const;
 
 const useSafeReducedMotion: () => boolean =
   typeof useReducedMotion === "function" ? useReducedMotion : () => false;
@@ -134,8 +136,8 @@ export function ChangesShelfPill({
       ]}
     >
       <View style={styles.countsRow}>
-        <Text style={styles.addText}>{`+${addCount}`}</Text>
-        <Text style={styles.delText}>{`-${delCount}`}</Text>
+        <Text maxFontSizeMultiplier={1.35} style={styles.addText}>{`+${addCount}`}</Text>
+        <Text maxFontSizeMultiplier={1.35} style={styles.delText}>{`-${delCount}`}</Text>
       </View>
       <View style={styles.squaresRow} accessibilityElementsHidden>
         {squares.map((square, index) => (
@@ -289,6 +291,14 @@ export function ChangesShelfCard({
     }
   }, [open, reducedMotion, progress, isOpenRef]);
 
+  useEffect(() => {
+    return () => {
+      if (typeof cancelAnimation === "function") {
+        cancelAnimation(progress);
+      }
+    };
+  }, [progress]);
+
   const containerAnimatedStyle = useAnimatedStyle(() => {
     const p = progress.get();
     const h = measuredHeight.get();
@@ -378,7 +388,7 @@ export function ChangesShelfCard({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`${filesTitle}. Collapse changes shelf`}
-            hitSlop={6}
+            hitSlop={HEADER_ACTION_HIT_SLOP}
             onPress={() => {
               void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
               onClose?.();
@@ -395,7 +405,7 @@ export function ChangesShelfCard({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Cancel undo all"
-                  hitSlop={6}
+                  hitSlop={HEADER_ACTION_HIT_SLOP}
                   onPress={() => setConfirmingUndo(false)}
                   style={({ pressed }) => [
                     styles.ghostBtn,
@@ -408,7 +418,7 @@ export function ChangesShelfCard({
                   accessibilityRole="button"
                   accessibilityLabel="Confirm undo all"
                   disabled={actionsDisabled}
-                  hitSlop={6}
+                  hitSlop={HEADER_ACTION_HIT_SLOP}
                   onPress={handleConfirmUndoAll}
                   style={({ pressed }) => [
                     styles.confirmUndoBtn,
@@ -426,7 +436,7 @@ export function ChangesShelfCard({
                     accessibilityRole="button"
                     accessibilityLabel="Undo All"
                     disabled={actionsDisabled}
-                    hitSlop={6}
+                    hitSlop={HEADER_ACTION_HIT_SLOP}
                     onPress={handleRequestUndoAll}
                     style={({ pressed }) => [
                       styles.ghostBtn,
@@ -445,7 +455,7 @@ export function ChangesShelfCard({
                     accessibilityRole="button"
                     accessibilityLabel="Keep All"
                     disabled={actionsDisabled}
-                    hitSlop={6}
+                    hitSlop={HEADER_ACTION_HIT_SLOP}
                     onPress={handleKeepAll}
                     style={({ pressed }) => [
                       styles.ghostBtn,
@@ -462,7 +472,7 @@ export function ChangesShelfCard({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Review changes"
-                  hitSlop={6}
+                  hitSlop={HEADER_ACTION_HIT_SLOP}
                   onPress={handleReview}
                   style={({ pressed }) => [
                     styles.reviewBtn,

@@ -52,6 +52,14 @@ const BORDER_GRADIENT_DARK = [
   "rgba(255, 255, 255, 0.10)",
 ] as const;
 
+const BORDER_LOCATIONS_DARK = [0, 0.45, 0.7, 1] as const;
+
+const OPAQUE_HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+function isOpaqueHexColor(color?: string): color is string {
+  return typeof color === "string" && OPAQUE_HEX_COLOR.test(color.trim());
+}
+
 const BORDER_GRADIENT_LIGHT = [
   "rgba(255, 255, 255, 0.9)",
   "rgba(14, 16, 21, 0.06)",
@@ -267,6 +275,7 @@ export function LiquidView({
   ];
 
   const resolvedGlassTint = tintColor ?? DEFAULT_GLASS_TINT[scheme];
+  const opaqueReducedTint = isOpaqueHexColor(tintColor) ? tintColor.trim() : null;
   const borderColors = scheme === "dark" ? BORDER_GRADIENT_DARK : BORDER_GRADIENT_LIGHT;
 
   const content = reduceTransparency ? (
@@ -274,7 +283,7 @@ export function LiquidView({
       style={[
         surface,
         REDUCED_TRANSPARENCY_SURFACE[scheme],
-        tintColor ? { backgroundColor: tintColor } : null,
+        opaqueReducedTint ? { backgroundColor: opaqueReducedTint } : null,
       ]}
     >
       {children}
@@ -299,6 +308,7 @@ export function LiquidView({
   ) : (
     <LinearGradient
       colors={borderColors}
+      locations={scheme === "dark" ? BORDER_LOCATIONS_DARK : undefined}
       start={{ x: 0, y: 0 }}
       end={{ x: 1, y: 1 }}
       style={[styles.border, { borderRadius }, fill && styles.fill]}

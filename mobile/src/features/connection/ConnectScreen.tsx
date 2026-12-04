@@ -106,7 +106,6 @@ export function ConnectScreen() {
               onPress={() => void scanner.scan()}
               disabled={connection.working}
               accessibilityLabel="Connect to desktop"
-              pressedScale={1.03}
               tintColor={colors.inverseSurface}
               style={styles.button}
               innerStyle={styles.buttonSurface}
@@ -119,7 +118,6 @@ export function ConnectScreen() {
               onPress={scanner.paste}
               disabled={connection.working}
               accessibilityLabel="Paste a pairing link"
-              pressedScale={1.03}
               style={styles.button}
               innerStyle={styles.buttonSurface}
             >
