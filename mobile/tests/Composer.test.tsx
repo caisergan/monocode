@@ -54,6 +54,9 @@ vi.mock("react-native", () => {
       </div>
     ),
     Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+    ActivityIndicator: ({ color }: { color?: string }) => (
+      <span data-testid="activity-indicator" data-color={color} />
+    ),
     Image: () => null,
     Alert: { alert: vi.fn() },
     StyleSheet: { absoluteFill: {}, hairlineWidth: 1 },
@@ -258,6 +261,7 @@ vi.mock("@/ui/theme", () => {
     orchFill: "rgba(246, 207, 255, 0.11)",
     orchBorder: "rgba(246, 207, 255, 0.28)",
     inkFill03: "rgba(235, 235, 235, 0.03)",
+    inkFill04: "rgba(235, 235, 235, 0.04)",
     inkFill06: "rgba(235, 235, 235, 0.06)",
     inkFill10: "rgba(235, 235, 235, 0.10)",
     inkFill20: "rgba(235, 235, 235, 0.20)",
@@ -747,4 +751,83 @@ it("renders expanded top collapse chevron, optional slash trigger, access lock p
   const shareIcon = container.querySelector('[data-icon="share"]');
   expect(shareIcon).not.toBeNull();
   expect(shareIcon!.getAttribute("data-color")).toBe("rgba(246, 207, 255, 0.92)");
+});
+
+it("renders secondary selector controls in a dedicated scrollable strip separate from modelPill and blocks pointerEvents while collapsed on both iOS and Android", () => {
+  const props = {
+    busy: false,
+    onSlashPress: vi.fn(),
+    accessLabel: "Supervised",
+    onAccessPress: vi.fn(),
+    mode: "orchestrator" as const,
+    onModeChange: vi.fn(),
+  };
+
+  for (const os of ["ios", "android"] as const) {
+    runtime.os = os;
+    render(true, props);
+
+    const modelContainer = button("Model: GPT").parentElement!;
+    const slashBtn = button("Slash commands");
+    const accessBtn = button("Access: Supervised");
+    const modeBtn = button("Composer mode: Orchestrator");
+
+    // Model pill owns the primary bottom center band without secondary controls.
+    expect(modelContainer.contains(slashBtn)).toBe(false);
+    expect(modelContainer.contains(accessBtn)).toBe(false);
+    expect(modelContainer.contains(modeBtn)).toBe(false);
+
+    // Secondary controls live inside their own horizontal ScrollView strip.
+    const stripScroll = slashBtn.closest<HTMLElement>("[data-scroll]")!;
+    expect(stripScroll).not.toBeNull();
+    expect(stripScroll.contains(accessBtn)).toBe(true);
+    expect(stripScroll.contains(modeBtn)).toBe(true);
+    expect(stripScroll.contains(button("Model: GPT"))).toBe(false);
+
+    const stripOuter = stripScroll.parentElement!;
+    // Collapsed: blocks touches on both iOS and Android so LiveSessions above isn't shadowed.
+    expect(stripOuter.style.pointerEvents).toBe("none");
+
+    // Expanding permits touches on the secondary strip controls.
+    const input = container.querySelector("textarea")!;
+    act(() => input.focus());
+    render(true, props);
+    expect(stripOuter.style.pointerEvents).toBe("box-none");
+
+    // During dictation, the secondary strip blocks touches again.
+    runtime.values[2].set(0.5);
+    render(true, props);
+    expect(stripOuter.style.pointerEvents).toBe("none");
+    runtime.values[2].set(0);
+
+    // Blurring folds back and blocks touches again.
+    act(() => input.blur());
+    render(true, props);
+    expect(stripOuter.style.pointerEvents).toBe("none");
+  }
+});
+
+it("shows a calm disabled Sending button while onSend is in flight and restores Dictate once settled", async () => {
+  let finishSend!: () => void;
+  send.mockReturnValueOnce(new Promise<void>((resolve) => (finishSend = resolve)));
+
+  render(true, { busy: false });
+  expect(button("Dictate")).toBeTruthy();
+
+  type("Start a new session");
+  expect(button("Send")).toBeTruthy();
+
+  await act(async () => button("Send").click());
+  expect(send).toHaveBeenCalledWith("Start a new session", []);
+
+  // While onSend is pending, trailing action stays on disabled Sending instead of flashing Dictate.
+  expect(button("Dictate")).toBeNull();
+  const sendingBtn = button("Sending");
+  expect(sendingBtn).toBeTruthy();
+  expect(sendingBtn.disabled).toBe(true);
+  expect(sendingBtn.querySelector('[data-testid="activity-indicator"]')).not.toBeNull();
+
+  await act(async () => finishSend());
+  expect(button("Sending")).toBeNull();
+  expect(button("Dictate")).toBeTruthy();
 });
