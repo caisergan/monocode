@@ -1,6 +1,6 @@
 import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import Animated, { FadeIn, ReduceMotion, useReducedMotion } from "react-native-reanimated";
 
@@ -105,15 +105,33 @@ export function ChangesView({
       return next;
     });
 
-  const shown = files.map((file) => {
-    const entry = wanted.get(file.relative);
-    return entry
-      ? { ...file, staged: entry.staged, unstaged: !entry.staged }
-      : file;
-  });
+  const shown = useMemo(
+    () =>
+      files.map((file) => {
+        const entry = wanted.get(file.relative);
+        return entry
+          ? { ...file, staged: entry.staged, unstaged: !entry.staged }
+          : file;
+      }),
+    [files, wanted],
+  );
   // Partly staged files stay with the unstaged ones, their circle half filled.
-  const staged = shown.filter((file) => file.staged && !file.unstaged);
-  const unstaged = shown.filter((file) => !(file.staged && !file.unstaged));
+  const staged = useMemo(
+    () => shown.filter((file) => file.staged && !file.unstaged),
+    [shown],
+  );
+  const unstaged = useMemo(
+    () => shown.filter((file) => !(file.staged && !file.unstaged)),
+    [shown],
+  );
+  const stagedAdditions = useMemo(
+    () => staged.reduce((sum, f) => sum + f.additions, 0),
+    [staged],
+  );
+  const stagedDeletions = useMemo(
+    () => staged.reduce((sum, f) => sum + f.deletions, 0),
+    [staged],
+  );
   const bar = fresh ? null : barAction(files.length, staged.length, git.status);
   // The composer slides away with the chat page; the commit button takes its
   // place, else only the safe area and its blur are left below.
@@ -185,7 +203,7 @@ export function ChangesView({
               <Text style={styles.empty}>{error}</Text>
             ) : loading ? (
               <View style={styles.loadingRow}>
-                <ActivityIndicator size="small" color={colors.muted} />
+                <ActivityIndicator animating={active} size="small" color={colors.muted} />
                 <Text style={styles.empty}>Checking changes…</Text>
               </View>
             ) : (
@@ -203,6 +221,7 @@ export function ChangesView({
                 title="Staged Changes"
                 count={staged.length}
                 open={!collapsed.has("staged")}
+                animate={active}
                 onToggle={() => toggleSection("staged")}
                 action={{ icon: "minus", label: "Unstage All", onPress: () => void stageAll(false) }}
               >
@@ -216,6 +235,7 @@ export function ChangesView({
                 title="Changes"
                 count={unstaged.length}
                 open={!collapsed.has("changes")}
+                animate={active}
                 onToggle={() => toggleSection("changes")}
                 action={{ icon: "add", label: "Stage All", onPress: () => void stageAll(true) }}
               >
@@ -227,7 +247,9 @@ export function ChangesView({
       </ScrollView>
       {bar ? (
         <>
-          <GradualBlur edge="bottom" height={bottom} color={colors.background} />
+          {active ? (
+            <GradualBlur edge="bottom" height={bottom} color={colors.background} />
+          ) : null}
           <View style={[styles.bar, { bottom: dockBottom }]}>
             <LiquidView
               onPress={() => (bar.stage ? void stageAll(true) : setSheetOpen(true))}
@@ -239,7 +261,10 @@ export function ChangesView({
               innerStyle={styles.barInner}
             >
               {stagingAll ? (
-                <ActivityIndicator color={bar.primary ? colors.inverse : colors.content} />
+                <ActivityIndicator
+                  animating={active}
+                  color={bar.primary ? colors.inverse : colors.content}
+                />
               ) : (
                 <Icon
                   name={bar.icon}
@@ -253,9 +278,9 @@ export function ChangesView({
             </LiquidView>
           </View>
         </>
-      ) : (
+      ) : active ? (
         <PageBottomBlur />
-      )}
+      ) : null}
       <CommitSheet
         isPresented={sheetOpen}
         onDismiss={() => setSheetOpen(false)}
@@ -263,8 +288,8 @@ export function ChangesView({
         error={git.error}
         staged={staged.length}
         changed={files.length}
-        additions={staged.reduce((sum, f) => sum + f.additions, 0)}
-        deletions={staged.reduce((sum, f) => sum + f.deletions, 0)}
+        additions={stagedAdditions}
+        deletions={stagedDeletions}
         run={git.run}
         onChanged={changed}
       />
@@ -278,6 +303,7 @@ function Section({
   title,
   count,
   open = false,
+  animate = true,
   onToggle,
   action,
   loading = false,
@@ -288,6 +314,8 @@ function Section({
   count: number;
   /** Without these, as with no changes, the card stays folded and does nothing. */
   open?: boolean;
+  /** Only play entering transitions when the Changes page is active in view. */
+  animate?: boolean;
   onToggle?: () => void;
   action?: { icon: IconName; label: string; onPress: () => void };
   /** Shows a spinner for the count while the changes are first read. */
@@ -350,7 +378,7 @@ function Section({
         ) : null}
       </View>
       {open ? (
-        <Animated.View entering={reducedMotion ? undefined : SECTION_ENTER}>
+        <Animated.View entering={reducedMotion || !animate ? undefined : SECTION_ENTER}>
           <View style={styles.cardDivider} />
           {children}
         </Animated.View>

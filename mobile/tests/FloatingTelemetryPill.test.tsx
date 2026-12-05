@@ -519,7 +519,7 @@ describe("FloatingTelemetryPill (Layer 4)", () => {
     expect(container.innerHTML).toBe("");
   });
 
-  it("loads live multi-provider usage via useMultiProviderUsage and honors showRemaining", async () => {
+  it("fetches only activeProvider eagerly on mount and loads secondary providers lazily on cycle or activation", async () => {
     mocks.command.mockImplementation(
       async (_op: string, params: { provider?: string }) => ({
         accounts: {
@@ -557,17 +557,74 @@ describe("FloatingTelemetryPill (Layer 4)", () => {
       await Promise.resolve();
     });
 
+    // Only the active provider ("codex") is fetched on mount; "claude" is deferred.
+    expect(mocks.command).toHaveBeenCalledTimes(1);
     expect(mocks.command).toHaveBeenCalledWith("accounts.usage", {
       projectId: "proj-1",
       provider: "codex",
     });
-    expect(mocks.command).toHaveBeenCalledWith("accounts.usage", {
+    expect(mocks.command).not.toHaveBeenCalledWith("accounts.usage", {
       projectId: "proj-1",
       provider: "claude",
     });
     expect(container.textContent).toContain("Codex");
     expect(container.textContent).toContain("97%");
     expect(container.textContent).toContain("6d left");
+
+    // Cycling the pill lazily fetches "claude" and switches to its live snapshot.
+    const cycleBtn = container.querySelector(
+      'button[aria-label="Next telemetry provider"]',
+    ) as HTMLButtonElement | null;
+    expect(cycleBtn).not.toBeNull();
+    await act(async () => {
+      cycleBtn!.click();
+      await Promise.resolve();
+    });
+
+    expect(mocks.command).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "proj-1",
+      provider: "claude",
+    });
+    expect(container.textContent).toContain("Claude");
+    expect(container.textContent).toContain("72%");
+    expect(container.textContent).toContain("4h left");
+
+    // Switching projects resets lazy expansion; changing activeProvider fetches only the new active provider.
+    mocks.command.mockClear();
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-2"
+          activeProvider="codex"
+          providers={["codex", "claude", "antigravity"]}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(mocks.command).toHaveBeenCalledTimes(1);
+    expect(mocks.command).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "proj-2",
+      provider: "codex",
+    });
+
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-2"
+          activeProvider="claude"
+          providers={["codex", "claude", "antigravity"]}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(mocks.command).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "proj-2",
+      provider: "claude",
+    });
+    expect(mocks.command).not.toHaveBeenCalledWith("accounts.usage", {
+      projectId: "proj-2",
+      provider: "antigravity",
+    });
   });
 
   it("resolves the selected non-default account snapshot via selectedAccounts", async () => {

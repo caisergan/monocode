@@ -9,7 +9,7 @@ import {
   SessionFilterMenu,
   type SessionFilter,
 } from "@/features/sessions/SessionFilterMenu";
-import { groupSessionsByAge, sameRow } from "@/features/sessions/SessionsPage";
+import { groupSessionsByAge, sameRow, SessionsPage } from "@/features/sessions/SessionsPage";
 import type { SessionSummary } from "@/features/workspace/types";
 
 const runtime = vi.hoisted(() => ({ os: "android" as "android" | "ios" }));
@@ -156,7 +156,9 @@ vi.mock("@/features/sessions/useSessionPages", () => ({
 vi.mock("@/ui/AnimationsPaused", () => ({
   AnimationsPaused: ({ children }: { children?: ReactNode }) => children,
 }));
-vi.mock("@/ui/GradualBlur", () => ({ GradualBlur: () => null }));
+vi.mock("@/ui/GradualBlur", () => ({
+  GradualBlur: () => <div data-testid="gradual-blur" />,
+}));
 vi.mock("@/ui/LiquidView", () => ({
   LiquidView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
@@ -626,6 +628,22 @@ describe("SessionCard waiting, lead badges, and sameRow", () => {
       "today-1",
     ]);
     expect(groupSessionsByAge([], now)).toEqual([]);
+  });
+
+  it("mounts GradualBlur on SessionsPage only when active is true", () => {
+    act(() =>
+      root.render(
+        <SessionsPage projectId="p1" active onOpen={vi.fn()} />,
+      ),
+    );
+    expect(host.querySelector('[data-testid="gradual-blur"]')).not.toBeNull();
+
+    act(() =>
+      root.render(
+        <SessionsPage projectId="p1" active={false} onOpen={vi.fn()} />,
+      ),
+    );
+    expect(host.querySelector('[data-testid="gradual-blur"]')).toBeNull();
   });
 });
 
