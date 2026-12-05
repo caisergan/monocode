@@ -28,6 +28,7 @@ const layout = vi.hoisted(() => ({
   },
   onTargetLayout: undefined as undefined | (() => void),
   onBelowLayout: undefined as undefined | ((event: { nativeEvent: { layout: { height: number } } }) => void),
+  onComposerLayout: undefined as undefined | ((event: { nativeEvent: { layout: { height: number } } }) => void),
 }));
 vi.mock("expo-sqlite/kv-store", () => ({
   default: { getItemSync: () => null, setItem: async () => {} },
@@ -89,6 +90,8 @@ vi.mock("react-native", () => {
   }) => {
     if (onLayout && Array.isArray(style) && style.some((entry) => entry?.minHeight === 22)) {
       layout.onBelowLayout = onLayout;
+    } else if (onLayout && !style) {
+      layout.onComposerLayout = onLayout;
     }
     const flatStyle = Array.isArray(style)
       ? Object.assign({}, ...style.filter(Boolean))
@@ -158,7 +161,11 @@ vi.mock("@/ui/CircleButton", () => ({
     <button data-circle-button={icon} aria-label={label} onClick={onPress} />
   ),
 }));
-vi.mock("@/ui/GradualBlur", () => ({ GradualBlur: () => null }));
+vi.mock("@/ui/GradualBlur", () => ({
+  GradualBlur: ({ edge, height }: { edge: "top" | "bottom"; height: number }) => (
+    <div data-gradual-blur={edge} data-height={String(height)} />
+  ),
+}));
 vi.mock("@/features/workspace/WorkspaceLayout", () => ({
   useSidebarExpanded: () => layout.sidebarExpanded,
 }));
@@ -555,6 +562,51 @@ describe("persistent session frame", () => {
       expect(container.querySelector("output")?.textContent).toBe("72:56:96:48");
     } finally {
       layout.focused = true;
+      act(() => root.unmount());
+    }
+  });
+
+  it("grows the bottom GradualBlur height dynamically by composerGrowth when the composer area expands", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    layout.onComposerLayout = undefined;
+    try {
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <SessionScreen composer={<span>Composer + Ledge</span>}>
+              <span>Transcript</span>
+            </SessionScreen>
+          </SessionFrame>,
+        ),
+      );
+      expect(layout.onComposerLayout).toBeDefined();
+      const bottomBlurHeight = () =>
+        Number(
+          container
+            .querySelector('[data-gradual-blur="bottom"]')
+            ?.getAttribute("data-height"),
+        );
+
+      // Resting composer measurement: 60 (composerHeight) + 0 (growth) + 12 (composerBottom) + 16 (FADE) = 88.
+      act(() =>
+        layout.onComposerLayout!({ nativeEvent: { layout: { height: 60 } } }),
+      );
+      expect(bottomBlurHeight()).toBe(88);
+
+      // Composer + ledge/card expands to 144 (+84 growth): 60 + 84 + 12 + 16 = 172.
+      act(() =>
+        layout.onComposerLayout!({ nativeEvent: { layout: { height: 144 } } }),
+      );
+      expect(bottomBlurHeight()).toBe(172);
+
+      // Collapsing back to resting height shrinks the bottom blur height cleanly.
+      act(() =>
+        layout.onComposerLayout!({ nativeEvent: { layout: { height: 60 } } }),
+      );
+      expect(bottomBlurHeight()).toBe(88);
+    } finally {
+      layout.onComposerLayout = undefined;
       act(() => root.unmount());
     }
   });

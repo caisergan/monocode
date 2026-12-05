@@ -4,6 +4,7 @@ import {
   notificationRoute,
   projectForRoute,
   sessionRoute,
+  sessionSheetRoute,
 } from "@/features/workspace/routing";
 import { CHATS_PROJECT_ID, isChatsProject } from "@/features/workspace/types";
 
@@ -49,6 +50,44 @@ describe("desktop project routes", () => {
     expect(agentsRoute("p1", "lead-1")).toEqual({
       pathname: "/project/[projectId]/session/[sessionId]",
       params: { projectId: "p1", sessionId: "lead-1", openAgents: "1" },
+    });
+    expect(sessionSheetRoute("p1", "s1")).toEqual({
+      pathname: "/session",
+      params: { projectId: "p1", sessionId: "s1" },
+    });
+    expect(
+      sessionSheetRoute("p1", "agent-1", {
+        leadId: "lead-1",
+        title: "builder",
+      }),
+    ).toEqual({
+      pathname: "/session",
+      params: {
+        projectId: "p1",
+        sessionId: "agent-1",
+        leadId: "lead-1",
+        title: "builder",
+      },
+    });
+    expect(
+      sessionSheetRoute("p1", "agent-2", { leadId: "lead-1" }),
+    ).toEqual({
+      pathname: "/session",
+      params: {
+        projectId: "p1",
+        sessionId: "agent-2",
+        leadId: "lead-1",
+      },
+    });
+    expect(
+      sessionSheetRoute("p1", "s2", { title: "Mono run" }),
+    ).toEqual({
+      pathname: "/session",
+      params: {
+        projectId: "p1",
+        sessionId: "s2",
+        title: "Mono run",
+      },
     });
     expect(
       notificationRoute({

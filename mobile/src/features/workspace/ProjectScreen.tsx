@@ -11,7 +11,11 @@ import { useConnection } from "@/features/connection/ConnectionProvider";
 import { hasNativeTranscript } from "@/features/connection/nativeLink";
 import { useProjectChanges } from "@/features/connection/useProjectChanges";
 import { useProjectWorktrees } from "@/features/connection/useProjectWorktrees";
-import { agentsRoute, sessionRoute } from "@/features/workspace/routing";
+import {
+  agentsRoute,
+  sessionRoute,
+  sessionSheetRoute,
+} from "@/features/workspace/routing";
 import {
   isChatsProject,
   type ChangedFile,
@@ -23,15 +27,11 @@ import {
 } from "@/features/workspace/types";
 import { use, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Alert, Platform, Pressable, StyleSheet, Text, View } from "react-native";
-import Animated, {
-  Easing,
-  useAnimatedStyle,
+import {
   useDerivedValue,
-  useSharedValue,
-  withTiming,
+  useReducedMotion,
   type SharedValue,
 } from "react-native-reanimated";
-import { scheduleOnRN } from "react-native-worklets";
 
 import { useEmptyBackground } from "@/features/background/useEmptyBackground";
 import { DEFAULT_ACCESS } from "@/features/models/access";
@@ -73,7 +73,10 @@ import { ApprovalCard } from "@/features/sessions/ApprovalCard";
 import type { DelegatedBriefContext } from "@/features/sessions/DelegatedBriefCard";
 import { QuestionCard } from "@/features/sessions/QuestionCard";
 import { SiblingSwitcherMenu } from "@/features/sessions/SiblingSwitcherMenu";
-import { EmptySession } from "@/features/sessions/EmptySession";
+import {
+  EmptySession,
+  type StartingSessionPreview,
+} from "@/features/sessions/EmptySession";
 import {
   latestSessionError,
   useReportSessionError,
@@ -125,6 +128,11 @@ import { usePushedIn, usePushStarted } from "@/ui/usePushedIn";
 
 const EMPTY_SESSIONS: SessionSummary[] = [];
 const EMPTY_CHANGED_FILES: ChangedFile[] = [];
+
+const START_PREVIEW_FLOOR_MS = 180;
+
+const useSafeReducedMotion: () => boolean =
+  typeof useReducedMotion === "function" ? useReducedMotion : () => false;
 
 const COMPACT_ACCESS_LABELS: Record<RuntimeMode, string> = {
   supervised: "Supervised",
@@ -372,6 +380,10 @@ export function ProjectScreen({
   );
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [telemetryVisible, setTelemetryVisible] = useState(false);
+  const [startingDraft, setStartingDraft] =
+    useState<StartingSessionPreview | null>(null);
+  const focused = useIsFocused();
+  const reducedMotion = useSafeReducedMotion();
 
   // Where a new session works, shared by the header and expanded composer.
   const [workspace, setWorkspace] = useState<Workspace>({ mode: "current" });
@@ -382,14 +394,17 @@ export function ProjectScreen({
   const [shownInitialOpenAgents, setShownInitialOpenAgents] =
     useState(initialOpenAgents);
   const [prevBlockingCard, setPrevBlockingCard] = useState(hasLeadBlockingCard);
+  const [prevFocused, setPrevFocused] = useState(focused);
   if (shownScope !== scope) {
     setShownScope(scope);
     setShownInitialOpenAgents(initialOpenAgents);
     setPrevBlockingCard(hasLeadBlockingCard);
+    setPrevFocused(focused);
     setWorkspace({ mode: "current" });
     setActiveLedge(initialOpenAgents ? "agents" : "none");
     setBusyReviewAction(null);
     setSwitcherOpen(false);
+    setStartingDraft(null);
     if (sessionId) setTelemetryVisible(false);
   } else {
     if (shownInitialOpenAgents !== initialOpenAgents) {
@@ -400,6 +415,14 @@ export function ProjectScreen({
       setPrevBlockingCard(hasLeadBlockingCard);
       if (hasLeadBlockingCard && activeLedge !== "none") {
         setActiveLedge("none");
+      }
+    }
+    if (prevFocused !== focused) {
+      setPrevFocused(focused);
+      // Keep the optimistic preview visible while the empty screen slides out
+      // under the pushed session, then reset once focus returns to this screen.
+      if (!prevFocused && focused && startingDraft !== null) {
+        setStartingDraft(null);
       }
     }
   }
@@ -522,31 +545,27 @@ export function ProjectScreen({
       },
     });
 
-  // When opening a new session, the empty screen fades away and is back once
-  // that session is closed again.
-  const emptyOpacity = useSharedValue(1);
-  const emptyStyle = useAnimatedStyle(() => ({ opacity: emptyOpacity.get() }));
-  const focused = useIsFocused();
-  useEffect(() => {
-    if (focused) emptyOpacity.set(1);
-  }, [focused, emptyOpacity]);
-
   const start = async (text: string, attachments: Attachment[]) => {
-    // When opening the session, wait for the background and intro to fade,
-    // even if the desktop replies first. Otherwise stay ready for another.
-    const faded = openAfterStarting
-      ? new Promise<void>((resolve) => {
-          emptyOpacity.set(
-            withTiming(
-              0,
-              { duration: 320, easing: Easing.out(Easing.cubic) },
-              (finished) => {
-                if (finished) scheduleOnRN(resolve);
-              },
-            ),
-          );
-        })
-      : Promise.resolve();
+    // When opening the session, show the optimistic bubble + orbital indicator
+    // over the ambient canvas with a brief floor so fast local launches never
+    // strobe for a single frame while slow worktree/LTE launches stay calm.
+    if (openAfterStarting) {
+      setStartingDraft({
+        text,
+        attachmentsCount: attachments.length,
+        label: fresh
+          ? "Creating worktree…"
+          : isChats
+            ? "Starting chat…"
+            : "Starting session…",
+      });
+    }
+    const floor =
+      openAfterStarting && !reducedMotion
+        ? new Promise<void>((resolve) => {
+            setTimeout(resolve, START_PREVIEW_FLOOR_MS);
+          })
+        : Promise.resolve();
     try {
       const [started] = await Promise.all([
         startSession(
@@ -572,14 +591,12 @@ export function ProjectScreen({
           },
           attachments,
         ),
-        faded,
+        floor,
       ]);
       markStartedHere(started);
       if (openAfterStarting) openSession(started);
     } catch (reason) {
-      emptyOpacity.set(
-        withTiming(1, { duration: 200, easing: Easing.out(Easing.cubic) }),
-      );
+      setStartingDraft(null);
       throw reason;
     }
   };
@@ -597,18 +614,27 @@ export function ProjectScreen({
   const parentLeadId = agentParent?.sessionId;
   const openParentLead = useCallback(() => {
     if (!parentLeadId) return;
+    if (sheet) {
+      router.back();
+      return;
+    }
     const target = sessionRoute(project.id, parentLeadId);
     if (typeof router.navigate === "function") router.navigate(target);
     else router.push(target);
-  }, [parentLeadId, project.id]);
+  }, [parentLeadId, project.id, sheet]);
 
   function selectSiblingAgent(targetSessionId: string) {
     if (!agentParent) return;
-    const target = sessionRoute(
-      project.id,
-      targetSessionId,
-      agentParent.sessionId,
-    );
+    const target = sheet
+      ? sessionSheetRoute(project.id, targetSessionId, {
+          leadId: agentParent.sessionId,
+          title: siblings.find((s) => s.sessionId === targetSessionId)?.name,
+        })
+      : sessionRoute(
+          project.id,
+          targetSessionId,
+          agentParent.sessionId,
+        );
     if (typeof router.replace === "function") router.replace(target);
     else router.push(target);
   }
@@ -1288,16 +1314,17 @@ export function ProjectScreen({
             pages={pages}
             isChats={isChats}
             chat={
-              <Animated.View style={[styles.chat, emptyStyle]}>
+              <View style={styles.chat}>
                 <Timed id="project new-session page">
                   <ProjectEmptySession
                     project={project}
                     inView={focused && pages.view === "chat"}
                     swiping={swiping}
+                    starting={startingDraft}
                     onOpen={(session) => openSession(session.id)}
                   />
                 </Timed>
-              </Animated.View>
+              </View>
             }
             sessions={
               <Timed id="project sessions page">
@@ -1361,12 +1388,14 @@ function ProjectEmptySession({
   project,
   inView,
   swiping,
+  starting,
   onOpen,
 }: {
   project: Project;
   /** In front, on its own page; the working sessions rest only then. */
   inView: boolean;
   swiping: SharedValue<boolean>;
+  starting?: StartingSessionPreview | null;
   onOpen: (session: SessionSummary) => void;
 }) {
   const { background, settings } = useEmptyBackground(project.id);
@@ -1376,6 +1405,7 @@ function ProjectEmptySession({
       background={background}
       hasPhoto={!!settings.image}
       inView={inView}
+      starting={starting}
       accessory={
         <LiveSessions
           projectId={project.id}

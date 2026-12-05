@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { shownDiff } from "@/features/changes/shownDiffs";
 import type { FloatingTelemetryPillProps } from "@/features/models/FloatingTelemetryPill";
 import type { ComposerLedgeProps } from "@/features/sessions/ComposerLedge";
+import type { StartingSessionPreview } from "@/features/sessions/EmptySession";
 import { ProjectScreen } from "@/features/workspace/ProjectScreen";
 import MonoScreen from "@/app/mono/[monoId]";
 import type { ModelCatalog, ModelPick, RuntimeMode } from "@/features/models/types";
@@ -31,8 +32,13 @@ const desktop = vi.hoisted(() => ({
   undoReviewAll: vi.fn(async () => {}),
   reloadChanges: vi.fn(),
   push: vi.fn(),
+  replace: vi.fn(),
+  back: vi.fn(),
+  navigate: vi.fn(),
   alert: vi.fn(),
   setView: vi.fn(),
+  openAfterStarting: false,
+  reducedMotion: false,
   useProjectChanges: vi.fn(),
   useProjectWorktrees: vi.fn(),
   useProjectPages: vi.fn(),
@@ -54,12 +60,22 @@ const desktop = vi.hoisted(() => ({
     title?: string;
     subtitle?: string;
     diffTotals?: { additions: number; deletions: number } | null;
+    onClose?: () => void;
   } | null,
   lastToolbar: null as {
     hideChanges?: boolean;
     additions?: number;
     deletions?: number;
     diffSummary?: string;
+    childAgent?: {
+      name: string;
+      leadTitle: string;
+      onBackToLead: () => void;
+    };
+  } | null,
+  lastSwitcher: null as {
+    onBackToLead?: () => void;
+    onSelectSibling?: (sessionId: string) => void;
   } | null,
   lastSwitch: null as {
     isChats?: boolean;
@@ -79,13 +95,17 @@ const desktop = vi.hoisted(() => ({
     files?: ChangedFile[];
     harness?: string;
   } | null,
-  lastEmptySession: null as { inView?: boolean } | null,
+  lastEmptySession: null as {
+    inView?: boolean;
+    starting?: StartingSessionPreview | null;
+  } | null,
   lastSessionsPage: null as { isChats?: boolean; worktree?: unknown } | null,
   lastTelemetry: null as FloatingTelemetryPillProps | null,
   lastLedge: null as ComposerLedgeProps | null,
   lastTranscript: null as { liveSpeed?: LiveSpeedInfo | null } | null,
   lastQuickTray: null as { visible?: boolean; onClose?: () => void } | null,
   lastComposer: null as {
+    onSend?: (text: string, attachments: { uri: string }[]) => Promise<void>;
     onModelLongPress?: () => void;
     accessLabel?: string;
     onAccessPress?: () => void;
@@ -243,6 +263,7 @@ vi.mock("react-native-reanimated", () => ({
   Easing: { out: () => {}, cubic: () => {} },
   useAnimatedStyle: () => ({}),
   useDerivedValue: (read: () => unknown) => ({ get: read }),
+  useReducedMotion: () => desktop.reducedMotion,
   useSharedValue: (initial: unknown) =>
     useState(() => {
       let value = initial;
@@ -257,7 +278,12 @@ vi.mock("react-native-reanimated", () => ({
 }));
 vi.mock("react-native-worklets", () => ({ scheduleOnRN: vi.fn() }));
 vi.mock("expo-router", () => ({
-  router: { push: desktop.push },
+  router: {
+    push: desktop.push,
+    replace: desktop.replace,
+    back: desktop.back,
+    navigate: desktop.navigate,
+  },
   Redirect: () => null,
   useLocalSearchParams: () => ({ monoId: desktop.monoId }),
   Stack: {
@@ -372,7 +398,7 @@ vi.mock("@/features/models/QuickModelTray", () => ({
   },
 }));
 vi.mock("@/features/settings/newSessions", () => ({
-  useOpenSessionAfterStarting: () => [false],
+  useOpenSessionAfterStarting: () => [desktop.openAfterStarting],
 }));
 vi.mock("@/features/sessions/Composer", () => ({
   Composer: ({
@@ -397,6 +423,7 @@ vi.mock("@/features/sessions/Composer", () => ({
     fullAccess?: boolean;
   }) => {
     desktop.lastComposer = {
+      onSend: onSend as (text: string, attachments: { uri: string }[]) => Promise<void>,
       onModelLongPress,
       accessLabel,
       onAccessPress,
@@ -416,7 +443,10 @@ vi.mock("@/features/sessions/Composer", () => ({
   },
 }));
 vi.mock("@/features/sessions/EmptySession", () => ({
-  EmptySession: (props: { inView?: boolean }) => {
+  EmptySession: (props: {
+    inView?: boolean;
+    starting?: StartingSessionPreview | null;
+  }) => {
     desktop.lastEmptySession = props;
     return null;
   },
@@ -439,7 +469,13 @@ vi.mock("@/features/sessions/AgentsDock", () => ({
   AgentsDock: () => null,
 }));
 vi.mock("@/features/sessions/SiblingSwitcherMenu", () => ({
-  SiblingSwitcherMenu: () => null,
+  SiblingSwitcherMenu: (props: {
+    onBackToLead?: () => void;
+    onSelectSibling?: (sessionId: string) => void;
+  }) => {
+    desktop.lastSwitcher = props;
+    return null;
+  },
 }));
 vi.mock("@/features/sessions/NativeTranscript", () => ({
   NativeTranscript: () => null,
@@ -491,6 +527,7 @@ vi.mock("@/features/sessions/SessionToolbar", () => ({
     title?: string;
     subtitle?: string;
     diffTotals?: { additions: number; deletions: number } | null;
+    onClose?: () => void;
   }) => {
     desktop.lastTitle = props;
     return null;
@@ -500,6 +537,11 @@ vi.mock("@/features/sessions/SessionToolbar", () => ({
     additions?: number;
     deletions?: number;
     diffSummary?: string;
+    childAgent?: {
+      name: string;
+      leadTitle: string;
+      onBackToLead: () => void;
+    };
   }) => {
     desktop.lastToolbar = props;
     return null;
@@ -559,6 +601,9 @@ vi.mock("@/features/workspace/WorkspaceProvider", () => ({
   useWorkspace: () => ({
     sessions: desktop.sessions,
     agentSessions: desktop.agentSessions,
+    findSession: (id: string) =>
+      desktop.sessions.find((entry) => entry.id === id) ??
+      desktop.agentSessions.find((entry) => entry.id === id),
     startSession: desktop.startSession,
     sendMessage: desktop.sendMessage,
     keepReviewAll: desktop.keepReviewAll,
@@ -735,8 +780,13 @@ describe("new session composer workspace", () => {
     desktop.undoReviewAll.mockReset().mockResolvedValue(undefined);
     desktop.reloadChanges.mockReset();
     desktop.push.mockReset();
+    desktop.replace.mockReset();
+    desktop.back.mockReset();
+    desktop.navigate.mockReset();
     desktop.alert.mockReset();
     desktop.setView.mockReset();
+    desktop.openAfterStarting = false;
+    desktop.reducedMotion = false;
     desktop.useProjectChanges.mockReset();
     desktop.useProjectWorktrees.mockReset();
     desktop.useProjectPages.mockReset();
@@ -757,6 +807,7 @@ describe("new session composer workspace", () => {
     desktop.headerTitleTarget = undefined;
     desktop.lastTitle = null;
     desktop.lastToolbar = null;
+    desktop.lastSwitcher = null;
     desktop.lastSwitch = null;
     desktop.lastPages = null;
     desktop.lastChangesView = null;
@@ -1550,5 +1601,214 @@ describe("new session composer workspace", () => {
     desktop.headerTitleTarget = undefined;
     act(() => root.render(<>{renderTitle()}</>));
     expect(desktop.headerTitleTarget).toBe(target);
+  });
+
+  it("shows optimistic starting preview on EmptySession for new sessions, worktrees, and chats, keeps it until focus returns, and clears on error", async () => {
+    vi.useFakeTimers();
+    try {
+      desktop.openAfterStarting = true;
+      let resolveStart!: (id: string) => void;
+      desktop.startSession.mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveStart = resolve;
+          }),
+      );
+
+      render();
+      expect(desktop.lastEmptySession?.starting).toBeNull();
+
+      let startPromise!: Promise<void>;
+      act(() => {
+        startPromise = desktop.lastComposer!.onSend!("Ship the fix", [
+          { uri: "file:///a.png" },
+        ]);
+      });
+
+      // Immediately previews user message + attachment count with calm status label.
+      expect(desktop.lastEmptySession?.starting).toEqual({
+        text: "Ship the fix",
+        attachmentsCount: 1,
+        label: "Starting session…",
+      });
+
+      // Resolve RPC early -> brief 180ms floor holds push so local starts never strobe.
+      await act(async () => {
+        resolveStart("sess-new");
+        await Promise.resolve();
+      });
+      expect(desktop.push).not.toHaveBeenCalled();
+
+      await act(async () => {
+        vi.advanceTimersByTime(180);
+        await startPromise;
+      });
+      expect(desktop.push).toHaveBeenCalledWith({
+        pathname: "/project/[projectId]/session/[sessionId]",
+        params: { projectId: project.id, sessionId: "sess-new" },
+      });
+
+      // Keeps starting preview visible while sliding away (focused -> false).
+      desktop.focused = false;
+      render();
+      expect(desktop.lastEmptySession?.starting).toEqual({
+        text: "Ship the fix",
+        attachmentsCount: 1,
+        label: "Starting session…",
+      });
+
+      // Clears cleanly when navigating back (focused false -> true).
+      desktop.focused = true;
+      render();
+      expect(desktop.lastEmptySession?.starting).toBeNull();
+
+      // Worktree mode uses "Creating worktree…", and errors immediately clear starting preview.
+      click("Current checkout");
+      let rejectWorktree!: (reason: Error) => void;
+      desktop.startSession.mockImplementationOnce(
+        () =>
+          new Promise<string>((_resolve, reject) => {
+            rejectWorktree = reject;
+          }),
+      );
+      let failedPromise!: Promise<void>;
+      act(() => {
+        failedPromise = desktop.lastComposer!.onSend!("Try worktree", []);
+      });
+      expect(desktop.lastEmptySession?.starting).toEqual({
+        text: "Try worktree",
+        attachmentsCount: 0,
+        label: "Creating worktree…",
+      });
+      let caughtError: unknown;
+      await act(async () => {
+        rejectWorktree(new Error("worktree failed"));
+        try {
+          await failedPromise;
+        } catch (reason) {
+          caughtError = reason;
+        }
+      });
+      expect(caughtError).toBeInstanceOf(Error);
+      expect((caughtError as Error).message).toBe("worktree failed");
+      expect(desktop.lastEmptySession?.starting).toBeNull();
+
+      // Chats project uses "Starting chat…" and reducedMotion skips the 180ms floor.
+      desktop.reducedMotion = true;
+      const chatsProject: Project = {
+        id: "~",
+        name: "Chats",
+        path: "~",
+        machine: "desktop",
+        branch: "",
+        color: "#4c9ef5",
+        isChats: true,
+        additions: 0,
+        deletions: 0,
+      };
+      act(() =>
+        root.render(<ProjectScreen project={chatsProject} sessionId={undefined} />),
+      );
+      let resolveChat!: (id: string) => void;
+      desktop.startSession.mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveChat = resolve;
+          }),
+      );
+      let chatPromise!: Promise<void>;
+      act(() => {
+        chatPromise = desktop.lastComposer!.onSend!("Quick question", []);
+      });
+      expect(desktop.lastEmptySession?.starting).toEqual({
+        text: "Quick question",
+        attachmentsCount: 0,
+        label: "Starting chat…",
+      });
+      await act(async () => {
+        resolveChat("chat-42");
+        await chatPromise;
+      });
+      expect(desktop.push).toHaveBeenLastCalledWith({
+        pathname: "/project/[projectId]/session/[sessionId]",
+        params: { projectId: "~", sessionId: "chat-42" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("dismisses back to lead and switches siblings inside the /session sheet when rendered as a child agent modal", () => {
+    desktop.sessions = [
+      {
+        id: "lead-1",
+        projectId: project.id,
+        title: "Ship billing",
+        harness: "codex",
+        model: "codex:gpt",
+        branch: "main",
+        updatedAt: 500,
+        orchestration: {
+          enabled: true,
+          live: true,
+          runningCount: 2,
+          blockedCount: 0,
+          failedCount: 0,
+          agents: [
+            {
+              sessionId: "agent-1",
+              name: "builder",
+              title: "Builder",
+              harness: "codex",
+              status: "running",
+            },
+            {
+              sessionId: "agent-2",
+              name: "verifier",
+              title: "Verifier",
+              harness: "claude",
+              status: "running",
+            },
+          ],
+        },
+      },
+    ];
+
+    act(() =>
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="agent-1"
+          leadId="lead-1"
+          sheet
+          title="builder"
+        />,
+      ),
+    );
+
+    // Returning to lead from either the toolbar menu or switcher dismisses the sheet via router.back().
+    act(() => desktop.lastToolbar?.childAgent?.onBackToLead());
+    expect(desktop.back).toHaveBeenCalledTimes(1);
+    expect(desktop.navigate).not.toHaveBeenCalled();
+    expect(desktop.push).not.toHaveBeenCalled();
+
+    act(() => desktop.lastSwitcher?.onBackToLead?.());
+    expect(desktop.back).toHaveBeenCalledTimes(2);
+
+    // Title close button also dismisses the sheet.
+    act(() => desktop.lastTitle?.onClose?.());
+    expect(desktop.back).toHaveBeenCalledTimes(3);
+
+    // Switching siblings replaces inside the /session modal sheet preserving leadId and sibling title.
+    act(() => desktop.lastSwitcher?.onSelectSibling?.("agent-2"));
+    expect(desktop.replace).toHaveBeenCalledWith({
+      pathname: "/session",
+      params: {
+        projectId: project.id,
+        sessionId: "agent-2",
+        leadId: "lead-1",
+        title: "verifier",
+      },
+    });
   });
 });

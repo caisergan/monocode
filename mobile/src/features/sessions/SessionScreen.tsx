@@ -723,7 +723,7 @@ export function SessionFrame({
               <Animated.View style={keyboardLift}>
                 <GradualBlur
                   edge="bottom"
-                  height={composerHeight + composerBottom + FADE}
+                  height={composerHeight + composerGrowth + composerBottom + FADE}
                   color={colors.background}
                 />
                 <View style={{ paddingBottom: composerBottom }}>

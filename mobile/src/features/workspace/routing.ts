@@ -42,6 +42,23 @@ export function agentsRoute(projectId: string, sessionId: string) {
   return sessionRoute(projectId, sessionId, undefined, { openAgents: true });
 }
 
+/** Route target for opening a session or child agent inside the native pop-up modal sheet. */
+export function sessionSheetRoute(
+  projectId: string,
+  sessionId: string,
+  options?: { leadId?: string; title?: string },
+) {
+  return {
+    pathname: "/session" as const,
+    params: {
+      projectId,
+      sessionId,
+      ...(options?.leadId ? { leadId: options.leadId } : {}),
+      ...(options?.title ? { title: options.title } : {}),
+    },
+  };
+}
+
 export type NotificationRouteData = {
   projectId?: string;
   sessionId?: string;
