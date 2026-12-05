@@ -77,12 +77,20 @@ vi.mock("react-native-reanimated", () => ({
       </div>
     ),
   },
-  Easing: { out: () => ({}), quad: () => ({}) },
+  Easing: {
+    out: () => ({}),
+    quad: () => ({}),
+    cubic: () => ({}),
+    bezier: () => () => 0,
+  },
   FadeIn: { duration: () => ({ easing: () => ({}), delay: () => ({}) }) },
   FadeOut: { duration: () => ({}) },
   LinearTransition: { duration: () => ({}) },
   interpolate: () => 0,
   useAnimatedStyle: () => ({}),
+  useReducedMotion: () => false,
+  useSharedValue: (v: unknown) => ({ get: () => v, set: () => {} }),
+  withTiming: (v: unknown) => v,
 }));
 vi.mock("react-native-gesture-handler/ReanimatedSwipeable", () => ({
   default: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -96,6 +104,9 @@ vi.mock("expo-router", () => ({
 vi.mock("@/ui/brand", () => ({ MONOCODE_MARK: "monocode-mark" }));
 vi.mock("@/ui/Icon", () => ({
   Icon: ({ name }: { name: string }) => <span data-icon={name} />,
+}));
+vi.mock("@/ui/OrbitalRing", () => ({
+  OrbitalRing: () => <span data-orbital-ring />,
 }));
 vi.mock("@/ui/Shimmer", () => ({
   Shimmer: ({ children }: { children?: ReactNode }) => (

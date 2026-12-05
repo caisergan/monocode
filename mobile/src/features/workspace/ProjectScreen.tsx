@@ -1134,6 +1134,7 @@ export function ProjectScreen({
               cacheHit={conversation.cacheHit}
               harness={harness}
               hasBlockingCard={hasLeadBlockingCard}
+              hideContextTrigger
               activeLedge={activeLedge}
               onActiveLedgeChange={setActiveLedge}
               busyReviewAction={busyReviewAction}
@@ -1142,6 +1143,18 @@ export function ProjectScreen({
               onUndoAllChanges={canUndoAllChanges ? handleUndoAllChanges : undefined}
               onOpenChangedFile={handleOpenChangedFile}
               onOpenAgents={() => setActiveLedge("agents")}
+              onOpenAgentSheet={(agent) => {
+                if (!agent.sessionId) {
+                  setActiveLedge("agents");
+                  return;
+                }
+                router.push(
+                  sessionSheetRoute(project.id, agent.sessionId, {
+                    leadId: sessionId,
+                    title: agent.name || agent.title,
+                  }),
+                );
+              }}
             />
           ) : null}
           <Composer
@@ -1163,6 +1176,17 @@ export function ProjectScreen({
             fullAccess={fullAccess}
             accessLabel={accessLabel}
             onAccessPress={accessLabel ? openModelPicker : undefined}
+            contextUsage={sessionId ? conversation.contextUsage : null}
+            cacheHit={sessionId ? conversation.cacheHit : null}
+            contextOpen={sessionId ? activeLedge === "context" : false}
+            onContextPress={
+              sessionId && !hasLeadBlockingCard
+                ? () =>
+                    setActiveLedge((was) =>
+                      was === "context" ? "none" : "context",
+                    )
+                : undefined
+            }
             harness={harness}
             canSteer={sessionId ? conversation.canSteer : undefined}
             orchestratorActive={sessionId ? orchestratorActive : false}

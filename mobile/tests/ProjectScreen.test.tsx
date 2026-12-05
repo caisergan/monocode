@@ -110,6 +110,10 @@ const desktop = vi.hoisted(() => ({
     accessLabel?: string;
     onAccessPress?: () => void;
     fullAccess?: boolean;
+    contextUsage?: ContextUsage | null;
+    cacheHit?: CacheHitInfo | null;
+    contextOpen?: boolean;
+    onContextPress?: () => void;
   } | null,
   headerTitleTarget: undefined as unknown,
   pairing: null as { desktop: { name: string; fingerprint: string } } | null,
@@ -411,6 +415,10 @@ vi.mock("@/features/sessions/Composer", () => ({
     accessLabel,
     onAccessPress,
     fullAccess,
+    contextUsage,
+    cacheHit,
+    contextOpen,
+    onContextPress,
   }: {
     workspace?: ReactNode;
     context?: string;
@@ -421,6 +429,10 @@ vi.mock("@/features/sessions/Composer", () => ({
     accessLabel?: string;
     onAccessPress?: () => void;
     fullAccess?: boolean;
+    contextUsage?: ContextUsage | null;
+    cacheHit?: CacheHitInfo | null;
+    contextOpen?: boolean;
+    onContextPress?: () => void;
   }) => {
     desktop.lastComposer = {
       onSend: onSend as (text: string, attachments: { uri: string }[]) => Promise<void>,
@@ -428,6 +440,10 @@ vi.mock("@/features/sessions/Composer", () => ({
       accessLabel,
       onAccessPress,
       fullAccess,
+      contextUsage,
+      cacheHit,
+      contextOpen,
+      onContextPress,
     };
     return (
       <section
@@ -1810,5 +1826,67 @@ describe("new session composer workspace", () => {
         title: "verifier",
       },
     });
+  });
+
+  it("wires Composer context meter toggle (hiding duplicate ledge trigger) and opens individual ledge agent chips in /session modal sheet", () => {
+    desktop.contextUsage = { used: 320_000, window: 1_000_000 };
+    desktop.cacheHit = { latestPct: 84, sessionPct: 79, ttlSeconds: 240 };
+
+    // On a new session, Composer receives no context meter or context toggle.
+    render();
+    expect(desktop.lastComposer?.contextUsage).toBeNull();
+    expect(desktop.lastComposer?.onContextPress).toBeUndefined();
+
+    // On an active session, Composer receives contextUsage/cacheHit/onContextPress and ComposerLedge hides its duplicate trigger.
+    render("lead-9");
+    expect(desktop.lastLedge?.hideContextTrigger).toBe(true);
+    expect(desktop.lastComposer?.contextUsage).toEqual({
+      used: 320_000,
+      window: 1_000_000,
+    });
+    expect(desktop.lastComposer?.cacheHit).toEqual({
+      latestPct: 84,
+      sessionPct: 79,
+      ttlSeconds: 240,
+    });
+    expect(desktop.lastComposer?.contextOpen).toBe(false);
+    expect(desktop.lastLedge?.activeLedge).toBe("none");
+
+    act(() => desktop.lastComposer?.onContextPress?.());
+    expect(desktop.lastComposer?.contextOpen).toBe(true);
+    expect(desktop.lastLedge?.activeLedge).toBe("context");
+
+    act(() => desktop.lastComposer?.onContextPress?.());
+    expect(desktop.lastComposer?.contextOpen).toBe(false);
+    expect(desktop.lastLedge?.activeLedge).toBe("none");
+
+    // Tapping an agent chip with sessionId pushes the /session pop-up sheet with leadId and title without opening AgentsDock.
+    act(() =>
+      desktop.lastLedge?.onOpenAgentSheet?.({
+        sessionId: "worker-7",
+        name: "mobile-c",
+        title: "Fix composer",
+        harness: "antigravity",
+        status: "running",
+      }),
+    );
+    expect(desktop.push).toHaveBeenLastCalledWith({
+      pathname: "/session",
+      params: {
+        projectId: project.id,
+        sessionId: "worker-7",
+        leadId: "lead-9",
+        title: "mobile-c",
+      },
+    });
+    expect(desktop.lastLedge?.activeLedge).toBe("none");
+
+    // Blocking approval card suppresses onContextPress while active.
+    desktop.approval = {
+      requestId: 1,
+      title: "Approve tool",
+    };
+    render("lead-9");
+    expect(desktop.lastComposer?.onContextPress).toBeUndefined();
   });
 });

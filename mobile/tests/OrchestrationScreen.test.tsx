@@ -164,6 +164,7 @@ vi.mock("react-native-reanimated", () => ({
   Easing: { out: () => {}, cubic: () => {} },
   useAnimatedStyle: () => ({}),
   useDerivedValue: (fn: () => unknown) => ({ get: fn }),
+  useReducedMotion: () => false,
   useSharedValue: (v: unknown) => ({ get: () => v, set: () => {} }),
   withTiming: (v: unknown) => v,
 }));
