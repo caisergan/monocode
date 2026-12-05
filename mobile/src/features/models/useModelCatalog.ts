@@ -76,7 +76,7 @@ export function useModelCatalog(
             serialized: canonical.serialized,
           });
         }
-        setFailure((previous) => (previous?.key === key ? null : previous));
+        setFailure((previous) => (previous === null ? previous : null));
       },
       (reason) => {
         if (!cancelled)

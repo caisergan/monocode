@@ -284,7 +284,11 @@ export function EffortScrubber({
 
   useEffect(() => {
     lastIndexSV.set(selectedIndex);
-    if (segWidth <= 0 || dragging.get()) return;
+    if (segWidth <= 0) return;
+    if (dragging.get()) {
+      prevSelectedIndexRef.current = selectedIndex;
+      return;
+    }
     const target = selectedIndex * segWidth;
     if (prevSelectedIndexRef.current === selectedIndex || reducedMotion) {
       prevSelectedIndexRef.current = selectedIndex;

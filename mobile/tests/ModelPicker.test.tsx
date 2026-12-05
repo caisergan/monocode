@@ -1822,4 +1822,105 @@ describe("model picker command deck and multi-provider usage", () => {
     expect(renders).toBe(2);
     expect(latest.catalog?.models.map((m) => m.id)).toContain("claude:opus");
   });
+
+  it("clears stale prior-key failure in useModelCatalog when another key succeeds", async () => {
+    desktop.fingerprint = "catalog-stale-failure-desktop";
+    const latest: { error: string | null; catalog: ModelCatalog | null } = {
+      error: null,
+      catalog: null,
+    };
+
+    function CatalogErrorProbe({ projectId }: { projectId: string }) {
+      const result = useModelCatalog(projectId);
+      latest.error = result.error;
+      latest.catalog = result.catalog;
+      return <div>{result.error ?? (result.catalog ? "ok" : "loading")}</div>;
+    }
+
+    // 1. project-a fails with an error.
+    desktop.listModels.mockRejectedValueOnce(new Error("project-a offline"));
+    await act(async () => {
+      root.render(<CatalogErrorProbe projectId="project-a" />);
+      await Promise.resolve();
+    });
+    expect(latest.error).toBe("project-a offline");
+
+    // 2. Switch to project-b which succeeds -> clears the stale failure from project-a.
+    desktop.listModels.mockResolvedValueOnce(structuredClone(catalog));
+    await act(async () => {
+      root.render(<CatalogErrorProbe projectId="project-b" />);
+      await Promise.resolve();
+    });
+    expect(latest.error).toBeNull();
+    expect(latest.catalog).not.toBeNull();
+
+    // 3. Switch back to project-a while its new RPC is still pending -> must NOT flash the old error.
+    let resolvePending!: (value: ModelCatalog) => void;
+    desktop.listModels.mockImplementationOnce(
+      () =>
+        new Promise<ModelCatalog>((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+    await act(async () => {
+      root.render(<CatalogErrorProbe projectId="project-a" />);
+      await Promise.resolve();
+    });
+    expect(latest.error).toBeNull();
+
+    await act(async () => {
+      resolvePending(structuredClone(catalog));
+      await Promise.resolve();
+    });
+    expect(latest.error).toBeNull();
+    expect(latest.catalog).not.toBeNull();
+  });
+
+  it("syncs prevSelectedIndexRef during active EffortScrubber pan drag so subsequent resize snaps without springing", () => {
+    desktop.reducedMotion = false;
+    const options = [
+      { value: "low", label: "Low" },
+      { value: "medium", label: "Medium" },
+      { value: "high", label: "High" },
+      { value: "max", label: "Max" },
+    ];
+
+    const renderValue = (value: string) =>
+      act(() => {
+        root.render(
+          <EffortScrubber
+            label="Effort"
+            options={options}
+            value={value}
+            onChange={(next) => {
+              renderValue(next);
+            }}
+          />,
+        );
+      });
+
+    renderValue("medium");
+    act(() => {
+      desktop.lastAdjustableOnLayout?.({
+        nativeEvent: { layout: { width: 246 } },
+      });
+    });
+
+    // Pan-drag from "medium" (1) to "high" (2) and release.
+    act(() => {
+      desktop.lastPanHandlers.onStart?.({ x: 3 + 125 });
+    });
+    act(() => {
+      desktop.lastPanHandlers.onEnd?.({ velocityX: 0 });
+    });
+
+    // Subsequent layout resize at the same selected stop must snap directly without calling withSpring.
+    desktop.withSpring.mockClear();
+    act(() => {
+      desktop.lastAdjustableOnLayout?.({
+        nativeEvent: { layout: { width: 326 } },
+      });
+    });
+    expect(desktop.withSpring).not.toHaveBeenCalled();
+  });
 });

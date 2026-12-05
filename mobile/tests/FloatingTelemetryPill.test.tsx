@@ -878,4 +878,229 @@ describe("FloatingTelemetryPill (Layer 4)", () => {
       container.querySelector('button[aria-label="Next telemetry provider"]'),
     ).toBeNull();
   });
+
+  it("drops settled empty activeProvider without pushing a ghost checking slide and falls back to cached provider", async () => {
+    mocks.command.mockImplementation(
+      async (_op: string, params: { provider?: string }) => {
+        if (params.provider === "claude") {
+          return {
+            accounts: {
+              default: {
+                status: { tone: "ready", label: "Ready", detail: null },
+                updatedAt: 1,
+                stale: false,
+                meters: [
+                  {
+                    title: "5h",
+                    usedPercent: 28,
+                    percent: 28,
+                    label: "28% used",
+                    reset: "Resets in 4h",
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return { accounts: {} };
+      },
+    );
+
+    setShowRemainingUsage(true);
+    // 1. Mount with activeProvider="claude" so Claude usage is cached while expandedProviders stays false.
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-ghost"
+          activeProvider="claude"
+          providers={["codex", "claude"]}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(mocks.command).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Claude");
+    expect(container.textContent).toContain("72%");
+
+    // 2. Switch activeProvider to "codex", which settles with empty accounts while !expandedProviders.
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-ghost"
+          activeProvider="codex"
+          providers={["codex", "claude"]}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(mocks.command).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "proj-ghost",
+      provider: "codex",
+    });
+    // Codex must NOT appear as a ghost checking/blank-ring slide; pill falls back cleanly to Claude.
+    expect(container.textContent).not.toContain("Codex");
+    expect(container.textContent).toContain("Claude");
+    expect(container.textContent).toContain("72%");
+    expect(
+      container.querySelector('button[aria-label="Next telemetry provider"]'),
+    ).toBeNull();
+  });
+
+  it("auto-expands to secondary providers on cold cache when primary settles empty or errors, while keeping fast path on success", async () => {
+    const claudeUsage = {
+      accounts: {
+        default: {
+          status: { tone: "ready", label: "Ready", detail: null },
+          updatedAt: 1,
+          stale: false,
+          meters: [
+            {
+              title: "5h",
+              usedPercent: 28,
+              percent: 28,
+              label: "28% used",
+              reset: "Resets in 4h",
+            },
+          ],
+        },
+      },
+    };
+    const codexUsage = {
+      accounts: {
+        default: {
+          status: { tone: "ready", label: "Ready", detail: null },
+          updatedAt: 1,
+          stale: false,
+          meters: [
+            {
+              title: "5h",
+              usedPercent: 3,
+              percent: 3,
+              label: "3% used",
+              reset: "Resets in 6d",
+            },
+          ],
+        },
+      },
+    };
+
+    setShowRemainingUsage(true);
+
+    // 1. Cold cache where primary ("codex") resolves empty -> auto-fallback probes "claude" and renders it.
+    mocks.command.mockImplementation(
+      async (_op: string, params: { provider?: string }) =>
+        params.provider === "claude" ? claudeUsage : { accounts: {} },
+    );
+
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-fallback-empty"
+          activeProvider="codex"
+          providers={["codex", "claude"]}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mocks.command).toHaveBeenCalledTimes(2);
+    expect(mocks.command).toHaveBeenNthCalledWith(1, "accounts.usage", {
+      projectId: "proj-fallback-empty",
+      provider: "codex",
+    });
+    expect(mocks.command).toHaveBeenNthCalledWith(2, "accounts.usage", {
+      projectId: "proj-fallback-empty",
+      provider: "claude",
+    });
+    expect(container.textContent).toContain("Claude");
+    expect(container.textContent).toContain("72%");
+    expect(container.textContent).toContain("4h left");
+
+    // 2. Cold cache where primary ("codex") rejects with error -> auto-fallback probes "claude" and renders it.
+    clearAccountUsageCacheForTests();
+    mocks.command.mockReset();
+    mocks.command.mockImplementation(
+      async (_op: string, params: { provider?: string }) => {
+        if (params.provider === "codex") {
+          throw new Error("codex probe failed");
+        }
+        return claudeUsage;
+      },
+    );
+
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-fallback-error"
+          activeProvider="codex"
+          providers={["codex", "claude"]}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mocks.command).toHaveBeenCalledTimes(2);
+    expect(mocks.command).toHaveBeenNthCalledWith(1, "accounts.usage", {
+      projectId: "proj-fallback-error",
+      provider: "codex",
+    });
+    expect(mocks.command).toHaveBeenNthCalledWith(2, "accounts.usage", {
+      projectId: "proj-fallback-error",
+      provider: "claude",
+    });
+    expect(container.textContent).toContain("Claude");
+    expect(container.textContent).toContain("72%");
+
+    // 3. Cold cache where ALL providers settle empty -> hides cleanly with no retry loop.
+    clearAccountUsageCacheForTests();
+    mocks.command.mockReset();
+    mocks.command.mockResolvedValue({ accounts: {} });
+
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-all-empty"
+          activeProvider="codex"
+          providers={["codex", "claude"]}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mocks.command).toHaveBeenCalledTimes(2);
+    expect(container.innerHTML).toBe("");
+
+    // 4. Cold cache where primary ("codex") succeeds -> secondary ("claude") stays deferred until cycle/swipe.
+    clearAccountUsageCacheForTests();
+    mocks.command.mockReset();
+    mocks.command.mockImplementation(
+      async (_op: string, params: { provider?: string }) =>
+        params.provider === "claude" ? claudeUsage : codexUsage,
+    );
+
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-fast-path"
+          activeProvider="codex"
+          providers={["codex", "claude"]}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mocks.command).toHaveBeenCalledTimes(1);
+    expect(mocks.command).toHaveBeenCalledWith("accounts.usage", {
+      projectId: "proj-fast-path",
+      provider: "codex",
+    });
+    expect(container.textContent).toContain("Codex");
+    expect(container.textContent).toContain("97%");
+  });
 });

@@ -48,6 +48,9 @@ import {
 import {
   reportsProviderUsage,
   useMultiProviderUsage,
+  type AccountUsageMeter,
+  type AccountUsageSnapshot,
+  type ProviderUsageState,
 } from "./useAccountUsage";
 import { compactResetLabel, resolveMeterDisplay } from "./UsageDeck";
 
@@ -240,6 +243,28 @@ function fireStepHaptic() {
   void Haptics.selectionAsync();
 }
 
+function resolveSelectedSnapshot(
+  state: ProviderUsageState | undefined,
+  preferredId: string | undefined,
+): AccountUsageSnapshot | undefined {
+  if (!state) return undefined;
+  return (
+    (preferredId ? state.accounts[preferredId] : undefined) ??
+    state.accounts.default ??
+    Object.values(state.accounts)[0]
+  );
+}
+
+function resolvePrimaryMeter(
+  snapshot: AccountUsageSnapshot | undefined,
+): AccountUsageMeter | undefined {
+  if (!snapshot) return undefined;
+  const primaryMeters = snapshot.meters.length
+    ? snapshot.meters
+    : (snapshot.groups?.[0]?.meters ?? []);
+  return primaryMeters[0];
+}
+
 const EMPTY_PROVIDERS: readonly Harness[] = [];
 
 /**
@@ -344,18 +369,35 @@ export function FloatingTelemetryPill({
         ? activeProvider
         : probeProviders[0];
 
+  const usageEnabled =
+    externalSlides === undefined &&
+    usageSupported &&
+    showUsageBar &&
+    !offline &&
+    probeProviders.length > 0;
+
   const multiUsage = useMultiProviderUsage(projectId, probeProviders, {
-    enabled:
-      externalSlides === undefined &&
-      usageSupported &&
-      showUsageBar &&
-      !offline &&
-      probeProviders.length > 0,
+    enabled: usageEnabled,
     models: providerModels,
     showRemaining: machine && showRemaining,
     activeProvider: usageActiveProvider,
     deckOpen: expandedProviders,
   });
+
+  const activeUsageState = usageActiveProvider
+    ? multiUsage.byProvider[usageActiveProvider]
+    : undefined;
+  const activePrimaryMeter = resolvePrimaryMeter(
+    resolveSelectedSnapshot(
+      activeUsageState,
+      usageActiveProvider ? selectedAccounts?.[usageActiveProvider] : undefined,
+    ),
+  );
+  const primarySettledEmpty = Boolean(
+    activeUsageState &&
+      !activeUsageState.refreshing &&
+      (!activePrimaryMeter || activeUsageState.error != null),
+  );
 
   const resolvedUsageSlides = useMemo<TelemetryUsageSlide[]>(() => {
     if (!showUsageBar) return [];
@@ -381,16 +423,19 @@ export function FloatingTelemetryPill({
     for (const providerId of probeProviders) {
       const state = multiUsage.byProvider[providerId];
       if (!state) continue;
-      const preferredId = selectedAccounts?.[providerId];
-      const snapshot =
-        (preferredId ? state.accounts[preferredId] : undefined) ??
-        state.accounts.default ??
-        Object.values(state.accounts)[0];
+      const snapshot = resolveSelectedSnapshot(
+        state,
+        selectedAccounts?.[providerId],
+      );
       if (!snapshot) {
-        // Keep secondary providers selectable in the carousel before their lazy
-        // RPC runs (and while loading after the user cycles to them), dropping
-        // any provider that settles without a snapshot or errors out.
-        if ((!expandedProviders || state.refreshing) && !state.error) {
+        // Keep deferred secondary providers selectable in the carousel before
+        // their lazy RPC runs (and while loading after the user cycles to them),
+        // dropping any provider that settles without a snapshot or errors out.
+        if (
+          ((!expandedProviders && providerId !== usageActiveProvider) ||
+            state.refreshing) &&
+          !state.error
+        ) {
           pending.push({
             providerId,
             label: shortHarnessLabel(providerId),
@@ -401,10 +446,7 @@ export function FloatingTelemetryPill({
         }
         continue;
       }
-      const primaryMeters = snapshot.meters.length
-        ? snapshot.meters
-        : (snapshot.groups?.[0]?.meters ?? []);
-      const primaryMeter = primaryMeters[0];
+      const primaryMeter = resolvePrimaryMeter(snapshot);
       if (!primaryMeter) continue;
       const display = resolveMeterDisplay(primaryMeter, showRemaining);
       const tone = snapshot.status.tone ?? display.tone;
@@ -435,7 +477,21 @@ export function FloatingTelemetryPill({
     selectedAccounts,
     showRemaining,
     expandedProviders,
+    usageActiveProvider,
   ]);
+
+  // If the primary provider settles without a usable meter (empty accounts, no
+  // meters, or RPC error) and no cached slide is visible, automatically expand
+  // to probe secondary providers so valid secondary usage is never hidden.
+  if (
+    usageEnabled &&
+    probeProviders.length > 1 &&
+    !expandedProviders &&
+    primarySettledEmpty &&
+    resolvedUsageSlides.length === 0
+  ) {
+    setExpandedProjectScope(projectScope);
+  }
 
   const carouselSlides = useMemo<CarouselSlide[]>(() => {
     const list: CarouselSlide[] = [];
