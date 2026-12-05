@@ -35,6 +35,7 @@ const mocks = vi.hoisted(() => ({
   windowWidth: 390,
   windowHeight: 844,
   reducedMotion: false,
+  scheme: "dark" as "dark" | "light",
   routerPush: vi.fn(),
   keepDiff: vi.fn((file: ChangedFile) => `diff-${file.relative}`),
   impactAsync: vi.fn(async () => {}),
@@ -252,6 +253,56 @@ vi.mock("@/ui/Icon", () => ({
   ),
 }));
 
+vi.mock("@/ui/LiquidView", () => {
+  const flatten = (style: unknown): Record<string, unknown> =>
+    Array.isArray(style)
+      ? Object.assign({}, ...style.filter(Boolean).map(flatten))
+      : ((style as Record<string, unknown> | undefined) ?? {});
+  return {
+    LiquidView: ({
+      children,
+      tintColor,
+      borderRadius,
+      style,
+      innerStyle,
+      onPress,
+      accessibilityLabel,
+    }: {
+      children?: ReactNode;
+      tintColor?: string;
+      borderRadius?: number;
+      style?: unknown;
+      innerStyle?: unknown;
+      onPress?: () => void;
+      accessibilityLabel?: string;
+    }) => {
+      const flatOuter = flatten(style);
+      const flatInner = flatten(innerStyle);
+      const shared = {
+        "data-liquid-view": "true",
+        "data-tint": tintColor,
+        "data-radius": borderRadius !== undefined ? String(borderRadius) : undefined,
+        "data-height": flatInner.height !== undefined ? String(flatInner.height) : undefined,
+        "data-bg": flatInner.backgroundColor ? String(flatInner.backgroundColor) : undefined,
+        "data-shadow-opacity":
+          flatOuter.shadowOpacity !== undefined ? String(flatOuter.shadowOpacity) : undefined,
+      };
+      if (onPress) {
+        return (
+          <button
+            {...shared}
+            aria-label={accessibilityLabel}
+            onClick={onPress}
+          >
+            {children}
+          </button>
+        );
+      }
+      return <div {...shared}>{children}</div>;
+    },
+  };
+});
+
 vi.mock("@/ui/theme", () => {
   const colors = {
     content: "#EBEBEB",
@@ -273,7 +324,7 @@ vi.mock("@/ui/theme", () => {
   };
   return {
     useColors: () => colors,
-    useScheme: () => "dark" as const,
+    useScheme: () => mocks.scheme,
     radii: { pill: 999, card: 20, ledge: 14, row: 12, chip: 8, sheet: 28, panel: 30 },
     TABULAR_NUMS: { fontVariant: ["tabular-nums"] },
     contentAlpha: (scheme: string, alpha: number) =>
@@ -335,6 +386,7 @@ describe("ChangesShelf pure helpers & UI", () => {
     mocks.windowWidth = 390;
     mocks.windowHeight = 844;
     mocks.reducedMotion = false;
+    mocks.scheme = "dark";
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -484,6 +536,7 @@ describe("ContextMeterPill & ContextMeterPopover", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.scheme = "dark";
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -664,6 +717,7 @@ describe("ComposerLedge 3-item coordination, SubagentDock chips & blocking coexi
     mocks.windowWidth = 390;
     mocks.windowHeight = 844;
     mocks.reducedMotion = false;
+    mocks.scheme = "dark";
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -835,5 +889,86 @@ describe("ComposerLedge 3-item coordination, SubagentDock chips & blocking coexi
         .click(),
     );
     expect(onOpenAgents).toHaveBeenCalledOnce();
+  });
+
+  it("renders ComposerLedge trigger bar on a frosted LiquidView surface in dark and light themes without transparent inkFill03", () => {
+    const review: SessionReview = {
+      files: [makeFile("src/ComposerLedge.tsx", 9488, 0)],
+      additions: 9488,
+      deletions: 0,
+    };
+    const orch = makeOrch([
+      makeAgent("mobile-c", "running"),
+      makeAgent("mobile-t", "running"),
+    ]);
+    const contextUsage: ContextUsage = { used: 320_000, window: 1_000_000 };
+
+    mocks.scheme = "dark";
+    renderLedge({ review, orchestration: orch, contextUsage });
+
+    const darkGlass = host.querySelector<HTMLElement>('[data-liquid-view="true"]');
+    expect(darkGlass).not.toBeNull();
+    expect(darkGlass!.getAttribute("data-tint")).toBe("rgba(12, 13, 18, 0.84)");
+    expect(darkGlass!.getAttribute("data-radius")).toBe("18");
+    expect(darkGlass!.getAttribute("data-height")).toBe("36");
+    expect(darkGlass!.getAttribute("data-shadow-opacity")).toBe("0.34");
+    expect(darkGlass!.getAttribute("data-bg")).toBeNull();
+    expect(host.querySelector('[data-bg="rgba(235, 235, 235, 0.03)"]')).toBeNull();
+
+    mocks.scheme = "light";
+    renderLedge({ review, orchestration: orch, contextUsage });
+
+    const lightGlass = host.querySelector<HTMLElement>('[data-liquid-view="true"]');
+    expect(lightGlass).not.toBeNull();
+    expect(lightGlass!.getAttribute("data-tint")).toBe("rgba(246, 247, 249, 0.88)");
+    expect(lightGlass!.getAttribute("data-radius")).toBe("18");
+    expect(lightGlass!.getAttribute("data-height")).toBe("36");
+    expect(lightGlass!.getAttribute("data-shadow-opacity")).toBe("0.1");
+    expect(host.querySelector('[data-bg="rgba(235, 235, 235, 0.03)"]')).toBeNull();
+  });
+
+  it("renders blocking-card coexistStrip on a frosted LiquidView surface and preserves button accessibility and press callback", () => {
+    const onOpenAgents = vi.fn();
+    const orch = makeOrch([
+      makeAgent("mobile-c", "blocked", { waiting: "approval" }),
+      makeAgent("mobile-t", "running"),
+    ]);
+
+    mocks.scheme = "dark";
+    renderLedge({
+      orchestration: orch,
+      hasBlockingCard: true,
+      onOpenAgents,
+    });
+
+    const darkStrip = host.querySelector<HTMLButtonElement>(
+      'button[data-liquid-view="true"]',
+    );
+    expect(darkStrip).not.toBeNull();
+    expect(darkStrip!.getAttribute("data-tint")).toBe("rgba(12, 13, 18, 0.84)");
+    expect(darkStrip!.getAttribute("data-radius")).toBe("18");
+    expect(darkStrip!.getAttribute("data-height")).toBe("36");
+    expect(darkStrip!.getAttribute("data-bg")).toBeNull();
+    expect(darkStrip!.getAttribute("aria-label")).toBe(
+      "1 agent needs you · 1 working. Open agents panel",
+    );
+    expect(host.querySelector('[data-bg="rgba(235, 235, 235, 0.03)"]')).toBeNull();
+
+    act(() => darkStrip!.click());
+    expect(onOpenAgents).toHaveBeenCalledOnce();
+
+    mocks.scheme = "light";
+    renderLedge({
+      orchestration: orch,
+      hasBlockingCard: true,
+      onOpenAgents,
+    });
+
+    const lightStrip = host.querySelector<HTMLButtonElement>(
+      'button[data-liquid-view="true"]',
+    );
+    expect(lightStrip).not.toBeNull();
+    expect(lightStrip!.getAttribute("data-tint")).toBe("rgba(246, 247, 249, 0.88)");
+    expect(lightStrip!.getAttribute("data-shadow-opacity")).toBe("0.1");
   });
 });

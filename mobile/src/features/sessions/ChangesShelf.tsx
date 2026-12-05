@@ -95,7 +95,7 @@ export type ChangesShelfPillProps = {
 };
 
 /**
- * Compact 30pt ChangesShelf trigger pill for the left slot of ComposerLedge:
+ * Compact 28pt ChangesShelf trigger pill for the left slot of ComposerLedge:
  * displays tabular `+N` / `-M`, the 5-square diffstat bar, and a toggle chevron.
  */
 export function ChangesShelfPill({
@@ -127,10 +127,10 @@ export function ChangesShelfPill({
       style={({ pressed }) => [
         styles.pill,
         {
-          borderColor: contentAlpha(scheme, open ? 0.18 : 0.10),
+          borderColor: contentAlpha(scheme, open ? 0.20 : 0.12),
           backgroundColor: open
-            ? contentAlpha(scheme, 0.06)
-            : contentAlpha(scheme, 0.03),
+            ? contentAlpha(scheme, 0.10)
+            : contentAlpha(scheme, 0.05),
         },
         pressed && styles.pressed,
       ]}
@@ -544,9 +544,9 @@ export function ChangesShelfCard({
 
 const useStyles = themedStyles((colors) => ({
   pill: {
-    height: 30,
+    height: 28,
     paddingHorizontal: 8,
-    borderRadius: radii.pill,
+    borderRadius: 14,
     borderCurve: "continuous",
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
