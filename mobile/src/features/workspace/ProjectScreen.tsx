@@ -338,7 +338,7 @@ export function ProjectScreen({
     : leadId
       ? {
           sessionId: leadId,
-          name: session?.title || "Agent",
+          name: title || session?.title || "Agent",
           title: findSession?.(leadId)?.title,
         }
       : null;
@@ -1436,6 +1436,7 @@ function ProjectEmptySession({
           onOpen={onOpen}
           inView={inView}
           swiping={swiping}
+          hidden={!!starting}
         />
       }
     />

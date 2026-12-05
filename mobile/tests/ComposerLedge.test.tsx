@@ -34,6 +34,8 @@ import type {
 const mocks = vi.hoisted(() => ({
   windowWidth: 390,
   windowHeight: 844,
+  keyboardVisible: false,
+  keyboardHeight: 0,
   reducedMotion: false,
   scheme: "dark" as "dark" | "light",
   routerPush: vi.fn(),
@@ -189,6 +191,18 @@ vi.mock("react-native-reanimated", async () => {
 
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 44, right: 0, bottom: 34, left: 0 }),
+}));
+
+vi.mock("react-native-keyboard-controller", () => ({
+  useKeyboardState: <T,>(
+    selector?: (state: { isVisible: boolean; height: number }) => T,
+  ) => {
+    const state = {
+      isVisible: mocks.keyboardVisible,
+      height: mocks.keyboardHeight,
+    };
+    return selector ? selector(state) : state;
+  },
 }));
 
 vi.mock("react-native-worklets", () => ({
@@ -555,6 +569,10 @@ describe("ContextMeterPill & ContextMeterPopover", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.windowWidth = 390;
+    mocks.windowHeight = 844;
+    mocks.keyboardVisible = false;
+    mocks.keyboardHeight = 0;
     mocks.scheme = "dark";
     host = document.createElement("div");
     document.body.append(host);
@@ -756,6 +774,46 @@ describe("ContextMeterPill & ContextMeterPopover", () => {
     act(() => btn.click());
     expect(mocks.impactAsync).toHaveBeenCalledWith("light");
     expect(onPress).toHaveBeenCalledOnce();
+  });
+
+  it("lifts ContextMeterPopover above the open keyboard and clamps on small screens while keeping resting clearance when closed", () => {
+    const usage: ContextUsage = { used: 300_000, window: 1_000_000 };
+
+    // Keyboard closed -> resting clearance (safe-area bottom 34 + 104 = 138).
+    mocks.keyboardVisible = false;
+    mocks.keyboardHeight = 0;
+    mocks.windowHeight = 844;
+    act(() =>
+      root.render(
+        <ContextMeterPopover open contextUsage={usage} onDismiss={vi.fn()} />,
+      ),
+    );
+    expect(host.querySelector('[data-bottom="138"]')).not.toBeNull();
+
+    // Keyboard open on standard 844pt viewport (336 + 196 = 532 > 336).
+    mocks.keyboardVisible = true;
+    mocks.keyboardHeight = 336;
+    act(() =>
+      root.render(
+        <ContextMeterPopover open contextUsage={usage} onDismiss={vi.fn()} />,
+      ),
+    );
+    const openCard = host.querySelector<HTMLElement>("[data-bottom]");
+    expect(openCard).not.toBeNull();
+    expect(Number(openCard!.getAttribute("data-bottom"))).toBe(532);
+    expect(Number(openCard!.getAttribute("data-bottom"))).toBeGreaterThan(
+      mocks.keyboardHeight,
+    );
+
+    // Small 667pt viewport clamps expanded bottom at windowHeight - 220 = 447 so card never clips off-top.
+    mocks.windowHeight = 667;
+    mocks.keyboardHeight = 291;
+    act(() =>
+      root.render(
+        <ContextMeterPopover open contextUsage={usage} onDismiss={vi.fn()} />,
+      ),
+    );
+    expect(host.querySelector('[data-bottom="447"]')).not.toBeNull();
   });
 });
 

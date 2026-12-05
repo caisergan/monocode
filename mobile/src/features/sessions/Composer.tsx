@@ -14,6 +14,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import Animated, {
@@ -60,6 +61,10 @@ export const COMPOSER_PLACEHOLDER = "Ask, build…";
 export const BUSY_PLACEHOLDER = "Send a follow-up…";
 /** Mid-turn when the backend cannot steer immediately and will queue the message. */
 export const QUEUE_PLACEHOLDER = "Queue a follow-up…";
+/** Concise resting placeholders on narrow phones when both inline model and context ring share the capsule. */
+const COMPACT_COMPOSER_PLACEHOLDER = "Ask…";
+const COMPACT_BUSY_PLACEHOLDER = "Follow up…";
+const COMPACT_QUEUE_PLACEHOLDER = "Queue…";
 /** While the desktop or machine is out of reach. */
 const offlinePlaceholder = (noun: "desktop" | "machine") => `Reconnecting to ${noun}…`;
 
@@ -77,10 +82,10 @@ const RADIUS = COLLAPSED / 2;
 /** Compact inline model selector pill height and max width inside the resting capsule. */
 const INLINE_MODEL_HEIGHT = 28;
 const INLINE_MODEL_MAX_WIDTH = 124;
-const INLINE_MODEL_MAX_WIDTH_WITH_CONTEXT = 104;
+const INLINE_MODEL_MAX_WIDTH_WITH_CONTEXT = 92;
 /** Compact circular context ring trigger inside the resting capsule. */
 const INLINE_CONTEXT_SIZE = 28;
-const INLINE_CONTEXT_GAP = 6;
+const INLINE_CONTEXT_GAP = 4;
 /** Expanded layout: context row on top, secondary controls strip and primary action row below. */
 const TOP_ROW = 44;
 /** The card's top edge above the field when there is no context to show. */
@@ -98,7 +103,7 @@ const INPUT_MIN = 58;
 const INPUT_MIN_COMPACT = 60;
 const INPUT_MAX = 160;
 /** Inset from the screen edges: roomier as a pill, wider as a card. */
-const MARGIN_COLLAPSED = 20;
+const MARGIN_COLLAPSED = 16;
 const MARGIN_EXPANDED = 12;
 const MORPH_SPRING = {
   duration: 260,
@@ -111,6 +116,11 @@ const DICTATION_FADE = { duration: 180, easing: Easing.out(Easing.cubic) };
 
 const useSafeReducedMotion: () => boolean =
   typeof useReducedMotion === "function" ? useReducedMotion : () => false;
+
+const useSafeWindowDimensions: () => { width: number; height: number } =
+  typeof useWindowDimensions === "function"
+    ? useWindowDimensions
+    : () => ({ width: 390, height: 844 });
 
 const safeContentAlpha = (scheme: "light" | "dark", alpha: number): string =>
   typeof contentAlpha === "function"
@@ -231,6 +241,7 @@ export function Composer({
   const offline = useOffline();
   const noun = useLinkNoun();
   const reducedMotion = useSafeReducedMotion();
+  const { width: windowWidth = 390 } = useSafeWindowDimensions() ?? {};
   // Losing the desktop holds back only what needs it, Send and Stop; the
   // person can keep writing. An error waits until it's back.
   const blocked = !offline && !!notice;
@@ -353,6 +364,8 @@ export function Composer({
   const inlineModelMaxWidth = showContextMeter
     ? INLINE_MODEL_MAX_WIDTH_WITH_CONTEXT
     : INLINE_MODEL_MAX_WIDTH;
+  const useCompactPlaceholder =
+    showContextMeter && showInlineModel && windowWidth < 410 && !opens;
 
   const containerStyle = useAnimatedStyle(() => ({
     height: interpolate(progress.get(), [0, 1], [COLLAPSED, expandedHeight]),
@@ -363,14 +376,15 @@ export function Composer({
   const dictation = useSharedValue(0);
   const modelPressScale = useSharedValue(1);
   const inlineModelPressScale = useSharedValue(1);
-  const inlinePillWidth = useSharedValue(96);
+  const inlinePillWidth = useSharedValue(92);
 
   // The field slides from between the pill's buttons to its own band in the card.
   const inputStyle = useAnimatedStyle(() => {
     const p = progress.get();
+    const effectivePillWidth = Math.min(inlineModelMaxWidth, inlinePillWidth.get());
     const collapsedRight =
       (showInlineModel
-        ? EDGE + BUTTON + 14 + inlinePillWidth.get()
+        ? EDGE + BUTTON + 14 + effectivePillWidth
         : EDGE + BUTTON + 8) +
       (showContextMeter ? INLINE_CONTEXT_SIZE + INLINE_CONTEXT_GAP : 0);
     return {
@@ -380,11 +394,14 @@ export function Composer({
       bottom: interpolate(p, [0, 1], [EDGE, BOTTOM_ROW + controlsRow]),
     };
   });
-  const inlineContextStyle = useAnimatedStyle(() => ({
-    right: showInlineModel
-      ? EDGE + BUTTON + 8 + inlinePillWidth.get() + INLINE_CONTEXT_GAP
-      : EDGE + BUTTON + 8,
-  }));
+  const inlineContextStyle = useAnimatedStyle(() => {
+    const effectivePillWidth = Math.min(inlineModelMaxWidth, inlinePillWidth.get());
+    return {
+      right: showInlineModel
+        ? EDGE + BUTTON + 8 + effectivePillWidth + INLINE_CONTEXT_GAP
+        : EDGE + BUTTON + 8,
+    };
+  });
   const modelPillScaleStyle = useAnimatedStyle(() => ({
     transform: [{ scale: modelPressScale.get() }],
   }));
@@ -419,7 +436,7 @@ export function Composer({
         : "none" as const,
     } : {}),
   }));
-  // The secondary controls strip sits above the 50pt collapsed capsule (`bottom: 52`),
+  // The secondary controls strip sits above the 50pt collapsed capsule (`bottom: 50`),
   // so it must block pointerEvents on both iOS and Android while collapsed to avoid
   // intercepting touches on LiveSessions above the composer.
   const controlsRowStyle = useAnimatedStyle(() => ({
@@ -654,11 +671,17 @@ export function Composer({
           placeholder={
             offline
               ? offlinePlaceholder(noun)
-              : busy
-                ? canSteer === false
-                  ? QUEUE_PLACEHOLDER
-                  : BUSY_PLACEHOLDER
-                : COMPOSER_PLACEHOLDER
+              : useCompactPlaceholder
+                ? busy
+                  ? canSteer === false
+                    ? COMPACT_QUEUE_PLACEHOLDER
+                    : COMPACT_BUSY_PLACEHOLDER
+                  : COMPACT_COMPOSER_PLACEHOLDER
+                : busy
+                  ? canSteer === false
+                    ? QUEUE_PLACEHOLDER
+                    : BUSY_PLACEHOLDER
+                  : COMPOSER_PLACEHOLDER
           }
           placeholderTextColor={colors.muted}
           multiline
@@ -717,6 +740,7 @@ export function Composer({
       {/* Compact circular Context Meter ring inside the resting capsule */}
       {contextPressHandler ? (
         <Animated.View
+          pointerEvents={blocked ? "none" : "box-none"}
           style={[styles.inlineContextSlot, inlineContextStyle, collapsedOnly]}
         >
           <ContextMeterPill
@@ -726,6 +750,7 @@ export function Composer({
             harness={harness}
             busy={busy}
             open={contextOpen}
+            disabled={blocked}
             onPress={contextPressHandler}
           />
         </Animated.View>
@@ -1446,7 +1471,7 @@ const useStyles = themedStyles((colors) => ({
   },
   controlsRow: {
     position: "absolute",
-    bottom: BOTTOM_ROW + 2,
+    bottom: BOTTOM_ROW,
     left: 12,
     right: 12,
     height: CONTROLS_ROW,
@@ -1456,6 +1481,7 @@ const useStyles = themedStyles((colors) => ({
     alignItems: "center",
     gap: 6,
     paddingHorizontal: 2,
+    minHeight: "100%",
   },
   modelChip: {
     position: "absolute",

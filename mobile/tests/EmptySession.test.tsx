@@ -10,6 +10,7 @@ import type { Project } from "@/features/workspace/types";
 
 const state = vi.hoisted(() => ({
   reducedMotion: false,
+  settled: true,
   lastOrbital: null as { size?: number; strokeWidth?: number; tone?: string } | null,
   lastShimmer: null as { duration?: number; text?: string } | null,
 }));
@@ -157,7 +158,7 @@ vi.mock("@/features/sessions/SessionScreen", () => ({
   useSessionLayout: () => ({
     top: 96,
     bottom: 112,
-    settled: true,
+    settled: state.settled,
     extraContentPadding: { get: () => 0 },
   }),
 }));
@@ -208,6 +209,7 @@ describe("EmptySession optimistic starting preview", () => {
 
   beforeEach(() => {
     state.reducedMotion = false;
+    state.settled = true;
     state.lastOrbital = null;
     state.lastShimmer = null;
     container = document.createElement("div");
@@ -288,5 +290,46 @@ describe("EmptySession optimistic starting preview", () => {
     expect(
       container.querySelector('[data-testid="empty-starting-preview"]')?.textContent,
     ).toContain("1 attachment");
+  });
+
+  it("keeps accessory and starting preview at opacity 0 while layout is unsettled", () => {
+    // Unsettled with no starting preview: heroDissolve is 0, yet lift must still hold opacity at 0.
+    state.settled = false;
+    render(null);
+    expect(
+      container.querySelector<HTMLElement>('[data-testid="live-sessions"]')
+        ?.parentElement?.style.opacity,
+    ).toBe("0");
+
+    // Once settled, accessory lifts to opacity 1 cleanly.
+    state.settled = true;
+    render(null);
+    expect(
+      container.querySelector<HTMLElement>('[data-testid="live-sessions"]')
+        ?.parentElement?.style.opacity,
+    ).toBe("1");
+
+    // Unsettled with starting preview: even after enter reaches 1, previewStyle must hold opacity at 0.
+    const starting: StartingSessionPreview = {
+      text: "Booting",
+      attachmentsCount: 0,
+      label: "Starting session…",
+    };
+    state.settled = false;
+    render(starting);
+    // Re-render after effect sets enter shared value to 1.
+    render(starting);
+    expect(
+      container.querySelector<HTMLElement>('[data-testid="empty-starting-preview"]')
+        ?.style.opacity,
+    ).toBe("0");
+
+    // Settling reveals the starting preview cleanly.
+    state.settled = true;
+    render(starting);
+    expect(
+      container.querySelector<HTMLElement>('[data-testid="empty-starting-preview"]')
+        ?.style.opacity,
+    ).toBe("1");
   });
 });

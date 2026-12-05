@@ -1802,6 +1802,10 @@ describe("new session composer workspace", () => {
       ),
     );
 
+    // Preserves the threaded roster title immediately on frame 1 even before conversation.agentOf loads.
+    expect(desktop.lastTitle?.title).toBe("builder");
+    expect(desktop.lastToolbar?.childAgent?.name).toBe("builder");
+
     // Returning to lead from either the toolbar menu or switcher dismisses the sheet via router.back().
     act(() => desktop.lastToolbar?.childAgent?.onBackToLead());
     expect(desktop.back).toHaveBeenCalledTimes(1);

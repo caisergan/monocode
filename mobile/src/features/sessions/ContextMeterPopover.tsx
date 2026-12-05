@@ -1,6 +1,14 @@
 import * as Haptics from "expo-haptics";
 import { useEffect, useState } from "react";
-import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Modal,
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
+import { useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Circle } from "react-native-svg";
 
@@ -24,11 +32,22 @@ export type ContextMeterTone = "neutral" | "caution" | "danger";
 const RING_SIZE = 14;
 const RING_STROKE = 2;
 const COMPOSER_CLEARANCE = 104;
+const EXPANDED_COMPOSER_CLEARANCE = 196;
 
 const useSafeInsets: () => { bottom: number } =
   typeof useSafeAreaInsets === "function"
     ? useSafeAreaInsets
     : () => ({ bottom: 0 });
+
+const useSafeWindowDimensions: () => { width: number; height: number } =
+  typeof useWindowDimensions === "function"
+    ? useWindowDimensions
+    : () => ({ width: 390, height: 844 });
+
+const useSafeKeyboardState: typeof useKeyboardState =
+  typeof useKeyboardState === "function"
+    ? useKeyboardState
+    : ((() => 0) as unknown as typeof useKeyboardState);
 
 /** Formats token counts compactly (e.g., `292000` -> `292k`, `1000000` -> `1M`). */
 export function formatCompactTokens(tokens: number): string {
@@ -162,6 +181,8 @@ export type ContextMeterPillProps = {
   onPress: () => void;
   /** Render a compact 28×28 circular ring-only trigger (omitting the `%` text). */
   iconOnly?: boolean;
+  /** Disables interaction while the host composer is blocked. */
+  disabled?: boolean;
 };
 
 /**
@@ -183,6 +204,7 @@ function ContextMeterPillInner({
   open,
   onPress,
   iconOnly = false,
+  disabled = false,
 }: ContextMeterPillProps) {
   const scheme = useScheme();
   const colors = useColors();
@@ -226,9 +248,11 @@ function ContextMeterPillInner({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`Context window ${pct}% used${cacheExpired ? ", prompt cache expired" : ""}`}
-      accessibilityState={{ expanded: open }}
+      accessibilityState={{ expanded: open, disabled }}
+      disabled={disabled}
       hitSlop={10}
       onPress={() => {
+        if (disabled) return;
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
         onPress();
       }}
@@ -339,6 +363,14 @@ function ContextMeterPopoverCard({
   const colors = useColors();
   const styles = useStyles();
   const insets = useSafeInsets();
+  const { height: windowHeight = 844 } = useSafeWindowDimensions() ?? {};
+  const rawKeyboardHeight = useSafeKeyboardState((state) =>
+    state?.isVisible ? Math.max(0, state.height ?? 0) : 0,
+  );
+  const keyboardHeight =
+    typeof rawKeyboardHeight === "number" && Number.isFinite(rawKeyboardHeight)
+      ? Math.max(0, rawKeyboardHeight)
+      : 0;
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Live 1Hz countdown strictly while the popover is open on an idle Claude turn.
@@ -366,7 +398,12 @@ function ContextMeterPopoverCard({
       : null;
   const ttlWarn = remainingSeconds !== null && remainingSeconds < 60;
 
-  const bottomOffset = (insets?.bottom ?? 0) + COMPOSER_CLEARANCE;
+  const restingBottom = (insets?.bottom ?? 0) + COMPOSER_CLEARANCE;
+  const expandedBottom = keyboardHeight + EXPANDED_COMPOSER_CLEARANCE;
+  const bottomOffset =
+    keyboardHeight > 0
+      ? Math.min(Math.max(120, windowHeight - 220), expandedBottom)
+      : restingBottom;
 
   const content = (
     <View style={styles.modalOverlay} pointerEvents="box-none">

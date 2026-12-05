@@ -120,7 +120,7 @@ export function EmptySession({
   const lift = useAnimatedStyle(() => {
     const dissolve = heroDissolve.get();
     return {
-      opacity: 1 - dissolve,
+      opacity: settled ? 1 - dissolve : 0,
       transform: [
         {
           translateY:
@@ -259,7 +259,7 @@ function StartingPreview({
   const previewStyle = useAnimatedStyle(() => {
     const progress = enter.get();
     return {
-      opacity: progress,
+      opacity: settled ? progress : 0,
       transform: [{ translateY: reducedMotion ? 0 : 10 * (1 - progress) }],
     };
   });
