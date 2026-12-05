@@ -666,6 +666,12 @@ impl Shell {
         let active = self.workspace.project == "~";
         let attention = !active && self.chats_need_attention(cx);
         let hovered = !dragging && self.hovered_space.as_deref() == Some("~");
+        let appearance = self.appearance("~");
+        let mark = if appearance.logo.is_none() && appearance.mascot.is_none() {
+            icon("message-multiple", 14.).into_any_element()
+        } else {
+            self.project_mark_active("~", 12., self.project_is_busy("~", cx))
+        };
         div()
             .id("chats-space")
             .debug_selector(|| "chats-space".into())
@@ -690,7 +696,7 @@ impl Shell {
                 div()
                     .opacity(if active { 1. } else { 0.55 })
                     .group_hover("chats-space", |s| s.opacity(1.))
-                    .child(icon("message-multiple", 14.)),
+                    .child(mark),
             )
             .when(attention, |d| {
                 d.child(
@@ -917,7 +923,11 @@ impl Shell {
                                             }))
                                         })
                                     })
-                                    .child(self.project_mark(&path, 12.))
+                                    .child(self.project_mark_active(
+                                        &path,
+                                        12.,
+                                        self.project_is_busy(&path, cx),
+                                    ))
                                     .when(hovered, |d| d.child(self.space_anchor.probe()))
                                     .on_hover({
                                         let path = path.clone();
@@ -1598,5 +1608,219 @@ mod tests {
             0.,
             "the opened project slides into view"
         );
+    }
+
+    #[gpui::test]
+    fn busy_project_animates_bottom_strip_header_worktree_and_custom_chats_mascot(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, mut visual) = strip(cx);
+        let visual = &mut visual;
+        visual.update(|_, cx| cx.set_reduce_motion(false));
+
+        // Hide the activity dock so only project-strip / header mascots can lease sidebar pulse.
+        let (sidebar_frame, worktree_session, header_session, chat_session) = window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.sidebar_activity_visible = false;
+                shell.workspace.project = "/s/d".into();
+                let wt = locked(&shell.store)
+                    .unwrap()
+                    .create("claude", "/s/c")
+                    .unwrap();
+                let wt_id = wt.id;
+                shell.add(wt, cx);
+                shell.session_worktrees
+                    .insert(wt_id, Some("/s/c-worktrees/feat-1".into()));
+                shell.sessions[&wt_id].update(cx, |s, _| {
+                    s.settings.worktree_cwd = Some("/s/c-worktrees/feat-1".into());
+                });
+
+                let hdr = locked(&shell.store)
+                    .unwrap()
+                    .create("claude", "/s/d")
+                    .unwrap();
+                let hdr_id = hdr.id;
+                shell.add(hdr, cx);
+
+                let chat = locked(&shell.store).unwrap().create("claude", "~").unwrap();
+                let chat_id = chat.id;
+                shell.add(chat, cx);
+
+                shell.invalidate_chrome(cx);
+                cx.notify();
+                (shell.sidebar_frame.entity_id(), wt_id, hdr_id, chat_id)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::leased(sidebar_frame, cx),
+                "idle project strip and sidebar header must not lease sidebar pulse"
+            );
+        });
+
+        // 1) A busy worktree session of /s/c animates /s/c's bottom-strip mascot
+        // and stops as soon as the turn finishes.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&worktree_session].update(cx, |s, cx| {
+                    s.busy = true;
+                    cx.emit(SessionChanged);
+                });
+                assert!(shell.project_is_busy("/s/c", cx));
+                assert!(!shell.project_is_busy("/s/d", cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            assert!(
+                crate::pulse::leased(sidebar_frame, cx),
+                "busy worktree session must animate its parent project in the bottom strip"
+            );
+        });
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&worktree_session].update(cx, |s, cx| {
+                    s.busy = false;
+                    cx.emit(SessionChanged);
+                });
+                assert!(!shell.project_is_busy("/s/c", cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::leased(sidebar_frame, cx),
+                "finishing the worktree turn must stop the strip animation"
+            );
+        });
+
+        // 2) Sidebar header icon animates when the active project /s/d is busy.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.project_appearance.insert(
+                    "/s/d".into(),
+                    monocode_core::project_appearance::ProjectAppearance {
+                        mascot: Some("invader".into()),
+                        ..Default::default()
+                    },
+                );
+                shell.sessions[&header_session].update(cx, |s, cx| {
+                    s.busy = true;
+                    cx.emit(SessionChanged);
+                });
+                assert!(shell.project_is_busy("/s/d", cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let header_quad_top = |visual: &mut VisualTestContext| -> Option<f32> {
+            let bounds = visual.debug_bounds("sidebar-project-button")?;
+            window
+                .update(visual, |_, window, _| {
+                    let scale = window.scale_factor();
+                    // The 20px icon tile sits at the left edge of sidebar-project-button.
+                    let left = bounds.left().as_f32() * scale;
+                    let right = (bounds.left().as_f32() + 28.) * scale;
+                    let top = bounds.top().as_f32() * scale;
+                    let bottom = bounds.bottom().as_f32() * scale;
+                    let color: gpui::Hsla =
+                        gpui::rgb(monocode_core::project_appearance::ProjectAppearance {
+                            mascot: Some("invader".into()),
+                            ..Default::default()
+                        }
+                        .color("/s/d"))
+                        .into();
+                    window
+                        .painted_quads()
+                        .iter()
+                        .filter(|q| {
+                            q.bounds.left().0 >= left
+                                && q.bounds.right().0 <= right
+                                && q.bounds.top().0 >= top
+                                && q.bounds.bottom().0 <= bottom
+                                && q.background.as_solid().is_some_and(|c| {
+                                    (c.h - color.h).abs() < 0.01
+                                        && (c.s - color.s).abs() < 0.01
+                                        && (c.l - color.l).abs() < 0.01
+                                })
+                        })
+                        .map(|q| q.bounds.top().0)
+                        .reduce(f32::min)
+                })
+                .unwrap()
+        };
+        let rest_top = header_quad_top(visual).expect("sidebar header mascot paints");
+        visual
+            .executor()
+            .advance_clock(crate::project_settings::MASCOT_BEAT / 2);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let talk_top = header_quad_top(visual).expect("sidebar header mascot hops");
+        assert!(
+            (rest_top - talk_top).abs() >= 0.5,
+            "sidebar header mascot must hop on TALK frame (rest={rest_top}, talk={talk_top})"
+        );
+
+        // Stop /s/d session and verify custom Chats ("~") mascot animates when busy.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&header_session].update(cx, |s, cx| {
+                    s.busy = false;
+                    cx.emit(SessionChanged);
+                });
+                shell.workspace.project_appearance.insert(
+                    "~".into(),
+                    monocode_core::project_appearance::ProjectAppearance {
+                        mascot: Some("cat".into()),
+                        ..Default::default()
+                    },
+                );
+                shell.invalidate_chrome(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| assert!(!crate::pulse::leased(sidebar_frame, cx)));
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&chat_session].update(cx, |s, cx| {
+                    s.busy = true;
+                    cx.emit(SessionChanged);
+                });
+                assert!(shell.project_is_busy("~", cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            assert!(
+                crate::pulse::leased(sidebar_frame, cx),
+                "custom Chats (~) mascot must animate when a Chats session is busy"
+            );
+        });
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&chat_session].update(cx, |s, cx| {
+                    s.busy = false;
+                    cx.emit(SessionChanged);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.update(|_, cx| assert!(!crate::pulse::leased(sidebar_frame, cx)));
     }
 }

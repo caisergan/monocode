@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     project_background::ProjectBackground,
-    project_settings::{AppearanceControls, BackgroundDialog, Event, project_icon},
+    project_settings::{AppearanceControls, BackgroundDialog, Event, project_icon_active},
     project_theme::ThemeDialog,
 };
 use monocode_core::project_appearance::ProjectAppearance;
@@ -28,7 +28,63 @@ impl Shell {
         self.appearance(path).label(path)
     }
     pub(super) fn project_mark(&self, path: &str, side: f32) -> AnyElement {
-        project_icon(&self.appearance(path), path, side)
+        self.project_mark_active(path, side, false)
+    }
+    pub(super) fn project_mark_active(&self, path: &str, side: f32, active: bool) -> AnyElement {
+        project_icon_active(&self.appearance(path), path, side, active)
+    }
+    /// Whether `project` has at least one live working session not halted on approval.
+    /// Matches session `cwd` via `path_key` (and any active `worktree_focus` path)
+    /// so worktree sessions animate their parent project without false positives on
+    /// sibling or nested projects, and skips archived/deleting sessions.
+    pub(super) fn project_is_busy(&self, project: &str, cx: &App) -> bool {
+        if project.is_empty() {
+            return false;
+        }
+        let key = monocode_core::files::path_key(project);
+        let focus_key = self
+            .worktree_focus
+            .get(project)
+            .map(|focus| monocode_core::files::path_key(&focus.path));
+        let matches_project = |cwd: &str| {
+            let cwd_key = monocode_core::files::path_key(cwd);
+            cwd_key == key || focus_key.as_deref() == Some(cwd_key.as_str())
+        };
+        let mut seen = HashSet::new();
+        self.order
+            .iter()
+            .copied()
+            .chain(self.remote_marks.keys().copied())
+            .filter(|id| seen.insert(*id))
+            .any(|id| {
+                if self.deleting.contains(&id) {
+                    return false;
+                }
+                if let Some(view) = self.sessions.get(&id) {
+                    let view = view.read(cx);
+                    if view.summary.archived {
+                        return false;
+                    }
+                    if view.responding() {
+                        return !view.needs_approval() && matches_project(&view.summary.cwd);
+                    }
+                    // Loaded live sessions stay authoritative over stale remote_marks,
+                    // except when their history was evicted or never loaded yet.
+                    if view.history_loaded() {
+                        return false;
+                    }
+                }
+                let Some(&(running, waiting)) = self.remote_marks.get(&id) else {
+                    return false;
+                };
+                if !running || waiting {
+                    return false;
+                }
+                let Some(summary) = self.session_summaries.get(&id) else {
+                    return false;
+                };
+                !summary.archived && matches_project(&summary.cwd)
+            })
     }
     pub(super) fn save_project_appearance(
         &mut self,

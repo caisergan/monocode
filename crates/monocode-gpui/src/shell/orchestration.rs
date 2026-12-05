@@ -309,7 +309,7 @@ impl Shell {
         }
         self.save_summary(lead, summary, cx);
         if activity_changed {
-            self.notify_sidebar(cx);
+            self.notify_activity_chrome(cx);
         }
         self.sync_remote_blocked_agent_notifications(lead, cx);
         if self.workspace.tab_of(lead).is_some() {

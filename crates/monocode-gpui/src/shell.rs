@@ -1983,6 +1983,12 @@ impl Shell {
         self.sidebar_list.invalidate_structure();
         self.sidebar_frame.update(cx, |_, cx| cx.notify());
     }
+    fn notify_activity_chrome(&self, cx: &mut Context<Self>) {
+        self.notify_sidebar(cx);
+        if self.workspace.classic_layout {
+            self.projects_frame.update(cx, |_, cx| cx.notify());
+        }
+    }
     fn invalidate_chrome(&self, cx: &mut Context<Self>) {
         self.notify_sidebar(cx);
         self.tabs_frame.update(cx, |_, cx| cx.notify());
@@ -7335,10 +7341,16 @@ impl Shell {
                                             .gap_1p5()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(crate::project_settings::header_project_icon(
-                                                &self.appearance(&self.workspace.project),
-                                                &self.workspace.project,
-                                            ))
+                                            .child(
+                                                crate::project_settings::header_project_icon_active(
+                                                    &self.appearance(&self.workspace.project),
+                                                    &self.workspace.project,
+                                                    self.project_is_busy(
+                                                        &self.workspace.project,
+                                                        cx,
+                                                    ),
+                                                ),
+                                            )
                                             .child(
                                                 div().min_w_0().truncate().child(
                                                     self.project_label(&self.workspace.project),
