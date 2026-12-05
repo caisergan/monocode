@@ -35,6 +35,11 @@ vi.mock("expo-sqlite/kv-store", () => ({
     },
   },
 }));
+vi.mock("expo-blur", () => ({
+  BlurView: ({ children }: { children?: ReactNode }) => (
+    <div data-testid="blur-view">{children}</div>
+  ),
+}));
 vi.mock("@react-native-masked-view/masked-view", () => ({
   default: ({ children }: { children?: ReactNode }) => {
     runtime.maskedViewCount += 1;
@@ -135,6 +140,7 @@ import {
   useAsciiMonochrome,
 } from "@/features/settings/appearance";
 import { AnimationsPaused } from "@/ui/AnimationsPaused";
+import { GradualBlur } from "@/ui/GradualBlur";
 import { Icon } from "@/ui/Icon";
 import { OrbitalRing } from "@/ui/OrbitalRing";
 import { Shimmer } from "@/ui/Shimmer";
@@ -349,6 +355,60 @@ describe("Shimmer.tsx dual-layer 2.8s sweep and reduced motion", () => {
     expect(runtime.maskedViewCount).toBe(0);
     expect(runtime.withRepeat).not.toHaveBeenCalled();
     expect(container.textContent).toBe("Working...");
+  });
+
+  it("renders static text with zero MaskedView and cancels animations when AnimationsPaused is true", () => {
+    act(() =>
+      root.render(
+        <AnimationsPaused value={true}>
+          <Shimmer style={{ fontSize: 13 }}>Working...</Shimmer>
+        </AnimationsPaused>,
+      ),
+    );
+    expect(runtime.maskedViewCount).toBe(0);
+    expect(runtime.withRepeat).not.toHaveBeenCalled();
+    expect(container.textContent).toBe("Working...");
+    expect(
+      container.querySelector('[data-testid="text"]')?.getAttribute("data-style") ?? "",
+    ).toContain("rgba(235, 235, 235, 0.54)");
+
+    // Active shimmer cancels its animation and drops MaskedView when paused flips false -> true.
+    act(() =>
+      root.render(
+        <AnimationsPaused value={false}>
+          <Shimmer style={{ fontSize: 13 }}>Working...</Shimmer>
+        </AnimationsPaused>,
+      ),
+    );
+    expect(runtime.maskedViewCount).toBe(1);
+    expect(runtime.withRepeat).toHaveBeenCalledTimes(1);
+    runtime.cancelAnimation.mockClear();
+
+    act(() =>
+      root.render(
+        <AnimationsPaused value={true}>
+          <Shimmer style={{ fontSize: 13 }}>Working...</Shimmer>
+        </AnimationsPaused>,
+      ),
+    );
+    expect(runtime.cancelAnimation).toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="masked-view"]')).toBeNull();
+    expect(container.textContent).toBe("Working...");
+  });
+});
+
+describe("GradualBlur.tsx GPU pass budget", () => {
+  it("defaults to 2 offscreen MaskedView + BlurView steps while allowing custom steps", () => {
+    act(() =>
+      root.render(<GradualBlur edge="bottom" height={60} color="#07080A" />),
+    );
+    expect(container.querySelectorAll('[data-testid="masked-view"]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-testid="blur-view"]')).toHaveLength(2);
+
+    act(() =>
+      root.render(<GradualBlur edge="top" height={60} color="#07080A" steps={3} />),
+    );
+    expect(container.querySelectorAll('[data-testid="masked-view"]')).toHaveLength(3);
   });
 });
 

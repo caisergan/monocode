@@ -31,6 +31,7 @@ const link = vi.hoisted(() => ({
   closeWatch: vi.fn(),
   storage: new Map<string, string>(),
   nativeTranscript: false,
+  useConnectionCalls: 0,
 }));
 vi.mock("react-native", () => ({
   AppState: { currentState: "active", addEventListener: () => ({ remove() {} }) },
@@ -43,13 +44,16 @@ vi.mock("expo-sqlite/kv-store", () => ({
   },
 }));
 vi.mock("@/features/connection/ConnectionProvider", () => ({
-  useConnection: () => ({
-    pairing: link.pairing,
-    catalog: link.catalog,
-    selection: link.selection,
-    command: link.command,
-    refresh: link.refresh,
-  }),
+  useConnection: () => {
+    link.useConnectionCalls += 1;
+    return {
+      pairing: link.pairing,
+      catalog: link.catalog,
+      selection: link.selection,
+      command: link.command,
+      refresh: link.refresh,
+    };
+  },
 }));
 vi.mock("@/features/connection/nativeLink", () => ({
   get hasNativeTranscript() { return link.nativeTranscript; },
@@ -97,6 +101,7 @@ describe("starting mobile sessions", () => {
     vi.clearAllMocks();
     link.pairing = { desktop: { fingerprint: "desktop" } };
     link.nativeTranscript = false;
+    link.useConnectionCalls = 0;
     link.storage.clear();
     link.catalog = { projects: [{ id: "project" }], monos: [], sessions: [] };
     link.selection = { projectIds: ["project"], monoIds: [] };
@@ -178,6 +183,34 @@ describe("starting mobile sessions", () => {
     expect(conversation.busy).toBe(true);
     act(() => workspace.nativeTranscriptStatus("session", { ...status, userCount: 4 }));
     expect(conversation.turns).toEqual([]); // Confirmed turns remain native.
+  });
+
+  it("skips root watch state updates in useConversation when native transcript handles streaming", async () => {
+    const { useState } = await import("react");
+    link.nativeTranscript = true;
+    let setActiveId!: (next: string | null) => void;
+    function NativeSessionSwitcher() {
+      const [id, setId] = useState<string | null>(null);
+      setActiveId = setId;
+      useConversation(id);
+      return <span data-session={id ?? "none"} />;
+    }
+
+    act(() =>
+      root.render(
+        <WorkspaceProvider>
+          <NativeSessionSwitcher />
+        </WorkspaceProvider>,
+      ),
+    );
+    const providerRendersAfterMount = link.useConnectionCalls;
+
+    act(() => setActiveId("session-1"));
+    act(() => setActiveId("session-2"));
+    act(() => setActiveId(null));
+
+    expect(link.useConnectionCalls).toBe(providerRendersAfterMount);
+    expect(link.openWatch).not.toHaveBeenCalled();
   });
 
   it("keeps a new native session busy during its temporary routing error", async () => {

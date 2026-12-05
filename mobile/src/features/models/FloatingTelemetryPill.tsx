@@ -55,6 +55,9 @@ import {
 import {
   reportsProviderUsage,
   useMultiProviderUsage,
+  type AccountUsageMeter,
+  type AccountUsageSnapshot,
+  type ProviderUsageState,
 } from "./useAccountUsage";
 import { compactResetLabel, resolveMeterDisplay } from "./UsageDeck";
 
@@ -247,6 +250,28 @@ function fireStepHaptic() {
   void Haptics.selectionAsync();
 }
 
+function resolveSelectedSnapshot(
+  state: ProviderUsageState | undefined,
+  preferredId: string | undefined,
+): AccountUsageSnapshot | undefined {
+  if (!state) return undefined;
+  return (
+    (preferredId ? state.accounts[preferredId] : undefined) ??
+    state.accounts.default ??
+    Object.values(state.accounts)[0]
+  );
+}
+
+function resolvePrimaryMeter(
+  snapshot: AccountUsageSnapshot | undefined,
+): AccountUsageMeter | undefined {
+  if (!snapshot) return undefined;
+  const primaryMeters = snapshot.meters.length
+    ? snapshot.meters
+    : (snapshot.groups?.[0]?.meters ?? []);
+  return primaryMeters[0];
+}
+
 const EMPTY_PROVIDERS: readonly Harness[] = [];
 
 /**
@@ -314,16 +339,72 @@ export function FloatingTelemetryPill({
     return base.filter((id) => reportsProviderUsage(id));
   }, [externalSlides, usageSupported, providers, activeProvider]);
 
+  // Manual swipe selection persists until `activeProvider` or `projectId` changes (`usage_follows_tab`).
+  const projectScope = projectId ?? "";
+  const [swipedSelection, setSwipedSelection] = useState<{
+    forProject: string;
+    forProvider: Harness | undefined;
+    slideKey: string;
+  } | null>(null);
+
+  // Defer secondary-provider usage RPCs until the user cycles/swipes the pill
+  // (or only one usage-capable provider exists), resetting automatically if the
+  // project changes so switching projects never fires a multi-provider mount burst.
+  const [expandedProjectScope, setExpandedProjectScope] = useState<string | null>(
+    null,
+  );
+  const expandedProviders =
+    expandedProjectScope === projectScope || probeProviders.length <= 1;
+
+  const activeSwipedSelection =
+    swipedSelection &&
+    swipedSelection.forProject === projectScope &&
+    swipedSelection.forProvider === activeProvider
+      ? swipedSelection
+      : null;
+
+  const swipedProvider =
+    activeSwipedSelection &&
+    activeSwipedSelection.slideKey.startsWith("usage:")
+      ? (activeSwipedSelection.slideKey.slice("usage:".length) as Harness)
+      : undefined;
+
+  const usageActiveProvider =
+    swipedProvider && probeProviders.includes(swipedProvider)
+      ? swipedProvider
+      : activeProvider && reportsProviderUsage(activeProvider) && probeProviders.includes(activeProvider)
+        ? activeProvider
+        : probeProviders[0];
+
+  const usageEnabled =
+    externalSlides === undefined &&
+    usageSupported &&
+    showUsageBar &&
+    !offline &&
+    probeProviders.length > 0;
+
   const multiUsage = useMultiProviderUsage(projectId, probeProviders, {
-    enabled:
-      externalSlides === undefined &&
-      usageSupported &&
-      showUsageBar &&
-      !offline &&
-      probeProviders.length > 0,
+    enabled: usageEnabled,
     models: providerModels,
     showRemaining: machine && showRemaining,
+    activeProvider: usageActiveProvider,
+    deckOpen: expandedProviders,
   });
+
+  const activeUsageState = usageActiveProvider
+    ? multiUsage.byProvider[usageActiveProvider]
+    : undefined;
+  const activePrimaryMeter = resolvePrimaryMeter(
+    resolveSelectedSnapshot(
+      activeUsageState,
+      usageActiveProvider ? selectedAccounts?.[usageActiveProvider] : undefined,
+    ),
+  );
+  const primarySettledEmpty = Boolean(
+    activeUsageState &&
+      !activeUsageState.refreshing &&
+      (!activePrimaryMeter || activeUsageState.error != null),
+  );
 
   const resolvedUsageSlides = useMemo<TelemetryUsageSlide[]>(() => {
     if (!showUsageBar) return [];
@@ -344,22 +425,39 @@ export function FloatingTelemetryPill({
       });
     }
     const built: TelemetryUsageSlide[] = [];
+    const pending: TelemetryUsageSlide[] = [];
+    let hasResolvedSlide = false;
     for (const providerId of probeProviders) {
       const state = multiUsage.byProvider[providerId];
       if (!state) continue;
-      const preferredId = selectedAccounts?.[providerId];
-      const snapshot =
-        (preferredId ? state.accounts[preferredId] : undefined) ??
-        state.accounts.default ??
-        Object.values(state.accounts)[0];
-      if (!snapshot) continue;
-      const primaryMeters = snapshot.meters.length
-        ? snapshot.meters
-        : (snapshot.groups?.[0]?.meters ?? []);
-      const primaryMeter = primaryMeters[0];
+      const snapshot = resolveSelectedSnapshot(
+        state,
+        selectedAccounts?.[providerId],
+      );
+      if (!snapshot) {
+        // Keep deferred secondary providers selectable in the carousel before
+        // their lazy RPC runs (and while loading after the user cycles to them),
+        // dropping any provider that settles without a snapshot or errors out.
+        if (
+          ((!expandedProviders && providerId !== usageActiveProvider) ||
+            state.refreshing) &&
+          !state.error
+        ) {
+          pending.push({
+            providerId,
+            label: shortHarnessLabel(providerId),
+            percent: null,
+            tone: "checking",
+            resetLabel: null,
+          });
+        }
+        continue;
+      }
+      const primaryMeter = resolvePrimaryMeter(snapshot);
       if (!primaryMeter) continue;
       const display = resolveMeterDisplay(primaryMeter, showRemaining);
       const tone = snapshot.status.tone ?? display.tone;
+      hasResolvedSlide = true;
       built.push({
         providerId,
         label: shortHarnessLabel(providerId),
@@ -370,7 +468,14 @@ export function FloatingTelemetryPill({
         mode: display.mode,
       });
     }
-    return built;
+    if (!hasResolvedSlide) return [];
+    if (pending.length === 0) return built;
+    const byId = new Map<Harness, TelemetryUsageSlide>();
+    for (const item of built) byId.set(item.providerId, item);
+    for (const item of pending) byId.set(item.providerId, item);
+    return probeProviders
+      .map((id) => byId.get(id))
+      .filter((item): item is TelemetryUsageSlide => item !== undefined);
   }, [
     showUsageBar,
     externalSlides,
@@ -378,7 +483,22 @@ export function FloatingTelemetryPill({
     multiUsage.byProvider,
     selectedAccounts,
     showRemaining,
+    expandedProviders,
+    usageActiveProvider,
   ]);
+
+  // If the primary provider settles without a usable meter (empty accounts, no
+  // meters, or RPC error) and no cached slide is visible, automatically expand
+  // to probe secondary providers so valid secondary usage is never hidden.
+  if (
+    usageEnabled &&
+    probeProviders.length > 1 &&
+    !expandedProviders &&
+    primarySettledEmpty &&
+    resolvedUsageSlides.length === 0
+  ) {
+    setExpandedProjectScope(projectScope);
+  }
 
   const carouselSlides = useMemo<CarouselSlide[]>(() => {
     const list: CarouselSlide[] = [];
@@ -406,20 +526,11 @@ export function FloatingTelemetryPill({
     resolvedUsageSlides,
   ]);
 
-  // Manual swipe selection persists until `activeProvider` changes (`usage_follows_tab`).
-  const [swipedSelection, setSwipedSelection] = useState<{
-    forProvider: Harness | undefined;
-    slideKey: string;
-  } | null>(null);
-
   const activeSlideIndex = useMemo(() => {
     if (carouselSlides.length === 0) return 0;
-    if (
-      swipedSelection &&
-      swipedSelection.forProvider === activeProvider
-    ) {
+    if (activeSwipedSelection) {
       const matched = carouselSlides.findIndex(
-        (item) => item.key === swipedSelection.slideKey,
+        (item) => item.key === activeSwipedSelection.slideKey,
       );
       if (matched >= 0) return matched;
     }
@@ -439,7 +550,7 @@ export function FloatingTelemetryPill({
     return 0;
   }, [
     carouselSlides,
-    swipedSelection,
+    activeSwipedSelection,
     activeProvider,
     showActiveRunSlide,
     activeRunsCount,
@@ -526,12 +637,22 @@ export function FloatingTelemetryPill({
         carouselSlides.length;
       const target = carouselSlides[nextIndex];
       if (!target) return;
+      if (probeProviders.length > 1) {
+        setExpandedProjectScope(projectScope);
+      }
       setSwipedSelection({
+        forProject: projectScope,
         forProvider: activeProvider,
         slideKey: target.key,
       });
     },
-    [carouselSlides, activeSlideIndex, activeProvider],
+    [
+      carouselSlides,
+      activeSlideIndex,
+      activeProvider,
+      probeProviders.length,
+      projectScope,
+    ],
   );
 
   const swipePan = useMemo(

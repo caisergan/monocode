@@ -1,13 +1,18 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { useConnection } from "@/features/connection/ConnectionProvider";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 
 import type { ModelCatalog } from "./types";
 
+type CachedCatalog = {
+  catalog: ModelCatalog;
+  serialized: string;
+};
+
 // The last catalog seen per project or session, so a page pushed from another
 // that had it shows at once while it refreshes.
-const lastCatalog = new Map<string, ModelCatalog>();
+const lastCatalog = new Map<string, CachedCatalog>();
 
 /**
  * A project's models from the desktop, with what a new session there, or the
@@ -23,27 +28,55 @@ export function useModelCatalog(
   const [loaded, setLoaded] = useState<{
     key: string;
     catalog: ModelCatalog;
+    serialized: string;
   } | null>(null);
   const [failure, setFailure] = useState<{
     key: string;
     message: string;
   } | null>(null);
-  const catalog = projectId
+  const currentEntry = projectId
     ? loaded?.key === key
-      ? loaded.catalog
+      ? loaded
       : (lastCatalog.get(key) ?? null)
     : null;
+  const catalog = currentEntry?.catalog ?? null;
   const error = failure?.key === key ? failure.message : null;
+
+  const displayedRef = useRef<{ key: string; serialized: string } | null>(null);
+  useLayoutEffect(() => {
+    displayedRef.current = currentEntry
+      ? { key, serialized: currentEntry.serialized }
+      : null;
+  });
 
   useEffect(() => {
     if (!projectId) return;
     let cancelled = false;
     listModels(projectId, conversationId).then(
       (next) => {
-        lastCatalog.set(key, next);
+        const serialized = JSON.stringify(next);
+        const existing = lastCatalog.get(key);
+        const canonical =
+          existing && existing.serialized === serialized
+            ? existing
+            : { catalog: next, serialized };
+        if (canonical !== existing) {
+          lastCatalog.set(key, canonical);
+        }
         if (cancelled) return;
-        setLoaded({ key, catalog: next });
-        setFailure(null);
+        const displayed = displayedRef.current;
+        if (
+          !displayed ||
+          displayed.key !== key ||
+          displayed.serialized !== serialized
+        ) {
+          setLoaded({
+            key,
+            catalog: canonical.catalog,
+            serialized: canonical.serialized,
+          });
+        }
+        setFailure((previous) => (previous === null ? previous : null));
       },
       (reason) => {
         if (!cancelled)

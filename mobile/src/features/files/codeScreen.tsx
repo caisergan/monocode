@@ -50,7 +50,11 @@ export function sheetScreenLayout(color: string) {
     options: NativeStackNavigationOptions;
   }) {
     return (
-      <SheetScreen color={color} searchBar={!!options.headerSearchBarOptions}>
+      <SheetScreen
+        color={color}
+        headerShown={options?.headerShown !== false}
+        searchBar={!!options?.headerSearchBarOptions}
+      >
         {children}
       </SheetScreen>
     );
@@ -59,18 +63,22 @@ export function sheetScreenLayout(color: string) {
 
 function SheetScreen({
   color,
+  headerShown,
   searchBar,
   children,
 }: {
   color: string;
+  headerShown: boolean;
   searchBar: boolean;
   children: ReactNode;
 }) {
   return (
     <>
       {children}
-      <HeaderBlur color={color} />
-      {SCROLL_EDGE_EFFECTS && searchBar ? <SearchBarBlur color={color} /> : null}
+      {headerShown ? <HeaderBlur color={color} /> : null}
+      {SCROLL_EDGE_EFFECTS && headerShown && searchBar ? (
+        <SearchBarBlur color={color} />
+      ) : null}
     </>
   );
 }

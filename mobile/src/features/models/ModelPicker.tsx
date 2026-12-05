@@ -27,14 +27,11 @@ import {
   type ListRenderItemInfo,
 } from "react-native";
 import Animated, {
-  Easing,
   ReduceMotion,
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
-  withSequence,
   withSpring,
-  withTiming,
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -88,8 +85,7 @@ import {
   type UsageProviderSlide,
 } from "./UsageDeck";
 
-const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
-/** Search rows drawn at once; each has its own press and star springs. */
+/** Search rows drawn at once. */
 const SEARCH_LIMIT = 60;
 const WIDE_BREAKPOINT = 740;
 const WIDE_SHEET_MAX_WIDTH = 520;
@@ -186,6 +182,7 @@ function shortHarnessLabel(id: Harness, fallback: string): string {
 function useModelPicker(
   projectId: string | undefined,
   sessionId: string | undefined,
+  includeOptions = false,
 ) {
   const { projects, chats } = useWorkspace();
   const project = projectForRoute(projects, projectId, chats);
@@ -315,7 +312,7 @@ function useModelPicker(
     return null;
   };
 
-  const options: Option[] = !choice
+  const options: Option[] = !includeOptions || !choice
     ? []
     : [
         ...(effort
@@ -443,7 +440,6 @@ export function ModelList({
   const scheme = useScheme();
   const styles = useStyles();
   const insets = useSafeAreaInsets();
-  const reducedMotion = useSafeReducedMotion();
   const { width: windowWidth } = useSafeWindowDimensions();
   const isWide = windowWidth >= WIDE_BREAKPOINT;
   const defaultModel = useDefaultModel();
@@ -562,10 +558,19 @@ export function ModelList({
         ? choiceHarness
         : usageProviders[0];
 
+  const choiceModel = choice?.model;
+  const usageModels = useMemo(
+    () =>
+      choiceHarness && choiceModel
+        ? { [choiceHarness]: choiceModel }
+        : undefined,
+    [choiceHarness, choiceModel],
+  );
+
   const multiUsage = useMultiProviderUsage(resolvedProjectId, usageProviders, {
     enabled: usageEnabled && usageProviders.length > 0,
     // Pi and Hermes bill through the chosen model's provider: this chat's.
-    models: choice ? { [choice.harness]: choice.model } : undefined,
+    models: usageModels,
     // A desktop shows usage as its own setting says; a machine has none.
     showRemaining: machine && showRemaining,
     activeProvider: activeUsageProvider,
@@ -713,6 +718,19 @@ export function ModelList({
     },
     [],
   );
+
+  const handleEffortChangeImpl = (next: string) => {
+    if (!effort) return;
+    setSetting(effort.id, next);
+    setDirty(true);
+  };
+  const handleEffortChangeRef = useRef(handleEffortChangeImpl);
+  useLayoutEffect(() => {
+    handleEffortChangeRef.current = handleEffortChangeImpl;
+  });
+  const handleEffortChange = useCallback((next: string) => {
+    handleEffortChangeRef.current(next);
+  }, []);
 
   const pickAccessRef = useRef(pickAccess);
   useLayoutEffect(() => {
@@ -900,10 +918,9 @@ export function ModelList({
       selectedModelId,
       defaultModelId,
       favoriteSet,
-      reducedMotion,
       hairlineColor,
     }),
-    [selectedModelId, defaultModelId, favoriteSet, reducedMotion, hairlineColor],
+    [selectedModelId, defaultModelId, favoriteSet, hairlineColor],
   );
 
   const keyExtractor = useCallback((item: ModelListItem) => item.key, []);
@@ -934,7 +951,6 @@ export function ModelList({
             starred={favoriteSet.has(item.entry.id)}
             showLogo={item.showLogo}
             harnessLabel={item.harnessLabel}
-            reducedMotion={reducedMotion}
             onSelect={onSelectModel}
             onToggleStar={toggleFavorite}
           />
@@ -945,7 +961,6 @@ export function ModelList({
       selectedModelId,
       defaultModelId,
       favoriteSet,
-      reducedMotion,
       hairlineColor,
       onSelectModel,
       toggleFavorite,
@@ -1094,10 +1109,7 @@ export function ModelList({
             options={effort.options}
             value={currentEffortValue}
             whisper={whisper}
-            onChange={(next) => {
-              setSetting(effort.id, next);
-              setDirty(true);
-            }}
+            onChange={handleEffortChange}
           />
         ) : null}
 
@@ -1264,9 +1276,9 @@ export function ModelList({
       ListEmptyComponent={listEmpty}
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}
-      initialNumToRender={16}
-      maxToRenderPerBatch={12}
-      windowSize={5}
+      initialNumToRender={8}
+      maxToRenderPerBatch={6}
+      windowSize={3}
       updateCellsBatchingPeriod={30}
       refreshControl={
         usageProviders.length > 0 && activeUsageProvider ? (
@@ -1453,12 +1465,18 @@ const InlineAccessBar = memo(function InlineAccessBar({
 
   const [barWidth, setBarWidth] = useState(0);
   const thumbX = useSharedValue(0);
+  const prevIndexRef = useRef(selectedIndex);
   const innerWidth = Math.max(0, barWidth - 6);
   const segWidth = innerWidth > 0 ? (innerWidth - 9) / ACCESS_MODES.length : 0;
 
   useEffect(() => {
     if (segWidth <= 0) return;
     const target = selectedIndex * (segWidth + 3);
+    if (prevIndexRef.current === selectedIndex) {
+      thumbX.set(target);
+      return;
+    }
+    prevIndexRef.current = selectedIndex;
     if (reducedMotion) {
       thumbX.set(target);
     } else {
@@ -1477,19 +1495,23 @@ const InlineAccessBar = memo(function InlineAccessBar({
     opacity: segWidth > 0 ? 1 : 0,
   }));
 
+  const handleBarLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const nextWidth = Math.round(event.nativeEvent.layout.width);
+      if (nextWidth <= 0 || nextWidth === barWidth) return;
+      setBarWidth(nextWidth);
+      const sw = (nextWidth - 6 - 9) / ACCESS_MODES.length;
+      thumbX.set(selectedIndex * (sw + 3));
+    },
+    [barWidth, selectedIndex, thumbX],
+  );
+
   const strongInk = colors.inkStrong ?? colors.content;
 
   return (
     <View style={styles.accessSection}>
       <View
-        onLayout={(event: LayoutChangeEvent) => {
-          const w = event.nativeEvent.layout.width;
-          if (w > 0 && Math.abs(w - barWidth) > 0.5) {
-            setBarWidth(w);
-            const sw = (w - 6 - 9) / ACCESS_MODES.length;
-            thumbX.set(selectedIndex * (sw + 3));
-          }
-        }}
+        onLayout={handleBarLayout}
         style={[
           styles.accessBar,
           {
@@ -1574,7 +1596,7 @@ const InlineAccessBar = memo(function InlineAccessBar({
   );
 });
 
-/** Crafted model list row with tactile press scale, capability meta, and spring star pin. */
+/** Crafted model list row with tactile press feedback, capability meta, and star pin. */
 const ModelRow = memo(function ModelRow({
   entry,
   selected,
@@ -1582,7 +1604,6 @@ const ModelRow = memo(function ModelRow({
   starred,
   showLogo = false,
   harnessLabel,
-  reducedMotion,
   onSelect,
   onToggleStar,
 }: {
@@ -1592,23 +1613,12 @@ const ModelRow = memo(function ModelRow({
   starred: boolean;
   showLogo?: boolean;
   harnessLabel?: string;
-  reducedMotion: boolean;
   onSelect: (entry: CatalogModel) => void;
   onToggleStar: (modelId: string) => void;
 }) {
   const colors = useColors();
   const scheme = useScheme();
   const styles = useStyles();
-
-  const rowScale = useSharedValue(1);
-  const starScale = useSharedValue(1);
-
-  const rowAnim = useAnimatedStyle(() => ({
-    transform: [{ scale: rowScale.get() }],
-  }));
-  const starAnim = useAnimatedStyle(() => ({
-    transform: [{ scale: starScale.get() }],
-  }));
 
   const effort = effortSetting(entry);
   const fast = fastSetting(entry);
@@ -1619,123 +1629,95 @@ const ModelRow = memo(function ModelRow({
   const strongInk = colors.inkStrong ?? colors.content;
 
   return (
-    <Animated.View style={rowAnim}>
-      <View
-        style={[
-          styles.modelRow,
-          selected && {
-            backgroundColor: safeContentAlpha(scheme, 0.08),
-            borderColor: safeContentAlpha(scheme, 0.14),
-          },
+    <View
+      style={[
+        styles.modelRow,
+        selected && {
+          backgroundColor: safeContentAlpha(scheme, 0.08),
+          borderColor: safeContentAlpha(scheme, 0.14),
+        },
+      ]}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={entry.name}
+        accessibilityState={{ selected }}
+        onPress={() => onSelect(entry)}
+        style={({ pressed }) => [
+          styles.modelRowMainBtn,
+          pressed && styles.modelRowPressed,
         ]}
       >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={entry.name}
-          accessibilityState={{ selected }}
-          onPressIn={() => {
-            rowScale.set(
-              withTiming(0.985, {
-                duration: 100,
-                easing: EASE_OUT,
-                ...REDUCE_MOTION_OPT,
-              }),
-            );
-          }}
-          onPressOut={() => {
-            rowScale.set(
-              withTiming(1, {
-                duration: 140,
-                easing: EASE_OUT,
-                ...REDUCE_MOTION_OPT,
-              }),
-            );
-          }}
-          onPress={() => onSelect(entry)}
-          style={styles.modelRowMainBtn}
-        >
-          {showLogo ? (
-            <View
-              style={[
-                styles.modelRowLogo,
-                { backgroundColor: safeContentAlpha(scheme, 0.06) },
-              ]}
+        {showLogo ? (
+          <View
+            style={[
+              styles.modelRowLogo,
+              { backgroundColor: safeContentAlpha(scheme, 0.06) },
+            ]}
+          >
+            <ProviderLogo harness={entry.harness} size={14} />
+          </View>
+        ) : null}
+        <View style={styles.rowText}>
+          <View style={styles.rowTitle}>
+            <Text
+              style={[styles.rowLabel, selected && styles.rowLabelSelected]}
+              numberOfLines={1}
             >
-              <ProviderLogo harness={entry.harness} size={14} />
-            </View>
-          ) : null}
-          <View style={styles.rowText}>
-            <View style={styles.rowTitle}>
-              <Text
-                style={[styles.rowLabel, selected && styles.rowLabelSelected]}
-                numberOfLines={1}
+              {entry.name}
+            </Text>
+            {isDefault ? (
+              <View
+                style={[
+                  styles.badge,
+                  { backgroundColor: safeContentAlpha(scheme, 0.08) },
+                ]}
               >
-                {entry.name}
-              </Text>
-              {isDefault ? (
-                <View
-                  style={[
-                    styles.badge,
-                    { backgroundColor: safeContentAlpha(scheme, 0.08) },
-                  ]}
-                >
-                  <Text style={styles.badgeLabel}>Default</Text>
-                </View>
-              ) : null}
-            </View>
-            {metaParts.length > 0 || fast ? (
-              <View style={styles.rowMeta}>
-                {fast ? (
-                  <Icon name="automation" size={11} color={colors.caution} />
-                ) : null}
-                {metaParts.length > 0 ? (
-                  <Text style={styles.rowHint} numberOfLines={1}>
-                    {metaParts.join(" · ")}
-                  </Text>
-                ) : null}
+                <Text style={styles.badgeLabel}>Default</Text>
               </View>
             ) : null}
           </View>
-          {selected ? <Icon name="check" size={18} color={strongInk} /> : null}
-        </Pressable>
+          {metaParts.length > 0 || fast ? (
+            <View style={styles.rowMeta}>
+              {fast ? (
+                <Icon name="automation" size={11} color={colors.caution} />
+              ) : null}
+              {metaParts.length > 0 ? (
+                <Text style={styles.rowHint} numberOfLines={1}>
+                  {metaParts.join(" · ")}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+        {selected ? <Icon name="check" size={18} color={strongInk} /> : null}
+      </Pressable>
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`${starred ? "Unpin" : "Pin"} ${entry.name}`}
-          accessibilityState={{ selected: starred }}
-          hitSlop={6}
-          onPress={() => {
-            if (starred) {
-              void Haptics.selectionAsync();
-            } else {
-              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            }
-            if (!reducedMotion) {
-              starScale.set(
-                withSequence(
-                  withTiming(0.8, { duration: 70 }),
-                  withSpring(1, {
-                    duration: 240,
-                    dampingRatio: 0.65,
-                    ...REDUCE_MOTION_OPT,
-                  }),
-                ),
-              );
-            }
-            onToggleStar(entry.id);
-          }}
-          style={styles.starBtn}
-        >
-          <Animated.View style={starAnim}>
-            <Icon
-              name="star"
-              size={15}
-              color={starred ? colors.caution : colors.faint}
-            />
-          </Animated.View>
-        </Pressable>
-      </View>
-    </Animated.View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${starred ? "Unpin" : "Pin"} ${entry.name}`}
+        accessibilityState={{ selected: starred }}
+        hitSlop={6}
+        onPress={() => {
+          if (starred) {
+            void Haptics.selectionAsync();
+          } else {
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          }
+          onToggleStar(entry.id);
+        }}
+        style={({ pressed }) => [
+          styles.starBtn,
+          pressed && styles.pressedOpacity,
+        ]}
+      >
+        <Icon
+          name="star"
+          size={15}
+          color={starred ? colors.caution : colors.faint}
+        />
+      </Pressable>
+    </View>
   );
 });
 
@@ -1775,7 +1757,7 @@ export function ModelOptions({
 }) {
   const colors = useColors();
   const styles = useStyles();
-  const { options } = useModelPicker(projectId, sessionId);
+  const { options } = useModelPicker(projectId, sessionId, true);
   return (
     <SettingsPage>
       <View style={styles.optionsBody}>
@@ -2202,6 +2184,9 @@ const useStyles = themedStyles((colors) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
+  },
+  modelRowPressed: {
+    opacity: 0.72,
   },
   modelRowLogo: {
     width: 24,

@@ -23,6 +23,7 @@ import type {
   UsageLimitState,
 } from "@/features/workspace/types";
 import type { Workspace } from "@/features/workspace/WorkspaceMenu";
+import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { GlassBlurTarget } from "@/ui/LiquidView";
 
 const desktop = vi.hoisted(() => ({
@@ -99,8 +100,9 @@ const desktop = vi.hoisted(() => ({
     inView?: boolean;
     starting?: StartingSessionPreview | null;
   } | null,
-  lastSessionsPage: null as { isChats?: boolean; worktree?: unknown } | null,
+  lastSessionsPage: null as { active?: boolean; isChats?: boolean; worktree?: unknown } | null,
   lastTelemetry: null as FloatingTelemetryPillProps | null,
+  lastTelemetryPaused: null as boolean | null,
   lastLedge: null as ComposerLedgeProps | null,
   lastTranscript: null as { liveSpeed?: LiveSpeedInfo | null } | null,
   lastQuickTray: null as { visible?: boolean; onClose?: () => void } | null,
@@ -376,6 +378,7 @@ vi.mock("@/features/models/FloatingTelemetryPill", () => ({
   FloatingTelemetryPill: (props: FloatingTelemetryPillProps) => {
     const [mount] = useState(() => ++desktop.telemetryMounts);
     desktop.lastTelemetry = props;
+    desktop.lastTelemetryPaused = use(AnimationsPaused);
     return <div data-telemetry-pill data-mount={mount} />;
   },
 }));
@@ -533,7 +536,7 @@ vi.mock("@/features/sessions/SessionScreen", () => ({
   },
 }));
 vi.mock("@/features/sessions/SessionsPage", () => ({
-  SessionsPage: (props: { isChats?: boolean; worktree?: unknown }) => {
+  SessionsPage: (props: { active?: boolean; isChats?: boolean; worktree?: unknown }) => {
     desktop.lastSessionsPage = props;
     return null;
   },
@@ -830,6 +833,7 @@ describe("new session composer workspace", () => {
     desktop.lastEmptySession = null;
     desktop.lastSessionsPage = null;
     desktop.lastTelemetry = null;
+    desktop.lastTelemetryPaused = null;
     desktop.lastLedge = null;
     desktop.lastTranscript = null;
     desktop.lastQuickTray = null;
@@ -1617,6 +1621,18 @@ describe("new session composer workspace", () => {
     desktop.headerTitleTarget = undefined;
     act(() => root.render(<>{renderTitle()}</>));
     expect(desktop.headerTitleTarget).toBe(target);
+  });
+  it("pauses SessionsPage and FloatingTelemetryPill animations when ProjectScreen loses focus", () => {
+    desktop.page = "sessions";
+    desktop.focused = true;
+    render();
+    expect(desktop.lastSessionsPage?.active).toBe(true);
+    expect(desktop.lastTelemetryPaused).toBe(false);
+
+    desktop.focused = false;
+    render();
+    expect(desktop.lastSessionsPage?.active).toBe(false);
+    expect(desktop.lastTelemetryPaused).toBe(true);
   });
 
   it("shows optimistic starting preview on EmptySession for new sessions, worktrees, and chats, keeps it until focus returns, and clears on error", async () => {

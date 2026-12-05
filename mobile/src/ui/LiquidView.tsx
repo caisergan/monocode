@@ -8,6 +8,7 @@ import {
   useEffect,
   useMemo,
   useState,
+  useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -89,30 +90,65 @@ const REDUCED_TRANSPARENCY_SURFACE = {
   },
 } as const;
 
-function useReduceTransparency(): boolean {
-  const [enabled, setEnabled] = useState(false);
-  useEffect(() => {
-    if (typeof AccessibilityInfo?.isReduceTransparencyEnabled !== "function") {
-      return;
-    }
-    let active = true;
+let reduceTransparencyEnabled = false;
+let reduceTransparencySub: { remove(): void } | null = null;
+let reduceTransparencyGeneration = 0;
+const reduceTransparencyListeners = new Set<() => void>();
+
+function notifyReduceTransparency(next: boolean) {
+  if (reduceTransparencyEnabled === next) return;
+  reduceTransparencyEnabled = next;
+  for (const listener of reduceTransparencyListeners) {
+    listener();
+  }
+}
+
+function subscribeReduceTransparency(listener: () => void): () => void {
+  const wasEmpty = reduceTransparencyListeners.size === 0;
+  reduceTransparencyListeners.add(listener);
+
+  if (wasEmpty && typeof AccessibilityInfo?.isReduceTransparencyEnabled === "function") {
+    const generation = ++reduceTransparencyGeneration;
+    let receivedEvent = false;
     void AccessibilityInfo.isReduceTransparencyEnabled()
       .then((value) => {
-        if (active) setEnabled(Boolean(value));
+        if (!receivedEvent && reduceTransparencyGeneration === generation) {
+          notifyReduceTransparency(Boolean(value));
+        }
       })
       .catch(() => {});
-    const sub =
+    reduceTransparencySub =
       typeof AccessibilityInfo.addEventListener === "function"
         ? AccessibilityInfo.addEventListener("reduceTransparencyChanged", (value) => {
-            setEnabled(Boolean(value));
+            if (reduceTransparencyGeneration === generation) {
+              receivedEvent = true;
+              notifyReduceTransparency(Boolean(value));
+            }
           })
         : null;
-    return () => {
-      active = false;
-      sub?.remove();
-    };
-  }, []);
-  return enabled;
+  }
+
+  return () => {
+    reduceTransparencyListeners.delete(listener);
+    if (reduceTransparencyListeners.size === 0) {
+      reduceTransparencyGeneration += 1;
+      reduceTransparencySub?.remove();
+      reduceTransparencySub = null;
+      reduceTransparencyEnabled = false;
+    }
+  };
+}
+
+function getReduceTransparencySnapshot(): boolean {
+  return reduceTransparencyEnabled;
+}
+
+function useReduceTransparency(): boolean {
+  return useSyncExternalStore(
+    subscribeReduceTransparency,
+    getReduceTransparencySnapshot,
+    getReduceTransparencySnapshot,
+  );
 }
 
 /**

@@ -114,6 +114,7 @@ import {
 import { ComposerWorkspace } from "@/features/workspace/ComposerWorkspace";
 import { UnreadDot, useAnyUnreadMono } from "@/features/workspace/UnreadDot";
 import { useSidebarExpanded } from "@/features/workspace/WorkspaceLayout";
+import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { Icon } from "@/ui/Icon";
 import { androidBackHeader } from "@/ui/AndroidHeader";
 import { GlassBlurTarget, LiquidView } from "@/ui/LiquidView";
@@ -536,14 +537,17 @@ export function ProjectScreen({
   const fullAccess = harness !== "fx" && resolvedAccess === "full-access";
   const accessLabel =
     harness === "fx" ? undefined : COMPACT_ACCESS_LABELS[resolvedAccess];
-  const openModelPicker = () =>
-    router.push({
-      pathname: "/models",
-      params: {
-        projectId: project.id,
-        ...(sessionId ? { sessionId } : {}),
-      },
-    });
+  const openModelPicker = useCallback(
+    () =>
+      router.push({
+        pathname: "/models",
+        params: {
+          projectId: project.id,
+          ...(sessionId ? { sessionId } : {}),
+        },
+      }),
+    [project.id, sessionId],
+  );
 
   const start = async (text: string, attachments: Attachment[]) => {
     // When opening the session, show the optimistic bubble + orbital indicator
@@ -601,9 +605,16 @@ export function ProjectScreen({
     }
   };
 
-  function openSession(id: string, parentLeadId?: string) {
-    router.push(sessionRoute(project.id, id, parentLeadId));
-  }
+  const openSession = useCallback(
+    (id: string, parentLeadId?: string) => {
+      router.push(sessionRoute(project.id, id, parentLeadId));
+    },
+    [project.id],
+  );
+  const handleOpenProjectSession = useCallback(
+    (entry: SessionSummary) => openSession(entry.id),
+    [openSession],
+  );
 
   function toggleAgentsPanel() {
     if (!sessionId) return;
@@ -691,6 +702,8 @@ export function ProjectScreen({
     project.defaultModel;
   const catalogCurrentHarness = catalog?.current?.harness;
   const catalogCurrentModel = catalog?.current?.model;
+  const sessionHarness = session?.harness;
+  const sessionModel = session?.model;
   const providerModels = useMemo<
     Partial<Record<Harness, string>> | undefined
   >(() => {
@@ -701,8 +714,8 @@ export function ProjectScreen({
     if (catalogCurrentHarness && catalogCurrentModel) {
       map[catalogCurrentHarness] = catalogCurrentModel;
     }
-    if (session?.harness && session.model) {
-      map[session.harness] = session.model;
+    if (sessionHarness && sessionModel) {
+      map[sessionHarness] = sessionModel;
     }
     if (harness && activeModelId) {
       map[harness] = activeModelId;
@@ -713,8 +726,8 @@ export function ProjectScreen({
     project.defaultModel,
     catalogCurrentHarness,
     catalogCurrentModel,
-    session?.harness,
-    session?.model,
+    sessionHarness,
+    sessionModel,
     harness,
     activeModelId,
   ]);
@@ -1073,26 +1086,28 @@ export function ProjectScreen({
       telemetryVisible={telemetryVisible}
       telemetry={
         sessionId ? undefined : (
-          <FloatingTelemetryPill
-            key={project.id}
-            projectId={project.id}
-            activeProvider={harness}
-            providers={usageCapableHarnesses}
-            providerModels={providerModels}
-            selectedAccounts={selectedAccounts}
-            usageSupported={usageSupported}
-            blockedItems={blockedItems}
-            onPressBlocked={handlePressBlocked}
-            activeRunsCount={activeRunsCount}
-            showActiveRunSlide={pages.view !== "chat"}
-            onPressActiveRuns={() => pages.setView("sessions")}
-            onOpenUsageDeck={openUsageDeck}
-            offline={offline}
-            hostName={hostName || project.machine || undefined}
-            onPressOffline={openSettings}
-            pagerBlocked={pagerBlocked ?? undefined}
-            onVisibleChange={setTelemetryVisible}
-          />
+          <AnimationsPaused value={!focused}>
+            <FloatingTelemetryPill
+              key={project.id}
+              projectId={project.id}
+              activeProvider={harness}
+              providers={usageCapableHarnesses}
+              providerModels={providerModels}
+              selectedAccounts={selectedAccounts}
+              usageSupported={usageSupported}
+              blockedItems={blockedItems}
+              onPressBlocked={handlePressBlocked}
+              activeRunsCount={activeRunsCount}
+              showActiveRunSlide={pages.view !== "chat"}
+              onPressActiveRuns={() => pages.setView("sessions")}
+              onOpenUsageDeck={openUsageDeck}
+              offline={offline}
+              hostName={hostName || project.machine || undefined}
+              onPressOffline={openSettings}
+              pagerBlocked={pagerBlocked ?? undefined}
+              onVisibleChange={setTelemetryVisible}
+            />
+          </AnimationsPaused>
         )
       }
       composer={
@@ -1345,7 +1360,7 @@ export function ProjectScreen({
                     inView={focused && pages.view === "chat"}
                     swiping={swiping}
                     starting={startingDraft}
-                    onOpen={(session) => openSession(session.id)}
+                    onOpen={handleOpenProjectSession}
                   />
                 </Timed>
               </View>
@@ -1354,14 +1369,14 @@ export function ProjectScreen({
               <Timed id="project sessions page">
                 <SessionsPage
                   projectId={project.id}
-                  active={pages.view === "sessions"}
+                  active={focused && pages.view === "sessions"}
                   isChats={isChats}
                   worktree={
                     !isChats && workspace.mode === "existing"
                       ? workspace.worktree
                       : undefined
                   }
-                  onOpen={(session) => openSession(session.id)}
+                  onOpen={handleOpenProjectSession}
                 />
               </Timed>
             }

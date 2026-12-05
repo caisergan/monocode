@@ -332,12 +332,16 @@ describe("Chats screen components and WorkspaceIndex fallback", () => {
     );
     expect(container.textContent).toContain("Chats · ~");
 
-    // Regular project preserves original headline and mark, and forwards asciiMonochrome to AsciiField.
+    // Regular project preserves original headline and mark, forwards asciiMonochrome,
+    // and keeps AsciiField frozen (still: true) even while inView is true.
     state.asciiMonochrome = true;
-    act(() => root.render(<EmptySession project={regularProject} inView={false} />));
+    act(() => root.render(<EmptySession project={regularProject} inView />));
     expect(container.querySelector("[data-brand-image]")).not.toBeNull();
     expect(container.textContent).toContain("What should we work on?");
     expect(container.textContent).toContain("MonoCode");
+    expect(state.lastAsciiProps).toEqual({ monochrome: true, still: true });
+
+    act(() => root.render(<EmptySession project={regularProject} inView={false} />));
     expect(state.lastAsciiProps).toEqual({ monochrome: true, still: true });
   });
 

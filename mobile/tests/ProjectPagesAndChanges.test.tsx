@@ -255,7 +255,9 @@ vi.mock("@/ui/LiquidView", () => ({
     ),
 }));
 
-vi.mock("@/ui/GradualBlur", () => ({ GradualBlur: () => null }));
+vi.mock("@/ui/GradualBlur", () => ({
+  GradualBlur: () => <div data-testid="gradual-blur" />,
+}));
 vi.mock("@/ui/Icon", () => ({
   Icon: ({ name, color }: { name: string; color?: string }) => (
     <span data-icon={name} data-color={color ?? ""} />
@@ -312,7 +314,7 @@ vi.mock("@/features/connection/useProjectGit", () => ({
   }),
 }));
 vi.mock("@/features/sessions/SessionScreen", () => ({
-  PageBottomBlur: () => null,
+  PageBottomBlur: () => <div data-testid="page-bottom-blur" />,
   useSessionLayout: () => ({ pageTop: 0, bareBottom: 0, dockBottom: 0 }),
 }));
 vi.mock("@/features/files/FileTypeIcon", () => ({
@@ -724,5 +726,41 @@ describe("Wave 2D: ProjectHeader, SegmentedSwitch, ProjectPages, ChangesView, Co
       gutter: "rgba(16, 185, 129, 0.25)",
       fg: "#00D492",
     });
+  });
+
+  it("gates ChangesView bottom blurs on active while preserving the action bar", () => {
+    const onChanged = vi.fn();
+
+    // With changed files (action bar shown): GradualBlur mounts only when active.
+    act(() =>
+      root.render(
+        <ChangesView projectId="repo-1" active={false} files={sampleFiles} onChanged={onChanged} />,
+      ),
+    );
+    expect(container.querySelector('[data-testid="gradual-blur"]')).toBeNull();
+    expect(container.querySelector('[data-testid="liquid-cta"]')).not.toBeNull();
+
+    act(() =>
+      root.render(
+        <ChangesView projectId="repo-1" active files={sampleFiles} onChanged={onChanged} />,
+      ),
+    );
+    expect(container.querySelector('[data-testid="gradual-blur"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="liquid-cta"]')).not.toBeNull();
+
+    // With no action bar: PageBottomBlur mounts only when active.
+    act(() =>
+      root.render(
+        <ChangesView projectId="repo-1" active={false} files={[]} onChanged={onChanged} />,
+      ),
+    );
+    expect(container.querySelector('[data-testid="page-bottom-blur"]')).toBeNull();
+
+    act(() =>
+      root.render(
+        <ChangesView projectId="repo-1" active files={[]} onChanged={onChanged} />,
+      ),
+    );
+    expect(container.querySelector('[data-testid="page-bottom-blur"]')).not.toBeNull();
   });
 });

@@ -2,6 +2,7 @@ import { act, forwardRef, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { sheetScreenLayout } from "@/features/files/codeScreen";
 import { EffortScrubber } from "@/features/models/EffortScrubber";
 import { ModelList } from "@/features/models/ModelPicker";
 import { QuickModelTray } from "@/features/models/QuickModelTray";
@@ -14,6 +15,7 @@ import {
   clearAccountUsageCacheForTests,
   type AccountUsageSnapshot,
 } from "@/features/models/useAccountUsage";
+import { useModelCatalog } from "@/features/models/useModelCatalog";
 import {
   compactResetLabel,
   interpolateMeasuredHeight,
@@ -28,6 +30,7 @@ import {
   setShowUsageBar,
 } from "@/features/settings/usageBar";
 import type { Project } from "@/features/workspace/types";
+import { AnimationsPaused } from "@/ui/AnimationsPaused";
 
 const mockLayoutHandlers = vi.hoisted(
   () =>
@@ -52,6 +55,13 @@ const desktop = vi.hoisted(() => ({
   listModels: vi.fn(),
   usage: vi.fn(),
   withSpring: vi.fn((value: unknown, _config?: unknown) => value),
+  withRepeat: vi.fn((value: unknown) => value),
+  sharedValueCreated: 0,
+  lastFlatListProps: null as {
+    initialNumToRender?: number;
+    maxToRenderPerBatch?: number;
+    windowSize?: number;
+  } | null,
   windowWidth: 393,
   reducedMotion: true,
   lastAdjustableOnLayout: undefined as
@@ -132,6 +142,9 @@ vi.mock("react-native", () => ({
     ListHeaderComponent,
     ListEmptyComponent,
     contentContainerStyle,
+    initialNumToRender,
+    maxToRenderPerBatch,
+    windowSize,
   }: {
     data: readonly T[];
     keyExtractor?: (item: T, index: number) => string;
@@ -139,7 +152,15 @@ vi.mock("react-native", () => ({
     ListHeaderComponent?: ReactNode | (() => ReactNode);
     ListEmptyComponent?: ReactNode | (() => ReactNode);
     contentContainerStyle?: unknown;
+    initialNumToRender?: number;
+    maxToRenderPerBatch?: number;
+    windowSize?: number;
   }) => {
+    desktop.lastFlatListProps = {
+      initialNumToRender,
+      maxToRenderPerBatch,
+      windowSize,
+    };
     const header =
       typeof ListHeaderComponent === "function"
         ? ListHeaderComponent()
@@ -282,6 +303,26 @@ vi.mock("expo-haptics", () => ({
 vi.mock("expo-router", () => ({
   router: { dismissTo: desktop.dismissTo, back: desktop.back },
 }));
+vi.mock("expo-router/react-navigation", () => ({
+  useHeaderHeight: () => 56,
+}));
+vi.mock("@/ui/GradualBlur", () => ({
+  GradualBlur: ({
+    edge,
+    height,
+    color,
+  }: {
+    edge: string;
+    height: number;
+    color: string;
+  }) => (
+    <div
+      data-gradual-blur={edge}
+      data-blur-height={String(height)}
+      data-blur-color={color}
+    />
+  ),
+}));
 vi.mock("expo-sqlite/kv-store", () => ({
   default: {
     getItemSync: () => null,
@@ -360,6 +401,7 @@ vi.mock("react-native-reanimated", async () => {
     useReducedMotion: () => desktop.reducedMotion,
     useSharedValue: <T,>(initial: T) =>
       useState(() => {
+        desktop.sharedValueCreated += 1;
         let current = initial;
         return {
           get: () => current,
@@ -369,7 +411,7 @@ vi.mock("react-native-reanimated", async () => {
         };
       })[0],
     withDelay: <T,>(_delay: number, value: T) => value,
-    withRepeat: <T,>(value: T) => value,
+    withRepeat: <T,>(value: T) => desktop.withRepeat(value) as T,
     withSequence: <T,>(value: T) => value,
     withSpring: <T,>(value: T, config?: unknown) =>
       desktop.withSpring(value, config) as T,
@@ -648,6 +690,8 @@ describe("model picker command deck and multi-provider usage", () => {
     clearAccountUsageCacheForTests();
     desktop.windowWidth = 393;
     desktop.reducedMotion = true;
+    desktop.sharedValueCreated = 0;
+    desktop.lastFlatListProps = null;
     desktop.lastAdjustableOnLayout = undefined;
     desktop.lastPanHandlers = {};
     setShowUsageBar(true);
@@ -1567,6 +1611,315 @@ describe("model picker command deck and multi-provider usage", () => {
     desktop.withSpring.mockClear();
     act(() => {
       desktop.lastPanHandlers.onFinalize?.({}, false);
+    });
+    expect(desktop.withSpring).not.toHaveBeenCalled();
+  });
+
+  it("skips HeaderBlur in sheetScreenLayout when headerShown is false and renders it otherwise", () => {
+    const Layout = sheetScreenLayout("#121318");
+
+    act(() => {
+      root.render(
+        <Layout options={{ headerShown: false }}>
+          <div data-content>Models</div>
+        </Layout>,
+      );
+    });
+    expect(container.querySelector("[data-content]")?.textContent).toBe("Models");
+    expect(container.querySelector("[data-gradual-blur]")).toBeNull();
+
+    act(() => {
+      root.render(
+        <Layout options={{ headerShown: true }}>
+          <div data-content>Options</div>
+        </Layout>,
+      );
+    });
+    const shownBlur = container.querySelector('[data-gradual-blur="top"]');
+    expect(shownBlur).not.toBeNull();
+    expect(shownBlur?.getAttribute("data-blur-color")).toBe("#121318");
+
+    act(() => {
+      root.render(
+        <Layout options={{}}>
+          <div data-content>Default</div>
+        </Layout>,
+      );
+    });
+    expect(container.querySelector('[data-gradual-blur="top"]')).not.toBeNull();
+  });
+
+  it("uses lean FlatList batch props and allocates zero Reanimated shared values per ModelRow", async () => {
+    const makeModels = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `codex:gpt-${idx}`,
+        harness: "codex" as const,
+        name: `GPT ${idx}`,
+        settings: idx === 0 ? catalog.models[0].settings : [],
+      }));
+
+    desktop.fingerprint = "row-perf-small";
+    desktop.listModels.mockResolvedValue({
+      ...catalog,
+      models: makeModels(2),
+      current: { ...catalog.current, model: "codex:gpt-0" },
+    });
+    desktop.sharedValueCreated = 0;
+    await render(undefined, true);
+    const sharedValuesWith2Rows = desktop.sharedValueCreated;
+
+    expect(desktop.lastFlatListProps).toEqual({
+      initialNumToRender: 8,
+      maxToRenderPerBatch: 6,
+      windowSize: 3,
+    });
+
+    // Selecting and pinning a row work without per-row animated wrappers.
+    click("GPT 1");
+    expect(draft.chosen?.pick.model).toBe("codex:gpt-1");
+    click("Pin GPT 1");
+    expect(
+      container
+        .querySelector('[aria-label="Unpin GPT 1"]')
+        ?.getAttribute("aria-selected"),
+    ).toBe("true");
+
+    act(() => root.unmount());
+    container = document.createElement("div");
+    root = createRoot(container);
+
+    desktop.fingerprint = "row-perf-large";
+    desktop.listModels.mockResolvedValue({
+      ...catalog,
+      models: makeModels(12),
+      current: { ...catalog.current, model: "codex:gpt-0" },
+    });
+    desktop.sharedValueCreated = 0;
+    await render(undefined, true);
+    const sharedValuesWith12Rows = desktop.sharedValueCreated;
+
+    expect(sharedValuesWith12Rows).toBe(sharedValuesWith2Rows);
+  });
+
+  it("skips thermal shimmer dots, gradients, and withRepeat loops in EffortScrubber for non-warm efforts or paused animations", () => {
+    const onChange = vi.fn();
+    const options = [
+      { value: "low", label: "Low" },
+      { value: "medium", label: "Medium" },
+      { value: "high", label: "High" },
+      { value: "max", label: "Max" },
+    ];
+    desktop.reducedMotion = false;
+    desktop.sharedValueCreated = 0;
+    desktop.withRepeat.mockClear();
+
+    const renderScrubber = (value: string, paused = false) =>
+      act(() => {
+        root.render(
+          <AnimationsPaused value={paused}>
+            <EffortScrubber
+              label="Effort"
+              options={options}
+              value={value}
+              onChange={onChange}
+            />
+          </AnimationsPaused>,
+        );
+      });
+
+    // Non-warm effort ("medium") with full motion enabled: zero thermal gradients, zero withRepeat loops,
+    // and only the 5 core track shared values (no thermal or per-stop pulse shared values).
+    renderScrubber("medium", false);
+    act(() => {
+      desktop.lastAdjustableOnLayout?.({
+        nativeEvent: { layout: { width: 246 } },
+      });
+    });
+    expect(desktop.withRepeat).not.toHaveBeenCalled();
+    expect(container.querySelectorAll("[data-linear-gradient]")).toHaveLength(0);
+    expect(desktop.sharedValueCreated).toBe(5);
+
+    // Switching to "high" still triggers zero infinite repeat animations.
+    renderScrubber("high", false);
+    expect(desktop.withRepeat).not.toHaveBeenCalled();
+    expect(container.querySelectorAll("[data-linear-gradient]")).toHaveLength(0);
+
+    // Warm effort ("max") under AnimationsPaused skips infinite withRepeat loops and animated overlays.
+    renderScrubber("max", true);
+    expect(desktop.withRepeat).not.toHaveBeenCalled();
+    // Static floor + rim + thumb sheen only (no wave/ignition gradients or shimmer dots).
+    expect(container.querySelectorAll("[data-linear-gradient]")).toHaveLength(3);
+
+    // Unpausing warm effort activates infinite ambient wave & thumb shimmer loops.
+    renderScrubber("max", false);
+    expect(desktop.withRepeat).toHaveBeenCalled();
+    expect(container.querySelectorAll("[data-linear-gradient]")).toHaveLength(5);
+  });
+
+  it("skips redundant re-renders in useModelCatalog when background refresh matches cached catalog, and updates when it changes", async () => {
+    desktop.fingerprint = "catalog-dedupe-desktop";
+    let renders = 0;
+    const latest: { catalog: ModelCatalog | null } = { catalog: null };
+
+    function CatalogProbe() {
+      renders += 1;
+      const { catalog: loaded } = useModelCatalog("project-dedupe");
+      latest.catalog = loaded;
+      return <div>{loaded ? loaded.models.length : "loading"}</div>;
+    }
+
+    // 1. Cold mount loads catalog from RPC (initial null render + resolved render).
+    desktop.listModels.mockResolvedValueOnce(structuredClone(catalog));
+    await act(async () => {
+      root.render(<CatalogProbe />);
+      await Promise.resolve();
+    });
+    expect(renders).toBe(2);
+    expect(desktop.listModels).toHaveBeenCalledTimes(1);
+    const cachedRef = latest.catalog;
+    expect(cachedRef).not.toBeNull();
+
+    // 2. Unmount and remount: cached catalog renders immediately on Frame 0,
+    // RPC still fires, resolves with identical payload -> ZERO redundant re-render.
+    act(() => root.unmount());
+    container = document.createElement("div");
+    root = createRoot(container);
+    renders = 0;
+    desktop.listModels.mockResolvedValueOnce(structuredClone(catalog));
+
+    await act(async () => {
+      root.render(<CatalogProbe />);
+      await Promise.resolve();
+    });
+    expect(desktop.listModels).toHaveBeenCalledTimes(2);
+    expect(renders).toBe(1);
+    expect(latest.catalog).toBe(cachedRef);
+
+    // 3. Unmount and remount when server returns an updated catalog -> updates state cleanly.
+    act(() => root.unmount());
+    container = document.createElement("div");
+    root = createRoot(container);
+    renders = 0;
+    const updatedCatalog: ModelCatalog = {
+      ...structuredClone(catalog),
+      models: [
+        ...structuredClone(catalog.models),
+        {
+          id: "claude:opus",
+          harness: "claude",
+          name: "Opus",
+          settings: [],
+        },
+      ],
+    };
+    desktop.listModels.mockResolvedValueOnce(updatedCatalog);
+
+    await act(async () => {
+      root.render(<CatalogProbe />);
+      await Promise.resolve();
+    });
+    expect(desktop.listModels).toHaveBeenCalledTimes(3);
+    expect(renders).toBe(2);
+    expect(latest.catalog?.models.map((m) => m.id)).toContain("claude:opus");
+  });
+
+  it("clears stale prior-key failure in useModelCatalog when another key succeeds", async () => {
+    desktop.fingerprint = "catalog-stale-failure-desktop";
+    const latest: { error: string | null; catalog: ModelCatalog | null } = {
+      error: null,
+      catalog: null,
+    };
+
+    function CatalogErrorProbe({ projectId }: { projectId: string }) {
+      const result = useModelCatalog(projectId);
+      latest.error = result.error;
+      latest.catalog = result.catalog;
+      return <div>{result.error ?? (result.catalog ? "ok" : "loading")}</div>;
+    }
+
+    // 1. project-a fails with an error.
+    desktop.listModels.mockRejectedValueOnce(new Error("project-a offline"));
+    await act(async () => {
+      root.render(<CatalogErrorProbe projectId="project-a" />);
+      await Promise.resolve();
+    });
+    expect(latest.error).toBe("project-a offline");
+
+    // 2. Switch to project-b which succeeds -> clears the stale failure from project-a.
+    desktop.listModels.mockResolvedValueOnce(structuredClone(catalog));
+    await act(async () => {
+      root.render(<CatalogErrorProbe projectId="project-b" />);
+      await Promise.resolve();
+    });
+    expect(latest.error).toBeNull();
+    expect(latest.catalog).not.toBeNull();
+
+    // 3. Switch back to project-a while its new RPC is still pending -> must NOT flash the old error.
+    let resolvePending!: (value: ModelCatalog) => void;
+    desktop.listModels.mockImplementationOnce(
+      () =>
+        new Promise<ModelCatalog>((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+    await act(async () => {
+      root.render(<CatalogErrorProbe projectId="project-a" />);
+      await Promise.resolve();
+    });
+    expect(latest.error).toBeNull();
+
+    await act(async () => {
+      resolvePending(structuredClone(catalog));
+      await Promise.resolve();
+    });
+    expect(latest.error).toBeNull();
+    expect(latest.catalog).not.toBeNull();
+  });
+
+  it("syncs prevSelectedIndexRef during active EffortScrubber pan drag so subsequent resize snaps without springing", () => {
+    desktop.reducedMotion = false;
+    const options = [
+      { value: "low", label: "Low" },
+      { value: "medium", label: "Medium" },
+      { value: "high", label: "High" },
+      { value: "max", label: "Max" },
+    ];
+
+    const renderValue = (value: string) =>
+      act(() => {
+        root.render(
+          <EffortScrubber
+            label="Effort"
+            options={options}
+            value={value}
+            onChange={(next) => {
+              renderValue(next);
+            }}
+          />,
+        );
+      });
+
+    renderValue("medium");
+    act(() => {
+      desktop.lastAdjustableOnLayout?.({
+        nativeEvent: { layout: { width: 246 } },
+      });
+    });
+
+    // Pan-drag from "medium" (1) to "high" (2) and release.
+    act(() => {
+      desktop.lastPanHandlers.onStart?.({ x: 3 + 125 });
+    });
+    act(() => {
+      desktop.lastPanHandlers.onEnd?.({ velocityX: 0 });
+    });
+
+    // Subsequent layout resize at the same selected stop must snap directly without calling withSpring.
+    desktop.withSpring.mockClear();
+    act(() => {
+      desktop.lastAdjustableOnLayout?.({
+        nativeEvent: { layout: { width: 326 } },
+      });
     });
     expect(desktop.withSpring).not.toHaveBeenCalled();
   });

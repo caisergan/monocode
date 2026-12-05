@@ -285,7 +285,9 @@ export function SessionsPage({
           scrollIndicatorInsets={{ top: pageTop, bottom }}
           showsVerticalScrollIndicator={false}
         />
-        <GradualBlur edge="bottom" height={bottom} color={colors.background} />
+        {active ? (
+          <GradualBlur edge="bottom" height={bottom} color={colors.background} />
+        ) : null}
         <FileSearchBar
           value={query}
           onChange={setQuery}

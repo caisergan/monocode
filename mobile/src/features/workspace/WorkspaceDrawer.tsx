@@ -8,7 +8,7 @@ import {
   tag,
 } from "@expo/ui/swift-ui/modifiers";
 import { router, useGlobalSearchParams, usePathname } from "expo-router";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -77,6 +77,40 @@ type Filter = "all" | "unread" | "working";
 /** Which kinds the list shows. */
 type Show = "both" | "monos" | "projects";
 
+type DrawerRoute = {
+  pathname: string;
+  projectId: string | undefined;
+  sessionId: string | undefined;
+  monoId: string | undefined;
+};
+
+const EMPTY_ROUTE: DrawerRoute = {
+  pathname: "",
+  projectId: undefined,
+  sessionId: undefined,
+  monoId: undefined,
+};
+
+/** Subscribes to Expo Router only while the drawer is open so closed-drawer
+ *  navigation transitions never reconcile the drawer's lists. */
+function DrawerRouteObserver({
+  onChange,
+}: {
+  onChange: (next: DrawerRoute) => void;
+}) {
+  const pathname = usePathname();
+  const params = useGlobalSearchParams<{
+    projectId?: string;
+    sessionId?: string;
+    monoId?: string;
+  }>();
+  const { projectId, sessionId, monoId } = params;
+  useLayoutEffect(() => {
+    onChange({ pathname, projectId, sessionId, monoId });
+  }, [onChange, pathname, projectId, sessionId, monoId]);
+  return null;
+}
+
 /**
  * The phone's counterpart of the desktop's rail and iPad's WorkspaceSidebar.
  * Shares the exact unified Obsidian section order:
@@ -84,8 +118,35 @@ type Show = "both" | "monos" | "projects";
  * Picking a destination switches the screen under it as the drawer shuts.
  */
 export function WorkspaceDrawer() {
-  const drawer = useDrawerActions();
   const open = useDrawerOpen();
+  const [route, setRoute] = useState<DrawerRoute>(EMPTY_ROUTE);
+  const updateRoute = useCallback((next: DrawerRoute) => {
+    setRoute((prev) =>
+      prev.pathname === next.pathname &&
+      prev.projectId === next.projectId &&
+      prev.sessionId === next.sessionId &&
+      prev.monoId === next.monoId
+        ? prev
+        : next,
+    );
+  }, []);
+  return (
+    <>
+      {open ? <DrawerRouteObserver onChange={updateRoute} /> : null}
+      <WorkspaceDrawerContent open={open} route={route} />
+    </>
+  );
+}
+
+const WorkspaceDrawerContent = memo(
+  function WorkspaceDrawerContent({
+    open,
+    route,
+  }: {
+    open: boolean;
+    route: DrawerRoute;
+  }) {
+  const drawer = useDrawerActions();
   // The switch's loading cover, drawn while the drawer is open to be picked from.
   useWarmDitherLoading(open);
   const insets = useSafeAreaInsets();
@@ -104,19 +165,14 @@ export function WorkspaceDrawer() {
   const [filter, setFilter] = useState<Filter>("all");
   const [show, setShow] = useState<Show>("both");
   const unread = useUnreadMonos(pairing?.desktop.fingerprint, roster);
-  const pathname = usePathname();
-  const params = useGlobalSearchParams<{
-    projectId?: string;
-    sessionId?: string;
-    monoId?: string;
-  }>();
+  const { pathname, projectId, sessionId, monoId } = route;
   const onMono = pathname.startsWith("/mono/");
   const onProject = pathname.startsWith("/project/");
-  const activeMono = onMono ? params.monoId : undefined;
+  const activeMono = onMono ? monoId : undefined;
   const activeProject = onProject
-    ? projectForRoute(projects, params.projectId, chats)?.id
+    ? projectForRoute(projects, projectId, chats)?.id
     : undefined;
-  const activeSession = onProject ? params.sessionId : undefined;
+  const activeSession = onProject ? sessionId : undefined;
   const hasHost = Boolean(
     pairing?.desktop.name ||
       chats?.machine ||
@@ -451,12 +507,17 @@ export function WorkspaceDrawer() {
               </Text>
             ) : null}
           </ScrollView>
-          <GradualBlur edge="bottom" height={bottomPad + FADE} color={colors.drawer} />
+          {open ? (
+            <GradualBlur edge="bottom" height={bottomPad + FADE} color={colors.drawer} />
+          ) : null}
         </View>
       </View>
     </AnimationsPaused>
   );
-}
+  },
+  // Bail out of parent re-renders while closed; open renders stay live.
+  (prev, next) => !prev.open && !next.open && prev.route === next.route,
+);
 
 // Each with its SF Symbol for the iOS menu and its icon for Android's sheet.
 const FILTERS: {

@@ -1294,7 +1294,7 @@ export function useConversation(id: string | null, watching = true) {
   const status = use(StatusContext);
   if (!status) throw new Error("useConversation must be used inside WorkspaceProvider");
   useEffect(() => {
-    if (!watching) return;
+    if (!watching || hasNativeTranscript) return;
     watch(id);
     return () => watch(null);
   }, [id, watch, watching]);

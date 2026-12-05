@@ -67,6 +67,10 @@ const app = vi.hoisted(() => ({
     monoId?: string;
   },
   pathname: "/project/encoded-project",
+  drawerOpen: true,
+  usePathnameCalls: 0,
+  useGlobalSearchParamsCalls: 0,
+  useWorkspaceCalls: 0,
   chats: null as Project | null,
   projects: [] as Project[],
   monos: [] as Mono[],
@@ -142,8 +146,14 @@ vi.mock("react-native-safe-area-context", () => ({
 }));
 vi.mock("expo-router", () => ({
   router: { navigate: app.navigate, replace: app.replace, push: app.push, setParams: vi.fn() },
-  useGlobalSearchParams: () => app.params,
-  usePathname: () => app.pathname,
+  useGlobalSearchParams: () => {
+    app.useGlobalSearchParamsCalls += 1;
+    return app.params;
+  },
+  usePathname: () => {
+    app.usePathnameCalls += 1;
+    return app.pathname;
+  },
 }));
 vi.mock("@expo/ui/swift-ui", () => ({
   Host: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -259,7 +269,11 @@ vi.mock("@/ui/CircleButton", () => ({
   ),
 }));
 vi.mock("@/ui/DitherLoading", () => ({ useWarmDitherLoading: () => {} }));
-vi.mock("@/ui/GradualBlur", () => ({ GradualBlur: () => null }));
+vi.mock("@/ui/GradualBlur", () => ({
+  GradualBlur: ({ edge }: { edge: "top" | "bottom" }) => (
+    <div data-gradual-blur={edge} />
+  ),
+}));
 vi.mock("@/ui/LiquidView", () => ({
   LiquidView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
@@ -300,17 +314,20 @@ vi.mock("@/features/workspace/projectPick", () => ({
   pickProject: () => false,
 }));
 vi.mock("@/features/workspace/WorkspaceProvider", () => ({
-  useWorkspace: () => ({
-    chats: app.chats,
-    projects: app.projects,
-    monos: app.monos,
-    sessions: app.sessions,
-  }),
+  useWorkspace: () => {
+    app.useWorkspaceCalls += 1;
+    return {
+      chats: app.chats,
+      projects: app.projects,
+      monos: app.monos,
+      sessions: app.sessions,
+    };
+  },
 }));
 vi.mock("@/ui/ScenePager", () => ({
   useScenePager: () => ({ get: () => 1 }),
   useDrawerActions: () => ({ close: app.close, closeThen: (fn: () => void) => fn() }),
-  useDrawerOpen: () => true,
+  useDrawerOpen: () => app.drawerOpen,
 }));
 vi.mock("@/ui/SegmentedSwitch", () => ({ SegmentedSwitch: () => null }));
 vi.mock("react-native-reanimated", async () => ({
@@ -336,6 +353,10 @@ afterEach(() => {
   app.insets.left = app.insets.right = 0;
   app.params = { projectId: "/work/project", sessionId: "session-1" };
   app.pathname = "/project/encoded-project";
+  app.drawerOpen = true;
+  app.usePathnameCalls = 0;
+  app.useGlobalSearchParamsCalls = 0;
+  app.useWorkspaceCalls = 0;
   app.chats = null;
   app.projects = defaultProjects;
   app.monos = [];
@@ -1094,4 +1115,34 @@ it("unifies WorkspaceDrawer section order (Host Selector -> Search -> Chats -> M
   expect(drawer.querySelector('[data-testid="drawer-mono-mono-1"]')).not.toBeNull();
   expect(drawer.querySelector('[data-testid="drawer-session-sess-orch"]')).toBeNull();
   expect(drawer.querySelector('[data-testid="drawer-chats-row"]')).toBeNull();
+});
+
+it("omits bottom GradualBlur and skips route-change drawer content re-renders while closed", () => {
+  app.chats = chatsProject;
+  app.drawerOpen = false;
+  app.pathname = "/project/encoded-project";
+  app.params = { projectId: "encoded-project", sessionId: "session-1" };
+
+  act(() => root.render(<WorkspaceDrawer />));
+  expect(container.querySelector('[data-gradual-blur="bottom"]')).toBeNull();
+  expect(app.usePathnameCalls).toBe(0);
+  expect(app.useGlobalSearchParamsCalls).toBe(0);
+  const rendersWhenClosed = app.useWorkspaceCalls;
+
+  // Route changes while drawer stays closed must not subscribe or re-render drawer content.
+  app.pathname = "/project/~";
+  app.params = { projectId: "~" };
+  act(() => root.render(<WorkspaceDrawer />));
+  expect(app.usePathnameCalls).toBe(0);
+  expect(app.useGlobalSearchParamsCalls).toBe(0);
+  expect(app.useWorkspaceCalls).toBe(rendersWhenClosed);
+  expect(container.querySelector('[data-gradual-blur="bottom"]')).toBeNull();
+
+  // Opening the drawer mounts bottom GradualBlur and syncs the latest active route immediately.
+  app.drawerOpen = true;
+  act(() => root.render(<WorkspaceDrawer />));
+  expect(container.querySelector('[data-gradual-blur="bottom"]')).not.toBeNull();
+  expect(
+    container.querySelector('[data-testid="drawer-chats-row"]')?.getAttribute("aria-current"),
+  ).toBe("true");
 });
