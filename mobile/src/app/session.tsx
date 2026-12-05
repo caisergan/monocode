@@ -6,13 +6,15 @@ import { projectForRoute } from "@/features/workspace/routing";
 import { useWorkspace } from "@/features/workspace/WorkspaceProvider";
 import { useNativeHeaderHeight } from "@/ui/useNativeHeaderHeight";
 
-// A session a Mono started, opened from its card in the Mono's chat: the
-// session's own screen, presented over the chat as a native modal, as a file
+// A session presented as a native modal sheet over the underlying chat (e.g. a
+// Mono's session card or a child agent opened from a lead session), as a file
 // opens (see the root layout).
 export default function SessionSheetRoute() {
-  const { projectId, sessionId, title } = useLocalSearchParams<{
+  const { projectId, sessionId, leadId, title } = useLocalSearchParams<{
     projectId: string;
     sessionId: string;
+    /** Parent lead ID when presenting a child agent inside the modal sheet. */
+    leadId?: string;
     /** The card's title, for a session the phone's list leaves out. */
     title?: string;
   }>();
@@ -24,7 +26,13 @@ export default function SessionSheetRoute() {
   if (!project || !sessionId) return <Redirect href="/" />;
   return (
     <SessionFrame nativeHeaderHeight={headerHeight}>
-      <ProjectScreen project={project} sessionId={sessionId} sheet title={title} />
+      <ProjectScreen
+        project={project}
+        sessionId={sessionId}
+        leadId={leadId}
+        sheet
+        title={title}
+      />
     </SessionFrame>
   );
 }

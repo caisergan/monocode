@@ -89,12 +89,15 @@ export function LiveSessions({
   onOpen,
   inView,
   swiping,
+  hidden = false,
 }: {
   projectId: string;
   onOpen: (session: SessionSummary) => void;
   inView: boolean;
   /** True while the screen's pages are moving; the ticker holds still then. */
   swiping?: SharedValue<boolean>;
+  /** Hides the native glass pills immediately (e.g. while an optimistic session start is in flight). */
+  hidden?: boolean;
 }) {
   const [mounted, setMounted] = useState(inView);
   useEffect(() => {
@@ -110,6 +113,7 @@ export function LiveSessions({
       projectId={projectId}
       onOpen={onOpen}
       swiping={swiping}
+      hidden={hidden}
     />
   );
 }
@@ -118,10 +122,12 @@ function LiveSessionsShown({
   projectId,
   onOpen,
   swiping,
+  hidden,
 }: {
   projectId: string;
   onOpen: (session: SessionSummary) => void;
   swiping?: SharedValue<boolean>;
+  hidden: boolean;
 }) {
   const { working, finished, arrivals } = useSessionActivity(projectId);
   // Titles as renamed here, ahead of the desktop.
@@ -137,19 +143,20 @@ function LiveSessionsShown({
     [working, sessions],
   );
   const keyboardUp = useKeyboardState((state) => state.isVisible);
-  const shownFinished = useFinishedHandoff(live.length, finished, keyboardUp);
+  const suppressed = keyboardUp || hidden;
+  const shownFinished = useFinishedHandoff(live.length, finished, suppressed);
   return (
     <View pointerEvents="box-none">
       <FinishedSessions
         entries={shownFinished}
-        hidden={keyboardUp}
+        hidden={suppressed}
         onOpen={onOpen}
       />
       <NowWorking
         swiping={swiping}
         live={live}
         arrivals={arrivals}
-        hidden={keyboardUp}
+        hidden={suppressed}
         onOpen={onOpen}
       />
     </View>

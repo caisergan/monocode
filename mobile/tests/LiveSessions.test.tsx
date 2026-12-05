@@ -253,8 +253,14 @@ vi.mock("@/features/sessions/ProviderLogo", () => ({
   ProviderLogo: () => null,
 }));
 vi.mock("@/features/sessions/FinishedSessions", () => ({
-  FinishedSessions: ({ entries }: { entries: FinishedSession[] }) => (
-    <div data-finished>
+  FinishedSessions: ({
+    entries,
+    hidden,
+  }: {
+    entries: FinishedSession[];
+    hidden?: boolean;
+  }) => (
+    <div data-finished data-hidden={String(Boolean(hidden))}>
       {entries.map((entry) => (
         <span key={entry.session.id}>{entry.session.title}</span>
       ))}
@@ -589,5 +595,35 @@ describe("working-to-finished pill handoff", () => {
     expect(
       container.querySelector('[data-orbital-ring][data-size="44"]')?.getAttribute("data-tone"),
     ).toBe("caution");
+  });
+
+  it("hides NowWorking and FinishedSessions immediately when hidden prop is true even while keyboard is closed", () => {
+    activity.working = [session("Background task")];
+    activity.finished = [completed(session("Done task"))];
+    activity.hidden = false;
+
+    act(() =>
+      root.render(
+        <LiveSessions projectId="project" inView onOpen={() => {}} hidden={false} />,
+      ),
+    );
+    expect(container.querySelector("[data-ticker]")?.textContent).toBe(
+      "Background task",
+    );
+    expect(
+      container.querySelector("[data-finished]")?.getAttribute("data-hidden"),
+    ).toBe("false");
+
+    // Passing hidden={true} (e.g. while optimistic session start is in flight) suppresses both immediately.
+    act(() =>
+      root.render(
+        <LiveSessions projectId="project" inView onOpen={() => {}} hidden />,
+      ),
+    );
+    expect(
+      container.querySelector("[data-finished]")?.getAttribute("data-hidden"),
+    ).toBe("true");
+    advance(WORKING_PRESENCE_MS);
+    expect(container.querySelector("[data-ticker]")).toBeNull();
   });
 });

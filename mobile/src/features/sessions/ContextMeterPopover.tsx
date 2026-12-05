@@ -1,6 +1,14 @@
 import * as Haptics from "expo-haptics";
 import { useEffect, useState } from "react";
-import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Modal,
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
+import { useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Circle } from "react-native-svg";
 
@@ -24,11 +32,22 @@ export type ContextMeterTone = "neutral" | "caution" | "danger";
 const RING_SIZE = 14;
 const RING_STROKE = 2;
 const COMPOSER_CLEARANCE = 104;
+const EXPANDED_COMPOSER_CLEARANCE = 196;
 
 const useSafeInsets: () => { bottom: number } =
   typeof useSafeAreaInsets === "function"
     ? useSafeAreaInsets
     : () => ({ bottom: 0 });
+
+const useSafeWindowDimensions: () => { width: number; height: number } =
+  typeof useWindowDimensions === "function"
+    ? useWindowDimensions
+    : () => ({ width: 390, height: 844 });
+
+const useSafeKeyboardState: typeof useKeyboardState =
+  typeof useKeyboardState === "function"
+    ? useKeyboardState
+    : ((() => 0) as unknown as typeof useKeyboardState);
 
 /** Formats token counts compactly (e.g., `292000` -> `292k`, `1000000` -> `1M`). */
 export function formatCompactTokens(tokens: number): string {
@@ -160,11 +179,15 @@ export type ContextMeterPillProps = {
   busy?: boolean;
   open: boolean;
   onPress: () => void;
+  /** Render a compact 28×28 circular ring-only trigger (omitting the `%` text). */
+  iconOnly?: boolean;
+  /** Disables interaction while the host composer is blocked. */
+  disabled?: boolean;
 };
 
 /**
- * Single ContextMeter trigger pill on the right end of ComposerLedge.
- * Renders a 14pt clockwise SVG ring (2pt stroke, 25% track) + tabular fill %,
+ * ContextMeter trigger pill (full `[ring] N%` chip or compact `iconOnly` ring button).
+ * Renders a clockwise SVG ring (2pt stroke, 25% track) + optional tabular fill %,
  * plus an optional subtle muted amber dot when a Claude idle turn's prompt
  * cache has expired. Returns null cleanly when window telemetry is absent.
  */
@@ -180,6 +203,8 @@ function ContextMeterPillInner({
   busy = false,
   open,
   onPress,
+  iconOnly = false,
+  disabled = false,
 }: ContextMeterPillProps) {
   const scheme = useScheme();
   const colors = useColors();
@@ -223,39 +248,49 @@ function ContextMeterPillInner({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`Context window ${pct}% used${cacheExpired ? ", prompt cache expired" : ""}`}
-      accessibilityState={{ expanded: open }}
+      accessibilityState={{ expanded: open, disabled }}
+      disabled={disabled}
       hitSlop={10}
       onPress={() => {
+        if (disabled) return;
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
         onPress();
       }}
       style={({ pressed }) => [
         styles.pill,
+        iconOnly && styles.pillIconOnly,
         {
-          borderColor: contentAlpha(scheme, open ? 0.18 : 0.10),
+          borderColor: contentAlpha(scheme, open ? 0.20 : 0.12),
           backgroundColor: open
-            ? contentAlpha(scheme, 0.06)
-            : contentAlpha(scheme, 0.03),
+            ? contentAlpha(scheme, 0.10)
+            : contentAlpha(scheme, 0.05),
         },
         pressed && styles.pressed,
       ]}
     >
-      <ContextRing ratio={ratio} size={RING_SIZE} strokeWidth={RING_STROKE} />
+      <ContextRing
+        ratio={ratio}
+        size={iconOnly ? 15 : RING_SIZE}
+        strokeWidth={RING_STROKE}
+      />
       {cacheExpired ? (
         <View
           accessibilityLabel="Prompt cache expired"
           style={[
             styles.expiredDot,
+            iconOnly && styles.expiredDotCorner,
             { backgroundColor: withAlpha(colors.caution, 0.85) },
           ]}
         />
       ) : null}
-      <Text
-        maxFontSizeMultiplier={1.35}
-        style={[styles.pctText, { color: pctColor }]}
-      >
-        {`${pct}%`}
-      </Text>
+      {iconOnly ? null : (
+        <Text
+          maxFontSizeMultiplier={1.35}
+          style={[styles.pctText, { color: pctColor }]}
+        >
+          {`${pct}%`}
+        </Text>
+      )}
     </Pressable>
   );
 }
@@ -328,6 +363,14 @@ function ContextMeterPopoverCard({
   const colors = useColors();
   const styles = useStyles();
   const insets = useSafeInsets();
+  const { height: windowHeight = 844 } = useSafeWindowDimensions() ?? {};
+  const rawKeyboardHeight = useSafeKeyboardState((state) =>
+    state?.isVisible ? Math.max(0, state.height ?? 0) : 0,
+  );
+  const keyboardHeight =
+    typeof rawKeyboardHeight === "number" && Number.isFinite(rawKeyboardHeight)
+      ? Math.max(0, rawKeyboardHeight)
+      : 0;
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Live 1Hz countdown strictly while the popover is open on an idle Claude turn.
@@ -355,7 +398,12 @@ function ContextMeterPopoverCard({
       : null;
   const ttlWarn = remainingSeconds !== null && remainingSeconds < 60;
 
-  const bottomOffset = (insets?.bottom ?? 0) + COMPOSER_CLEARANCE;
+  const restingBottom = (insets?.bottom ?? 0) + COMPOSER_CLEARANCE;
+  const expandedBottom = keyboardHeight + EXPANDED_COMPOSER_CLEARANCE;
+  const bottomOffset =
+    keyboardHeight > 0
+      ? Math.min(Math.max(120, windowHeight - 220), expandedBottom)
+      : restingBottom;
 
   const content = (
     <View style={styles.modalOverlay} pointerEvents="box-none">
@@ -455,9 +503,9 @@ function ContextMeterPopoverCard({
 
 const useStyles = themedStyles((colors) => ({
   pill: {
-    height: 30,
+    height: 28,
     paddingHorizontal: 8,
-    borderRadius: radii.pill,
+    borderRadius: 14,
     borderCurve: "continuous",
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
@@ -465,10 +513,23 @@ const useStyles = themedStyles((colors) => ({
     gap: 5,
     flexShrink: 0,
   },
+  pillIconOnly: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    paddingHorizontal: 0,
+    justifyContent: "center",
+    gap: 0,
+  },
   expiredDot: {
     width: 5,
     height: 5,
     borderRadius: 2.5,
+  },
+  expiredDotCorner: {
+    position: "absolute",
+    top: 3,
+    right: 3,
   },
   pctText: {
     fontSize: 11.5,
