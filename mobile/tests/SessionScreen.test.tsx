@@ -15,6 +15,8 @@ const layout = vi.hoisted(() => ({
   windowHeight: 1000,
   sidebarExpanded: false,
   anyUnread: false,
+  isFocused: true,
+  frameRenderCount: 0,
   lastLiquidPressedScale: undefined as number | undefined,
   frameHandler: undefined as undefined | ((event: { endCoordinates: { screenY: number; height: number } }) => void),
   keyboardHandler: undefined as undefined | {
@@ -66,7 +68,9 @@ vi.mock("react-native", () => {
   };
 });
 vi.mock("react-native-keyboard-controller", () => ({
-  KeyboardGestureArea: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  KeyboardGestureArea: ({ children }: { children?: ReactNode }) => (
+    <div data-keyboard-gesture-area>{children}</div>
+  ),
   useKeyboardHandler: (handler: typeof layout.keyboardHandler) => { layout.keyboardHandler = handler; },
 }));
 vi.mock("react-native-reanimated", () => ({
@@ -89,9 +93,16 @@ vi.mock("@/ui/CircleButton", () => ({
     <button data-circle-button={icon} aria-label={label} onClick={onPress} />
   ),
 }));
-vi.mock("@/ui/GradualBlur", () => ({ GradualBlur: () => null }));
+vi.mock("@/ui/GradualBlur", () => ({
+  GradualBlur: ({ edge }: { edge: "top" | "bottom" }) => (
+    <div data-gradual-blur={edge} />
+  ),
+}));
 vi.mock("@/features/workspace/WorkspaceLayout", () => ({
-  useSidebarExpanded: () => layout.sidebarExpanded,
+  useSidebarExpanded: () => {
+    layout.frameRenderCount += 1;
+    return layout.sidebarExpanded;
+  },
 }));
 // The drawer's pager and its loading cover reach native modules; here the
 // drawer is shut and no screen switch is under way.
@@ -138,7 +149,7 @@ vi.mock("@/ui/SceneFade", () => ({
 }));
 vi.mock("expo-router", () => ({
   usePathname: () => "/",
-  useIsFocused: () => true,
+  useIsFocused: () => layout.isFocused,
   useGlobalSearchParams: () => ({}),
   router: { push: () => {} },
 }));
@@ -400,6 +411,134 @@ describe("persistent session frame", () => {
     } finally {
       layout.sidebarExpanded = false;
       layout.anyUnread = false;
+      act(() => root.unmount());
+    }
+  });
+
+  it("gates the bottom GradualBlur when covered or without a composer", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      // No composer: bottom GradualBlur must not mount.
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <SessionScreen title="Settings">
+              <span>Body</span>
+            </SessionScreen>
+          </SessionFrame>,
+        ),
+      );
+      expect(container.querySelector('[data-gradual-blur="bottom"]')).toBeNull();
+      expect(container.querySelector('[data-gradual-blur="top"]')).not.toBeNull();
+
+      // With composer and not covered: bottom GradualBlur mounts.
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <SessionScreen title="Chat" composer={<span>Composer</span>}>
+              <span>Body</span>
+            </SessionScreen>
+          </SessionFrame>,
+        ),
+      );
+      expect(container.querySelector('[data-gradual-blur="bottom"]')).not.toBeNull();
+
+      // Covered (standAside): neither top nor bottom GradualBlur mounts.
+      act(() =>
+        root.render(
+          <SessionFrame standAside>
+            <SessionScreen title="Chat" composer={<span>Composer</span>}>
+              <span>Body</span>
+            </SessionScreen>
+          </SessionFrame>,
+        ),
+      );
+      expect(container.querySelector('[data-gradual-blur="bottom"]')).toBeNull();
+      expect(container.querySelector('[data-gradual-blur="top"]')).toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("avoids nested KeyboardGestureArea on nativeHeaderHeight frames unless explicitly enabled", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      // Outer frame provides KeyboardGestureArea once; inner native-header frame uses plain View.
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <SessionFrame nativeHeaderHeight={80}>
+              <span>Pushed screen</span>
+            </SessionFrame>
+          </SessionFrame>,
+        ),
+      );
+      expect(container.querySelectorAll("[data-keyboard-gesture-area]")).toHaveLength(1);
+
+      // Standalone native-header frame omits KeyboardGestureArea by default.
+      act(() =>
+        root.render(
+          <SessionFrame nativeHeaderHeight={80}>
+            <span>Pushed screen</span>
+          </SessionFrame>,
+        ),
+      );
+      expect(container.querySelectorAll("[data-keyboard-gesture-area]")).toHaveLength(0);
+
+      // Native modal sheet opts in explicitly via keyboardGestureArea={true}.
+      act(() =>
+        root.render(
+          <SessionFrame nativeHeaderHeight={80} keyboardGestureArea={true}>
+            <span>Modal sheet</span>
+          </SessionFrame>,
+        ),
+      );
+      expect(container.querySelectorAll("[data-keyboard-gesture-area]")).toHaveLength(1);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("bails out of SessionFrame re-renders on shallow-equal setChrome publications", () => {
+    const stableComposer = <span>Composer</span>;
+    let updateScreen!: (next: { title: string; tick: number }) => void;
+    function Screen() {
+      const [state, setState] = useState({ title: "Chat", tick: 0 });
+      updateScreen = setState;
+      return (
+        <SessionScreen title={state.title} composer={stableComposer}>
+          <span>{state.tick}</span>
+        </SessionScreen>
+      );
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      layout.isFocused = true;
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <Screen />
+          </SessionFrame>,
+        ),
+      );
+      const rendersAfterMount = layout.frameRenderCount;
+
+      // Simulate losing and regaining focus so SessionScreen's useLayoutEffect re-publishes identical chrome.
+      layout.isFocused = false;
+      act(() => updateScreen({ title: "Chat", tick: 1 }));
+      layout.isFocused = true;
+      act(() => updateScreen({ title: "Chat", tick: 2 }));
+      expect(layout.frameRenderCount).toBe(rendersAfterMount);
+
+      // Changing a Chrome field does trigger a SessionFrame update.
+      act(() => updateScreen({ title: "Renamed", tick: 3 }));
+      expect(layout.frameRenderCount).toBeGreaterThan(rendersAfterMount);
+      expect(container.textContent).toContain("Renamed");
+    } finally {
+      layout.isFocused = true;
       act(() => root.unmount());
     }
   });

@@ -1,6 +1,6 @@
 import MaskedView from "@react-native-masked-view/masked-view";
 import { LinearGradient } from "expo-linear-gradient";
-import { useEffect, useState } from "react";
+import { use, useEffect, useState } from "react";
 import {
   StyleSheet,
   Text,
@@ -18,6 +18,7 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 
+import { AnimationsPaused } from "@/ui/AnimationsPaused";
 import { withAlpha, useColors } from "@/ui/theme";
 
 /** Each character widens the light, as the desktop's `--spread` does. */
@@ -32,7 +33,8 @@ const useSafeReducedMotion: () => boolean =
 /**
  * Live text with the desktop's shimmer (`.shimmer-text`): a band of light
  * sweeping left to right through the text over continuously visible base ink.
- * One line, cut short as needed. Renders static text under reduced motion.
+ * One line, cut short as needed. Renders static text under reduced motion or
+ * when animations are paused offscreen.
  */
 export function Shimmer({
   children,
@@ -46,6 +48,8 @@ export function Shimmer({
 }) {
   const colors = useColors();
   const reducedMotion = useSafeReducedMotion();
+  const paused = use(AnimationsPaused);
+  const staticMode = reducedMotion || paused;
   // The slot is the label's; the text inside sizes to its words.
   const { flex, flexShrink, flexGrow, alignSelf, ...text } =
     StyleSheet.flatten(style) ?? {};
@@ -60,7 +64,11 @@ export function Shimmer({
 
   const progress = useSharedValue(0);
   useEffect(() => {
-    if (reducedMotion) return;
+    if (staticMode) {
+      if (typeof cancelAnimation === "function") cancelAnimation(progress);
+      return;
+    }
+    progress.set(0);
     progress.set(
       withRepeat(
         withTiming(1, { duration: duration * 1000, easing: Easing.linear }),
@@ -71,7 +79,7 @@ export function Shimmer({
     return () => {
       if (typeof cancelAnimation === "function") cancelAnimation(progress);
     };
-  }, [progress, duration, reducedMotion]);
+  }, [progress, duration, staticMode]);
 
   const band = useAnimatedStyle(() => ({
     transform: [
@@ -79,7 +87,7 @@ export function Shimmer({
     ],
   }));
 
-  if (reducedMotion) {
+  if (staticMode) {
     return (
       <View style={[styles.slot, { flex, flexShrink, flexGrow, alignSelf }]}>
         <Text style={[text, { color: baseInk }]} numberOfLines={1}>

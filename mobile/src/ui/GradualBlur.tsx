@@ -18,9 +18,10 @@ export const GradualBlur = memo(function GradualBlur({
   edge,
   height,
   color,
-  // Each layer is an offscreen pass for the GPU; 6 made every slide between
-  // screens miss frames at 120Hz (Instruments: 51–65 passes a frame).
-  steps = 3,
+  // Each layer is an offscreen MaskedView + BlurView pass for the GPU; keeping
+  // the default at 2 cuts offscreen blur passes by 33% while preserving a smooth
+  // edge fade at 120Hz.
+  steps = 2,
   intensity = 8,
 }: {
   edge: "top" | "bottom";

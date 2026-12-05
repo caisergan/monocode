@@ -11,6 +11,8 @@ const runtime = vi.hoisted(() => ({
   reducedMotion: false,
   reduceTransparency: false,
   reduceTransparencyListener: null as ((enabled: boolean) => void) | null,
+  isReduceTransparencyEnabled: vi.fn(),
+  addEventListener: vi.fn(),
   removeListener: vi.fn(),
   blur: null as {
     blurTarget?: unknown;
@@ -71,8 +73,12 @@ vi.mock("expo-linear-gradient", () => ({
 }));
 vi.mock("react-native", () => ({
   AccessibilityInfo: {
-    isReduceTransparencyEnabled: () => Promise.resolve(runtime.reduceTransparency),
-    addEventListener: (_event: string, listener: (enabled: boolean) => void) => {
+    isReduceTransparencyEnabled: () => {
+      runtime.isReduceTransparencyEnabled();
+      return Promise.resolve(runtime.reduceTransparency);
+    },
+    addEventListener: (event: string, listener: (enabled: boolean) => void) => {
+      runtime.addEventListener(event, listener);
       runtime.reduceTransparencyListener = listener;
       return { remove: runtime.removeListener };
     },
@@ -133,6 +139,8 @@ beforeEach(() => {
   runtime.reducedMotion = false;
   runtime.reduceTransparency = false;
   runtime.reduceTransparencyListener = null;
+  runtime.isReduceTransparencyEnabled.mockClear();
+  runtime.addEventListener.mockClear();
   runtime.removeListener.mockClear();
   runtime.blur = null;
   runtime.glass = null;
@@ -347,6 +355,54 @@ it("renders opaque obsidian/alabaster surface with 1px rim under reduced transpa
     backgroundColor: "#F4F5F7",
   });
 
+  act(() => root.unmount());
+  expect(runtime.removeListener).toHaveBeenCalledTimes(1);
+});
+
+it("shares a single ref-counted AccessibilityInfo subscription across multiple LiquidView instances", async () => {
+  await act(async () => {
+    root.render(
+      <>
+        <LiquidView>
+          <span>One</span>
+        </LiquidView>
+        <LiquidView>
+          <span>Two</span>
+        </LiquidView>
+        <LiquidView>
+          <span>Three</span>
+        </LiquidView>
+      </>,
+    );
+    await Promise.resolve();
+  });
+
+  expect(runtime.isReduceTransparencyEnabled).toHaveBeenCalledTimes(1);
+  expect(runtime.addEventListener).toHaveBeenCalledTimes(1);
+  expect(container.querySelectorAll('[data-testid="blur"]')).toHaveLength(3);
+  expect(container.querySelectorAll('[data-testid="opaque-view"]')).toHaveLength(0);
+
+  // One event updates all mounted instances.
+  act(() => runtime.reduceTransparencyListener?.(true));
+  expect(container.querySelectorAll('[data-testid="blur"]')).toHaveLength(0);
+  expect(container.querySelectorAll('[data-testid="opaque-view"]')).toHaveLength(3);
+
+  // Unmounting some instances keeps the shared listener alive.
+  act(() =>
+    root.render(
+      <LiquidView>
+        <span>One</span>
+      </LiquidView>,
+    ),
+  );
+  expect(runtime.removeListener).not.toHaveBeenCalled();
+
+  // Toggling off still notifies the remaining instance.
+  act(() => runtime.reduceTransparencyListener?.(false));
+  expect(container.querySelectorAll('[data-testid="blur"]')).toHaveLength(1);
+  expect(container.querySelectorAll('[data-testid="opaque-view"]')).toHaveLength(0);
+
+  // Unmounting the final instance removes the listener once.
   act(() => root.unmount());
   expect(runtime.removeListener).toHaveBeenCalledTimes(1);
 });

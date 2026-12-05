@@ -23,7 +23,7 @@ export default function SessionSheetRoute() {
   const headerHeight = useNativeHeaderHeight();
   if (!project || !sessionId) return <Redirect href="/" />;
   return (
-    <SessionFrame nativeHeaderHeight={headerHeight}>
+    <SessionFrame nativeHeaderHeight={headerHeight} keyboardGestureArea={true}>
       <ProjectScreen project={project} sessionId={sessionId} sheet title={title} />
     </SessionFrame>
   );
