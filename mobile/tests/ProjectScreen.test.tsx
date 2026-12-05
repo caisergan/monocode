@@ -104,6 +104,7 @@ const desktop = vi.hoisted(() => ({
   liveSpeed: null as LiveSpeedInfo | null,
   busy: false,
   cardMounts: 0,
+  telemetryMounts: 0,
   monoId: "first",
   watched: null as string | null,
   headerTarget: undefined as unknown,
@@ -343,8 +344,9 @@ vi.mock("@/features/changes/ChangesView", () => ({
 }));
 vi.mock("@/features/models/FloatingTelemetryPill", () => ({
   FloatingTelemetryPill: (props: FloatingTelemetryPillProps) => {
+    const [mount] = useState(() => ++desktop.telemetryMounts);
     desktop.lastTelemetry = props;
-    return <div data-telemetry-pill />;
+    return <div data-telemetry-pill data-mount={mount} />;
   },
 }));
 vi.mock("@/features/sessions/ComposerLedge", () => ({
@@ -777,6 +779,7 @@ describe("new session composer workspace", () => {
     desktop.liveSpeed = null;
     desktop.busy = false;
     desktop.cardMounts = 0;
+    desktop.telemetryMounts = 0;
     desktop.monoId = "first";
     container = document.createElement("div");
     root = createRoot(container);
@@ -1362,6 +1365,58 @@ describe("new session composer workspace", () => {
     render("sess-reset");
     expect(desktop.lastSessionScreen?.telemetryVisible).toBe(false);
     expect(desktop.lastSessionScreen?.hasTelemetry).toBe(false);
+  });
+
+  it("keys FloatingTelemetryPill by project.id and preserves telemetryVisible across in-place project switches", () => {
+    const chatsProject: Project = {
+      id: "~",
+      name: "Chats",
+      path: "~",
+      machine: "desktop",
+      branch: "",
+      color: "#4c9ef5",
+      isChats: true,
+      additions: 0,
+      deletions: 0,
+    };
+
+    render();
+    expect(desktop.telemetryMounts).toBe(1);
+    expect(
+      container.querySelector("[data-telemetry-pill]")?.getAttribute("data-mount"),
+    ).toBe("1");
+
+    // Pill reports visible on the initial project.
+    act(() => desktop.lastTelemetry?.onVisibleChange?.(true));
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(true);
+
+    // Switching projects in place remounts FloatingTelemetryPill via key={project.id}
+    // without blindly clobbering telemetryVisible to false.
+    act(() =>
+      root.render(<ProjectScreen project={chatsProject} sessionId={undefined} />),
+    );
+    expect(desktop.telemetryMounts).toBe(2);
+    expect(
+      container.querySelector("[data-telemetry-pill]")?.getAttribute("data-mount"),
+    ).toBe("2");
+    expect(desktop.lastTelemetry?.projectId).toBe("~");
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(true);
+
+    // If the new project's pill reports hidden, telemetryVisible updates to false.
+    act(() => desktop.lastTelemetry?.onVisibleChange?.(false));
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(false);
+
+    // Switching back remounts again and allows visibility to return to true.
+    render();
+    expect(desktop.telemetryMounts).toBe(3);
+    act(() => desktop.lastTelemetry?.onVisibleChange?.(true));
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(true);
+
+    // Entering a session still resets telemetryVisible to false and unmounts the pill.
+    render("sess-1");
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(false);
+    expect(desktop.lastSessionScreen?.hasTelemetry).toBe(false);
+    expect(container.querySelector("[data-telemetry-pill]")).toBeNull();
   });
 
   it("replaces phone drawer button with Obsidian project status chip and disables drawer swipe when iPad sidebar is expanded", () => {

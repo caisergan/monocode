@@ -1,5 +1,12 @@
 import * as Haptics from "expo-haptics";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Pressable,
   StyleSheet,
@@ -440,23 +447,23 @@ export function FloatingTelemetryPill({
 
   const activeSlide = carouselSlides[activeSlideIndex];
   const carouselCount = carouselSlides.length;
+  const firstBlocked = blockedItems?.[0];
 
-  // Report dynamic pill visibility so host layouts (e.g. SessionScreen) never
-  // reserve empty bottom clearance when the pill is hidden or returns null.
-  const hasBlocked = Boolean(blockedItems?.length);
-  const isVisible =
-    !hidden && (offline || hasBlocked || carouselSlides.length > 0);
+  // Report dynamic pill visibility synchronously before paint so host layouts
+  // (e.g. SessionScreen) never reserve empty bottom clearance or flash an overlap.
+  const canRender = offline || Boolean(firstBlocked) || activeSlide != null;
+  const isVisible = !hidden && canRender;
   const onVisibleChangeRef = useRef(onVisibleChange);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onVisibleChangeRef.current = onVisibleChange;
   }, [onVisibleChange]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onVisibleChangeRef.current?.(isVisible);
-  }, [isVisible]);
+  }, [isVisible, projectId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     return () => {
       onVisibleChangeRef.current?.(false);
     };
@@ -583,10 +590,9 @@ export function FloatingTelemetryPill({
   }));
 
   const sig = signalColors(colors, scheme);
-  const firstBlocked = blockedItems?.[0];
 
   // Graceful hide when no offline banner, no blocked triage, and no active/usage slides exist.
-  if (!offline && !firstBlocked && carouselSlides.length === 0) {
+  if (!canRender) {
     return null;
   }
 

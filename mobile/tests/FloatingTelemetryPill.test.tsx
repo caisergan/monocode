@@ -1,4 +1,4 @@
-import { act, type ReactNode } from "react";
+import { act, StrictMode, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { SharedValue } from "react-native-reanimated";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -820,5 +820,114 @@ describe("FloatingTelemetryPill (Layer 4)", () => {
     expect(
       container.querySelector('button[aria-label="Next telemetry provider"]'),
     ).toBeNull();
+  });
+
+  it("re-fires onVisibleChange(true) when projectId changes across warm usageCache hits or persistent blockedItems", async () => {
+    const onVisibleChange = vi.fn();
+    mocks.command.mockResolvedValue({
+      accounts: {
+        default: {
+          status: { tone: "ready", label: "Ready", detail: null },
+          updatedAt: 1,
+          stale: false,
+          meters: [
+            {
+              title: "5h",
+              usedPercent: 12,
+              percent: 12,
+              label: "12% used",
+              reset: "Resets in 5h",
+            },
+          ],
+        },
+      },
+    });
+
+    // Warm the cache for proj-a and proj-b.
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-a"
+          activeProvider="codex"
+          providers={["codex"]}
+          onVisibleChange={onVisibleChange}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(onVisibleChange).toHaveBeenLastCalledWith(true);
+
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-b"
+          activeProvider="codex"
+          providers={["codex"]}
+          onVisibleChange={onVisibleChange}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(onVisibleChange).toHaveBeenLastCalledWith(true);
+
+    // Switch back to proj-a with a warm cache hit (isVisible stays true -> true) without remounting.
+    onVisibleChange.mockClear();
+    await act(async () => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-a"
+          activeProvider="codex"
+          providers={["codex"]}
+          onVisibleChange={onVisibleChange}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(onVisibleChange).toHaveBeenCalledWith(true);
+    expect(container.textContent).toContain("Codex");
+
+    // Also re-fires when blockedItems persist across a projectId switch with usage bar disabled.
+    const blocked: BlockedTelemetryItem[] = [
+      { id: "b1", name: "builder-agent", kind: "approval" },
+    ];
+    act(() => {
+      setShowUsageBar(false);
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-a"
+          blockedItems={blocked}
+          onVisibleChange={onVisibleChange}
+        />,
+      );
+    });
+    onVisibleChange.mockClear();
+    act(() => {
+      root.render(
+        <FloatingTelemetryPill
+          projectId="proj-b"
+          blockedItems={blocked}
+          onVisibleChange={onVisibleChange}
+        />,
+      );
+    });
+    expect(onVisibleChange).toHaveBeenCalledWith(true);
+    expect(container.textContent).toContain("1 Needs You · builder-agent · Review ↗");
+  });
+
+  it("settles on onVisibleChange(true) under React StrictMode double-effects", () => {
+    const onVisibleChange = vi.fn();
+    act(() => {
+      root.render(
+        <StrictMode>
+          <FloatingTelemetryPill
+            projectId="proj-strict"
+            activeProvider="codex"
+            slides={SAMPLE_SLIDES}
+            onVisibleChange={onVisibleChange}
+          />
+        </StrictMode>,
+      );
+    });
+    expect(onVisibleChange).toHaveBeenLastCalledWith(true);
   });
 });

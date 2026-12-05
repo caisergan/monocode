@@ -390,7 +390,7 @@ export function ProjectScreen({
     setActiveLedge(initialOpenAgents ? "agents" : "none");
     setBusyReviewAction(null);
     setSwitcherOpen(false);
-    setTelemetryVisible(false);
+    if (sessionId) setTelemetryVisible(false);
   } else {
     if (shownInitialOpenAgents !== initialOpenAgents) {
       setShownInitialOpenAgents(initialOpenAgents);
@@ -1048,6 +1048,7 @@ export function ProjectScreen({
       telemetry={
         sessionId ? undefined : (
           <FloatingTelemetryPill
+            key={project.id}
             projectId={project.id}
             activeProvider={harness}
             providers={usageCapableHarnesses}
