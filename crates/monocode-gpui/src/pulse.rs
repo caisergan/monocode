@@ -142,6 +142,12 @@ pub(crate) fn running(cx: &App) -> bool {
     cx.try_global::<Clock>().is_some_and(|clock| clock.running)
 }
 
+#[cfg(test)]
+pub(crate) fn leased(view: EntityId, cx: &App) -> bool {
+    cx.try_global::<Clock>()
+        .is_some_and(|clock| clock.leases.contains_key(&view))
+}
+
 /// Waits for the clock's next tick, or returns at once while no loop runs.
 /// Work that would otherwise draw a frame of its own, such as a streamed
 /// reply's updates, lands in the loops' frame instead.

@@ -744,7 +744,7 @@ export function SessionFrame({
           {!covered && Boolean(chrome?.composer) ? (
             <GradualBlur
               edge="bottom"
-              height={composerHeight + composerBottom + FADE}
+              height={composerHeight + composerGrowth + composerBottom + FADE}
               color={colors.background}
             />
           ) : null}

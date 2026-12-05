@@ -20,9 +20,9 @@ import type {
   SessionReview,
 } from "@/features/workspace/types";
 import { Icon } from "@/ui/Icon";
+import { LiquidView } from "@/ui/LiquidView";
 import {
   contentAlpha,
-  radii,
   TABULAR_NUMS,
   themedStyles,
   useColors,
@@ -52,6 +52,12 @@ const DONE_LINGER_MS = 2000;
 const WIDE_BREAKPOINT_WIDTH = 400;
 const EMPTY_REQUESTS: readonly AgentRequest[] = [];
 const EMPTY_FILES: readonly ChangedFile[] = [];
+
+/** Frosted Obsidian / Alabaster glass tint that attenuates scrolling transcript text behind the ledge. */
+const LEDGE_TINT = {
+  dark: "rgba(12, 13, 18, 0.84)",
+  light: "rgba(246, 247, 249, 0.88)",
+} as const;
 
 const agentChipKey = (agent: AgentEntry) =>
   agent.sessionId ?? `name:${agent.name}`;
@@ -94,10 +100,14 @@ export type ComposerLedgeProps = {
   onOpenChangedFile?: (file: ChangedFile) => void;
   /** Opens floating AgentsPanelModal from any SubagentDock chip or +N overflow. */
   onOpenAgents?: (agent?: AgentEntry) => void;
+  /** Hides the duplicate right-side ContextMeterPill when Composer renders it directly, while still hosting ContextMeterPopover when activeLedge === "context". */
+  hideContextTrigger?: boolean;
+  /** Opens an individual subagent's chat sheet when tapping a SubagentChip with a sessionId. */
+  onOpenAgentSheet?: (agent: AgentEntry) => void;
 };
 
 /**
- * Single 34pt horizontal Composer Ledge Trigger Row hosting MonoCode Native's
+ * Single 36pt frosted horizontal Composer Ledge Trigger Row hosting MonoCode Native's
  * 3 balanced session instruments:
  *   1. Left:   ChangesShelfPill (hidden while busy or when no changed files)
  *   2. Center: SubagentDock chips (2 chips <400pt / 3 chips >=400pt + `+N`, 1Hz clocks, 2s Done linger)
@@ -124,11 +134,15 @@ export function ComposerLedge({
   onUndoAllChanges,
   onOpenChangedFile,
   onOpenAgents,
+  hideContextTrigger = false,
+  onOpenAgentSheet,
 }: ComposerLedgeProps) {
   const colors = useColors();
   const scheme = useScheme();
   const styles = useStyles();
   const { width } = useWindowDimensions();
+  const ledgeTint = LEDGE_TINT[scheme];
+  const ledgeShadowOpacity = scheme === "dark" ? 0.34 : 0.1;
 
   const [internalLedge, setInternalLedge] = useState<ActiveLedge>("none");
   const isControlled = controlledLedge !== undefined;
@@ -385,24 +399,23 @@ export function ComposerLedge({
 
     return (
       <View style={styles.coexistWrap}>
-        <Pressable
-          accessibilityRole="button"
+        <LiquidView
+          borderRadius={18}
+          tintColor={ledgeTint}
           accessibilityLabel={`${summary}. Open agents panel`}
           onPress={() => {
-            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
             setActiveLedge("agents");
             onOpenAgents?.();
           }}
-          style={({ pressed }) => [
+          style={[styles.ledgeShadow, { shadowOpacity: ledgeShadowOpacity }]}
+          innerStyle={[
             styles.coexistStrip,
             {
-              backgroundColor: colors.inkFill03,
               borderColor:
                 blockedCount > 0
-                  ? withAlpha(colors.caution, 0.34)
-                  : contentAlpha(scheme, 0.10),
+                  ? withAlpha(colors.caution, 0.38)
+                  : contentAlpha(scheme, 0.12),
             },
-            pressed && styles.pressed,
           ]}
         >
           <Icon
@@ -424,14 +437,34 @@ export function ComposerLedge({
             <Text maxFontSizeMultiplier={1.35} style={styles.coexistCta}>Agents</Text>
             <Icon name="chevronUp" size={13} color={colors.muted} />
           </View>
-        </Pressable>
+        </LiquidView>
       </View>
     );
   }
 
-  // Hide completely when none of the 3 instruments has data (empty session / older host).
-  if (!hasChanges && !hasAgents && !hasContext) {
+  const showContextTrigger = hasContext && !hideContextTrigger;
+  const hasVisibleTrigger = hasChanges || hasAgents || showContextTrigger;
+  const changesOpen = effectiveLedge === "changes" && hasChanges;
+  const contextOpen = effectiveLedge === "context" && hasContext;
+
+  // Hide completely when no trigger is visible and the context popover is closed.
+  if (!hasVisibleTrigger && !contextOpen) {
     return null;
+  }
+
+  // When Composer renders the context trigger and no other ledge triggers are present,
+  // host ContextMeterPopover directly without rendering an empty frosted ledgeRow bar.
+  if (!hasVisibleTrigger && contextOpen) {
+    return (
+      <ContextMeterPopover
+        open={contextOpen}
+        contextUsage={contextUsage}
+        cacheHit={cacheHit}
+        harness={harness}
+        busy={busy}
+        onDismiss={() => setActiveLedge("none")}
+      />
+    );
   }
 
   const maxChips = width < WIDE_BREAKPOINT_WIDTH ? 2 : 3;
@@ -440,9 +473,6 @@ export function ComposerLedge({
   const overflowHasBlocked = visibleAgents
     .slice(maxChips)
     .some((agent) => agentNeedsYou(agent));
-
-  const changesOpen = effectiveLedge === "changes" && hasChanges;
-  const contextOpen = effectiveLedge === "context" && hasContext;
 
   const toggleChanges = () => {
     setActiveLedge(changesOpen ? "none" : "changes");
@@ -456,6 +486,16 @@ export function ComposerLedge({
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setActiveLedge("agents");
     onOpenAgents?.(agent);
+  };
+
+  const handleAgentChipPress = (agent: AgentEntry) => {
+    if (onOpenAgentSheet && agent.sessionId) {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      setActiveLedge("none");
+      onOpenAgentSheet(agent);
+      return;
+    }
+    openAgents(agent);
   };
 
   return (
@@ -484,14 +524,14 @@ export function ComposerLedge({
         onDismiss={() => setActiveLedge("none")}
       />
 
-      {/* Single calm 34pt horizontal Ledge Trigger Row */}
-      <View
-        style={[
+      {/* Single frosted 36pt horizontal Ledge Trigger Row */}
+      <LiquidView
+        borderRadius={18}
+        tintColor={ledgeTint}
+        style={[styles.ledgeShadow, { shadowOpacity: ledgeShadowOpacity }]}
+        innerStyle={[
           styles.ledgeRow,
-          {
-            backgroundColor: colors.inkFill03,
-            borderTopColor: contentAlpha(scheme, 0.08),
-          },
+          { borderColor: contentAlpha(scheme, 0.12) },
         ]}
       >
         {/* Slot 1 (Left): ChangesShelfPill */}
@@ -512,7 +552,8 @@ export function ComposerLedge({
               key={agentChipKey(agent)}
               agent={agent}
               nowMs={nowMs}
-              onPress={() => openAgents(agent)}
+              opensSheet={Boolean(onOpenAgentSheet && agent.sessionId)}
+              onPress={() => handleAgentChipPress(agent)}
             />
           ))}
           {overflowCount > 0 ? (
@@ -525,11 +566,11 @@ export function ComposerLedge({
                 styles.overflowChip,
                 {
                   backgroundColor: overflowHasBlocked
-                    ? withAlpha(colors.caution, 0.14)
-                    : contentAlpha(scheme, 0.06),
+                    ? withAlpha(colors.caution, scheme === "dark" ? 0.16 : 0.14)
+                    : contentAlpha(scheme, 0.08),
                   borderColor: overflowHasBlocked
-                    ? withAlpha(colors.caution, 0.34)
-                    : contentAlpha(scheme, 0.10),
+                    ? withAlpha(colors.caution, 0.38)
+                    : contentAlpha(scheme, 0.12),
                 },
                 pressed && styles.pressed,
               ]}
@@ -548,7 +589,7 @@ export function ComposerLedge({
         </View>
 
         {/* Slot 3 (Right): Single ContextMeterPill across the entire app */}
-        {hasContext ? (
+        {showContextTrigger ? (
           <ContextMeterPill
             contextUsage={contextUsage}
             cacheHit={cacheHit}
@@ -558,7 +599,7 @@ export function ComposerLedge({
             onPress={toggleContext}
           />
         ) : null}
-      </View>
+      </LiquidView>
     </View>
   );
 }
@@ -566,10 +607,12 @@ export function ComposerLedge({
 function SubagentChip({
   agent,
   nowMs,
+  opensSheet,
   onPress,
 }: {
   agent: AgentEntry;
   nowMs: number;
+  opensSheet: boolean;
   onPress: () => void;
 }) {
   const colors = useColors();
@@ -602,26 +645,26 @@ function SubagentChip({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Agent ${agent.name}, ${stateA11y}. Open agents panel`}
+      accessibilityLabel={`Agent ${agent.name}, ${stateA11y}. ${opensSheet ? "Open agent chat" : "Open agents panel"}`}
       hitSlop={8}
       onPress={onPress}
       style={({ pressed }) => [
         styles.agentChip,
         {
           backgroundColor: isBlocked
-            ? withAlpha(colors.caution, 0.12)
+            ? withAlpha(colors.caution, scheme === "dark" ? 0.16 : 0.14)
             : isFailed
-              ? withAlpha(colors.signalCrimson, 0.12)
+              ? withAlpha(colors.signalCrimson, scheme === "dark" ? 0.16 : 0.14)
               : isRunning || isQueued
                 ? colors.orchFill
-                : contentAlpha(scheme, 0.06),
+                : contentAlpha(scheme, 0.07),
           borderColor: isBlocked
-            ? withAlpha(colors.caution, 0.34)
+            ? withAlpha(colors.caution, 0.38)
             : isFailed
-              ? withAlpha(colors.signalCrimson, 0.34)
+              ? withAlpha(colors.signalCrimson, 0.38)
               : isRunning || isQueued
                 ? colors.orchBorder
-                : contentAlpha(scheme, 0.10),
+                : contentAlpha(scheme, 0.12),
         },
         pressed && styles.pressed,
       ]}
@@ -635,7 +678,7 @@ function SubagentChip({
             : isFailed
               ? colors.signalCrimson
               : isDone
-                ? contentAlpha(scheme, 0.45)
+                ? contentAlpha(scheme, 0.55)
                 : colors.orchFg
         }
       />
@@ -644,7 +687,7 @@ function SubagentChip({
         maxFontSizeMultiplier={1.35}
         style={[
           styles.agentName,
-          isDone && { color: contentAlpha(scheme, 0.55) },
+          isDone && { color: contentAlpha(scheme, 0.65) },
         ]}
         numberOfLines={1}
       >
@@ -668,7 +711,7 @@ function SubagentChip({
           !
         </Text>
       ) : isDone ? (
-        <Icon name="check" size={11} color={contentAlpha(scheme, 0.45)} />
+        <Icon name="check" size={11} color={contentAlpha(scheme, 0.55)} />
       ) : isRunning ? (
         elapsedLabel ? (
           <Text maxFontSizeMultiplier={1.35} style={styles.elapsedClock}>
@@ -686,18 +729,23 @@ function SubagentChip({
 
 const useStyles = themedStyles((colors) => ({
   root: {
-    marginHorizontal: 12,
-    marginBottom: 4,
+    marginHorizontal: 14,
+    marginBottom: 6,
+  },
+  ledgeShadow: {
+    borderRadius: 18,
+    shadowColor: "#000",
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 6,
   },
   ledgeRow: {
-    height: 34,
-    paddingHorizontal: 6,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopLeftRadius: radii.ledge,
-    borderTopRightRadius: radii.ledge,
-    borderCurve: "continuous",
+    height: 36,
+    paddingHorizontal: 5,
+    borderWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "flex-start",
     gap: 6,
   },
   centerSlot: {
@@ -711,8 +759,8 @@ const useStyles = themedStyles((colors) => ({
     height: 28,
     maxWidth: 136,
     flexShrink: 1,
-    paddingHorizontal: 7,
-    borderRadius: radii.chip,
+    paddingHorizontal: 8,
+    borderRadius: 14,
     borderCurve: "continuous",
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
@@ -755,8 +803,8 @@ const useStyles = themedStyles((colors) => ({
   },
   overflowChip: {
     height: 28,
-    paddingHorizontal: 7,
-    borderRadius: radii.chip,
+    paddingHorizontal: 8,
+    borderRadius: 14,
     borderCurve: "continuous",
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
@@ -770,17 +818,16 @@ const useStyles = themedStyles((colors) => ({
     ...TABULAR_NUMS,
   },
   coexistWrap: {
-    marginHorizontal: 12,
+    marginHorizontal: 14,
     marginBottom: 6,
   },
   coexistStrip: {
     height: 36,
     paddingHorizontal: 12,
-    borderRadius: 18,
-    borderCurve: "continuous",
     borderWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "flex-start",
     gap: 8,
   },
   coexistText: {

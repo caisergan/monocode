@@ -1,11 +1,26 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   agentsRoute,
   notificationRoute,
   projectForRoute,
   sessionRoute,
+  sessionSheetRoute,
 } from "@/features/workspace/routing";
 import { CHATS_PROJECT_ID, isChatsProject } from "@/features/workspace/types";
+import { isModalRoute } from "@/ui/SceneFade";
+
+vi.mock("expo-router", () => ({
+  useGlobalSearchParams: () => ({}),
+  usePathname: () => "/",
+}));
+
+vi.mock("react-native-reanimated", () => ({
+  Easing: {
+    inOut: (fn: unknown) => fn,
+    cubic: (t: number) => t,
+  },
+  useAnimatedStyle: (fn: () => object) => fn(),
+}));
 
 describe("desktop project routes", () => {
   it.each([
@@ -50,6 +65,44 @@ describe("desktop project routes", () => {
       pathname: "/project/[projectId]/session/[sessionId]",
       params: { projectId: "p1", sessionId: "lead-1", openAgents: "1" },
     });
+    expect(sessionSheetRoute("p1", "s1")).toEqual({
+      pathname: "/session",
+      params: { projectId: "p1", sessionId: "s1" },
+    });
+    expect(
+      sessionSheetRoute("p1", "agent-1", {
+        leadId: "lead-1",
+        title: "builder",
+      }),
+    ).toEqual({
+      pathname: "/session",
+      params: {
+        projectId: "p1",
+        sessionId: "agent-1",
+        leadId: "lead-1",
+        title: "builder",
+      },
+    });
+    expect(
+      sessionSheetRoute("p1", "agent-2", { leadId: "lead-1" }),
+    ).toEqual({
+      pathname: "/session",
+      params: {
+        projectId: "p1",
+        sessionId: "agent-2",
+        leadId: "lead-1",
+      },
+    });
+    expect(
+      sessionSheetRoute("p1", "s2", { title: "Mono run" }),
+    ).toEqual({
+      pathname: "/session",
+      params: {
+        projectId: "p1",
+        sessionId: "s2",
+        title: "Mono run",
+      },
+    });
     expect(
       notificationRoute({
         projectId: "p1",
@@ -81,5 +134,12 @@ describe("desktop project routes", () => {
     expect(isChatsProject({ id: "a" })).toBe(false);
     expect(isChatsProject(null)).toBe(false);
     expect(isChatsProject(undefined)).toBe(false);
+  });
+
+  it("recognizes /session modal sheet routes in SceneFade isModalRoute", () => {
+    expect(isModalRoute("/session")).toBe(true);
+    expect(isModalRoute("/session/child")).toBe(true);
+    expect(isModalRoute("/project/p1")).toBe(false);
+    expect(isModalRoute("/project/p1/session/s1")).toBe(false);
   });
 });

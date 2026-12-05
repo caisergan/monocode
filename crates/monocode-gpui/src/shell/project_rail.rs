@@ -760,7 +760,11 @@ impl Shell {
                         "Switch project, {}",
                         self.project_label(&self.workspace.project)
                     ),
-                    self.project_mark(&self.workspace.project, 16.),
+                    self.project_mark_active(
+                        &self.workspace.project,
+                        16.,
+                        self.project_is_busy(&self.workspace.project, cx),
+                    ),
                 )
             },
             |(name, mark)| (format!("Switch project, current mono {name}"), mark),
@@ -1220,10 +1224,11 @@ impl Shell {
             .cloned();
         let appearance = self.appearance(&path);
         let seed = workspace::project_name(&path);
+        let busy = self.project_is_busy(&path, cx);
         let mark = if appearance.logo.is_some() {
             self.project_mark(&path, 16.)
         } else {
-            crate::project_settings::project_icon(&appearance, &seed, 12.)
+            crate::project_settings::project_icon_active(&appearance, &seed, 12., busy)
         };
         let row = div()
             .id(("rail-project", ix))
@@ -2196,5 +2201,250 @@ mod tests {
                 assert!(shell.sessions.contains_key(&active));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn classic_project_rail_and_compact_picker_animate_for_busy_projects_and_stop_when_done(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::shell::bind_keys);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (window, _, _) = super::super::tests::window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(1500.), px(900.)));
+
+        let (projects_frame, project_b_session, project_a_session, remote_id) = window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.classic_layout = true;
+                shell.workspace.project_rail_open = true;
+                shell.workspace.sidebar_visible = true;
+                shell.workspace.sidebar_activity_visible = false;
+                shell.workspace.preferences.monos = false;
+                shell.workspace.project = "/rail/a".into();
+                shell.workspace.projects = vec![
+                    "/rail/a".into(),
+                    "/rail/b".into(),
+                    "remote://env-1/repo".into(),
+                ];
+
+                let b = locked(&shell.store)
+                    .unwrap()
+                    .create("claude", "/rail/b")
+                    .unwrap();
+                let b_id = b.id;
+                shell.add(b, cx);
+                shell.session_worktrees
+                    .insert(b_id, Some("/rail/b-worktrees/feat".into()));
+                shell.sessions[&b_id].update(cx, |s, _| {
+                    s.settings.worktree_cwd = Some("/rail/b-worktrees/feat".into());
+                });
+
+                let a = locked(&shell.store)
+                    .unwrap()
+                    .create("claude", "/rail/a")
+                    .unwrap();
+                let a_id = a.id;
+                shell.add(a, cx);
+
+                let remote_id = 990_001;
+                shell.session_summaries.insert(
+                    remote_id,
+                    monocode_core::store::Session {
+                        id: remote_id,
+                        title: "Remote job".into(),
+                        provider: "claude".into(),
+                        cwd: "remote://env-1/repo".into(),
+                        provider_id: None,
+                        has_messages: true,
+                        updated_at: 0,
+                        archived: false,
+                        pinned: false,
+                        work_item: None,
+                    },
+                );
+                shell.order.push(remote_id);
+
+                shell.invalidate_chrome(cx);
+                cx.notify();
+                (shell.projects_frame.entity_id(), b_id, a_id, remote_id)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::leased(projects_frame, cx),
+                "idle Classic project rail must not lease pulse"
+            );
+        });
+
+        // 1) Busy worktree session in /rail/b invalidates projects_frame and animates /rail/b's row mascot.
+        let before_rail_renders = window
+            .read_with(visual, |shell, cx| shell.projects_frame.read(cx).renders)
+            .unwrap();
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&project_b_session].update(cx, |s, cx| {
+                    s.busy = true;
+                    cx.emit(SessionChanged);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let after_rail_renders = window
+            .read_with(visual, |shell, cx| shell.projects_frame.read(cx).renders)
+            .unwrap();
+        assert!(
+            after_rail_renders > before_rail_renders,
+            "session start must invalidate projects_frame in Classic layout"
+        );
+        visual.update(|_, cx| {
+            assert!(
+                crate::pulse::leased(projects_frame, cx),
+                "busy worktree session must animate its parent row in ProjectRail"
+            );
+        });
+
+        // Blocking on approval halts the rail mascot.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&project_b_session].update(cx, |s, cx| {
+                    let _ = s.test_wait_for_approval(
+                        monocode_core::agent::Approval {
+                            id: "rail-approve".into(),
+                            title: "Approve".into(),
+                            detail: String::new(),
+                            can_remember: false,
+                            remembers: Vec::new(),
+                        },
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::leased(projects_frame, cx),
+                "approval-blocked session must stop ProjectRail mascot animation"
+            );
+        });
+
+        // Clear /rail/b session, then verify unloaded remote_marks animate and invalidate projects_frame.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&project_b_session].update(cx, |s, cx| {
+                    s.test_end_turn(cx);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        visual.run_until_parked();
+
+        let before_remote = window
+            .read_with(visual, |shell, cx| shell.projects_frame.read(cx).renders)
+            .unwrap();
+        window
+            .update(visual, |shell, _, cx| {
+                assert!(shell.update_remote_mark(remote_id, true, false, false, cx));
+                shell.notify_activity_chrome(cx);
+                assert!(shell.project_is_busy("remote://env-1/repo", cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let after_remote = window
+            .read_with(visual, |shell, cx| shell.projects_frame.read(cx).renders)
+            .unwrap();
+        assert!(
+            after_remote > before_remote,
+            "remote working mark must invalidate projects_frame in Classic layout"
+        );
+        visual.update(|_, cx| {
+            assert!(
+                crate::pulse::leased(projects_frame, cx),
+                "busy remote project row in ProjectRail must animate its mascot"
+            );
+        });
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.update_remote_mark(remote_id, false, false, false, cx);
+                shell.notify_activity_chrome(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.update(|_, cx| assert!(!crate::pulse::leased(projects_frame, cx)));
+
+        // 2) Compact rail's current-project picker animates for busy active project and has vertical hop clearance.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.project_rail_open = false;
+                shell.workspace.sidebar_visible = false;
+                shell.workspace.project = "/rail/a".into();
+                shell.invalidate_chrome(cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let picker = visual.debug_bounds("rail-current-project").unwrap();
+        assert!(
+            picker.size.height >= px(18.),
+            "compact rail picker ({:?}) must leave vertical room for the -1px mascot hop",
+            picker.size
+        );
+        visual.update(|_, cx| assert!(!crate::pulse::leased(projects_frame, cx)));
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&project_a_session].update(cx, |s, cx| {
+                    s.busy = true;
+                    cx.emit(SessionChanged);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            assert!(
+                crate::pulse::leased(projects_frame, cx),
+                "compact rail current-project picker must animate when active project is busy"
+            );
+        });
+
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&project_a_session].update(cx, |s, cx| {
+                    s.busy = false;
+                    cx.emit(SessionChanged);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::leased(projects_frame, cx),
+                "compact rail picker must stop animating once the turn finishes"
+            );
+        });
     }
 }

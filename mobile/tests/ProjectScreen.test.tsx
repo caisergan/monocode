@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { shownDiff } from "@/features/changes/shownDiffs";
 import type { FloatingTelemetryPillProps } from "@/features/models/FloatingTelemetryPill";
 import type { ComposerLedgeProps } from "@/features/sessions/ComposerLedge";
+import type { StartingSessionPreview } from "@/features/sessions/EmptySession";
 import { ProjectScreen } from "@/features/workspace/ProjectScreen";
 import MonoScreen from "@/app/mono/[monoId]";
 import type { ModelCatalog, ModelPick, RuntimeMode } from "@/features/models/types";
@@ -32,8 +33,13 @@ const desktop = vi.hoisted(() => ({
   undoReviewAll: vi.fn(async () => {}),
   reloadChanges: vi.fn(),
   push: vi.fn(),
+  replace: vi.fn(),
+  back: vi.fn(),
+  navigate: vi.fn(),
   alert: vi.fn(),
   setView: vi.fn(),
+  openAfterStarting: false,
+  reducedMotion: false,
   useProjectChanges: vi.fn(),
   useProjectWorktrees: vi.fn(),
   useProjectPages: vi.fn(),
@@ -55,12 +61,22 @@ const desktop = vi.hoisted(() => ({
     title?: string;
     subtitle?: string;
     diffTotals?: { additions: number; deletions: number } | null;
+    onClose?: () => void;
   } | null,
   lastToolbar: null as {
     hideChanges?: boolean;
     additions?: number;
     deletions?: number;
     diffSummary?: string;
+    childAgent?: {
+      name: string;
+      leadTitle: string;
+      onBackToLead: () => void;
+    };
+  } | null,
+  lastSwitcher: null as {
+    onBackToLead?: () => void;
+    onSelectSibling?: (sessionId: string) => void;
   } | null,
   lastSwitch: null as {
     isChats?: boolean;
@@ -80,7 +96,10 @@ const desktop = vi.hoisted(() => ({
     files?: ChangedFile[];
     harness?: string;
   } | null,
-  lastEmptySession: null as { inView?: boolean } | null,
+  lastEmptySession: null as {
+    inView?: boolean;
+    starting?: StartingSessionPreview | null;
+  } | null,
   lastSessionsPage: null as { active?: boolean; isChats?: boolean; worktree?: unknown } | null,
   lastTelemetry: null as FloatingTelemetryPillProps | null,
   lastTelemetryPaused: null as boolean | null,
@@ -88,10 +107,15 @@ const desktop = vi.hoisted(() => ({
   lastTranscript: null as { liveSpeed?: LiveSpeedInfo | null } | null,
   lastQuickTray: null as { visible?: boolean; onClose?: () => void } | null,
   lastComposer: null as {
+    onSend?: (text: string, attachments: { uri: string }[]) => Promise<void>;
     onModelLongPress?: () => void;
     accessLabel?: string;
     onAccessPress?: () => void;
     fullAccess?: boolean;
+    contextUsage?: ContextUsage | null;
+    cacheHit?: CacheHitInfo | null;
+    contextOpen?: boolean;
+    onContextPress?: () => void;
   } | null,
   headerTitleTarget: undefined as unknown,
   pairing: null as { desktop: { name: string; fingerprint: string } } | null,
@@ -106,6 +130,7 @@ const desktop = vi.hoisted(() => ({
   liveSpeed: null as LiveSpeedInfo | null,
   busy: false,
   cardMounts: 0,
+  telemetryMounts: 0,
   monoId: "first",
   watched: null as string | null,
   headerTarget: undefined as unknown,
@@ -244,6 +269,7 @@ vi.mock("react-native-reanimated", () => ({
   Easing: { out: () => {}, cubic: () => {} },
   useAnimatedStyle: () => ({}),
   useDerivedValue: (read: () => unknown) => ({ get: read }),
+  useReducedMotion: () => desktop.reducedMotion,
   useSharedValue: (initial: unknown) =>
     useState(() => {
       let value = initial;
@@ -258,7 +284,12 @@ vi.mock("react-native-reanimated", () => ({
 }));
 vi.mock("react-native-worklets", () => ({ scheduleOnRN: vi.fn() }));
 vi.mock("expo-router", () => ({
-  router: { push: desktop.push },
+  router: {
+    push: desktop.push,
+    replace: desktop.replace,
+    back: desktop.back,
+    navigate: desktop.navigate,
+  },
   Redirect: () => null,
   useLocalSearchParams: () => ({ monoId: desktop.monoId }),
   Stack: {
@@ -345,9 +376,10 @@ vi.mock("@/features/changes/ChangesView", () => ({
 }));
 vi.mock("@/features/models/FloatingTelemetryPill", () => ({
   FloatingTelemetryPill: (props: FloatingTelemetryPillProps) => {
+    const [mount] = useState(() => ++desktop.telemetryMounts);
     desktop.lastTelemetry = props;
     desktop.lastTelemetryPaused = use(AnimationsPaused);
-    return <div data-telemetry-pill />;
+    return <div data-telemetry-pill data-mount={mount} />;
   },
 }));
 vi.mock("@/features/sessions/ComposerLedge", () => ({
@@ -373,7 +405,7 @@ vi.mock("@/features/models/QuickModelTray", () => ({
   },
 }));
 vi.mock("@/features/settings/newSessions", () => ({
-  useOpenSessionAfterStarting: () => [false],
+  useOpenSessionAfterStarting: () => [desktop.openAfterStarting],
 }));
 vi.mock("@/features/sessions/Composer", () => ({
   Composer: ({
@@ -386,6 +418,10 @@ vi.mock("@/features/sessions/Composer", () => ({
     accessLabel,
     onAccessPress,
     fullAccess,
+    contextUsage,
+    cacheHit,
+    contextOpen,
+    onContextPress,
   }: {
     workspace?: ReactNode;
     context?: string;
@@ -396,12 +432,21 @@ vi.mock("@/features/sessions/Composer", () => ({
     accessLabel?: string;
     onAccessPress?: () => void;
     fullAccess?: boolean;
+    contextUsage?: ContextUsage | null;
+    cacheHit?: CacheHitInfo | null;
+    contextOpen?: boolean;
+    onContextPress?: () => void;
   }) => {
     desktop.lastComposer = {
+      onSend: onSend as (text: string, attachments: { uri: string }[]) => Promise<void>,
       onModelLongPress,
       accessLabel,
       onAccessPress,
       fullAccess,
+      contextUsage,
+      cacheHit,
+      contextOpen,
+      onContextPress,
     };
     return (
       <section
@@ -417,7 +462,10 @@ vi.mock("@/features/sessions/Composer", () => ({
   },
 }));
 vi.mock("@/features/sessions/EmptySession", () => ({
-  EmptySession: (props: { inView?: boolean }) => {
+  EmptySession: (props: {
+    inView?: boolean;
+    starting?: StartingSessionPreview | null;
+  }) => {
     desktop.lastEmptySession = props;
     return null;
   },
@@ -440,7 +488,13 @@ vi.mock("@/features/sessions/AgentsDock", () => ({
   AgentsDock: () => null,
 }));
 vi.mock("@/features/sessions/SiblingSwitcherMenu", () => ({
-  SiblingSwitcherMenu: () => null,
+  SiblingSwitcherMenu: (props: {
+    onBackToLead?: () => void;
+    onSelectSibling?: (sessionId: string) => void;
+  }) => {
+    desktop.lastSwitcher = props;
+    return null;
+  },
 }));
 vi.mock("@/features/sessions/NativeTranscript", () => ({
   NativeTranscript: () => null,
@@ -492,6 +546,7 @@ vi.mock("@/features/sessions/SessionToolbar", () => ({
     title?: string;
     subtitle?: string;
     diffTotals?: { additions: number; deletions: number } | null;
+    onClose?: () => void;
   }) => {
     desktop.lastTitle = props;
     return null;
@@ -501,6 +556,11 @@ vi.mock("@/features/sessions/SessionToolbar", () => ({
     additions?: number;
     deletions?: number;
     diffSummary?: string;
+    childAgent?: {
+      name: string;
+      leadTitle: string;
+      onBackToLead: () => void;
+    };
   }) => {
     desktop.lastToolbar = props;
     return null;
@@ -560,6 +620,9 @@ vi.mock("@/features/workspace/WorkspaceProvider", () => ({
   useWorkspace: () => ({
     sessions: desktop.sessions,
     agentSessions: desktop.agentSessions,
+    findSession: (id: string) =>
+      desktop.sessions.find((entry) => entry.id === id) ??
+      desktop.agentSessions.find((entry) => entry.id === id),
     startSession: desktop.startSession,
     sendMessage: desktop.sendMessage,
     keepReviewAll: desktop.keepReviewAll,
@@ -736,8 +799,13 @@ describe("new session composer workspace", () => {
     desktop.undoReviewAll.mockReset().mockResolvedValue(undefined);
     desktop.reloadChanges.mockReset();
     desktop.push.mockReset();
+    desktop.replace.mockReset();
+    desktop.back.mockReset();
+    desktop.navigate.mockReset();
     desktop.alert.mockReset();
     desktop.setView.mockReset();
+    desktop.openAfterStarting = false;
+    desktop.reducedMotion = false;
     desktop.useProjectChanges.mockReset();
     desktop.useProjectWorktrees.mockReset();
     desktop.useProjectPages.mockReset();
@@ -758,6 +826,7 @@ describe("new session composer workspace", () => {
     desktop.headerTitleTarget = undefined;
     desktop.lastTitle = null;
     desktop.lastToolbar = null;
+    desktop.lastSwitcher = null;
     desktop.lastSwitch = null;
     desktop.lastPages = null;
     desktop.lastChangesView = null;
@@ -781,6 +850,7 @@ describe("new session composer workspace", () => {
     desktop.liveSpeed = null;
     desktop.busy = false;
     desktop.cardMounts = 0;
+    desktop.telemetryMounts = 0;
     desktop.monoId = "first";
     container = document.createElement("div");
     root = createRoot(container);
@@ -1368,6 +1438,58 @@ describe("new session composer workspace", () => {
     expect(desktop.lastSessionScreen?.hasTelemetry).toBe(false);
   });
 
+  it("keys FloatingTelemetryPill by project.id and preserves telemetryVisible across in-place project switches", () => {
+    const chatsProject: Project = {
+      id: "~",
+      name: "Chats",
+      path: "~",
+      machine: "desktop",
+      branch: "",
+      color: "#4c9ef5",
+      isChats: true,
+      additions: 0,
+      deletions: 0,
+    };
+
+    render();
+    expect(desktop.telemetryMounts).toBe(1);
+    expect(
+      container.querySelector("[data-telemetry-pill]")?.getAttribute("data-mount"),
+    ).toBe("1");
+
+    // Pill reports visible on the initial project.
+    act(() => desktop.lastTelemetry?.onVisibleChange?.(true));
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(true);
+
+    // Switching projects in place remounts FloatingTelemetryPill via key={project.id}
+    // without blindly clobbering telemetryVisible to false.
+    act(() =>
+      root.render(<ProjectScreen project={chatsProject} sessionId={undefined} />),
+    );
+    expect(desktop.telemetryMounts).toBe(2);
+    expect(
+      container.querySelector("[data-telemetry-pill]")?.getAttribute("data-mount"),
+    ).toBe("2");
+    expect(desktop.lastTelemetry?.projectId).toBe("~");
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(true);
+
+    // If the new project's pill reports hidden, telemetryVisible updates to false.
+    act(() => desktop.lastTelemetry?.onVisibleChange?.(false));
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(false);
+
+    // Switching back remounts again and allows visibility to return to true.
+    render();
+    expect(desktop.telemetryMounts).toBe(3);
+    act(() => desktop.lastTelemetry?.onVisibleChange?.(true));
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(true);
+
+    // Entering a session still resets telemetryVisible to false and unmounts the pill.
+    render("sess-1");
+    expect(desktop.lastSessionScreen?.telemetryVisible).toBe(false);
+    expect(desktop.lastSessionScreen?.hasTelemetry).toBe(false);
+    expect(container.querySelector("[data-telemetry-pill]")).toBeNull();
+  });
+
   it("replaces phone drawer button with Obsidian project status chip and disables drawer swipe when iPad sidebar is expanded", () => {
     desktop.sidebarExpanded = true;
     desktop.os = "ios";
@@ -1500,7 +1622,6 @@ describe("new session composer workspace", () => {
     act(() => root.render(<>{renderTitle()}</>));
     expect(desktop.headerTitleTarget).toBe(target);
   });
-
   it("pauses SessionsPage and FloatingTelemetryPill animations when ProjectScreen loses focus", () => {
     desktop.page = "sessions";
     desktop.focused = true;
@@ -1512,5 +1633,280 @@ describe("new session composer workspace", () => {
     render();
     expect(desktop.lastSessionsPage?.active).toBe(false);
     expect(desktop.lastTelemetryPaused).toBe(true);
+  });
+
+  it("shows optimistic starting preview on EmptySession for new sessions, worktrees, and chats, keeps it until focus returns, and clears on error", async () => {
+    vi.useFakeTimers();
+    try {
+      desktop.openAfterStarting = true;
+      let resolveStart!: (id: string) => void;
+      desktop.startSession.mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveStart = resolve;
+          }),
+      );
+
+      render();
+      expect(desktop.lastEmptySession?.starting).toBeNull();
+
+      let startPromise!: Promise<void>;
+      act(() => {
+        startPromise = desktop.lastComposer!.onSend!("Ship the fix", [
+          { uri: "file:///a.png" },
+        ]);
+      });
+
+      // Immediately previews user message + attachment count with calm status label.
+      expect(desktop.lastEmptySession?.starting).toEqual({
+        text: "Ship the fix",
+        attachmentsCount: 1,
+        label: "Starting session…",
+      });
+
+      // Resolve RPC early -> brief 180ms floor holds push so local starts never strobe.
+      await act(async () => {
+        resolveStart("sess-new");
+        await Promise.resolve();
+      });
+      expect(desktop.push).not.toHaveBeenCalled();
+
+      await act(async () => {
+        vi.advanceTimersByTime(180);
+        await startPromise;
+      });
+      expect(desktop.push).toHaveBeenCalledWith({
+        pathname: "/project/[projectId]/session/[sessionId]",
+        params: { projectId: project.id, sessionId: "sess-new" },
+      });
+
+      // Keeps starting preview visible while sliding away (focused -> false).
+      desktop.focused = false;
+      render();
+      expect(desktop.lastEmptySession?.starting).toEqual({
+        text: "Ship the fix",
+        attachmentsCount: 1,
+        label: "Starting session…",
+      });
+
+      // Clears cleanly when navigating back (focused false -> true).
+      desktop.focused = true;
+      render();
+      expect(desktop.lastEmptySession?.starting).toBeNull();
+
+      // Worktree mode uses "Creating worktree…", and errors immediately clear starting preview.
+      click("Current checkout");
+      let rejectWorktree!: (reason: Error) => void;
+      desktop.startSession.mockImplementationOnce(
+        () =>
+          new Promise<string>((_resolve, reject) => {
+            rejectWorktree = reject;
+          }),
+      );
+      let failedPromise!: Promise<void>;
+      act(() => {
+        failedPromise = desktop.lastComposer!.onSend!("Try worktree", []);
+      });
+      expect(desktop.lastEmptySession?.starting).toEqual({
+        text: "Try worktree",
+        attachmentsCount: 0,
+        label: "Creating worktree…",
+      });
+      let caughtError: unknown;
+      await act(async () => {
+        rejectWorktree(new Error("worktree failed"));
+        try {
+          await failedPromise;
+        } catch (reason) {
+          caughtError = reason;
+        }
+      });
+      expect(caughtError).toBeInstanceOf(Error);
+      expect((caughtError as Error).message).toBe("worktree failed");
+      expect(desktop.lastEmptySession?.starting).toBeNull();
+
+      // Chats project uses "Starting chat…" and reducedMotion skips the 180ms floor.
+      desktop.reducedMotion = true;
+      const chatsProject: Project = {
+        id: "~",
+        name: "Chats",
+        path: "~",
+        machine: "desktop",
+        branch: "",
+        color: "#4c9ef5",
+        isChats: true,
+        additions: 0,
+        deletions: 0,
+      };
+      act(() =>
+        root.render(<ProjectScreen project={chatsProject} sessionId={undefined} />),
+      );
+      let resolveChat!: (id: string) => void;
+      desktop.startSession.mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveChat = resolve;
+          }),
+      );
+      let chatPromise!: Promise<void>;
+      act(() => {
+        chatPromise = desktop.lastComposer!.onSend!("Quick question", []);
+      });
+      expect(desktop.lastEmptySession?.starting).toEqual({
+        text: "Quick question",
+        attachmentsCount: 0,
+        label: "Starting chat…",
+      });
+      await act(async () => {
+        resolveChat("chat-42");
+        await chatPromise;
+      });
+      expect(desktop.push).toHaveBeenLastCalledWith({
+        pathname: "/project/[projectId]/session/[sessionId]",
+        params: { projectId: "~", sessionId: "chat-42" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("dismisses back to lead and switches siblings inside the /session sheet when rendered as a child agent modal", () => {
+    desktop.sessions = [
+      {
+        id: "lead-1",
+        projectId: project.id,
+        title: "Ship billing",
+        harness: "codex",
+        model: "codex:gpt",
+        branch: "main",
+        updatedAt: 500,
+        orchestration: {
+          enabled: true,
+          live: true,
+          runningCount: 2,
+          blockedCount: 0,
+          failedCount: 0,
+          agents: [
+            {
+              sessionId: "agent-1",
+              name: "builder",
+              title: "Builder",
+              harness: "codex",
+              status: "running",
+            },
+            {
+              sessionId: "agent-2",
+              name: "verifier",
+              title: "Verifier",
+              harness: "claude",
+              status: "running",
+            },
+          ],
+        },
+      },
+    ];
+
+    act(() =>
+      root.render(
+        <ProjectScreen
+          project={project}
+          sessionId="agent-1"
+          leadId="lead-1"
+          sheet
+          title="builder"
+        />,
+      ),
+    );
+
+    // Preserves the threaded roster title immediately on frame 1 even before conversation.agentOf loads.
+    expect(desktop.lastTitle?.title).toBe("builder");
+    expect(desktop.lastToolbar?.childAgent?.name).toBe("builder");
+
+    // Returning to lead from either the toolbar menu or switcher dismisses the sheet via router.back().
+    act(() => desktop.lastToolbar?.childAgent?.onBackToLead());
+    expect(desktop.back).toHaveBeenCalledTimes(1);
+    expect(desktop.navigate).not.toHaveBeenCalled();
+    expect(desktop.push).not.toHaveBeenCalled();
+
+    act(() => desktop.lastSwitcher?.onBackToLead?.());
+    expect(desktop.back).toHaveBeenCalledTimes(2);
+
+    // Title close button also dismisses the sheet.
+    act(() => desktop.lastTitle?.onClose?.());
+    expect(desktop.back).toHaveBeenCalledTimes(3);
+
+    // Switching siblings replaces inside the /session modal sheet preserving leadId and sibling title.
+    act(() => desktop.lastSwitcher?.onSelectSibling?.("agent-2"));
+    expect(desktop.replace).toHaveBeenCalledWith({
+      pathname: "/session",
+      params: {
+        projectId: project.id,
+        sessionId: "agent-2",
+        leadId: "lead-1",
+        title: "verifier",
+      },
+    });
+  });
+
+  it("wires Composer context meter toggle (hiding duplicate ledge trigger) and opens individual ledge agent chips in /session modal sheet", () => {
+    desktop.contextUsage = { used: 320_000, window: 1_000_000 };
+    desktop.cacheHit = { latestPct: 84, sessionPct: 79, ttlSeconds: 240 };
+
+    // On a new session, Composer receives no context meter or context toggle.
+    render();
+    expect(desktop.lastComposer?.contextUsage).toBeNull();
+    expect(desktop.lastComposer?.onContextPress).toBeUndefined();
+
+    // On an active session, Composer receives contextUsage/cacheHit/onContextPress and ComposerLedge hides its duplicate trigger.
+    render("lead-9");
+    expect(desktop.lastLedge?.hideContextTrigger).toBe(true);
+    expect(desktop.lastComposer?.contextUsage).toEqual({
+      used: 320_000,
+      window: 1_000_000,
+    });
+    expect(desktop.lastComposer?.cacheHit).toEqual({
+      latestPct: 84,
+      sessionPct: 79,
+      ttlSeconds: 240,
+    });
+    expect(desktop.lastComposer?.contextOpen).toBe(false);
+    expect(desktop.lastLedge?.activeLedge).toBe("none");
+
+    act(() => desktop.lastComposer?.onContextPress?.());
+    expect(desktop.lastComposer?.contextOpen).toBe(true);
+    expect(desktop.lastLedge?.activeLedge).toBe("context");
+
+    act(() => desktop.lastComposer?.onContextPress?.());
+    expect(desktop.lastComposer?.contextOpen).toBe(false);
+    expect(desktop.lastLedge?.activeLedge).toBe("none");
+
+    // Tapping an agent chip with sessionId pushes the /session pop-up sheet with leadId and title without opening AgentsDock.
+    act(() =>
+      desktop.lastLedge?.onOpenAgentSheet?.({
+        sessionId: "worker-7",
+        name: "mobile-c",
+        title: "Fix composer",
+        harness: "antigravity",
+        status: "running",
+      }),
+    );
+    expect(desktop.push).toHaveBeenLastCalledWith({
+      pathname: "/session",
+      params: {
+        projectId: project.id,
+        sessionId: "worker-7",
+        leadId: "lead-9",
+        title: "mobile-c",
+      },
+    });
+    expect(desktop.lastLedge?.activeLedge).toBe("none");
+
+    // Blocking approval card suppresses onContextPress while active.
+    desktop.approval = {
+      requestId: 1,
+      title: "Approve tool",
+    };
+    render("lead-9");
+    expect(desktop.lastComposer?.onContextPress).toBeUndefined();
   });
 });

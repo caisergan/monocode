@@ -34,7 +34,10 @@ import type {
 const mocks = vi.hoisted(() => ({
   windowWidth: 390,
   windowHeight: 844,
+  keyboardVisible: false,
+  keyboardHeight: 0,
   reducedMotion: false,
+  scheme: "dark" as "dark" | "light",
   routerPush: vi.fn(),
   keepDiff: vi.fn((file: ChangedFile) => `diff-${file.relative}`),
   impactAsync: vi.fn(async () => {}),
@@ -98,22 +101,33 @@ vi.mock("react-native", () => {
       disabled,
       accessibilityLabel,
       accessibilityState,
+      style,
     }: {
       children?: ReactNode;
       onPress?: () => void;
       disabled?: boolean;
       accessibilityLabel?: string;
       accessibilityState?: { expanded?: boolean };
-    }) => (
-      <button
-        aria-label={accessibilityLabel}
-        aria-expanded={accessibilityState?.expanded}
-        disabled={disabled}
-        onClick={onPress}
-      >
-        {children}
-      </button>
-    ),
+      style?: unknown;
+    }) => {
+      const resolved =
+        typeof style === "function" ? style({ pressed: false }) : style;
+      const flat = Array.isArray(resolved)
+        ? Object.assign({}, ...resolved.filter(Boolean))
+        : ((resolved as Record<string, unknown> | undefined) ?? {});
+      return (
+        <button
+          aria-label={accessibilityLabel}
+          aria-expanded={accessibilityState?.expanded}
+          data-width={flat.width !== undefined ? String(flat.width) : undefined}
+          data-height={flat.height !== undefined ? String(flat.height) : undefined}
+          disabled={disabled}
+          onClick={onPress}
+        >
+          {children}
+        </button>
+      );
+    },
     StyleSheet: {
       absoluteFill: {},
       hairlineWidth: 1,
@@ -179,14 +193,34 @@ vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 44, right: 0, bottom: 34, left: 0 }),
 }));
 
+vi.mock("react-native-keyboard-controller", () => ({
+  useKeyboardState: <T,>(
+    selector?: (state: { isVisible: boolean; height: number }) => T,
+  ) => {
+    const state = {
+      isVisible: mocks.keyboardVisible,
+      height: mocks.keyboardHeight,
+    };
+    return selector ? selector(state) : state;
+  },
+}));
+
 vi.mock("react-native-worklets", () => ({
   scheduleOnRN: (fn: (...args: unknown[]) => void, ...args: unknown[]) =>
     fn(...args),
 }));
 
 vi.mock("react-native-svg", () => ({
-  default: ({ children }: { children?: ReactNode }) => (
-    <svg data-context-svg>{children}</svg>
+  default: ({
+    children,
+    width,
+  }: {
+    children?: ReactNode;
+    width?: number;
+  }) => (
+    <svg data-context-svg data-size={width !== undefined ? String(width) : undefined}>
+      {children}
+    </svg>
   ),
   Circle: ({
     stroke,
@@ -252,6 +286,56 @@ vi.mock("@/ui/Icon", () => ({
   ),
 }));
 
+vi.mock("@/ui/LiquidView", () => {
+  const flatten = (style: unknown): Record<string, unknown> =>
+    Array.isArray(style)
+      ? Object.assign({}, ...style.filter(Boolean).map(flatten))
+      : ((style as Record<string, unknown> | undefined) ?? {});
+  return {
+    LiquidView: ({
+      children,
+      tintColor,
+      borderRadius,
+      style,
+      innerStyle,
+      onPress,
+      accessibilityLabel,
+    }: {
+      children?: ReactNode;
+      tintColor?: string;
+      borderRadius?: number;
+      style?: unknown;
+      innerStyle?: unknown;
+      onPress?: () => void;
+      accessibilityLabel?: string;
+    }) => {
+      const flatOuter = flatten(style);
+      const flatInner = flatten(innerStyle);
+      const shared = {
+        "data-liquid-view": "true",
+        "data-tint": tintColor,
+        "data-radius": borderRadius !== undefined ? String(borderRadius) : undefined,
+        "data-height": flatInner.height !== undefined ? String(flatInner.height) : undefined,
+        "data-bg": flatInner.backgroundColor ? String(flatInner.backgroundColor) : undefined,
+        "data-shadow-opacity":
+          flatOuter.shadowOpacity !== undefined ? String(flatOuter.shadowOpacity) : undefined,
+      };
+      if (onPress) {
+        return (
+          <button
+            {...shared}
+            aria-label={accessibilityLabel}
+            onClick={onPress}
+          >
+            {children}
+          </button>
+        );
+      }
+      return <div {...shared}>{children}</div>;
+    },
+  };
+});
+
 vi.mock("@/ui/theme", () => {
   const colors = {
     content: "#EBEBEB",
@@ -273,7 +357,7 @@ vi.mock("@/ui/theme", () => {
   };
   return {
     useColors: () => colors,
-    useScheme: () => "dark" as const,
+    useScheme: () => mocks.scheme,
     radii: { pill: 999, card: 20, ledge: 14, row: 12, chip: 8, sheet: 28, panel: 30 },
     TABULAR_NUMS: { fontVariant: ["tabular-nums"] },
     contentAlpha: (scheme: string, alpha: number) =>
@@ -335,6 +419,7 @@ describe("ChangesShelf pure helpers & UI", () => {
     mocks.windowWidth = 390;
     mocks.windowHeight = 844;
     mocks.reducedMotion = false;
+    mocks.scheme = "dark";
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -484,6 +569,11 @@ describe("ContextMeterPill & ContextMeterPopover", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.windowWidth = 390;
+    mocks.windowHeight = 844;
+    mocks.keyboardVisible = false;
+    mocks.keyboardHeight = 0;
+    mocks.scheme = "dark";
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -649,6 +739,82 @@ describe("ContextMeterPill & ContextMeterPopover", () => {
       host.querySelector('[aria-label="Context window 29% used, prompt cache expired"]'),
     ).not.toBeNull();
   });
+
+  it("renders compact 28×28 circular iconOnly ring without percentage text while keeping accessibility, haptics, and expired dot", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-04T12:00:00Z"));
+    const onPress = vi.fn();
+    const usage: ContextUsage = { used: 420_000, window: 1_000_000 };
+
+    act(() =>
+      root.render(
+        <ContextMeterPill
+          iconOnly
+          contextUsage={usage}
+          cacheHit={{ latestPct: 90, expiresAt: Date.now() - 1000 }}
+          harness="claude"
+          busy={false}
+          open
+          onPress={onPress}
+        />,
+      ),
+    );
+
+    const btn = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Context window 42% used, prompt cache expired"]',
+    )!;
+    expect(btn).not.toBeNull();
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    expect(btn.getAttribute("data-width")).toBe("28");
+    expect(btn.getAttribute("data-height")).toBe("28");
+    expect(btn.textContent).toBe("");
+    expect(btn.querySelector("[data-context-svg]")?.getAttribute("data-size")).toBe("15");
+    expect(btn.querySelector('[data-bg="#F5A524/0.85"]')).not.toBeNull();
+
+    act(() => btn.click());
+    expect(mocks.impactAsync).toHaveBeenCalledWith("light");
+    expect(onPress).toHaveBeenCalledOnce();
+  });
+
+  it("lifts ContextMeterPopover above the open keyboard and clamps on small screens while keeping resting clearance when closed", () => {
+    const usage: ContextUsage = { used: 300_000, window: 1_000_000 };
+
+    // Keyboard closed -> resting clearance (safe-area bottom 34 + 104 = 138).
+    mocks.keyboardVisible = false;
+    mocks.keyboardHeight = 0;
+    mocks.windowHeight = 844;
+    act(() =>
+      root.render(
+        <ContextMeterPopover open contextUsage={usage} onDismiss={vi.fn()} />,
+      ),
+    );
+    expect(host.querySelector('[data-bottom="138"]')).not.toBeNull();
+
+    // Keyboard open on standard 844pt viewport (336 + 196 = 532 > 336).
+    mocks.keyboardVisible = true;
+    mocks.keyboardHeight = 336;
+    act(() =>
+      root.render(
+        <ContextMeterPopover open contextUsage={usage} onDismiss={vi.fn()} />,
+      ),
+    );
+    const openCard = host.querySelector<HTMLElement>("[data-bottom]");
+    expect(openCard).not.toBeNull();
+    expect(Number(openCard!.getAttribute("data-bottom"))).toBe(532);
+    expect(Number(openCard!.getAttribute("data-bottom"))).toBeGreaterThan(
+      mocks.keyboardHeight,
+    );
+
+    // Small 667pt viewport clamps expanded bottom at windowHeight - 220 = 447 so card never clips off-top.
+    mocks.windowHeight = 667;
+    mocks.keyboardHeight = 291;
+    act(() =>
+      root.render(
+        <ContextMeterPopover open contextUsage={usage} onDismiss={vi.fn()} />,
+      ),
+    );
+    expect(host.querySelector('[data-bottom="447"]')).not.toBeNull();
+  });
 });
 
 describe("ComposerLedge 3-item coordination, SubagentDock chips & blocking coexistence", () => {
@@ -664,6 +830,7 @@ describe("ComposerLedge 3-item coordination, SubagentDock chips & blocking coexi
     mocks.windowWidth = 390;
     mocks.windowHeight = 844;
     mocks.reducedMotion = false;
+    mocks.scheme = "dark";
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -835,5 +1002,218 @@ describe("ComposerLedge 3-item coordination, SubagentDock chips & blocking coexi
         .click(),
     );
     expect(onOpenAgents).toHaveBeenCalledOnce();
+  });
+
+  it("renders ComposerLedge trigger bar on a frosted LiquidView surface in dark and light themes without transparent inkFill03", () => {
+    const review: SessionReview = {
+      files: [makeFile("src/ComposerLedge.tsx", 9488, 0)],
+      additions: 9488,
+      deletions: 0,
+    };
+    const orch = makeOrch([
+      makeAgent("mobile-c", "running"),
+      makeAgent("mobile-t", "running"),
+    ]);
+    const contextUsage: ContextUsage = { used: 320_000, window: 1_000_000 };
+
+    mocks.scheme = "dark";
+    renderLedge({ review, orchestration: orch, contextUsage });
+
+    const darkGlass = host.querySelector<HTMLElement>('[data-liquid-view="true"]');
+    expect(darkGlass).not.toBeNull();
+    expect(darkGlass!.getAttribute("data-tint")).toBe("rgba(12, 13, 18, 0.84)");
+    expect(darkGlass!.getAttribute("data-radius")).toBe("18");
+    expect(darkGlass!.getAttribute("data-height")).toBe("36");
+    expect(darkGlass!.getAttribute("data-shadow-opacity")).toBe("0.34");
+    expect(darkGlass!.getAttribute("data-bg")).toBeNull();
+    expect(host.querySelector('[data-bg="rgba(235, 235, 235, 0.03)"]')).toBeNull();
+
+    mocks.scheme = "light";
+    renderLedge({ review, orchestration: orch, contextUsage });
+
+    const lightGlass = host.querySelector<HTMLElement>('[data-liquid-view="true"]');
+    expect(lightGlass).not.toBeNull();
+    expect(lightGlass!.getAttribute("data-tint")).toBe("rgba(246, 247, 249, 0.88)");
+    expect(lightGlass!.getAttribute("data-radius")).toBe("18");
+    expect(lightGlass!.getAttribute("data-height")).toBe("36");
+    expect(lightGlass!.getAttribute("data-shadow-opacity")).toBe("0.1");
+    expect(host.querySelector('[data-bg="rgba(235, 235, 235, 0.03)"]')).toBeNull();
+  });
+
+  it("renders blocking-card coexistStrip on a frosted LiquidView surface and preserves button accessibility and press callback", () => {
+    const onOpenAgents = vi.fn();
+    const orch = makeOrch([
+      makeAgent("mobile-c", "blocked", { waiting: "approval" }),
+      makeAgent("mobile-t", "running"),
+    ]);
+
+    mocks.scheme = "dark";
+    renderLedge({
+      orchestration: orch,
+      hasBlockingCard: true,
+      onOpenAgents,
+    });
+
+    const darkStrip = host.querySelector<HTMLButtonElement>(
+      'button[data-liquid-view="true"]',
+    );
+    expect(darkStrip).not.toBeNull();
+    expect(darkStrip!.getAttribute("data-tint")).toBe("rgba(12, 13, 18, 0.84)");
+    expect(darkStrip!.getAttribute("data-radius")).toBe("18");
+    expect(darkStrip!.getAttribute("data-height")).toBe("36");
+    expect(darkStrip!.getAttribute("data-bg")).toBeNull();
+    expect(darkStrip!.getAttribute("aria-label")).toBe(
+      "1 agent needs you · 1 working. Open agents panel",
+    );
+    expect(host.querySelector('[data-bg="rgba(235, 235, 235, 0.03)"]')).toBeNull();
+
+    act(() => darkStrip!.click());
+    expect(onOpenAgents).toHaveBeenCalledOnce();
+
+    mocks.scheme = "light";
+    renderLedge({
+      orchestration: orch,
+      hasBlockingCard: true,
+      onOpenAgents,
+    });
+
+    const lightStrip = host.querySelector<HTMLButtonElement>(
+      'button[data-liquid-view="true"]',
+    );
+    expect(lightStrip).not.toBeNull();
+    expect(lightStrip!.getAttribute("data-tint")).toBe("rgba(246, 247, 249, 0.88)");
+    expect(lightStrip!.getAttribute("data-shadow-opacity")).toBe("0.1");
+  });
+
+  it("hides duplicate ContextMeterPill when hideContextTrigger is true while still hosting ContextMeterPopover without an empty bar", () => {
+    const onActiveLedgeChange = vi.fn<(next: ActiveLedge) => void>();
+    const contextUsage: ContextUsage = { used: 292_000, window: 1_000_000 };
+    const cacheHit: CacheHitInfo = { latestPct: 88, sessionPct: 62 };
+
+    // No changes, no agents, context closed -> returns null cleanly (no empty frosted bar).
+    renderLedge({
+      contextUsage,
+      cacheHit,
+      hideContextTrigger: true,
+      activeLedge: "none",
+      onActiveLedgeChange,
+    });
+    expect(host.innerHTML).toBe("");
+
+    // No changes, no agents, activeLedge="context" -> hosts ContextMeterPopover with NO empty frosted bar or trigger pill.
+    renderLedge({
+      contextUsage,
+      cacheHit,
+      hideContextTrigger: true,
+      activeLedge: "context",
+      onActiveLedgeChange,
+    });
+    expect(host.querySelector('[data-liquid-view="true"]')).toBeNull();
+    expect(host.querySelector('[aria-label^="Context window"]')).toBeNull();
+    expect(host.textContent).toContain("292k / 1M · 29% context");
+    expect(host.textContent).toContain("88% cache hit");
+
+    act(() =>
+      host
+        .querySelector<HTMLButtonElement>('[aria-label="Dismiss context details"]')!
+        .click(),
+    );
+    expect(onActiveLedgeChange).toHaveBeenCalledWith("none");
+
+    // With changes present, frosted bar renders ChangesShelfPill only (no duplicate ContextMeterPill).
+    const review: SessionReview = {
+      files: [makeFile("src/app.ts", 20, 4)],
+      additions: 20,
+      deletions: 4,
+    };
+    renderLedge({
+      review,
+      contextUsage,
+      hideContextTrigger: true,
+      activeLedge: "context",
+      onActiveLedgeChange,
+    });
+    expect(host.querySelector('[data-liquid-view="true"]')).not.toBeNull();
+    expect(host.textContent).toContain("+20");
+    expect(host.querySelector('[aria-label^="Context window"]')).toBeNull();
+    expect(host.textContent).toContain("292k / 1M · 29% context");
+  });
+
+  it("routes SubagentChip taps with sessionId to onOpenAgentSheet while keeping overflow, sessionless queued agents, and coexistStrip on onOpenAgents", () => {
+    const onActiveLedgeChange = vi.fn<(next: ActiveLedge) => void>();
+    const onOpenAgents = vi.fn();
+    const onOpenAgentSheet = vi.fn();
+    const review: SessionReview = {
+      files: [makeFile("src/app.ts", 12, 2)],
+      additions: 12,
+      deletions: 2,
+    };
+    const runningWithSession = makeAgent("api", "running");
+    const queuedWithoutSession: AgentEntry = {
+      name: "queued-worker",
+      title: "Waiting to start",
+      harness: "claude",
+      status: "queued",
+    };
+    const overflowWorker = makeAgent("extra", "queued");
+    const orch = makeOrch([runningWithSession, queuedWithoutSession, overflowWorker]);
+
+    // Compact width (<400pt): shows 2 chips (api, queued-worker) + "+1" overflow.
+    mocks.windowWidth = 375;
+    renderLedge({
+      review,
+      orchestration: orch,
+      activeLedge: "changes",
+      onActiveLedgeChange,
+      onOpenAgents,
+      onOpenAgentSheet,
+    });
+
+    // Tapping SubagentChip with sessionId folds non-blocking ledge to "none" and calls onOpenAgentSheet.
+    const apiBtn = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Agent api, Working. Open agent chat"]',
+    )!;
+    expect(apiBtn).not.toBeNull();
+    act(() => apiBtn.click());
+    expect(mocks.impactAsync).toHaveBeenCalledWith("light");
+    expect(onActiveLedgeChange).toHaveBeenLastCalledWith("none");
+    expect(onOpenAgentSheet).toHaveBeenCalledWith(runningWithSession);
+    expect(onOpenAgents).not.toHaveBeenCalled();
+
+    // Tapping queued agent without sessionId keeps all-agents panel behavior.
+    const queuedBtn = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Agent queued-worker, Queued. Open agents panel"]',
+    )!;
+    expect(queuedBtn).not.toBeNull();
+    act(() => queuedBtn.click());
+    expect(onActiveLedgeChange).toHaveBeenLastCalledWith("agents");
+    expect(onOpenAgents).toHaveBeenCalledWith(queuedWithoutSession);
+    expect(onOpenAgentSheet).toHaveBeenCalledTimes(1);
+
+    // Tapping "+1" overflow keeps all-agents panel behavior.
+    const overflowBtn = host.querySelector<HTMLButtonElement>(
+      '[aria-label="1 more agent. Open agents panel"]',
+    )!;
+    expect(overflowBtn).not.toBeNull();
+    act(() => overflowBtn.click());
+    expect(onActiveLedgeChange).toHaveBeenLastCalledWith("agents");
+    expect(onOpenAgents).toHaveBeenLastCalledWith(undefined);
+    expect(onOpenAgentSheet).toHaveBeenCalledTimes(1);
+
+    // Blocking coexistStrip still opens all-agents panel via onOpenAgents.
+    renderLedge({
+      orchestration: orch,
+      hasBlockingCard: true,
+      onActiveLedgeChange,
+      onOpenAgents,
+      onOpenAgentSheet,
+    });
+    const coexistBtn = host.querySelector<HTMLButtonElement>(
+      'button[data-liquid-view="true"]',
+    )!;
+    act(() => coexistBtn.click());
+    expect(onActiveLedgeChange).toHaveBeenLastCalledWith("agents");
+    expect(onOpenAgents).toHaveBeenCalledTimes(3);
+    expect(onOpenAgentSheet).toHaveBeenCalledTimes(1);
   });
 });

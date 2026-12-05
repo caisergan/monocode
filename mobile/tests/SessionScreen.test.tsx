@@ -4,6 +4,10 @@ import { GlassBlurTarget } from "@/ui/LiquidView";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import {
+  FloatingTelemetryPill,
+  type TelemetryUsageSlide,
+} from "@/features/models/FloatingTelemetryPill";
+import {
   SessionFrame,
   SessionContent,
   SessionScreen,
@@ -13,9 +17,9 @@ import {
 const layout = vi.hoisted(() => ({
   OS: "ios",
   windowHeight: 1000,
+  focused: true,
   sidebarExpanded: false,
   anyUnread: false,
-  isFocused: true,
   frameRenderCount: 0,
   lastLiquidPressedScale: undefined as number | undefined,
   frameHandler: undefined as undefined | ((event: { endCoordinates: { screenY: number; height: number } }) => void),
@@ -25,8 +29,50 @@ const layout = vi.hoisted(() => ({
   },
   onTargetLayout: undefined as undefined | (() => void),
   onBelowLayout: undefined as undefined | ((event: { nativeEvent: { layout: { height: number } } }) => void),
+  onComposerLayout: undefined as undefined | ((event: { nativeEvent: { layout: { height: number } } }) => void),
 }));
-vi.mock("expo-sqlite/kv-store", () => ({ default: { getItemSync: () => null } }));
+vi.mock("expo-sqlite/kv-store", () => ({
+  default: { getItemSync: () => null, setItem: async () => {} },
+}));
+vi.mock("expo-haptics", () => ({
+  selectionAsync: vi.fn(),
+  impactAsync: vi.fn(),
+  notificationAsync: vi.fn(),
+  NotificationFeedbackType: { Warning: "warning" },
+}));
+vi.mock("react-native-gesture-handler", () => ({
+  Gesture: {
+    Pan: () => {
+      const self: Record<string, unknown> = {};
+      for (const method of [
+        "enabled",
+        "activeOffsetX",
+        "failOffsetY",
+        "onTouchesDown",
+        "onStart",
+        "onUpdate",
+        "onEnd",
+        "onFinalize",
+      ]) {
+        self[method] = () => self;
+      }
+      return self;
+    },
+  },
+  GestureDetector: ({ children }: { children?: ReactNode }) => <>{children}</>,
+}));
+vi.mock("react-native-svg", () => ({
+  default: ({ children }: { children?: ReactNode }) => <svg>{children}</svg>,
+  Circle: () => <circle />,
+}));
+vi.mock("react-native-worklets", () => ({
+  scheduleOnRN: (fn: (...args: unknown[]) => void, ...args: unknown[]) =>
+    fn(...args),
+}));
+vi.mock("@/ui/OrbitalRing", () => ({ OrbitalRing: () => null }));
+vi.mock("@/features/connection/ConnectionProvider", () => ({
+  useConnection: () => ({ pairing: null, command: vi.fn() }),
+}));
 vi.mock("expo-blur", () => ({
   BlurTargetView: forwardRef<HTMLDivElement, { children?: ReactNode; onLayout?: () => void }>(
     function MockBlurTargetView({ children, onLayout }, ref) {
@@ -45,6 +91,8 @@ vi.mock("react-native", () => {
   }) => {
     if (onLayout && Array.isArray(style) && style.some((entry) => entry?.minHeight === 22)) {
       layout.onBelowLayout = onLayout;
+    } else if (onLayout && !style) {
+      layout.onComposerLayout = onLayout;
     }
     const flatStyle = Array.isArray(style)
       ? Object.assign({}, ...style.filter(Boolean))
@@ -63,7 +111,24 @@ vi.mock("react-native", () => {
     } },
     View,
     Text: View,
-    StyleSheet: { create: (styles: unknown) => styles },
+    Pressable: ({
+      children,
+      onPress,
+      accessibilityLabel,
+    }: {
+      children?: ReactNode | ((state: { pressed: boolean }) => ReactNode);
+      onPress?: () => void;
+      accessibilityLabel?: string;
+    }) => (
+      <button onClick={onPress} aria-label={accessibilityLabel}>
+        {typeof children === "function" ? children({ pressed: false }) : children}
+      </button>
+    ),
+    StyleSheet: {
+      hairlineWidth: 1,
+      absoluteFill: {},
+      create: (styles: unknown) => styles,
+    },
     useColorScheme: () => "dark",
   };
 });
@@ -72,17 +137,23 @@ vi.mock("react-native-keyboard-controller", () => ({
     <div data-keyboard-gesture-area>{children}</div>
   ),
   useKeyboardHandler: (handler: typeof layout.keyboardHandler) => { layout.keyboardHandler = handler; },
+  useKeyboardState: () => false,
 }));
 vi.mock("react-native-reanimated", () => ({
   default: { View: ({ children }: { children?: ReactNode }) => <div>{children}</div> },
-  Easing: { out: () => {}, cubic: () => {} },
+  cancelAnimation: () => {},
+  Easing: { out: () => {}, cubic: () => {}, bezier: () => () => 0 },
+  ReduceMotion: { System: "system" },
   interpolate: () => 0,
   useAnimatedStyle: (read: () => object) => read(),
+  useReducedMotion: () => true,
   useSharedValue: (initial: number) =>
     useState(() => {
       let value = initial;
       return { get: () => value, set: (next: number) => { value = next; } };
     })[0],
+  withRepeat: <T,>(value: T) => value,
+  withSpring: (value: number) => value,
   withTiming: (value: number) => value,
 }));
 vi.mock("react-native-safe-area-context", () => ({
@@ -94,8 +165,8 @@ vi.mock("@/ui/CircleButton", () => ({
   ),
 }));
 vi.mock("@/ui/GradualBlur", () => ({
-  GradualBlur: ({ edge }: { edge: "top" | "bottom" }) => (
-    <div data-gradual-blur={edge} />
+  GradualBlur: ({ edge, height }: { edge: "top" | "bottom"; height: number }) => (
+    <div data-gradual-blur={edge} data-height={String(height)} />
   ),
 }));
 vi.mock("@/features/workspace/WorkspaceLayout", () => ({
@@ -149,7 +220,7 @@ vi.mock("@/ui/SceneFade", () => ({
 }));
 vi.mock("expo-router", () => ({
   usePathname: () => "/",
-  useIsFocused: () => layout.isFocused,
+  useIsFocused: () => layout.focused,
   useGlobalSearchParams: () => ({}),
   router: { push: () => {} },
 }));
@@ -414,7 +485,6 @@ describe("persistent session frame", () => {
       act(() => root.unmount());
     }
   });
-
   it("gates the bottom GradualBlur when covered or without a composer", () => {
     const container = document.createElement("div");
     const root = createRoot(container);
@@ -516,7 +586,7 @@ describe("persistent session frame", () => {
     const container = document.createElement("div");
     const root = createRoot(container);
     try {
-      layout.isFocused = true;
+      layout.focused = true;
       act(() =>
         root.render(
           <SessionFrame>
@@ -527,9 +597,9 @@ describe("persistent session frame", () => {
       const rendersAfterMount = layout.frameRenderCount;
 
       // Simulate losing and regaining focus so SessionScreen's useLayoutEffect re-publishes identical chrome.
-      layout.isFocused = false;
+      layout.focused = false;
       act(() => updateScreen({ title: "Chat", tick: 1 }));
-      layout.isFocused = true;
+      layout.focused = true;
       act(() => updateScreen({ title: "Chat", tick: 2 }));
       expect(layout.frameRenderCount).toBe(rendersAfterMount);
 
@@ -538,7 +608,138 @@ describe("persistent session frame", () => {
       expect(layout.frameRenderCount).toBeGreaterThan(rendersAfterMount);
       expect(container.textContent).toContain("Renamed");
     } finally {
-      layout.isFocused = true;
+      layout.focused = true;
+      act(() => root.unmount());
+    }
+  });
+
+  it("retains +44pt TELEMETRY_CLEARANCE across in-place project switches when real FloatingTelemetryPill stays visible", () => {
+    const slidesByProject: Record<string, TelemetryUsageSlide[]> = {
+      "proj-a": [
+        {
+          providerId: "codex",
+          label: "Codex",
+          percent: 94,
+          tone: "ready",
+          resetLabel: "6d left",
+        },
+      ],
+      "~": [
+        {
+          providerId: "claude",
+          label: "Claude",
+          percent: 78,
+          tone: "ready",
+          resetLabel: "4h left",
+        },
+      ],
+      "proj-empty": [],
+    };
+
+    function SwitchableProjectHost({ projectId }: { projectId: string }) {
+      const [telemetryVisible, setTelemetryVisible] = useState(false);
+      const { bottom, dockBottom, bareBottom, keyboardOffset } = useSessionLayout();
+      return (
+        <SessionScreen
+          composer={<span>Composer</span>}
+          telemetryVisible={telemetryVisible}
+          telemetry={
+            <FloatingTelemetryPill
+              key={projectId}
+              projectId={projectId}
+              activeProvider="codex"
+              slides={slidesByProject[projectId]}
+              onVisibleChange={setTelemetryVisible}
+            />
+          }
+        >
+          <output>{`${bottom}:${dockBottom}:${bareBottom}:${keyboardOffset}`}</output>
+        </SessionScreen>
+      );
+    }
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const renderProject = (projectId: string) =>
+      act(() =>
+        root.render(
+          <StrictMode>
+            <SessionFrame>
+              <SwitchableProjectHost projectId={projectId} />
+            </SessionFrame>
+          </StrictMode>,
+        ),
+      );
+
+    try {
+      // Project A mounts with visible telemetry pill -> +44pt clearance (dockBottom = 56).
+      renderProject("proj-a");
+      expect(container.textContent).toContain("Codex");
+      expect(container.querySelector("output")?.textContent).toBe("72:56:96:48");
+
+      // In-place switch to Chats (~) with warm visible pill -> retains +44pt clearance.
+      renderProject("~");
+      expect(container.textContent).toContain("Claude");
+      expect(container.querySelector("output")?.textContent).toBe("72:56:96:48");
+
+      // In-place switch to a project without slides -> drops clearance cleanly (dockBottom = 12).
+      renderProject("proj-empty");
+      expect(container.querySelector("output")?.textContent).toBe("28:12:52:4");
+
+      // In-place switch while unfocused (e.g. /projects sheet) then refocus -> restores +44pt.
+      layout.focused = false;
+      renderProject("proj-a");
+      layout.focused = true;
+      renderProject("proj-a");
+      expect(container.textContent).toContain("Codex");
+      expect(container.querySelector("output")?.textContent).toBe("72:56:96:48");
+    } finally {
+      layout.focused = true;
+      act(() => root.unmount());
+    }
+  });
+
+  it("grows the bottom GradualBlur height dynamically by composerGrowth when the composer area expands", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    layout.onComposerLayout = undefined;
+    try {
+      act(() =>
+        root.render(
+          <SessionFrame>
+            <SessionScreen composer={<span>Composer + Ledge</span>}>
+              <span>Transcript</span>
+            </SessionScreen>
+          </SessionFrame>,
+        ),
+      );
+      expect(layout.onComposerLayout).toBeDefined();
+      const bottomBlurHeight = () =>
+        Number(
+          container
+            .querySelector('[data-gradual-blur="bottom"]')
+            ?.getAttribute("data-height"),
+        );
+
+      // Resting composer measurement: 60 (composerHeight) + 0 (growth) + 12 (composerBottom) + 16 (FADE) = 88.
+      act(() =>
+        layout.onComposerLayout!({ nativeEvent: { layout: { height: 60 } } }),
+      );
+      expect(bottomBlurHeight()).toBe(88);
+
+      // Composer + ledge/card expands to 144 (+84 growth): 60 + 84 + 12 + 16 = 172.
+      act(() =>
+        layout.onComposerLayout!({ nativeEvent: { layout: { height: 144 } } }),
+      );
+      expect(bottomBlurHeight()).toBe(172);
+
+      // Collapsing back to resting height shrinks the bottom blur height cleanly.
+      act(() =>
+        layout.onComposerLayout!({ nativeEvent: { layout: { height: 60 } } }),
+      );
+      expect(bottomBlurHeight()).toBe(88);
+    } finally {
+      layout.onComposerLayout = undefined;
       act(() => root.unmount());
     }
   });

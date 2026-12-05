@@ -12,6 +12,7 @@ import { Composer } from "@/features/sessions/Composer";
 
 const runtime = vi.hoisted(() => ({
   os: "android",
+  windowWidth: 390,
   offline: false,
   noun: "desktop" as "desktop" | "machine",
   values: [] as { get: () => unknown; set: (value: unknown) => void }[],
@@ -39,6 +40,7 @@ vi.mock("react-native", () => {
         return runtime.os;
       },
     },
+    useWindowDimensions: () => ({ width: runtime.windowWidth, height: 844 }),
     View,
     ScrollView: ({
       children,
@@ -54,6 +56,9 @@ vi.mock("react-native", () => {
       </div>
     ),
     Text: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+    ActivityIndicator: ({ color }: { color?: string }) => (
+      <span data-testid="activity-indicator" data-color={color} />
+    ),
     Image: () => null,
     Alert: { alert: vi.fn() },
     StyleSheet: { absoluteFill: {}, hairlineWidth: 1 },
@@ -70,6 +75,7 @@ vi.mock("react-native", () => {
       onLongPress,
       accessibilityLabel,
       accessibilityHint,
+      accessibilityState,
       disabled,
       hitSlop,
     }: {
@@ -78,11 +84,13 @@ vi.mock("react-native", () => {
       onLongPress?: () => void;
       accessibilityLabel?: string;
       accessibilityHint?: string;
+      accessibilityState?: { expanded?: boolean; disabled?: boolean; selected?: boolean };
       disabled?: boolean;
       hitSlop?: unknown;
     }) => (
       <button
         aria-label={accessibilityLabel}
+        aria-expanded={accessibilityState?.expanded}
         data-hint={accessibilityHint}
         data-hitslop={hitSlop ? JSON.stringify(hitSlop) : undefined}
         onClick={onPress}
@@ -130,14 +138,23 @@ vi.mock("react-native-reanimated", () => {
       View: ({
         children,
         style,
+        pointerEvents,
       }: {
         children?: ReactNode;
         style: object | object[];
+        pointerEvents?: string;
       }) => {
         const styles = (Array.isArray(style) ? style : [style]).map((item) =>
           typeof item === "function" ? item() : item,
         );
-        return <div style={Object.assign({}, ...styles)}>{children}</div>;
+        return (
+          <div
+            data-pointer-events={pointerEvents}
+            style={Object.assign({}, ...styles)}
+          >
+            {children}
+          </div>
+        );
       },
     },
     Easing: { out: () => null, cubic: null },
@@ -197,6 +214,23 @@ vi.mock("expo-router", () => ({
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ bottom: 24 }),
 }));
+vi.mock("react-native-keyboard-controller", () => ({
+  useKeyboardState: () => 0,
+}));
+vi.mock("react-native-svg", () => ({
+  default: ({
+    children,
+    width,
+  }: {
+    children?: ReactNode;
+    width?: number;
+  }) => (
+    <svg data-context-svg data-size={width !== undefined ? String(width) : undefined}>
+      {children}
+    </svg>
+  ),
+  Circle: ({ stroke }: { stroke?: string }) => <circle data-stroke={stroke} />,
+}));
 vi.mock("@/features/connection/ConnectionNotice", () => ({
   useOffline: () => runtime.offline,
   PulsingDot: () => <i data-testid="pulsing-dot" />,
@@ -253,11 +287,13 @@ vi.mock("@/ui/theme", () => {
     surfaceRaised: "#1A1C22",
     accent: "#F4F5F7",
     caution: "#F5A524",
+    signalCrimson: "#FF5454",
     thermalUltra: "#B78BFA",
     orchFg: "rgba(246, 207, 255, 0.92)",
     orchFill: "rgba(246, 207, 255, 0.11)",
     orchBorder: "rgba(246, 207, 255, 0.28)",
     inkFill03: "rgba(235, 235, 235, 0.03)",
+    inkFill04: "rgba(235, 235, 235, 0.04)",
     inkFill06: "rgba(235, 235, 235, 0.06)",
     inkFill10: "rgba(235, 235, 235, 0.10)",
     inkFill20: "rgba(235, 235, 235, 0.20)",
@@ -272,6 +308,7 @@ vi.mock("@/ui/theme", () => {
     useColors: () => colors,
     useScheme: () => "dark",
     radii: { pill: 999, card: 20, ledge: 14, row: 12, chip: 8, sheet: 28, panel: 30 },
+    TABULAR_NUMS: { fontVariant: ["tabular-nums"] },
     contentAlpha: (scheme: string, alpha: number) =>
       scheme === "dark" ? `rgba(235, 235, 235, ${alpha})` : `rgba(14, 16, 21, ${alpha})`,
     withAlpha: (hex: string, alpha: number) => `${hex}/${alpha}`,
@@ -320,6 +357,7 @@ beforeEach(() => {
     globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
   ).IS_REACT_ACT_ENVIRONMENT = true;
   runtime.os = "android";
+  runtime.windowWidth = 390;
   runtime.offline = false;
   runtime.noun = "desktop";
   runtime.values = [];
@@ -747,4 +785,257 @@ it("renders expanded top collapse chevron, optional slash trigger, access lock p
   const shareIcon = container.querySelector('[data-icon="share"]');
   expect(shareIcon).not.toBeNull();
   expect(shareIcon!.getAttribute("data-color")).toBe("rgba(246, 207, 255, 0.92)");
+});
+
+it("renders secondary selector controls in a dedicated scrollable strip separate from modelPill and blocks pointerEvents while collapsed on both iOS and Android", () => {
+  const props = {
+    busy: false,
+    onSlashPress: vi.fn(),
+    accessLabel: "Supervised",
+    onAccessPress: vi.fn(),
+    mode: "orchestrator" as const,
+    onModeChange: vi.fn(),
+  };
+
+  for (const os of ["ios", "android"] as const) {
+    runtime.os = os;
+    render(true, props);
+
+    const modelContainer = button("Model: GPT").parentElement!;
+    const slashBtn = button("Slash commands");
+    const accessBtn = button("Access: Supervised");
+    const modeBtn = button("Composer mode: Orchestrator");
+
+    // Model pill owns the primary bottom center band without secondary controls.
+    expect(modelContainer.contains(slashBtn)).toBe(false);
+    expect(modelContainer.contains(accessBtn)).toBe(false);
+    expect(modelContainer.contains(modeBtn)).toBe(false);
+
+    // Secondary controls live inside their own horizontal ScrollView strip.
+    const stripScroll = slashBtn.closest<HTMLElement>("[data-scroll]")!;
+    expect(stripScroll).not.toBeNull();
+    expect(stripScroll.contains(accessBtn)).toBe(true);
+    expect(stripScroll.contains(modeBtn)).toBe(true);
+    expect(stripScroll.contains(button("Model: GPT"))).toBe(false);
+
+    const stripOuter = stripScroll.parentElement!;
+    // Collapsed: blocks touches on both iOS and Android so LiveSessions above isn't shadowed.
+    expect(stripOuter.style.pointerEvents).toBe("none");
+
+    // Expanding permits touches on the secondary strip controls.
+    const input = container.querySelector("textarea")!;
+    act(() => input.focus());
+    render(true, props);
+    expect(stripOuter.style.pointerEvents).toBe("box-none");
+
+    // During dictation, the secondary strip blocks touches again.
+    runtime.values[2].set(0.5);
+    render(true, props);
+    expect(stripOuter.style.pointerEvents).toBe("none");
+    runtime.values[2].set(0);
+
+    // Blurring folds back and blocks touches again.
+    act(() => input.blur());
+    render(true, props);
+    expect(stripOuter.style.pointerEvents).toBe("none");
+  }
+});
+
+it("shows a calm disabled Sending button while onSend is in flight and restores Dictate once settled", async () => {
+  let finishSend!: () => void;
+  send.mockReturnValueOnce(new Promise<void>((resolve) => (finishSend = resolve)));
+
+  render(true, { busy: false });
+  expect(button("Dictate")).toBeTruthy();
+
+  type("Start a new session");
+  expect(button("Send")).toBeTruthy();
+
+  await act(async () => button("Send").click());
+  expect(send).toHaveBeenCalledWith("Start a new session", []);
+
+  // While onSend is pending, trailing action stays on disabled Sending instead of flashing Dictate.
+  expect(button("Dictate")).toBeNull();
+  const sendingBtn = button("Sending");
+  expect(sendingBtn).toBeTruthy();
+  expect(sendingBtn.disabled).toBe(true);
+  expect(sendingBtn.querySelector('[data-testid="activity-indicator"]')).not.toBeNull();
+
+  await act(async () => finishSend());
+  expect(button("Sending")).toBeNull();
+  expect(button("Dictate")).toBeTruthy();
+});
+
+it("renders collapsed iconOnly context ring and expanded controls-strip pill, respects pointerEvents, and omits when absent or compact", () => {
+  const onContextPress = vi.fn();
+  const contextUsage = { used: 420_000, window: 1_000_000 };
+
+  // Baseline without contextUsage renders no context buttons and measures baseline input right inset.
+  render(true, { busy: false });
+  expect(container.querySelector('[aria-label^="Context window"]')).toBeNull();
+  const baseInputRight = Number.parseFloat(
+    container.querySelector("textarea")!.parentElement!.style.right,
+  );
+
+  // With contextUsage + onContextPress: both collapsed iconOnly ring and expanded 42% pill render.
+  render(true, {
+    busy: false,
+    contextUsage,
+    contextOpen: true,
+    onContextPress,
+  });
+
+  const contextButtons = [
+    ...container.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Context window 42% used"]',
+    ),
+  ];
+  expect(contextButtons).toHaveLength(2);
+
+  const collapsedRingBtn = contextButtons.find((btn) => !btn.closest("[data-scroll]"))!;
+  const expandedPillBtn = contextButtons.find((btn) => !!btn.closest("[data-scroll]"))!;
+  expect(collapsedRingBtn).toBeTruthy();
+  expect(expandedPillBtn).toBeTruthy();
+
+  // Collapsed ring is icon-only (15pt SVG ring, no % text); expanded pill shows "42%" (14pt SVG ring).
+  expect(collapsedRingBtn.textContent).toBe("");
+  expect(collapsedRingBtn.querySelector("[data-context-svg]")?.getAttribute("data-size")).toBe("15");
+  expect(expandedPillBtn.textContent).toBe("42%");
+  expect(expandedPillBtn.querySelector("[data-context-svg]")?.getAttribute("data-size")).toBe("14");
+  expect(collapsedRingBtn.getAttribute("aria-expanded")).toBe("true");
+  expect(expandedPillBtn.getAttribute("aria-expanded")).toBe("true");
+
+  // Collapsed input reserves extra 32pt (28pt ring + 4pt gap) so placeholder never collides with the ring.
+  const inputWithContextRight = Number.parseFloat(
+    container.querySelector("textarea")!.parentElement!.style.right,
+  );
+  expect(inputWithContextRight).toBe(baseInputRight + 32);
+
+  // Collapsed state: iconOnly ring accepts touches on Android; expanded strip blocks touches.
+  const stripOuter = expandedPillBtn.closest<HTMLElement>("[data-scroll]")!.parentElement!;
+  expect(collapsedRingBtn.parentElement!.style.pointerEvents).toBe("box-none");
+  expect(stripOuter.style.pointerEvents).toBe("none");
+
+  act(() => collapsedRingBtn.click());
+  expect(onContextPress).toHaveBeenCalledTimes(1);
+
+  // Expanded state: iconOnly ring blocks touches; expanded strip accepts touches.
+  const input = container.querySelector("textarea")!;
+  act(() => input.focus());
+  render(true, {
+    busy: false,
+    contextUsage,
+    contextOpen: false,
+    onContextPress,
+  });
+  const expandedButtons = [
+    ...container.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Context window 42% used"]',
+    ),
+  ];
+  const collapsedAfterFocus = expandedButtons.find((btn) => !btn.closest("[data-scroll]"))!;
+  const expandedAfterFocus = expandedButtons.find((btn) => !!btn.closest("[data-scroll]"))!;
+  expect(collapsedAfterFocus.parentElement!.style.pointerEvents).toBe("none");
+  expect(
+    expandedAfterFocus.closest<HTMLElement>("[data-scroll]")!.parentElement!.style.pointerEvents,
+  ).toBe("box-none");
+
+  act(() => expandedAfterFocus.click());
+  expect(onContextPress).toHaveBeenCalledTimes(2);
+
+  // Absent when contextUsage is null or compact is true.
+  render(true, { busy: false, contextUsage: null, onContextPress });
+  expect(container.querySelector('[aria-label^="Context window"]')).toBeNull();
+
+  render(true, { busy: false, contextUsage, onContextPress, compact: true });
+  expect(container.querySelector('[aria-label^="Context window"]')).toBeNull();
+});
+
+it("keeps >=110pt TextInput width and concise non-clipping placeholders on 375pt phones when model and context ring coexist", () => {
+  const onContextPress = vi.fn();
+  const contextUsage = { used: 250_000, window: 1_000_000 };
+  runtime.windowWidth = 375;
+
+  render(true, { busy: false, contextUsage, onContextPress });
+  const outer = container.firstElementChild as HTMLElement;
+  const inputSlot = container.querySelector("textarea")!.parentElement!;
+  const marginHorizontal = Number.parseFloat(outer.style.marginLeft || outer.style.margin || "0");
+  const left = Number.parseFloat(inputSlot.style.left);
+  const right = Number.parseFloat(inputSlot.style.right);
+  const availableInputWidth = runtime.windowWidth - marginHorizontal * 2 - left - right;
+  expect(availableInputWidth).toBeGreaterThanOrEqual(110);
+  expect(container.querySelector("textarea")!.placeholder).toBe("Ask…");
+
+  render(true, { busy: true, canSteer: true, contextUsage, onContextPress });
+  expect(container.querySelector("textarea")!.placeholder).toBe("Follow up…");
+
+  render(true, { busy: true, canSteer: false, contextUsage, onContextPress });
+  expect(container.querySelector("textarea")!.placeholder).toBe("Queue…");
+
+  // Wider phones (>= 410pt) keep the full placeholders.
+  runtime.windowWidth = 430;
+  render(true, { busy: false, contextUsage, onContextPress });
+  expect(container.querySelector("textarea")!.placeholder).toBe("Ask, build…");
+
+  render(true, { busy: true, canSteer: true, contextUsage, onContextPress });
+  expect(container.querySelector("textarea")!.placeholder).toBe("Send a follow-up…");
+
+  render(true, { busy: true, canSteer: false, contextUsage, onContextPress });
+  expect(container.querySelector("textarea")!.placeholder).toBe("Queue a follow-up…");
+});
+
+it("disables the resting context ring when blocked on both iOS and Android and aligns controlsRow cleanly below the expanded input", () => {
+  const onContextPress = vi.fn();
+  const contextUsage = { used: 420_000, window: 1_000_000 };
+  const notice = { text: "Turn failed", dismiss: vi.fn() };
+
+  for (const os of ["ios", "android"] as const) {
+    runtime.os = os;
+    onContextPress.mockClear();
+
+    render(true, {
+      busy: false,
+      contextUsage,
+      onContextPress,
+      notice,
+    });
+    const collapsedRing = [
+      ...container.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Context window 42% used"]',
+      ),
+    ].find((btn) => !btn.closest("[data-scroll]"))!;
+    expect(collapsedRing).toBeTruthy();
+    expect(collapsedRing.disabled).toBe(true);
+    expect(collapsedRing.parentElement!.getAttribute("data-pointer-events")).toBe("none");
+    act(() => collapsedRing.click());
+    expect(onContextPress).not.toHaveBeenCalled();
+  }
+
+  // Expanded controlsRow sits at bottom: 50 (top 84), matching expanded inputStyle bottom: 84 with minHeight 100% content centering.
+  render(true, {
+    busy: false,
+    contextUsage,
+    onContextPress,
+    notice: null,
+  });
+  const input = container.querySelector("textarea")!;
+  act(() => input.focus());
+  render(true, {
+    busy: false,
+    contextUsage,
+    onContextPress,
+    notice: null,
+  });
+  const expandedRing = [
+    ...container.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Context window 42% used"]',
+    ),
+  ].find((btn) => !!btn.closest("[data-scroll]"))!;
+  const stripScroll = expandedRing.closest<HTMLElement>("[data-scroll]")!;
+  const stripOuter = stripScroll.parentElement!;
+  const stripContent = stripScroll.firstElementChild as HTMLElement;
+  expect(stripOuter.style.bottom).toBe("50px");
+  expect(stripOuter.style.height).toBe("34px");
+  expect(stripContent.style.minHeight).toBe("100%");
+  expect(container.querySelector("textarea")!.parentElement!.style.bottom).toBe("84px");
 });

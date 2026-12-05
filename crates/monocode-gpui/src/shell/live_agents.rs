@@ -870,7 +870,7 @@ impl Shell {
                     // The card only matters while someone is looking at the app.
                     let result = this.update(cx, |this, cx| {
                         if crate::pulse::app_active(cx) {
-                            this.notify_sidebar(cx);
+                            this.notify_activity_chrome(cx);
                         }
                     });
                     if result.is_err() {
@@ -995,7 +995,7 @@ impl Shell {
                         this.activity_resize =
                             Some((event.position.y, this.workspace.activity_dock_height));
                     }
-                    this.notify_sidebar(cx);
+                    this.notify_activity_chrome(cx);
                 }),
             )
             .into_any()
@@ -1088,7 +1088,7 @@ impl Shell {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.activity_tab != ActivityTab::Working {
                                     this.activity_tab = ActivityTab::Working;
-                                    this.notify_sidebar(cx);
+                                    this.notify_activity_chrome(cx);
                                 }
                             })),
                     )
@@ -1159,7 +1159,7 @@ impl Shell {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.activity_tab != ActivityTab::Done {
                                     this.activity_tab = ActivityTab::Done;
-                                    this.notify_sidebar(cx);
+                                    this.notify_activity_chrome(cx);
                                 }
                             })),
                     ),
@@ -1476,7 +1476,7 @@ impl Shell {
                     if !this.activity_collapsed_working_leads.remove(&id) {
                         this.activity_collapsed_working_leads.insert(id);
                     }
-                    this.notify_sidebar(cx);
+                    this.notify_activity_chrome(cx);
                 }))
         });
 
@@ -1516,7 +1516,11 @@ impl Shell {
                         div()
                             .debug_selector(move || format!("live-agent-title-mark-{id}"))
                             .flex_shrink_0()
-                            .child(self.project_mark(&lead.cwd, TITLE_ICON_SIZE)),
+                            .child(self.project_mark_active(
+                                &lead.cwd,
+                                TITLE_ICON_SIZE,
+                                !show_approval_line,
+                            )),
                     )
                     .child(
                         div()
@@ -1873,7 +1877,7 @@ impl Shell {
                                         }
                                     }
                                     this.invalidate_chrome(cx);
-                                    this.notify_sidebar(cx);
+                                    this.notify_activity_chrome(cx);
                                 })),
                         )
                         .child(div().w_px().h(px(12.)).bg(content(0.08)))
@@ -1899,7 +1903,7 @@ impl Shell {
                                 this.workspace.recent_done.clear();
                                 this.workspace.done_cleared_at = monocode_core::time::now_ms();
                                 this.save_state(cx);
-                                this.notify_sidebar(cx);
+                                this.notify_activity_chrome(cx);
                             })),
                     ),
             )
@@ -1995,7 +1999,7 @@ impl Shell {
                     if !this.activity_expanded_done_leads.remove(&id) {
                         this.activity_expanded_done_leads.insert(id);
                     }
-                    this.notify_sidebar(cx);
+                    this.notify_activity_chrome(cx);
                 }))
         });
 
@@ -2507,7 +2511,11 @@ impl Shell {
                         div()
                             .debug_selector(move || format!("live-agent-title-mark-{id}"))
                             .flex_shrink_0()
-                            .child(self.project_mark(&agent.cwd, TITLE_ICON_SIZE)),
+                            .child(self.project_mark_active(
+                                &agent.cwd,
+                                TITLE_ICON_SIZE,
+                                !agent.needs_approval,
+                            )),
                     )
                     .child(
                         div()
@@ -3568,5 +3576,225 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn working_cards_animate_mascots_while_approval_and_done_stay_static(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (window, _, _) = super::super::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let now = monocode_core::time::now_ms();
+
+        // Create a direct session and an orchestrator lead in another project so
+        // the current project's sidebar/tabs render no unrelated working spinners.
+        let (sidebar_frame, direct_id, lead_id, sub_id) = window
+            .update(visual, |shell, _, cx| {
+                shell.workspace.projects.push("/work/other".into());
+                let direct = locked(&shell.store)
+                    .unwrap()
+                    .create("claude", "/work/other")
+                    .unwrap();
+                let direct_id = direct.id;
+                shell.add(direct, cx);
+                let lead = locked(&shell.store)
+                    .unwrap()
+                    .create("claude", "/work/other")
+                    .unwrap();
+                let lead_id = lead.id;
+                shell.add(lead, cx);
+                let sub = locked(&shell.store)
+                    .unwrap()
+                    .create("codex", "/work/other")
+                    .unwrap();
+                let sub_id = sub.id;
+                shell.add(sub, cx);
+                shell.workspace.project_appearance.insert(
+                    "/work/other".into(),
+                    monocode_core::project_appearance::ProjectAppearance {
+                        mascot: Some("invader".into()),
+                        ..Default::default()
+                    },
+                );
+                shell.invalidate_chrome(cx);
+                (shell.sidebar_frame.entity_id(), direct_id, lead_id, sub_id)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let mark_quad_top = |sel: &'static str, visual: &mut gpui::VisualTestContext| -> Option<f32> {
+            let bounds = visual.debug_bounds(sel)?;
+            window
+                .update(visual, |_, window, _| {
+                    let scale = window.scale_factor();
+                    let left = bounds.left().as_f32() * scale - 2.;
+                    let right = bounds.right().as_f32() * scale + 2.;
+                    let top = bounds.top().as_f32() * scale - 4.;
+                    let bottom = bounds.bottom().as_f32() * scale + 2.;
+                    window
+                        .painted_quads()
+                        .iter()
+                        .filter(|q| {
+                            q.bounds.left().0 >= left
+                                && q.bounds.right().0 <= right
+                                && q.bounds.top().0 >= top
+                                && q.bounds.bottom().0 <= bottom
+                        })
+                        .map(|q| q.bounds.top().0)
+                        .reduce(f32::min)
+                })
+                .unwrap()
+        };
+
+        // 1) Working direct card: 12x12 layout bounds, leases pulse, hops -1px on half-beat.
+        set_busy(window, direct_id, true, visual);
+        visual.refresh().unwrap();
+        let direct_sel = selector(format!("live-agent-title-mark-{direct_id}"));
+        assert_eq!(
+            visual.debug_bounds(direct_sel).unwrap().size,
+            gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
+            "working direct card mascot preserves 12x12 bounds"
+        );
+        visual.update(|_, cx| assert!(crate::pulse::leased(sidebar_frame, cx)));
+        let rest_top = mark_quad_top(direct_sel, visual).expect("working direct mascot paints");
+        visual
+            .executor()
+            .advance_clock(crate::project_settings::MASCOT_BEAT / 2);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let talk_top = mark_quad_top(direct_sel, visual).expect("working direct mascot hops");
+        assert!(
+            (rest_top - talk_top).abs() >= 0.5,
+            "working direct mascot shifts vertically on TALK frame (rest={rest_top}, talk={talk_top})"
+        );
+
+        // 2) Approval-blocked direct card holds still and releases sidebar pulse lease.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&direct_id].update(cx, |session, cx| {
+                    let _ = session.test_wait_for_approval(
+                        monocode_core::agent::Approval {
+                            id: "approve-1".into(),
+                            title: "Run test".into(),
+                            detail: String::new(),
+                            can_remember: false,
+                            remembers: Vec::new(),
+                        },
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::leased(sidebar_frame, cx),
+                "approval-blocked direct card must not keep sidebar pulse leased"
+            );
+        });
+
+        // Finish direct session -> moves to Done; Done cards stay static.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.sessions[&direct_id].update(cx, |session, cx| {
+                    session.summary.has_messages = true;
+                    session.summary.updated_at = now;
+                    session.test_end_turn(cx);
+                });
+                shell.workspace.sidebar_done_open = true;
+                shell.activity_tab = super::ActivityTab::Done;
+                shell.invalidate_chrome(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let done_sel = selector(format!("done-agent-title-mark-{direct_id}"));
+        assert_eq!(
+            visual.debug_bounds(done_sel).unwrap().size,
+            gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE))
+        );
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::leased(sidebar_frame, cx),
+                "Done tab card mascots must remain static"
+            );
+        });
+
+        // 3) Working orchestrator card animates while active and pauses when approval-blocked.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.activity_tab = super::ActivityTab::Working;
+                shell.orchestration_summaries.insert(
+                    lead_id,
+                    Summary {
+                        live: true,
+                        tasks: vec![SummaryTask {
+                            session: Some(sub_id),
+                            name: "worker".into(),
+                            title: "Worker".into(),
+                            provider: "codex".into(),
+                            model: None,
+                            status: "running".into(),
+                            outcome: None,
+                        }],
+                    },
+                );
+                shell.sessions[&lead_id].update(cx, |session, cx| {
+                    session.busy = true;
+                    cx.emit(SessionChanged);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let lead_sel = selector(format!("live-agent-title-mark-{lead_id}"));
+        assert_eq!(
+            visual.debug_bounds(lead_sel).unwrap().size,
+            gpui::size(px(super::TITLE_ICON_SIZE), px(super::TITLE_ICON_SIZE)),
+            "working orchestrator card mascot preserves 12x12 bounds"
+        );
+        visual.update(|_, cx| assert!(crate::pulse::leased(sidebar_frame, cx)));
+
+        // Blocking the orchestrator lead (and its sub-agent) on approval stops its mascot animation.
+        window
+            .update(visual, |shell, _, cx| {
+                if let Some(summary) = shell.orchestration_summaries.get_mut(&lead_id) {
+                    summary.tasks[0].status = "blocked".into();
+                }
+                shell.sessions[&lead_id].update(cx, |session, cx| {
+                    let _ = session.test_wait_for_approval(
+                        monocode_core::agent::Approval {
+                            id: "lead-approve".into(),
+                            title: "Approve lead".into(),
+                            detail: String::new(),
+                            can_remember: false,
+                            remembers: Vec::new(),
+                        },
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|_, cx| {
+            assert!(
+                !crate::pulse::leased(sidebar_frame, cx),
+                "approval-blocked orchestrator lead must not keep sidebar pulse leased"
+            );
+        });
     }
 }
