@@ -1,6 +1,14 @@
 import * as Haptics from "expo-haptics";
 import { LinearGradient } from "expo-linear-gradient";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  use,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   Platform,
   Pressable,
@@ -23,8 +31,11 @@ import Animated, {
   withSequence,
   withSpring,
   withTiming,
+  type SharedValue,
 } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
+
+import { AnimationsPaused } from "@/ui/AnimationsPaused";
 
 import {
   contentAlpha,
@@ -209,6 +220,8 @@ export function EffortScrubber({
   const scheme = useScheme();
   const styles = useStyles();
   const reducedMotion = useSafeReducedMotion();
+  const paused = use(AnimationsPaused);
+  const motionActive = !reducedMotion && !paused;
 
   const count = Math.max(1, options.length);
   const selectedIndex = Math.max(
@@ -260,15 +273,7 @@ export function EffortScrubber({
   const dragging = useSharedValue(false);
   const lastIndexSV = useSharedValue(selectedIndex);
   const countSV = useSharedValue(count);
-
-  // Whole-row thermal animation shared values (all on UI thread).
-  const thermalIntensity = useSharedValue(warm ? 1 : 0);
-  const waveProgress = useSharedValue(0);
-  const igniteScale = useSharedValue(0.06);
-  const igniteOpacity = useSharedValue(0);
-  const igniteCenterX = useSharedValue(0);
-  const shimmerOpacity = useSharedValue(warm ? 0.34 : 0);
-  const dotDrift = useSharedValue(0);
+  const prevSelectedIndexRef = useRef(selectedIndex);
 
   useEffect(() => {
     countSV.set(count);
@@ -281,200 +286,20 @@ export function EffortScrubber({
     lastIndexSV.set(selectedIndex);
     if (segWidth <= 0 || dragging.get()) return;
     const target = selectedIndex * segWidth;
-    if (reducedMotion) {
+    if (prevSelectedIndexRef.current === selectedIndex || reducedMotion) {
+      prevSelectedIndexRef.current = selectedIndex;
       thumbX.set(target);
-    } else {
-      thumbX.set(withSpring(target, THUMB_SPRING));
-    }
-  }, [selectedIndex, segWidth, reducedMotion, thumbX, dragging, lastIndexSV]);
-
-  // 620ms outward ignition wash when transitioning into Max or Ultra.
-  useEffect(() => {
-    if (tracked.ignitionSeq <= 0 || !warm || reducedMotion) {
-      safeCancelAnimation(igniteScale);
-      safeCancelAnimation(igniteOpacity);
-      igniteOpacity.set(0);
       return;
     }
-    const width = trackWidthSV.get();
-    const origin =
-      width > 0
-        ? TRACK_INSET +
-          ((tracked.originIndex + 0.5) / count) * (width - TRACK_INSET * 2)
-        : 0;
-    igniteCenterX.set(origin);
-    safeCancelAnimation(igniteScale);
-    safeCancelAnimation(igniteOpacity);
-    igniteScale.set(0.06);
-    igniteOpacity.set(0.92);
-    igniteScale.set(
-      withTiming(1.14, {
-        duration: IGNITION_MS,
-        easing: EASE_IGNITE,
-        ...REDUCE_MOTION_OPT,
-      }),
+    prevSelectedIndexRef.current = selectedIndex;
+    thumbX.set(withSpring(target, THUMB_SPRING));
+  }, [selectedIndex, segWidth, reducedMotion, thumbX, dragging, lastIndexSV]);
+
+  const handleCoolDownComplete = useCallback(() => {
+    setTracked((current) =>
+      current.warm === null ? { ...current, renderedWarm: null } : current,
     );
-    igniteOpacity.set(
-      withSequence(
-        withTiming(0.85, {
-          duration: Math.round(IGNITION_MS * 0.3),
-          easing: EASE_IGNITE,
-          ...REDUCE_MOTION_OPT,
-        }),
-        withTiming(0, {
-          duration: Math.round(IGNITION_MS * 0.7),
-          easing: EASE_IGNITE,
-          ...REDUCE_MOTION_OPT,
-        }),
-      ),
-    );
-  }, [
-    tracked.ignitionSeq,
-    tracked.originIndex,
-    warm,
-    count,
-    reducedMotion,
-    igniteScale,
-    igniteOpacity,
-    igniteCenterX,
-    trackWidthSV,
-  ]);
-
-  // Whole-row ambient light wave + drifting thumb shimmer + 280ms cool-down.
-  useEffect(() => {
-    let coolDownTimer: ReturnType<typeof setTimeout> | null = null;
-
-    if (warm) {
-      if (reducedMotion) {
-        safeCancelAnimation(thermalIntensity);
-        safeCancelAnimation(waveProgress);
-        safeCancelAnimation(shimmerOpacity);
-        safeCancelAnimation(dotDrift);
-        thermalIntensity.set(1);
-        waveProgress.set(0);
-        shimmerOpacity.set(0.34);
-        dotDrift.set(0);
-        return;
-      }
-
-      thermalIntensity.set(
-        withTiming(1, {
-          duration: COOLDOWN_MS,
-          easing: EASE_OUT,
-          ...REDUCE_MOTION_OPT,
-        }),
-      );
-
-      // Continuous whole-row ambient wave sweep (3200ms amber / 2800ms ultra).
-      safeCancelAnimation(waveProgress);
-      waveProgress.set(0);
-      waveProgress.set(
-        withRepeat(
-          withTiming(1, {
-            duration: warm === "ultra" ? WAVE_ULTRA_MS : WAVE_MAX_MS,
-            easing: Easing.linear,
-          }),
-          -1,
-          false,
-        ),
-      );
-
-      // Subtle thumb shimmer + drifting micro-dot lattice.
-      safeCancelAnimation(shimmerOpacity);
-      shimmerOpacity.set(
-        withRepeat(
-          withSequence(
-            withTiming(0.62, {
-              duration: warm === "ultra" ? 950 : 1250,
-              easing: Easing.inOut(Easing.ease),
-            }),
-            withTiming(0.26, {
-              duration: warm === "ultra" ? 950 : 1250,
-              easing: Easing.inOut(Easing.ease),
-            }),
-          ),
-          -1,
-          false,
-        ),
-      );
-
-      safeCancelAnimation(dotDrift);
-      dotDrift.set(0);
-      dotDrift.set(
-        withRepeat(
-          withTiming(1, {
-            duration: warm === "ultra" ? DOT_DRIFT_ULTRA_MS : DOT_DRIFT_MAX_MS,
-            easing: Easing.linear,
-          }),
-          -1,
-          false,
-        ),
-      );
-    } else {
-      if (reducedMotion) {
-        safeCancelAnimation(thermalIntensity);
-        safeCancelAnimation(waveProgress);
-        safeCancelAnimation(shimmerOpacity);
-        safeCancelAnimation(dotDrift);
-        thermalIntensity.set(0);
-        shimmerOpacity.set(0);
-        return;
-      }
-
-      thermalIntensity.set(
-        withTiming(0, {
-          duration: COOLDOWN_MS,
-          easing: EASE_OUT,
-          ...REDUCE_MOTION_OPT,
-        }),
-      );
-      shimmerOpacity.set(
-        withTiming(0, {
-          duration: COOLDOWN_MS,
-          easing: EASE_OUT,
-          ...REDUCE_MOTION_OPT,
-        }),
-      );
-      coolDownTimer = setTimeout(() => {
-        safeCancelAnimation(waveProgress);
-        safeCancelAnimation(dotDrift);
-        waveProgress.set(0);
-        dotDrift.set(0);
-        setTracked((current) =>
-          current.warm === null ? { ...current, renderedWarm: null } : current,
-        );
-      }, COOLDOWN_MS + 20);
-    }
-
-    return () => {
-      if (coolDownTimer) clearTimeout(coolDownTimer);
-    };
-  }, [
-    warm,
-    reducedMotion,
-    thermalIntensity,
-    waveProgress,
-    shimmerOpacity,
-    dotDrift,
-  ]);
-
-  useEffect(() => {
-    return () => {
-      safeCancelAnimation(waveProgress);
-      safeCancelAnimation(shimmerOpacity);
-      safeCancelAnimation(dotDrift);
-      safeCancelAnimation(igniteScale);
-      safeCancelAnimation(igniteOpacity);
-      safeCancelAnimation(thermalIntensity);
-    };
-  }, [
-    waveProgress,
-    shimmerOpacity,
-    dotDrift,
-    igniteScale,
-    igniteOpacity,
-    thermalIntensity,
-  ]);
+  }, []);
 
   const commitIndex = useCallback(
     (nextIndex: number) => {
@@ -557,56 +382,17 @@ export function EffortScrubber({
     opacity: trackWidthSV.get() > 0 ? 1 : 0,
   }));
 
-  const flowWrapStyle = useAnimatedStyle(() => ({
-    opacity: thermalIntensity.get(),
-  }));
-
-  const waveSweepStyle = useAnimatedStyle(() => {
-    const w = trackWidthSV.get();
-    if (w <= 0) return { opacity: 0 };
-    const waveW = w * 0.65;
-    const p = waveProgress.get();
-    const tx = interpolate(p, [0, 1], [-waveW * 1.15, w + waveW * 0.55]);
-    const op = interpolate(p, [0, 0.18, 0.82, 1], [0.25, 1, 1, 0.25]);
-    return {
-      width: waveW,
-      opacity: op * thermalIntensity.get(),
-      transform: [{ translateX: tx }],
-    };
-  });
-
-  const ignitionStyle = useAnimatedStyle(() => {
-    const w = trackWidthSV.get();
-    if (w <= 0) return { opacity: 0 };
-    const rippleW = w * 1.9;
-    const cx = igniteCenterX.get() || w * 0.75;
-    return {
-      width: rippleW,
-      left: cx - rippleW / 2,
-      opacity: igniteOpacity.get(),
-      transform: [{ scaleX: igniteScale.get() }],
-    };
-  });
-
-  const shimmerStyle = useAnimatedStyle(() => {
-    const d = dotDrift.get();
-    return {
-      opacity: shimmerOpacity.get(),
-      transform: [
-        { translateX: d * 14 },
-        { translateY: -d * 7 },
-      ],
-    };
-  });
-
-  const onTrackLayout = (event: LayoutChangeEvent) => {
-    const width = event.nativeEvent.layout.width;
-    if (width <= 0 || Math.abs(width - trackWidth) < 0.5) return;
-    setTrackWidth(width);
-    trackWidthSV.set(width);
-    const sw = (width - TRACK_INSET * 2) / count;
-    thumbX.set(selectedIndex * sw);
-  };
+  const onTrackLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const width = Math.round(event.nativeEvent.layout.width);
+      if (width <= 0 || width === trackWidth) return;
+      setTrackWidth(width);
+      trackWidthSV.set(width);
+      const sw = (width - TRACK_INSET * 2) / count;
+      thumbX.set(selectedIndex * sw);
+    },
+    [count, selectedIndex, thumbX, trackWidth, trackWidthSV],
+  );
 
   const trackWarmStyle =
     warm === "max"
@@ -640,7 +426,7 @@ export function EffortScrubber({
           : withAlpha(ultraColor, 0.72)
         : colors.muted;
 
-  const activeLayerWarm = warm ?? (reducedMotion ? null : tracked.renderedWarm);
+  const activeLayerWarm = warm ?? (motionActive ? tracked.renderedWarm : null);
 
   return (
     <View
@@ -686,53 +472,34 @@ export function EffortScrubber({
             trackWarmStyle,
           ]}
         >
-          {/* Layer 1: Whole-Row Thermal Floor, Top Specular Rim & Sweeping Light Wave */}
+          {/* Layer 1 & 1b: Whole-Row Thermal Overlays (deferred until Max/Ultra is active) */}
           {activeLayerWarm ? (
-            <Animated.View
-              pointerEvents="none"
-              style={[styles.thermalLayer, flowWrapStyle]}
-            >
-              <LinearGradient
-                colors={FLOOR_GRADIENT[activeLayerWarm]}
-                start={{ x: 0, y: 0.5 }}
-                end={{ x: 1, y: 0.5 }}
-                style={StyleSheet.absoluteFill}
+            motionActive ? (
+              <ThermalTrackOverlays
+                activeLayerWarm={activeLayerWarm}
+                warm={warm}
+                count={count}
+                ignitionSeq={tracked.ignitionSeq}
+                originIndex={tracked.originIndex}
+                trackWidthSV={trackWidthSV}
+                onCoolDownComplete={handleCoolDownComplete}
               />
-              <LinearGradient
-                colors={RIM_GRADIENT[activeLayerWarm]}
-                start={{ x: 0, y: 0.5 }}
-                end={{ x: 1, y: 0.5 }}
-                style={styles.thermalTopRim}
-              />
-              {!reducedMotion ? (
-                <Animated.View
-                  pointerEvents="none"
-                  style={[styles.waveBand, waveSweepStyle]}
-                >
-                  <LinearGradient
-                    colors={WAVE_GRADIENT[activeLayerWarm]}
-                    start={{ x: 0, y: 0.5 }}
-                    end={{ x: 1, y: 0.5 }}
-                    style={StyleSheet.absoluteFill}
-                  />
-                </Animated.View>
-              ) : null}
-            </Animated.View>
-          ) : null}
-
-          {/* Layer 1b: 620ms Outward Ignition Wash on Max / Ultra Entry */}
-          {activeLayerWarm && !reducedMotion ? (
-            <Animated.View
-              pointerEvents="none"
-              style={[styles.ignitionRipple, ignitionStyle]}
-            >
-              <LinearGradient
-                colors={IGNITE_GRADIENT[activeLayerWarm]}
-                start={{ x: 0, y: 0.5 }}
-                end={{ x: 1, y: 0.5 }}
-                style={StyleSheet.absoluteFill}
-              />
-            </Animated.View>
+            ) : (
+              <View pointerEvents="none" style={styles.thermalLayer}>
+                <LinearGradient
+                  colors={FLOOR_GRADIENT[activeLayerWarm]}
+                  start={{ x: 0, y: 0.5 }}
+                  end={{ x: 1, y: 0.5 }}
+                  style={StyleSheet.absoluteFill}
+                />
+                <LinearGradient
+                  colors={RIM_GRADIENT[activeLayerWarm]}
+                  start={{ x: 0, y: 0.5 }}
+                  end={{ x: 1, y: 0.5 }}
+                  style={styles.thermalTopRim}
+                />
+              </View>
+            )
           ) : null}
 
           {/* Layer 2: Critically Near-Damped Spring Thumb + Drifting Micro-Dot Lattice */}
@@ -771,31 +538,13 @@ export function EffortScrubber({
                     end={{ x: 0, y: 1 }}
                     style={StyleSheet.absoluteFill}
                   />
-                  <Animated.View
-                    pointerEvents="none"
-                    style={[styles.shimmerGrid, shimmerStyle]}
-                  >
-                    {SHIMMER_DOTS.map((dot) => (
-                      <View
-                        key={dot.key}
-                        style={[
-                          styles.shimmerDot,
-                          {
-                            left: `${dot.left}%`,
-                            top: `${dot.top}%`,
-                            backgroundColor:
-                              warm === "ultra"
-                                ? scheme === "dark"
-                                  ? "rgba(222, 204, 255, 0.85)"
-                                  : ultraColor
-                                : scheme === "dark"
-                                  ? "rgba(255, 214, 130, 0.82)"
-                                  : maxColor,
-                          },
-                        ]}
-                      />
-                    ))}
-                  </Animated.View>
+                  {motionActive ? (
+                    <ThermalThumbShimmer
+                      warm={warm}
+                      maxColor={maxColor}
+                      ultraColor={ultraColor}
+                    />
+                  ) : null}
                 </>
               ) : null}
             </Animated.View>
@@ -829,7 +578,7 @@ export function EffortScrubber({
                 inactiveColor={inactiveStopColor}
                 ignitionSeq={warm !== null ? tracked.ignitionSeq : 0}
                 pulseDelayMs={pulseDelay}
-                reducedMotion={reducedMotion}
+                motionActive={motionActive}
                 onSelect={() => {
                   if (idx === selectedIndex) return;
                   lastIndexSV.set(idx);
@@ -851,6 +600,315 @@ export function EffortScrubber({
   );
 }
 
+/**
+ * Animated thermal floor, specular rim, sweeping ambient wave, and 620ms
+ * outward ignition wash. Mounted only while a warm tier is active (or during
+ * its 280ms cool-down) with motion enabled, keeping standard efforts free of
+ * shared values, LinearGradients, and infinite withRepeat loops.
+ */
+function ThermalTrackOverlays({
+  activeLayerWarm,
+  warm,
+  count,
+  ignitionSeq,
+  originIndex,
+  trackWidthSV,
+  onCoolDownComplete,
+}: {
+  activeLayerWarm: "max" | "ultra";
+  warm: EffortWarmTone;
+  count: number;
+  ignitionSeq: number;
+  originIndex: number;
+  trackWidthSV: SharedValue<number>;
+  onCoolDownComplete: () => void;
+}) {
+  const styles = useStyles();
+  const thermalIntensity = useSharedValue(warm ? 1 : 0);
+  const waveProgress = useSharedValue(0);
+  const igniteScale = useSharedValue(0.06);
+  const igniteOpacity = useSharedValue(0);
+  const igniteCenterX = useSharedValue(0);
+
+  // 620ms outward ignition wash when transitioning into Max or Ultra.
+  useEffect(() => {
+    if (ignitionSeq <= 0 || !warm) {
+      safeCancelAnimation(igniteScale);
+      safeCancelAnimation(igniteOpacity);
+      igniteOpacity.set(0);
+      return;
+    }
+    const width = trackWidthSV.get();
+    const origin =
+      width > 0
+        ? TRACK_INSET +
+          ((originIndex + 0.5) / count) * (width - TRACK_INSET * 2)
+        : 0;
+    igniteCenterX.set(origin);
+    safeCancelAnimation(igniteScale);
+    safeCancelAnimation(igniteOpacity);
+    igniteScale.set(0.06);
+    igniteOpacity.set(0.92);
+    igniteScale.set(
+      withTiming(1.14, {
+        duration: IGNITION_MS,
+        easing: EASE_IGNITE,
+        ...REDUCE_MOTION_OPT,
+      }),
+    );
+    igniteOpacity.set(
+      withSequence(
+        withTiming(0.85, {
+          duration: Math.round(IGNITION_MS * 0.3),
+          easing: EASE_IGNITE,
+          ...REDUCE_MOTION_OPT,
+        }),
+        withTiming(0, {
+          duration: Math.round(IGNITION_MS * 0.7),
+          easing: EASE_IGNITE,
+          ...REDUCE_MOTION_OPT,
+        }),
+      ),
+    );
+  }, [
+    ignitionSeq,
+    originIndex,
+    warm,
+    count,
+    igniteScale,
+    igniteOpacity,
+    igniteCenterX,
+    trackWidthSV,
+  ]);
+
+  // Whole-row ambient light wave + 280ms cool-down.
+  useEffect(() => {
+    let coolDownTimer: ReturnType<typeof setTimeout> | null = null;
+
+    if (warm) {
+      thermalIntensity.set(
+        withTiming(1, {
+          duration: COOLDOWN_MS,
+          easing: EASE_OUT,
+          ...REDUCE_MOTION_OPT,
+        }),
+      );
+
+      // Continuous whole-row ambient wave sweep (3200ms amber / 2800ms ultra).
+      safeCancelAnimation(waveProgress);
+      waveProgress.set(0);
+      waveProgress.set(
+        withRepeat(
+          withTiming(1, {
+            duration: warm === "ultra" ? WAVE_ULTRA_MS : WAVE_MAX_MS,
+            easing: Easing.linear,
+          }),
+          -1,
+          false,
+        ),
+      );
+    } else {
+      thermalIntensity.set(
+        withTiming(0, {
+          duration: COOLDOWN_MS,
+          easing: EASE_OUT,
+          ...REDUCE_MOTION_OPT,
+        }),
+      );
+      coolDownTimer = setTimeout(() => {
+        safeCancelAnimation(waveProgress);
+        waveProgress.set(0);
+        onCoolDownComplete();
+      }, COOLDOWN_MS + 20);
+    }
+
+    return () => {
+      if (coolDownTimer) clearTimeout(coolDownTimer);
+    };
+  }, [warm, thermalIntensity, waveProgress, onCoolDownComplete]);
+
+  useEffect(() => {
+    return () => {
+      safeCancelAnimation(waveProgress);
+      safeCancelAnimation(igniteScale);
+      safeCancelAnimation(igniteOpacity);
+      safeCancelAnimation(thermalIntensity);
+    };
+  }, [waveProgress, igniteScale, igniteOpacity, thermalIntensity]);
+
+  const flowWrapStyle = useAnimatedStyle(() => ({
+    opacity: thermalIntensity.get(),
+  }));
+
+  const waveSweepStyle = useAnimatedStyle(() => {
+    const w = trackWidthSV.get();
+    if (w <= 0) return { opacity: 0 };
+    const waveW = w * 0.65;
+    const p = waveProgress.get();
+    const tx = interpolate(p, [0, 1], [-waveW * 1.15, w + waveW * 0.55]);
+    const op = interpolate(p, [0, 0.18, 0.82, 1], [0.25, 1, 1, 0.25]);
+    return {
+      width: waveW,
+      opacity: op * thermalIntensity.get(),
+      transform: [{ translateX: tx }],
+    };
+  });
+
+  const ignitionStyle = useAnimatedStyle(() => {
+    const w = trackWidthSV.get();
+    if (w <= 0) return { opacity: 0 };
+    const rippleW = w * 1.9;
+    const cx = igniteCenterX.get() || w * 0.75;
+    return {
+      width: rippleW,
+      left: cx - rippleW / 2,
+      opacity: igniteOpacity.get(),
+      transform: [{ scaleX: igniteScale.get() }],
+    };
+  });
+
+  return (
+    <>
+      <Animated.View
+        pointerEvents="none"
+        style={[styles.thermalLayer, flowWrapStyle]}
+      >
+        <LinearGradient
+          colors={FLOOR_GRADIENT[activeLayerWarm]}
+          start={{ x: 0, y: 0.5 }}
+          end={{ x: 1, y: 0.5 }}
+          style={StyleSheet.absoluteFill}
+        />
+        <LinearGradient
+          colors={RIM_GRADIENT[activeLayerWarm]}
+          start={{ x: 0, y: 0.5 }}
+          end={{ x: 1, y: 0.5 }}
+          style={styles.thermalTopRim}
+        />
+        <Animated.View
+          pointerEvents="none"
+          style={[styles.waveBand, waveSweepStyle]}
+        >
+          <LinearGradient
+            colors={WAVE_GRADIENT[activeLayerWarm]}
+            start={{ x: 0, y: 0.5 }}
+            end={{ x: 1, y: 0.5 }}
+            style={StyleSheet.absoluteFill}
+          />
+        </Animated.View>
+      </Animated.View>
+
+      <Animated.View
+        pointerEvents="none"
+        style={[styles.ignitionRipple, ignitionStyle]}
+      >
+        <LinearGradient
+          colors={IGNITE_GRADIENT[activeLayerWarm]}
+          start={{ x: 0, y: 0.5 }}
+          end={{ x: 1, y: 0.5 }}
+          style={StyleSheet.absoluteFill}
+        />
+      </Animated.View>
+    </>
+  );
+}
+
+/**
+ * Drifting micro-dot lattice inside the warm thumb. Mounted only while warm
+ * effort is active with motion enabled so non-warm and reduced-motion states
+ * never allocate shimmer dots or infinite withRepeat loops.
+ */
+function ThermalThumbShimmer({
+  warm,
+  maxColor,
+  ultraColor,
+}: {
+  warm: "max" | "ultra";
+  maxColor: string;
+  ultraColor: string;
+}) {
+  const scheme = useScheme();
+  const styles = useStyles();
+  const shimmerOpacity = useSharedValue(0.34);
+  const dotDrift = useSharedValue(0);
+
+  useEffect(() => {
+    safeCancelAnimation(shimmerOpacity);
+    shimmerOpacity.set(
+      withRepeat(
+        withSequence(
+          withTiming(0.62, {
+            duration: warm === "ultra" ? 950 : 1250,
+            easing: Easing.inOut(Easing.ease),
+          }),
+          withTiming(0.26, {
+            duration: warm === "ultra" ? 950 : 1250,
+            easing: Easing.inOut(Easing.ease),
+          }),
+        ),
+        -1,
+        false,
+      ),
+    );
+
+    safeCancelAnimation(dotDrift);
+    dotDrift.set(0);
+    dotDrift.set(
+      withRepeat(
+        withTiming(1, {
+          duration: warm === "ultra" ? DOT_DRIFT_ULTRA_MS : DOT_DRIFT_MAX_MS,
+          easing: Easing.linear,
+        }),
+        -1,
+        false,
+      ),
+    );
+
+    return () => {
+      safeCancelAnimation(shimmerOpacity);
+      safeCancelAnimation(dotDrift);
+    };
+  }, [warm, shimmerOpacity, dotDrift]);
+
+  const shimmerStyle = useAnimatedStyle(() => {
+    const d = dotDrift.get();
+    return {
+      opacity: shimmerOpacity.get(),
+      transform: [{ translateX: d * 14 }, { translateY: -d * 7 }],
+    };
+  });
+
+  const dotColor =
+    warm === "ultra"
+      ? scheme === "dark"
+        ? "rgba(222, 204, 255, 0.85)"
+        : ultraColor
+      : scheme === "dark"
+        ? "rgba(255, 214, 130, 0.82)"
+        : maxColor;
+
+  return (
+    <Animated.View
+      pointerEvents="none"
+      style={[styles.shimmerGrid, shimmerStyle]}
+    >
+      {SHIMMER_DOTS.map((dot) => (
+        <View
+          key={dot.key}
+          style={[
+            styles.shimmerDot,
+            {
+              left: `${dot.left}%`,
+              top: `${dot.top}%`,
+              backgroundColor: dotColor,
+            },
+          ]}
+        />
+      ))}
+    </Animated.View>
+  );
+}
+
 function ScrubberStop({
   accessibilityLabel,
   shortLabel,
@@ -859,7 +917,7 @@ function ScrubberStop({
   inactiveColor,
   ignitionSeq,
   pulseDelayMs,
-  reducedMotion,
+  motionActive,
   onSelect,
 }: {
   accessibilityLabel: string;
@@ -869,18 +927,64 @@ function ScrubberStop({
   inactiveColor: string;
   ignitionSeq: number;
   pulseDelayMs: number;
-  reducedMotion: boolean;
+  motionActive: boolean;
   onSelect: () => void;
 }) {
   const styles = useStyles();
+  const labelText = (
+    <Text
+      numberOfLines={1}
+      style={[
+        styles.stopText,
+        { color: active ? activeColor : inactiveColor },
+        active && styles.stopTextActive,
+      ]}
+    >
+      {shortLabel}
+    </Text>
+  );
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ selected: active }}
+      hitSlop={STOP_HIT_SLOP}
+      onPressIn={(event) => {
+        event?.stopPropagation?.();
+      }}
+      onPress={(event) => {
+        event?.stopPropagation?.();
+        onSelect();
+      }}
+      style={styles.stop}
+    >
+      {ignitionSeq > 0 && motionActive ? (
+        <PulsingStopLabel
+          ignitionSeq={ignitionSeq}
+          pulseDelayMs={pulseDelayMs}
+        >
+          {labelText}
+        </PulsingStopLabel>
+      ) : (
+        labelText
+      )}
+    </Pressable>
+  );
+}
+
+function PulsingStopLabel({
+  ignitionSeq,
+  pulseDelayMs,
+  children,
+}: {
+  ignitionSeq: number;
+  pulseDelayMs: number;
+  children: ReactNode;
+}) {
   const pulseScale = useSharedValue(1);
 
   useEffect(() => {
-    if (ignitionSeq <= 0 || reducedMotion) {
-      safeCancelAnimation(pulseScale);
-      pulseScale.set(1);
-      return;
-    }
     safeCancelAnimation(pulseScale);
     pulseScale.set(1);
     pulseScale.set(
@@ -903,41 +1007,13 @@ function ScrubberStop({
     return () => {
       safeCancelAnimation(pulseScale);
     };
-  }, [ignitionSeq, pulseDelayMs, reducedMotion, pulseScale]);
+  }, [ignitionSeq, pulseDelayMs, pulseScale]);
 
   const labelAnim = useAnimatedStyle(() => ({
     transform: [{ scale: pulseScale.get() }],
   }));
 
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      accessibilityState={{ selected: active }}
-      hitSlop={STOP_HIT_SLOP}
-      onPressIn={(event) => {
-        event?.stopPropagation?.();
-      }}
-      onPress={(event) => {
-        event?.stopPropagation?.();
-        onSelect();
-      }}
-      style={styles.stop}
-    >
-      <Animated.View style={labelAnim}>
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.stopText,
-            { color: active ? activeColor : inactiveColor },
-            active && styles.stopTextActive,
-          ]}
-        >
-          {shortLabel}
-        </Text>
-      </Animated.View>
-    </Pressable>
-  );
+  return <Animated.View style={labelAnim}>{children}</Animated.View>;
 }
 
 // Deterministic micro-grid echoes desktop's EffortTileShimmer inside the hot thumb.

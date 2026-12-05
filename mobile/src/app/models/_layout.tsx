@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { router, Stack } from "expo-router";
 
 import {
@@ -12,12 +13,14 @@ import { useColors } from "@/ui/theme";
 // while the pushed `options` screen remains reachable for deep links.
 export default function ModelsLayout() {
   const colors = useColors();
+  const screenOptions = useMemo(() => modalStackOptions(colors), [colors]);
+  const screenLayout = useMemo(
+    () => sheetScreenLayout(colors.sheet),
+    [colors.sheet],
+  );
   return (
     <ModalSheet onClose={() => router.back()}>
-      <Stack
-        screenOptions={modalStackOptions(colors)}
-        screenLayout={sheetScreenLayout(colors.sheet)}
-      >
+      <Stack screenOptions={screenOptions} screenLayout={screenLayout}>
         <Stack.Screen
           name="index"
           options={{
