@@ -73,6 +73,7 @@ vi.mock("react-native", () => {
       onLongPress,
       accessibilityLabel,
       accessibilityHint,
+      accessibilityState,
       disabled,
       hitSlop,
     }: {
@@ -81,11 +82,13 @@ vi.mock("react-native", () => {
       onLongPress?: () => void;
       accessibilityLabel?: string;
       accessibilityHint?: string;
+      accessibilityState?: { expanded?: boolean; disabled?: boolean; selected?: boolean };
       disabled?: boolean;
       hitSlop?: unknown;
     }) => (
       <button
         aria-label={accessibilityLabel}
+        aria-expanded={accessibilityState?.expanded}
         data-hint={accessibilityHint}
         data-hitslop={hitSlop ? JSON.stringify(hitSlop) : undefined}
         onClick={onPress}
@@ -200,6 +203,20 @@ vi.mock("expo-router", () => ({
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ bottom: 24 }),
 }));
+vi.mock("react-native-svg", () => ({
+  default: ({
+    children,
+    width,
+  }: {
+    children?: ReactNode;
+    width?: number;
+  }) => (
+    <svg data-context-svg data-size={width !== undefined ? String(width) : undefined}>
+      {children}
+    </svg>
+  ),
+  Circle: ({ stroke }: { stroke?: string }) => <circle data-stroke={stroke} />,
+}));
 vi.mock("@/features/connection/ConnectionNotice", () => ({
   useOffline: () => runtime.offline,
   PulsingDot: () => <i data-testid="pulsing-dot" />,
@@ -256,6 +273,7 @@ vi.mock("@/ui/theme", () => {
     surfaceRaised: "#1A1C22",
     accent: "#F4F5F7",
     caution: "#F5A524",
+    signalCrimson: "#FF5454",
     thermalUltra: "#B78BFA",
     orchFg: "rgba(246, 207, 255, 0.92)",
     orchFill: "rgba(246, 207, 255, 0.11)",
@@ -276,6 +294,7 @@ vi.mock("@/ui/theme", () => {
     useColors: () => colors,
     useScheme: () => "dark",
     radii: { pill: 999, card: 20, ledge: 14, row: 12, chip: 8, sheet: 28, panel: 30 },
+    TABULAR_NUMS: { fontVariant: ["tabular-nums"] },
     contentAlpha: (scheme: string, alpha: number) =>
       scheme === "dark" ? `rgba(235, 235, 235, ${alpha})` : `rgba(14, 16, 21, ${alpha})`,
     withAlpha: (hex: string, alpha: number) => `${hex}/${alpha}`,
@@ -830,4 +849,89 @@ it("shows a calm disabled Sending button while onSend is in flight and restores 
   await act(async () => finishSend());
   expect(button("Sending")).toBeNull();
   expect(button("Dictate")).toBeTruthy();
+});
+
+it("renders collapsed iconOnly context ring and expanded controls-strip pill, respects pointerEvents, and omits when absent or compact", () => {
+  const onContextPress = vi.fn();
+  const contextUsage = { used: 420_000, window: 1_000_000 };
+
+  // Baseline without contextUsage renders no context buttons and measures baseline input right inset.
+  render(true, { busy: false });
+  expect(container.querySelector('[aria-label^="Context window"]')).toBeNull();
+  const baseInputRight = Number.parseFloat(
+    container.querySelector("textarea")!.parentElement!.style.right,
+  );
+
+  // With contextUsage + onContextPress: both collapsed iconOnly ring and expanded 42% pill render.
+  render(true, {
+    busy: false,
+    contextUsage,
+    contextOpen: true,
+    onContextPress,
+  });
+
+  const contextButtons = [
+    ...container.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Context window 42% used"]',
+    ),
+  ];
+  expect(contextButtons).toHaveLength(2);
+
+  const collapsedRingBtn = contextButtons.find((btn) => !btn.closest("[data-scroll]"))!;
+  const expandedPillBtn = contextButtons.find((btn) => !!btn.closest("[data-scroll]"))!;
+  expect(collapsedRingBtn).toBeTruthy();
+  expect(expandedPillBtn).toBeTruthy();
+
+  // Collapsed ring is icon-only (15pt SVG ring, no % text); expanded pill shows "42%" (14pt SVG ring).
+  expect(collapsedRingBtn.textContent).toBe("");
+  expect(collapsedRingBtn.querySelector("[data-context-svg]")?.getAttribute("data-size")).toBe("15");
+  expect(expandedPillBtn.textContent).toBe("42%");
+  expect(expandedPillBtn.querySelector("[data-context-svg]")?.getAttribute("data-size")).toBe("14");
+  expect(collapsedRingBtn.getAttribute("aria-expanded")).toBe("true");
+  expect(expandedPillBtn.getAttribute("aria-expanded")).toBe("true");
+
+  // Collapsed input reserves extra 34pt (28pt ring + 6pt gap) so placeholder never collides with the ring.
+  const inputWithContextRight = Number.parseFloat(
+    container.querySelector("textarea")!.parentElement!.style.right,
+  );
+  expect(inputWithContextRight).toBe(baseInputRight + 34);
+
+  // Collapsed state: iconOnly ring accepts touches on Android; expanded strip blocks touches.
+  const stripOuter = expandedPillBtn.closest<HTMLElement>("[data-scroll]")!.parentElement!;
+  expect(collapsedRingBtn.parentElement!.style.pointerEvents).toBe("box-none");
+  expect(stripOuter.style.pointerEvents).toBe("none");
+
+  act(() => collapsedRingBtn.click());
+  expect(onContextPress).toHaveBeenCalledTimes(1);
+
+  // Expanded state: iconOnly ring blocks touches; expanded strip accepts touches.
+  const input = container.querySelector("textarea")!;
+  act(() => input.focus());
+  render(true, {
+    busy: false,
+    contextUsage,
+    contextOpen: false,
+    onContextPress,
+  });
+  const expandedButtons = [
+    ...container.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Context window 42% used"]',
+    ),
+  ];
+  const collapsedAfterFocus = expandedButtons.find((btn) => !btn.closest("[data-scroll]"))!;
+  const expandedAfterFocus = expandedButtons.find((btn) => !!btn.closest("[data-scroll]"))!;
+  expect(collapsedAfterFocus.parentElement!.style.pointerEvents).toBe("none");
+  expect(
+    expandedAfterFocus.closest<HTMLElement>("[data-scroll]")!.parentElement!.style.pointerEvents,
+  ).toBe("box-none");
+
+  act(() => expandedAfterFocus.click());
+  expect(onContextPress).toHaveBeenCalledTimes(2);
+
+  // Absent when contextUsage is null or compact is true.
+  render(true, { busy: false, contextUsage: null, onContextPress });
+  expect(container.querySelector('[aria-label^="Context window"]')).toBeNull();
+
+  render(true, { busy: false, contextUsage, onContextPress, compact: true });
+  expect(container.querySelector('[aria-label^="Context window"]')).toBeNull();
 });

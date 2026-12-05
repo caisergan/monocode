@@ -99,22 +99,33 @@ vi.mock("react-native", () => {
       disabled,
       accessibilityLabel,
       accessibilityState,
+      style,
     }: {
       children?: ReactNode;
       onPress?: () => void;
       disabled?: boolean;
       accessibilityLabel?: string;
       accessibilityState?: { expanded?: boolean };
-    }) => (
-      <button
-        aria-label={accessibilityLabel}
-        aria-expanded={accessibilityState?.expanded}
-        disabled={disabled}
-        onClick={onPress}
-      >
-        {children}
-      </button>
-    ),
+      style?: unknown;
+    }) => {
+      const resolved =
+        typeof style === "function" ? style({ pressed: false }) : style;
+      const flat = Array.isArray(resolved)
+        ? Object.assign({}, ...resolved.filter(Boolean))
+        : ((resolved as Record<string, unknown> | undefined) ?? {});
+      return (
+        <button
+          aria-label={accessibilityLabel}
+          aria-expanded={accessibilityState?.expanded}
+          data-width={flat.width !== undefined ? String(flat.width) : undefined}
+          data-height={flat.height !== undefined ? String(flat.height) : undefined}
+          disabled={disabled}
+          onClick={onPress}
+        >
+          {children}
+        </button>
+      );
+    },
     StyleSheet: {
       absoluteFill: {},
       hairlineWidth: 1,
@@ -186,8 +197,16 @@ vi.mock("react-native-worklets", () => ({
 }));
 
 vi.mock("react-native-svg", () => ({
-  default: ({ children }: { children?: ReactNode }) => (
-    <svg data-context-svg>{children}</svg>
+  default: ({
+    children,
+    width,
+  }: {
+    children?: ReactNode;
+    width?: number;
+  }) => (
+    <svg data-context-svg data-size={width !== undefined ? String(width) : undefined}>
+      {children}
+    </svg>
   ),
   Circle: ({
     stroke,
@@ -702,6 +721,42 @@ describe("ContextMeterPill & ContextMeterPopover", () => {
       host.querySelector('[aria-label="Context window 29% used, prompt cache expired"]'),
     ).not.toBeNull();
   });
+
+  it("renders compact 28×28 circular iconOnly ring without percentage text while keeping accessibility, haptics, and expired dot", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-04T12:00:00Z"));
+    const onPress = vi.fn();
+    const usage: ContextUsage = { used: 420_000, window: 1_000_000 };
+
+    act(() =>
+      root.render(
+        <ContextMeterPill
+          iconOnly
+          contextUsage={usage}
+          cacheHit={{ latestPct: 90, expiresAt: Date.now() - 1000 }}
+          harness="claude"
+          busy={false}
+          open
+          onPress={onPress}
+        />,
+      ),
+    );
+
+    const btn = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Context window 42% used, prompt cache expired"]',
+    )!;
+    expect(btn).not.toBeNull();
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    expect(btn.getAttribute("data-width")).toBe("28");
+    expect(btn.getAttribute("data-height")).toBe("28");
+    expect(btn.textContent).toBe("");
+    expect(btn.querySelector("[data-context-svg]")?.getAttribute("data-size")).toBe("15");
+    expect(btn.querySelector('[data-bg="#F5A524/0.85"]')).not.toBeNull();
+
+    act(() => btn.click());
+    expect(mocks.impactAsync).toHaveBeenCalledWith("light");
+    expect(onPress).toHaveBeenCalledOnce();
+  });
 });
 
 describe("ComposerLedge 3-item coordination, SubagentDock chips & blocking coexistence", () => {
@@ -970,5 +1025,137 @@ describe("ComposerLedge 3-item coordination, SubagentDock chips & blocking coexi
     expect(lightStrip).not.toBeNull();
     expect(lightStrip!.getAttribute("data-tint")).toBe("rgba(246, 247, 249, 0.88)");
     expect(lightStrip!.getAttribute("data-shadow-opacity")).toBe("0.1");
+  });
+
+  it("hides duplicate ContextMeterPill when hideContextTrigger is true while still hosting ContextMeterPopover without an empty bar", () => {
+    const onActiveLedgeChange = vi.fn<(next: ActiveLedge) => void>();
+    const contextUsage: ContextUsage = { used: 292_000, window: 1_000_000 };
+    const cacheHit: CacheHitInfo = { latestPct: 88, sessionPct: 62 };
+
+    // No changes, no agents, context closed -> returns null cleanly (no empty frosted bar).
+    renderLedge({
+      contextUsage,
+      cacheHit,
+      hideContextTrigger: true,
+      activeLedge: "none",
+      onActiveLedgeChange,
+    });
+    expect(host.innerHTML).toBe("");
+
+    // No changes, no agents, activeLedge="context" -> hosts ContextMeterPopover with NO empty frosted bar or trigger pill.
+    renderLedge({
+      contextUsage,
+      cacheHit,
+      hideContextTrigger: true,
+      activeLedge: "context",
+      onActiveLedgeChange,
+    });
+    expect(host.querySelector('[data-liquid-view="true"]')).toBeNull();
+    expect(host.querySelector('[aria-label^="Context window"]')).toBeNull();
+    expect(host.textContent).toContain("292k / 1M · 29% context");
+    expect(host.textContent).toContain("88% cache hit");
+
+    act(() =>
+      host
+        .querySelector<HTMLButtonElement>('[aria-label="Dismiss context details"]')!
+        .click(),
+    );
+    expect(onActiveLedgeChange).toHaveBeenCalledWith("none");
+
+    // With changes present, frosted bar renders ChangesShelfPill only (no duplicate ContextMeterPill).
+    const review: SessionReview = {
+      files: [makeFile("src/app.ts", 20, 4)],
+      additions: 20,
+      deletions: 4,
+    };
+    renderLedge({
+      review,
+      contextUsage,
+      hideContextTrigger: true,
+      activeLedge: "context",
+      onActiveLedgeChange,
+    });
+    expect(host.querySelector('[data-liquid-view="true"]')).not.toBeNull();
+    expect(host.textContent).toContain("+20");
+    expect(host.querySelector('[aria-label^="Context window"]')).toBeNull();
+    expect(host.textContent).toContain("292k / 1M · 29% context");
+  });
+
+  it("routes SubagentChip taps with sessionId to onOpenAgentSheet while keeping overflow, sessionless queued agents, and coexistStrip on onOpenAgents", () => {
+    const onActiveLedgeChange = vi.fn<(next: ActiveLedge) => void>();
+    const onOpenAgents = vi.fn();
+    const onOpenAgentSheet = vi.fn();
+    const review: SessionReview = {
+      files: [makeFile("src/app.ts", 12, 2)],
+      additions: 12,
+      deletions: 2,
+    };
+    const runningWithSession = makeAgent("api", "running");
+    const queuedWithoutSession: AgentEntry = {
+      name: "queued-worker",
+      title: "Waiting to start",
+      harness: "claude",
+      status: "queued",
+    };
+    const overflowWorker = makeAgent("extra", "queued");
+    const orch = makeOrch([runningWithSession, queuedWithoutSession, overflowWorker]);
+
+    // Compact width (<400pt): shows 2 chips (api, queued-worker) + "+1" overflow.
+    mocks.windowWidth = 375;
+    renderLedge({
+      review,
+      orchestration: orch,
+      activeLedge: "changes",
+      onActiveLedgeChange,
+      onOpenAgents,
+      onOpenAgentSheet,
+    });
+
+    // Tapping SubagentChip with sessionId folds non-blocking ledge to "none" and calls onOpenAgentSheet.
+    const apiBtn = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Agent api, Working. Open agent chat"]',
+    )!;
+    expect(apiBtn).not.toBeNull();
+    act(() => apiBtn.click());
+    expect(mocks.impactAsync).toHaveBeenCalledWith("light");
+    expect(onActiveLedgeChange).toHaveBeenLastCalledWith("none");
+    expect(onOpenAgentSheet).toHaveBeenCalledWith(runningWithSession);
+    expect(onOpenAgents).not.toHaveBeenCalled();
+
+    // Tapping queued agent without sessionId keeps all-agents panel behavior.
+    const queuedBtn = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Agent queued-worker, Queued. Open agents panel"]',
+    )!;
+    expect(queuedBtn).not.toBeNull();
+    act(() => queuedBtn.click());
+    expect(onActiveLedgeChange).toHaveBeenLastCalledWith("agents");
+    expect(onOpenAgents).toHaveBeenCalledWith(queuedWithoutSession);
+    expect(onOpenAgentSheet).toHaveBeenCalledTimes(1);
+
+    // Tapping "+1" overflow keeps all-agents panel behavior.
+    const overflowBtn = host.querySelector<HTMLButtonElement>(
+      '[aria-label="1 more agent. Open agents panel"]',
+    )!;
+    expect(overflowBtn).not.toBeNull();
+    act(() => overflowBtn.click());
+    expect(onActiveLedgeChange).toHaveBeenLastCalledWith("agents");
+    expect(onOpenAgents).toHaveBeenLastCalledWith(undefined);
+    expect(onOpenAgentSheet).toHaveBeenCalledTimes(1);
+
+    // Blocking coexistStrip still opens all-agents panel via onOpenAgents.
+    renderLedge({
+      orchestration: orch,
+      hasBlockingCard: true,
+      onActiveLedgeChange,
+      onOpenAgents,
+      onOpenAgentSheet,
+    });
+    const coexistBtn = host.querySelector<HTMLButtonElement>(
+      'button[data-liquid-view="true"]',
+    )!;
+    act(() => coexistBtn.click());
+    expect(onActiveLedgeChange).toHaveBeenLastCalledWith("agents");
+    expect(onOpenAgents).toHaveBeenCalledTimes(3);
+    expect(onOpenAgentSheet).toHaveBeenCalledTimes(1);
   });
 });

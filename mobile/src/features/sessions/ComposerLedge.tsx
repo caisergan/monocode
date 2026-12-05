@@ -100,6 +100,10 @@ export type ComposerLedgeProps = {
   onOpenChangedFile?: (file: ChangedFile) => void;
   /** Opens floating AgentsPanelModal from any SubagentDock chip or +N overflow. */
   onOpenAgents?: (agent?: AgentEntry) => void;
+  /** Hides the duplicate right-side ContextMeterPill when Composer renders it directly, while still hosting ContextMeterPopover when activeLedge === "context". */
+  hideContextTrigger?: boolean;
+  /** Opens an individual subagent's chat sheet when tapping a SubagentChip with a sessionId. */
+  onOpenAgentSheet?: (agent: AgentEntry) => void;
 };
 
 /**
@@ -130,6 +134,8 @@ export function ComposerLedge({
   onUndoAllChanges,
   onOpenChangedFile,
   onOpenAgents,
+  hideContextTrigger = false,
+  onOpenAgentSheet,
 }: ComposerLedgeProps) {
   const colors = useColors();
   const scheme = useScheme();
@@ -436,9 +442,29 @@ export function ComposerLedge({
     );
   }
 
-  // Hide completely when none of the 3 instruments has data (empty session / older host).
-  if (!hasChanges && !hasAgents && !hasContext) {
+  const showContextTrigger = hasContext && !hideContextTrigger;
+  const hasVisibleTrigger = hasChanges || hasAgents || showContextTrigger;
+  const changesOpen = effectiveLedge === "changes" && hasChanges;
+  const contextOpen = effectiveLedge === "context" && hasContext;
+
+  // Hide completely when no trigger is visible and the context popover is closed.
+  if (!hasVisibleTrigger && !contextOpen) {
     return null;
+  }
+
+  // When Composer renders the context trigger and no other ledge triggers are present,
+  // host ContextMeterPopover directly without rendering an empty frosted ledgeRow bar.
+  if (!hasVisibleTrigger && contextOpen) {
+    return (
+      <ContextMeterPopover
+        open={contextOpen}
+        contextUsage={contextUsage}
+        cacheHit={cacheHit}
+        harness={harness}
+        busy={busy}
+        onDismiss={() => setActiveLedge("none")}
+      />
+    );
   }
 
   const maxChips = width < WIDE_BREAKPOINT_WIDTH ? 2 : 3;
@@ -447,9 +473,6 @@ export function ComposerLedge({
   const overflowHasBlocked = visibleAgents
     .slice(maxChips)
     .some((agent) => agentNeedsYou(agent));
-
-  const changesOpen = effectiveLedge === "changes" && hasChanges;
-  const contextOpen = effectiveLedge === "context" && hasContext;
 
   const toggleChanges = () => {
     setActiveLedge(changesOpen ? "none" : "changes");
@@ -463,6 +486,16 @@ export function ComposerLedge({
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setActiveLedge("agents");
     onOpenAgents?.(agent);
+  };
+
+  const handleAgentChipPress = (agent: AgentEntry) => {
+    if (onOpenAgentSheet && agent.sessionId) {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      setActiveLedge("none");
+      onOpenAgentSheet(agent);
+      return;
+    }
+    openAgents(agent);
   };
 
   return (
@@ -519,7 +552,8 @@ export function ComposerLedge({
               key={agentChipKey(agent)}
               agent={agent}
               nowMs={nowMs}
-              onPress={() => openAgents(agent)}
+              opensSheet={Boolean(onOpenAgentSheet && agent.sessionId)}
+              onPress={() => handleAgentChipPress(agent)}
             />
           ))}
           {overflowCount > 0 ? (
@@ -555,7 +589,7 @@ export function ComposerLedge({
         </View>
 
         {/* Slot 3 (Right): Single ContextMeterPill across the entire app */}
-        {hasContext ? (
+        {showContextTrigger ? (
           <ContextMeterPill
             contextUsage={contextUsage}
             cacheHit={cacheHit}
@@ -573,10 +607,12 @@ export function ComposerLedge({
 function SubagentChip({
   agent,
   nowMs,
+  opensSheet,
   onPress,
 }: {
   agent: AgentEntry;
   nowMs: number;
+  opensSheet: boolean;
   onPress: () => void;
 }) {
   const colors = useColors();
@@ -609,7 +645,7 @@ function SubagentChip({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Agent ${agent.name}, ${stateA11y}. Open agents panel`}
+      accessibilityLabel={`Agent ${agent.name}, ${stateA11y}. ${opensSheet ? "Open agent chat" : "Open agents panel"}`}
       hitSlop={8}
       onPress={onPress}
       style={({ pressed }) => [

@@ -160,11 +160,13 @@ export type ContextMeterPillProps = {
   busy?: boolean;
   open: boolean;
   onPress: () => void;
+  /** Render a compact 28×28 circular ring-only trigger (omitting the `%` text). */
+  iconOnly?: boolean;
 };
 
 /**
- * Single ContextMeter trigger pill on the right end of ComposerLedge.
- * Renders a 14pt clockwise SVG ring (2pt stroke, 25% track) + tabular fill %,
+ * ContextMeter trigger pill (full `[ring] N%` chip or compact `iconOnly` ring button).
+ * Renders a clockwise SVG ring (2pt stroke, 25% track) + optional tabular fill %,
  * plus an optional subtle muted amber dot when a Claude idle turn's prompt
  * cache has expired. Returns null cleanly when window telemetry is absent.
  */
@@ -180,6 +182,7 @@ function ContextMeterPillInner({
   busy = false,
   open,
   onPress,
+  iconOnly = false,
 }: ContextMeterPillProps) {
   const scheme = useScheme();
   const colors = useColors();
@@ -231,6 +234,7 @@ function ContextMeterPillInner({
       }}
       style={({ pressed }) => [
         styles.pill,
+        iconOnly && styles.pillIconOnly,
         {
           borderColor: contentAlpha(scheme, open ? 0.20 : 0.12),
           backgroundColor: open
@@ -240,22 +244,29 @@ function ContextMeterPillInner({
         pressed && styles.pressed,
       ]}
     >
-      <ContextRing ratio={ratio} size={RING_SIZE} strokeWidth={RING_STROKE} />
+      <ContextRing
+        ratio={ratio}
+        size={iconOnly ? 15 : RING_SIZE}
+        strokeWidth={RING_STROKE}
+      />
       {cacheExpired ? (
         <View
           accessibilityLabel="Prompt cache expired"
           style={[
             styles.expiredDot,
+            iconOnly && styles.expiredDotCorner,
             { backgroundColor: withAlpha(colors.caution, 0.85) },
           ]}
         />
       ) : null}
-      <Text
-        maxFontSizeMultiplier={1.35}
-        style={[styles.pctText, { color: pctColor }]}
-      >
-        {`${pct}%`}
-      </Text>
+      {iconOnly ? null : (
+        <Text
+          maxFontSizeMultiplier={1.35}
+          style={[styles.pctText, { color: pctColor }]}
+        >
+          {`${pct}%`}
+        </Text>
+      )}
     </Pressable>
   );
 }
@@ -465,10 +476,23 @@ const useStyles = themedStyles((colors) => ({
     gap: 5,
     flexShrink: 0,
   },
+  pillIconOnly: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    paddingHorizontal: 0,
+    justifyContent: "center",
+    gap: 0,
+  },
   expiredDot: {
     width: 5,
     height: 5,
     borderRadius: 2.5,
+  },
+  expiredDotCorner: {
+    position: "absolute",
+    top: 3,
+    right: 3,
   },
   pctText: {
     fontSize: 11.5,

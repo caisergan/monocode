@@ -31,7 +31,7 @@ import Animated, {
 
 import { PulsingDot, useOffline } from "@/features/connection/ConnectionNotice";
 import { useLinkNoun } from "@/features/connection/ConnectionProvider";
-import type { Harness, SessionMode } from "@/features/workspace/types";
+import type { CacheHitInfo, ContextUsage, Harness, SessionMode } from "@/features/workspace/types";
 import { FileTypeIcon } from "@/features/files/FileTypeIcon";
 import { Icon, type IconName } from "@/ui/Icon";
 import { LiquidView } from "@/ui/LiquidView";
@@ -48,6 +48,7 @@ import {
   watchClipboardImage,
   type Attachment,
 } from "./attachments";
+import { ContextMeterPill, contextUsageRatio } from "./ContextMeterPopover";
 import { DictationBar } from "./DictationBar";
 import { canDictate, insertDictation } from "./dictation";
 import { TypingPostureFocus } from "./TypingPostureFocus";
@@ -76,6 +77,10 @@ const RADIUS = COLLAPSED / 2;
 /** Compact inline model selector pill height and max width inside the resting capsule. */
 const INLINE_MODEL_HEIGHT = 28;
 const INLINE_MODEL_MAX_WIDTH = 124;
+const INLINE_MODEL_MAX_WIDTH_WITH_CONTEXT = 104;
+/** Compact circular context ring trigger inside the resting capsule. */
+const INLINE_CONTEXT_SIZE = 28;
+const INLINE_CONTEXT_GAP = 6;
 /** Expanded layout: context row on top, secondary controls strip and primary action row below. */
 const TOP_ROW = 44;
 /** The card's top edge above the field when there is no context to show. */
@@ -148,6 +153,10 @@ export function Composer({
   slashOpen = false,
   accessLabel,
   onAccessPress,
+  contextUsage,
+  cacheHit,
+  contextOpen = false,
+  onContextPress,
   workspace,
   notice,
   active = true,
@@ -194,6 +203,14 @@ export function Composer({
   accessLabel?: string;
   /** Optional press handler for the expanded access lock pill (defaults to onModelPress). */
   onAccessPress?: () => void;
+  /** Context window consumption telemetry; omit on older hosts. */
+  contextUsage?: ContextUsage | null;
+  /** Prompt cache hit telemetry & optional Claude TTL countdown. */
+  cacheHit?: CacheHitInfo | null;
+  /** Highlights the context meter trigger while ContextMeterPopover is open. */
+  contextOpen?: boolean;
+  /** Toggles ContextMeterPopover from the collapsed ring or expanded controls strip. */
+  onContextPress?: () => void;
   /** Where it works, shown in place of the context and branch. */
   workspace?: ReactNode;
   /** The session's latest error, in place of the field until tapped away. */
@@ -317,18 +334,25 @@ export function Composer({
   const replyRow = reply ? REPLY_ROW : 0;
   // A Mono's chat has no project or branch to name; the card closes up.
   const topRow = !compact && (workspace || context || branch) ? TOP_ROW : TOP_BARE;
+  const contextPressHandler =
+    !compact && contextUsageRatio(contextUsage) !== null ? onContextPress : undefined;
+  const showContextMeter = !!contextPressHandler;
   const hasSecondaryControls =
     !compact &&
     (!!onSlashPress ||
       !!(accessLabel || onAccessPress) ||
       orchestratorActive ||
-      (mode !== undefined && !!onModeChange));
+      (mode !== undefined && !!onModeChange) ||
+      showContextMeter);
   const controlsRow = hasSecondaryControls ? CONTROLS_ROW : 0;
   // A compact card keeps the pill's inset, so the pill's line measures true.
   const marginExpanded = compact ? MARGIN_COLLAPSED : MARGIN_EXPANDED;
   const expandedHeight = topRow + replyRow + strip + inputHeight + controlsRow + BOTTOM_ROW;
 
   const showInlineModel = !compact && !!model && !!onModelPress;
+  const inlineModelMaxWidth = showContextMeter
+    ? INLINE_MODEL_MAX_WIDTH_WITH_CONTEXT
+    : INLINE_MODEL_MAX_WIDTH;
 
   const containerStyle = useAnimatedStyle(() => ({
     height: interpolate(progress.get(), [0, 1], [COLLAPSED, expandedHeight]),
@@ -344,9 +368,11 @@ export function Composer({
   // The field slides from between the pill's buttons to its own band in the card.
   const inputStyle = useAnimatedStyle(() => {
     const p = progress.get();
-    const collapsedRight = showInlineModel
-      ? EDGE + BUTTON + 14 + inlinePillWidth.get()
-      : EDGE + BUTTON + 8;
+    const collapsedRight =
+      (showInlineModel
+        ? EDGE + BUTTON + 14 + inlinePillWidth.get()
+        : EDGE + BUTTON + 8) +
+      (showContextMeter ? INLINE_CONTEXT_SIZE + INLINE_CONTEXT_GAP : 0);
     return {
       left: interpolate(p, [0, 1], [EDGE + BUTTON + 8, 16]),
       right: interpolate(p, [0, 1], [collapsedRight, 16]),
@@ -354,6 +380,11 @@ export function Composer({
       bottom: interpolate(p, [0, 1], [EDGE, BOTTOM_ROW + controlsRow]),
     };
   });
+  const inlineContextStyle = useAnimatedStyle(() => ({
+    right: showInlineModel
+      ? EDGE + BUTTON + 8 + inlinePillWidth.get() + INLINE_CONTEXT_GAP
+      : EDGE + BUTTON + 8,
+  }));
   const modelPillScaleStyle = useAnimatedStyle(() => ({
     transform: [{ scale: modelPressScale.get() }],
   }));
@@ -683,14 +714,31 @@ export function Composer({
         </Text>
       ) : null}
 
+      {/* Compact circular Context Meter ring inside the resting capsule */}
+      {contextPressHandler ? (
+        <Animated.View
+          style={[styles.inlineContextSlot, inlineContextStyle, collapsedOnly]}
+        >
+          <ContextMeterPill
+            iconOnly
+            contextUsage={contextUsage}
+            cacheHit={cacheHit}
+            harness={harness}
+            busy={busy}
+            open={contextOpen}
+            onPress={contextPressHandler}
+          />
+        </Animated.View>
+      ) : null}
+
       {/* Inline resting Model Selector pill inside the capsule immediately left of Mic/Send */}
       {showInlineModel ? (
         <Animated.View
           onLayout={(event) => {
             const width = Math.ceil(event.nativeEvent.layout.width);
-            if (width > 0) inlinePillWidth.set(Math.min(INLINE_MODEL_MAX_WIDTH, width));
+            if (width > 0) inlinePillWidth.set(Math.min(inlineModelMaxWidth, width));
           }}
-          style={[styles.inlineModelSlot, collapsedOnly]}
+          style={[styles.inlineModelSlot, { maxWidth: inlineModelMaxWidth }, collapsedOnly]}
         >
           <Pressable
             accessibilityRole="button"
@@ -732,6 +780,7 @@ export function Composer({
             <Animated.View
               style={[
                 styles.inlineModelPill,
+                { maxWidth: inlineModelMaxWidth },
                 {
                   backgroundColor: colors.inkFill06 ?? safeContentAlpha(scheme, 0.06),
                   borderColor: fullAccess
@@ -907,6 +956,16 @@ export function Composer({
                       : "Mode"}
                 </Text>
               </Pressable>
+            ) : null}
+            {contextPressHandler ? (
+              <ContextMeterPill
+                contextUsage={contextUsage}
+                cacheHit={cacheHit}
+                harness={harness}
+                busy={busy}
+                open={contextOpen}
+                onPress={contextPressHandler}
+              />
             ) : null}
           </ScrollView>
         </Animated.View>
@@ -1349,6 +1408,11 @@ const useStyles = themedStyles((colors) => ({
     right: EDGE,
     bottom: EDGE,
     height: BUTTON,
+  },
+  inlineContextSlot: {
+    position: "absolute",
+    right: EDGE + BUTTON + 8,
+    bottom: (COLLAPSED - INLINE_CONTEXT_SIZE) / 2,
   },
   inlineModelSlot: {
     position: "absolute",
