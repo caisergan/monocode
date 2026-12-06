@@ -546,6 +546,7 @@ fn prepaint_view(
                     && element_state.frame == window.frames_drawn
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && !window.bypassing_view_cache
                 {
                     if crate::frame_stats::enabled() {
                         crate::frame_stats::view_reused();
@@ -561,7 +562,7 @@ fn prepaint_view(
                     return (None, element_state);
                 }
 
-                let refreshing = mem::replace(&mut window.refreshing, true);
+                let bypassing_view_cache = mem::replace(&mut window.bypassing_view_cache, true);
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
@@ -571,7 +572,7 @@ fn prepaint_view(
                 });
 
                 let prepaint_end = window.prepaint_index();
-                window.refreshing = refreshing;
+                window.bypassing_view_cache = bypassing_view_cache;
 
                 (
                     Some(element),
@@ -625,9 +626,10 @@ fn paint_view(
                     let paint_start = window.paint_index();
 
                     if let Some(element) = element {
-                        let refreshing = mem::replace(&mut window.refreshing, true);
+                        let bypassing_view_cache =
+                            mem::replace(&mut window.bypassing_view_cache, true);
                         element.paint(window, cx);
-                        window.refreshing = refreshing;
+                        window.bypassing_view_cache = bypassing_view_cache;
                     } else {
                         window.reuse_paint(element_state.paint_range.clone());
                     }

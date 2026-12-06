@@ -306,11 +306,10 @@ fn retention(
 ) -> Option<Retention> {
     // Attachments and moving rows resize without a source patch. Drafts and
     // queued messages have no message.
-    if motions.contains_key(&row.key)
-        || messages
-            .get(row.message)
-            .is_none_or(|message| !message.attachments.is_empty())
-    {
+    let Some(message) = messages.get(row.message) else {
+        return None;
+    };
+    if motions.contains_key(&row.key) || !message.attachments.is_empty() {
         return None;
     }
     // A live phase's window draws its rows, so their heights follow the window.
@@ -322,6 +321,9 @@ fn retention(
     }
     match &row.body {
         Body::Markdown(_) if !row.in_phase() => Some(Retention::Content),
+        // Prompt link chips read a process-wide GitHub metadata cache that can
+        // resolve from another session without notifying this transcript.
+        Body::Plain(_) if message.user_link.is_none() => Some(Retention::Epoch),
         // Disclosures, panels and child views resize these without a source
         // patch, and every such change notifies the transcript.
         Body::Markdown(_) | Body::Tool { .. } | Body::Reasoning => Some(Retention::Epoch),
@@ -361,6 +363,7 @@ fn same_row(a: &UiRow, b: &UiRow) -> bool {
                     && tail == other_tail
                     && live == other_live
             }
+            (Body::Plain(text), Body::Plain(other)) => text == other,
             (Body::Reasoning, Body::Reasoning) => true,
             (
                 Body::Phase {
@@ -997,5 +1000,197 @@ mod tests {
                 "unanimated history must not retain reveal text or word timings"
             );
         });
+    }
+
+    #[gpui::test]
+    fn notify_paint_through_cached_parent_retains_plain_prompt_and_tool_heights(
+        cx: &mut TestAppContext,
+    ) {
+        struct CachedParent {
+            transcript: Entity<TranscriptView>,
+        }
+        impl Render for CachedParent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.transcript
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        struct CachedRoot {
+            parent: Entity<CachedParent>,
+        }
+        impl Render for CachedRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.parent
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        let transcript = cx.new(|cx| {
+            let mut view = TranscriptView::new();
+            view.visible = false;
+            view.smooth_reveal = false;
+            view.fold_work = false;
+            view.phases.insert(1, true);
+            let mut tool = ToolCall::new("read-1", "Read");
+            tool.state = ToolState::Completed;
+            tool.input = r#"{"file_path":"src/main.rs"}"#.into();
+            let prompt = "A long prompt line that wraps cleanly across lines.\n".repeat(10);
+            view.patch(
+                0,
+                vec![
+                    row("user", &prompt),
+                    row("tool", &serde_json::to_string(&tool).unwrap()),
+                    row("assistant", "Completed response."),
+                ],
+                cx,
+            );
+            view.streaming = true;
+            view.visible = true;
+            view
+        });
+        let parent = cx.new(|_| CachedParent {
+            transcript: transcript.clone(),
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(900.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| CachedRoot { parent }),
+            )
+            .unwrap()
+        });
+
+        // Two initial frames settle viewport bounds and populate retained heights.
+        for _ in 0..2 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        let (plain_key, tool_key, unretained_count) = transcript.read_with(cx, |view, _| {
+            let plain = view
+                .rows
+                .iter()
+                .find(|r| matches!(r.body, Body::Plain(_)))
+                .expect("prompt row exists")
+                .key;
+            let tool = view
+                .rows
+                .iter()
+                .find(|r| matches!(r.body, Body::Tool { .. }))
+                .expect("tool row exists")
+                .key;
+            let unretained = view
+                .rows
+                .iter()
+                .filter(|r| {
+                    retention(r, &view.messages, &view.motions, &view.windowed_phases).is_none()
+                })
+                .count();
+            (plain, tool, unretained)
+        });
+        assert!(
+            transcript.read_with(cx, |view, _| {
+                view.measurements.retained.contains_key(&plain_key)
+                    && view.measurements.retained.contains_key(&tool_key)
+            }),
+            "Body::Plain prompt and Body::Tool rows must be retained after initial draw"
+        );
+
+        let before = transcript.read_with(cx, |view, _| {
+            (
+                view.render_passes,
+                view.measurements.layout_epoch,
+                view.measurements.fresh,
+                view.measurements.frame,
+            )
+        });
+
+        // Paint-only animation ticks through the cached parent must NOT advance
+        // layout_epoch or freshly re-measure retained Body::Plain / Body::Tool rows.
+        transcript.update(cx, |_, cx| cx.notify_paint());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let after_paint = transcript.read_with(cx, |view, _| {
+            (
+                view.render_passes,
+                view.measurements.layout_epoch,
+                view.measurements.fresh,
+                view.measurements.frame,
+                view.measurements.retained[&plain_key].frame,
+                view.measurements.retained[&tool_key].frame,
+            )
+        });
+        assert_eq!(after_paint.0, before.0 + 1, "TranscriptView must redraw");
+        assert_eq!(
+            after_paint.1, before.1,
+            "notify_paint through a cached parent must keep layout_epoch unchanged"
+        );
+        assert_eq!(
+            after_paint.2,
+            before.2 + unretained_count,
+            "notify_paint must reuse all retained Body::Plain, Body::Tool, and Body::Markdown heights"
+        );
+        assert_eq!(
+            after_paint.4, after_paint.3,
+            "Body::Plain retained entry must be touched and reused on the notify_paint frame"
+        );
+        assert_eq!(
+            after_paint.5, after_paint.3,
+            "Body::Tool retained entry must be touched and reused on the notify_paint frame"
+        );
+
+        let collapsed_height = transcript.read_with(cx, |view, _| {
+            view.measurements.retained[&plain_key].height
+        });
+
+        // Expanding the prompt calls notify(), advancing layout_epoch and
+        // re-measuring the expanded Body::Plain row on the next follow pass.
+        transcript.update(cx, |view, cx| {
+            view.toggle_prompt(0, cx);
+            view.list.set_follow_mode(FollowMode::Tail);
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let after_toggle = transcript.read_with(cx, |view, _| {
+            (
+                view.measurements.layout_epoch,
+                view.measurements.fresh,
+                view.measurements.retained[&plain_key].height,
+            )
+        });
+        assert!(
+            after_toggle.0 > before.1,
+            "toggling prompt must advance layout_epoch"
+        );
+        assert!(
+            after_toggle.1 > after_paint.2,
+            "toggling prompt must re-measure the expanded Body::Plain row"
+        );
+        assert!(
+            after_toggle.2 > collapsed_height,
+            "expanded Body::Plain row must measure taller than its collapsed height"
+        );
     }
 }

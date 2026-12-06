@@ -14399,4 +14399,364 @@ mod tests {
             before.2
         );
     }
+
+    #[gpui::test]
+    fn cached_view_retains_tracked_entities_read_by_an_earlier_sibling(cx: &mut TestAppContext) {
+        struct SiblingA {
+            inner: Entity<InnerView>,
+            read_inner: bool,
+            renders: usize,
+        }
+        impl gpui::Render for SiblingA {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.renders += 1;
+                if self.read_inner {
+                    let _ = self.inner.read(cx).renders;
+                }
+                div().size(px(100.))
+            }
+        }
+
+        struct InnerView {
+            renders: usize,
+        }
+        impl gpui::Render for InnerView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full()
+            }
+        }
+
+        struct SiblingB {
+            inner: Entity<InnerView>,
+            renders: usize,
+        }
+        impl gpui::Render for SiblingB {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.renders += 1;
+                // Mirror Conversation::render touching TranscriptView before mounting it cached.
+                self.inner.update(cx, |_, _| {});
+                div().size(px(100.)).child(
+                    self.inner
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        struct Root {
+            a: Entity<SiblingA>,
+            b: Entity<SiblingB>,
+        }
+        impl gpui::Render for Root {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .size(px(200.))
+                    .flex()
+                    .child(
+                        self.a
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(100.))),
+                    )
+                    .child(
+                        self.b
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(100.))),
+                    )
+            }
+        }
+
+        let inner = cx.new(|_| InnerView { renders: 0 });
+        let a = cx.new(|_| SiblingA {
+            inner: inner.clone(),
+            read_inner: true,
+            renders: 0,
+        });
+        let b = cx.new(|_| SiblingB {
+            inner: inner.clone(),
+            renders: 0,
+        });
+        let window = cx.add_window(|_, _| Root {
+            a: a.clone(),
+            b: b.clone(),
+        });
+
+        // Frame 1: SiblingA reads `inner` before SiblingB caches it.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(inner.read_with(cx, |v, _| v.renders), 1);
+        assert_eq!(b.read_with(cx, |v, _| v.renders), 1);
+
+        // Frame 2: SiblingA stops reading `inner` while SiblingB hits cache.
+        a.update(cx, |a, cx| {
+            a.read_inner = false;
+            cx.notify();
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            b.read_with(cx, |v, _| v.renders),
+            1,
+            "SiblingB must hit its cache when only SiblingA changes"
+        );
+
+        // Frame 3: `inner` must still be tracked and redraw on notify().
+        inner.update(cx, |_, cx| cx.notify());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            inner.read_with(cx, |v, _| v.renders),
+            2,
+            "inner cached view must redraw when notified"
+        );
+
+        // Frame 4: `inner` must also stay tracked for notify_paint() after a
+        // cached SiblingB hit on another SiblingA-only frame.
+        a.update(cx, |_, cx| cx.notify());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(inner.read_with(cx, |v, _| v.renders), 2);
+        inner.update(cx, |_, cx| cx.notify_paint());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            inner.read_with(cx, |v, _| v.renders),
+            3,
+            "inner cached view must redraw on notify_paint()"
+        );
+    }
+
+    #[gpui::test]
+    fn notify_paint_through_cached_parent_keeps_view_layout_clean(cx: &mut TestAppContext) {
+        struct NestedChild {
+            layout_dirty: Vec<bool>,
+            renders: usize,
+        }
+        impl gpui::Render for NestedChild {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.renders += 1;
+                self.layout_dirty
+                    .push(window.view_layout_dirty(cx.entity_id()));
+                div().size_full()
+            }
+        }
+
+        struct CachedParent {
+            child: Entity<NestedChild>,
+            renders: usize,
+        }
+        impl gpui::Render for CachedParent {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().child(
+                    self.child
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        struct Root {
+            parent: Entity<CachedParent>,
+        }
+        impl gpui::Render for Root {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size(px(200.)).child(
+                    self.parent
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        let child = cx.new(|_| NestedChild {
+            layout_dirty: Vec::new(),
+            renders: 0,
+        });
+        let parent = cx.new(|_| CachedParent {
+            child: child.clone(),
+            renders: 0,
+        });
+        let window = cx.add_window(|_, _| Root {
+            parent: parent.clone(),
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(child.read_with(cx, |c, _| c.renders), 1);
+
+        // Paint-only notification on a nested cached child must redraw through
+        // its cached parent while keeping view_layout_dirty(child) false.
+        child.update(cx, |_, cx| cx.notify_paint());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(child.read_with(cx, |c, _| c.renders), 2);
+        assert_eq!(
+            child.read_with(cx, |c, _| c.layout_dirty.last().copied()),
+            Some(false),
+            "notify_paint through a cached ancestor must not mark descendant layout dirty"
+        );
+
+        // Regular notify marks layout dirty.
+        child.update(cx, |_, cx| cx.notify());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(child.read_with(cx, |c, _| c.renders), 3);
+        assert_eq!(
+            child.read_with(cx, |c, _| c.layout_dirty.last().copied()),
+            Some(true),
+            "notify must mark descendant layout dirty"
+        );
+
+        // Full window refresh marks layout dirty.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(child.read_with(cx, |c, _| c.renders), 4);
+        assert_eq!(
+            child.read_with(cx, |c, _| c.layout_dirty.last().copied()),
+            Some(true),
+            "window.refresh must mark descendant layout dirty"
+        );
+    }
+
+    #[gpui::test]
+    fn transcript_stays_responsive_after_cached_sidebar_redraws(cx: &mut TestAppContext) {
+        let (window, _, id) = window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sessions[&id].update(cx, |session, cx| {
+                    session.summary.has_messages = true;
+                    session.transcript.update(cx, |t, cx| {
+                        t.patch(
+                            0,
+                            vec![
+                                monocode_core::transcript::Row {
+                                    role: "user".into(),
+                                    text: "Prompt".into(),
+                                    first: true,
+                                    sent_at: None,
+                                },
+                                monocode_core::transcript::Row {
+                                    role: "assistant".into(),
+                                    text: "Answer".into(),
+                                    first: true,
+                                    sent_at: None,
+                                },
+                            ],
+                            cx,
+                        );
+                    });
+                    session.rename("Session title".into(), cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        // Settle the initial mount's deferred viewport/jump prepaint invalidation
+        // so the sidebar redraw below reuses Conversation/TranscriptView.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let (sidebar, transcript) = window
+            .read_with(cx, |shell, cx| {
+                (
+                    shell.sidebar_frame.clone(),
+                    shell.sessions[&id].read(cx).transcript.clone(),
+                )
+            })
+            .unwrap();
+
+        // Trigger a non-structural sidebar redraw so sidebar_frame skips
+        // sync_subagent_trees while Conversation hits its view cache.
+        let before_sidebar = sidebar.read_with(cx, |v, _| v.renders);
+        let before_transcript = transcript.read_with(cx, |v, _| v.render_passes);
+        sidebar.update(cx, |_, cx| cx.notify());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(sidebar.read_with(cx, |v, _| v.renders) > before_sidebar);
+        assert_eq!(
+            transcript.read_with(cx, |v, _| v.render_passes),
+            before_transcript,
+            "sidebar-only redraw must reuse cached Conversation/TranscriptView"
+        );
+
+        // TranscriptView must remain tracked for both layout and paint-only notifications.
+        transcript.update(cx, |_, cx| cx.notify());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            transcript.read_with(cx, |v, _| v.render_passes),
+            before_transcript + 1,
+            "TranscriptView must still redraw on notify() after cached sidebar redraws"
+        );
+
+        transcript.update(cx, |_, cx| cx.notify_paint());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            transcript.read_with(cx, |v, _| v.render_passes),
+            before_transcript + 2,
+            "TranscriptView must still redraw on notify_paint() after cached sidebar redraws"
+        );
+    }
 }
