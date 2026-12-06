@@ -1377,15 +1377,14 @@ impl App {
         &mut self,
         callback: impl FnOnce(&mut App) -> R,
     ) -> (R, FxHashSet<EntityId>) {
-        let accessed_entities_start = self.entities.accessed_entities.get_mut().clone();
+        // Isolate the callback's accesses from entities already touched earlier
+        // in the frame so cached views still record entities they also read,
+        // even when a sibling or ancestor read them first.
+        let mut outer_accessed = mem::take(self.entities.accessed_entities.get_mut());
         let result = callback(self);
-        let entities_accessed_in_callback = self
-            .entities
-            .accessed_entities
-            .get_mut()
-            .difference(&accessed_entities_start)
-            .copied()
-            .collect::<FxHashSet<EntityId>>();
+        let entities_accessed_in_callback = mem::take(self.entities.accessed_entities.get_mut());
+        outer_accessed.extend(entities_accessed_in_callback.iter().copied());
+        *self.entities.accessed_entities.get_mut() = outer_accessed;
         (result, entities_accessed_in_callback)
     }
 
