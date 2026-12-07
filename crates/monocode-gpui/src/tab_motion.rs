@@ -143,6 +143,13 @@ impl<K: Clone + Eq + Hash, G: Clone> TabMotion<K, G> {
             .collect();
         (slots, !self.opening.is_empty() || !self.closing.is_empty())
     }
+
+    #[cfg(test)]
+    pub(crate) fn rewind_opening(&mut self, delta: Duration) {
+        for start in self.opening.values_mut() {
+            *start -= delta;
+        }
+    }
 }
 
 /// `orderWithClosingTabs`: closing tabs keep their place after the live tab

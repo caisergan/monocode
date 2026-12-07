@@ -8298,15 +8298,6 @@ impl Shell {
                 Some((tab.clone(), self.agent_tab_widths(name, window)))
             })
             .collect();
-        let agent_width = |tab: &TitleTab, (named, chosen): (f32, f32), crowded: bool| {
-            let open = groups.get(tab).map_or(0., |group| group_open(group.lead));
-            let shown = if crowded {
-                agent_tabs::FOLDED_WIDTH
-            } else {
-                agent_tabs::FOLDED_WIDTH + (named - agent_tabs::FOLDED_WIDTH) * open
-            };
-            shown + (chosen - shown) * weight(tab)
-        };
         // Every tab fits: they share the strip, however many there are. A tab
         // easing in or out holds its share of a slot, so the others give way
         // to it gradually, as flex-shrink does in TitleBar.tsx. Agents take
@@ -8317,12 +8308,6 @@ impl Shell {
             | crate::tab_motion::Slot::Closing { key, open, .. } => (key.clone(), *open),
         };
         let share: f32 = slots.iter().map(|s| slot_open(s).1).sum();
-        let plain_share: f32 = slots
-            .iter()
-            .map(slot_open)
-            .filter(|(key, _)| !agent_widths.contains_key(key))
-            .map(|(_, open)| open)
-            .sum();
         let margins: f32 = groups
             .values()
             .map(|group| {
@@ -8331,20 +8316,51 @@ impl Shell {
             })
             .sum();
         let room = viewport - STRIP_PAD - STRIP_NEW_TAB - share * TITLE_TAB_GAP - margins;
-        let agents_taking = |crowded: bool| -> f32 {
-            slots
-                .iter()
-                .map(slot_open)
-                .filter_map(|(key, open)| {
-                    let widths = *agent_widths.get(&key)?;
-                    Some(agent_width(&key, widths, crowded) * open)
-                })
-                .sum()
+        // Names give way before the other tabs become unreadable. Evaluate each
+        // group against the settled live strip at full expansion, rather than
+        // mid-animation widths, so a crowded group never expands partway into
+        // or out of view only to snap back folded when it crosses the limit.
+        let live_plain_count = tabs
+            .iter()
+            .filter(|tab| !agent_widths.contains_key(*tab))
+            .count() as f32;
+        let settled_room =
+            viewport - STRIP_PAD - STRIP_NEW_TAB - tabs.len() as f32 * TITLE_TAB_GAP - margins;
+        let folded_agents_total = agent_widths.len() as f32 * agent_tabs::FOLDED_WIDTH;
+        let mut group_expanded_extra: HashMap<i64, (f32, f32)> = HashMap::new();
+        for (tab, &(named, chosen)) in &agent_widths {
+            if let Some(group) = groups.get(tab) {
+                let entry = group_expanded_extra.entry(group.lead).or_default();
+                entry.0 += named - agent_tabs::FOLDED_WIDTH;
+                entry.1 = entry.1.max((chosen - named).max(0.));
+            }
+        }
+        let group_fits = |lead: i64| -> bool {
+            let (named_extra, chosen_extra) =
+                group_expanded_extra.get(&lead).copied().unwrap_or_default();
+            let expanded_total = folded_agents_total + named_extra + chosen_extra;
+            settled_room - expanded_total >= live_plain_count * agent_tabs::NEIGHBOUR_MIN_WIDTH
         };
-        // Names give way before the other tabs become unreadable.
-        let agents_crowded = plain_share > 0.
-            && (room - agents_taking(false)) / plain_share < agent_tabs::NEIGHBOUR_MIN_WIDTH;
-        let avail = room - agents_taking(agents_crowded);
+        let agent_width = |tab: &TitleTab, (named, chosen): (f32, f32)| {
+            let open = groups.get(tab).map_or(0., |group| {
+                if group_fits(group.lead) {
+                    group_open(group.lead)
+                } else {
+                    0.
+                }
+            });
+            let shown = agent_tabs::FOLDED_WIDTH + (named - agent_tabs::FOLDED_WIDTH) * open;
+            shown + (chosen - shown) * weight(tab)
+        };
+        let agents_taking: f32 = slots
+            .iter()
+            .map(slot_open)
+            .filter_map(|(key, open)| {
+                let widths = *agent_widths.get(&key)?;
+                Some(agent_width(&key, widths) * open)
+            })
+            .sum();
+        let avail = room - agents_taking;
         let plain_slots: Vec<(TitleTab, f32, f32, f32)> = slots
             .iter()
             .filter_map(|s| match s {
@@ -8386,7 +8402,7 @@ impl Shell {
             .map(|((key, _, _, _), w)| (key, snap(w)))
             .collect();
         let base_width = |tab: &TitleTab| match agent_widths.get(tab) {
-            Some(widths) => snap(agent_width(tab, *widths, agents_crowded)),
+            Some(widths) => snap(agent_width(tab, *widths)),
             None => plain_widths
                 .get(tab)
                 .copied()
