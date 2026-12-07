@@ -1317,6 +1317,10 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    /// True while redrawing a cached view's subtree so nested cached views
+    /// redraw into its new frame ranges without marking the window's layout
+    /// as globally refreshed (preserving `notify_paint` semantics).
+    pub(crate) bypassing_view_cache: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -2224,6 +2228,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            bypassing_view_cache: false,
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
