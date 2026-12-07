@@ -715,4 +715,454 @@ mod tests {
         assert_eq!(width(lead, visual), TITLE_TAB_MAX_WIDTH);
         assert_eq!(width(api, visual), FOLDED_WIDTH);
     }
+
+    /// A lead with `names.len()` attached agents and two neighbour plain tabs.
+    fn group_with_agents(
+        cx: &mut TestAppContext,
+        names: &[&str],
+    ) -> (WindowHandle<Shell>, i64, Vec<i64>, i64, i64) {
+        let (window, _, lead) = window(cx);
+        let (agents, left_other, right_other) = window
+            .update(cx, |shell, w, cx| {
+                let left_other = add_session(shell, cx);
+                shell.open(left_other, w, cx);
+                shell.reorder_title_tab(&TitleTab::Session(left_other), 0, cx);
+                let agents: Vec<i64> = names.iter().map(|_| add_session(shell, cx)).collect();
+                shell.save_summary(
+                    lead,
+                    Summary {
+                        tasks: agents
+                            .iter()
+                            .zip(names)
+                            .map(|(&id, name)| task(id, name))
+                            .collect(),
+                        live: true,
+                    },
+                    cx,
+                );
+                for &agent in &agents {
+                    shell.attach_agent_tab(lead, agent);
+                }
+                let right_other = add_session(shell, cx);
+                shell.open(right_other, w, cx);
+                (agents, left_other, right_other)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        (window, lead, agents, left_other, right_other)
+    }
+
+    #[gpui::test]
+    fn crowded_agent_group_stays_folded_throughout_tab_switch_transitions(cx: &mut TestAppContext) {
+        let names = [
+            "durum-no-mcp-1",
+            "durum-no-mcp-2",
+            "durum-before-1",
+            "durum-before-2",
+            "durum-after-1",
+            "durum-after-2",
+            "durum-after-v2-editorial",
+            "durum-after-v3-dark",
+        ];
+        let (window, lead, agents, _left_other, right_other) = group_with_agents(cx, &names);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let tab_bounds = |id: i64, visual: &mut gpui::VisualTestContext| {
+            visual
+                .debug_bounds(Box::leak(format!("title-tab-{id}").into_boxed_str()))
+                .unwrap()
+        };
+
+        // Settle tab-open motion on `right_other` first so only selection switches animate.
+        window
+            .update(visual, |shell, _, _| {
+                let past = std::time::Instant::now() - std::time::Duration::from_secs(2);
+                shell.title_tab_selection = (None, Some(TitleTab::Session(right_other)), past);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        // Sync past TabMotion's 200ms open duration by forcing reduced motion for one frame,
+        // then re-enabling animations for the selection transition.
+        visual.update(|_, cx| cx.set_reduce_motion(true));
+        visual.refresh().unwrap();
+        visual.update(|_, cx| cx.set_reduce_motion(false));
+        visual.refresh().unwrap();
+
+        let settled_right_left = tab_bounds(right_other, visual).left().as_f32();
+        for &agent in &agents {
+            assert_eq!(tab_bounds(agent, visual).size.width.as_f32(), FOLDED_WIDTH);
+        }
+
+        // Entering the crowded 8-agent group (other -> lead): agents must never
+        // expand partway and snap back mid-transition.
+        window
+            .update(visual, |shell, w, cx| shell.open(lead, w, cx))
+            .unwrap();
+        for elapsed_ms in [20u64, 60, 100, 140, 180, 250] {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.title_tab_selection = (
+                        Some(TitleTab::Session(right_other)),
+                        Some(TitleTab::Session(lead)),
+                        std::time::Instant::now() - std::time::Duration::from_millis(elapsed_ms),
+                    );
+                    shell.tabs_frame.update(cx, |_, cx| cx.notify());
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            for &agent in &agents {
+                let w = tab_bounds(agent, visual).size.width.as_f32();
+                assert_eq!(
+                    w, FOLDED_WIDTH,
+                    "entering crowded group at {elapsed_ms}ms: agent {agent} expanded to {w}"
+                );
+            }
+            let right_left = tab_bounds(right_other, visual).left().as_f32();
+            assert!(
+                (right_left - settled_right_left).abs() <= 1.,
+                "entering crowded group at {elapsed_ms}ms: neighbour jumped from {settled_right_left} to {right_left}"
+            );
+        }
+
+        // Leaving the crowded 8-agent group (lead -> other): agents must never
+        // pop open mid-leave and shove the clicked neighbour tab away.
+        window
+            .update(visual, |shell, w, cx| shell.open(right_other, w, cx))
+            .unwrap();
+        for elapsed_ms in [20u64, 60, 100, 140, 180, 250] {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.title_tab_selection = (
+                        Some(TitleTab::Session(lead)),
+                        Some(TitleTab::Session(right_other)),
+                        std::time::Instant::now() - std::time::Duration::from_millis(elapsed_ms),
+                    );
+                    shell.tabs_frame.update(cx, |_, cx| cx.notify());
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            for &agent in &agents {
+                let w = tab_bounds(agent, visual).size.width.as_f32();
+                assert_eq!(
+                    w, FOLDED_WIDTH,
+                    "leaving crowded group at {elapsed_ms}ms: agent {agent} popped open to {w}"
+                );
+            }
+            let right_left = tab_bounds(right_other, visual).left().as_f32();
+            assert!(
+                (right_left - settled_right_left).abs() <= 1.,
+                "leaving crowded group at {elapsed_ms}ms: neighbour jumped from {settled_right_left} to {right_left}"
+            );
+        }
+
+        // Selecting an individual agent inside a crowded group expands only that
+        // selected agent while its 7 siblings stay folded throughout the transition.
+        let chosen = agents[2];
+        window
+            .update(visual, |shell, w, cx| shell.open(chosen, w, cx))
+            .unwrap();
+        for elapsed_ms in [60u64, 120, 250] {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.title_tab_selection = (
+                        Some(TitleTab::Session(right_other)),
+                        Some(TitleTab::Session(chosen)),
+                        std::time::Instant::now() - std::time::Duration::from_millis(elapsed_ms),
+                    );
+                    shell.tabs_frame.update(cx, |_, cx| cx.notify());
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            for &agent in &agents {
+                let w = tab_bounds(agent, visual).size.width.as_f32();
+                if agent == chosen {
+                    assert!(
+                        w > FOLDED_WIDTH,
+                        "selected agent at {elapsed_ms}ms should widen past folded ({w})"
+                    );
+                    if elapsed_ms >= 250 {
+                        assert!(
+                            w >= TAB_CLOSE_MIN_WIDTH,
+                            "settled selected agent should reach chosen width ({w})"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        w, FOLDED_WIDTH,
+                        "unselected sibling {agent} at {elapsed_ms}ms expanded to {w}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn crowded_and_fitting_groups_evaluate_independently_across_switches(cx: &mut TestAppContext) {
+        let (window, small_lead, [api, docs], big_lead) = group(cx);
+        let big_names = [
+            "worker-alpha-01",
+            "worker-alpha-02",
+            "worker-alpha-03",
+            "worker-alpha-04",
+            "worker-alpha-05",
+            "worker-alpha-06",
+            "worker-alpha-07",
+            "worker-alpha-08",
+        ];
+        let big_agents: Vec<i64> = window
+            .update(cx, |shell, _, cx| {
+                let ids: Vec<i64> = big_names.iter().map(|_| add_session(shell, cx)).collect();
+                shell.save_summary(
+                    big_lead,
+                    Summary {
+                        tasks: ids
+                            .iter()
+                            .zip(big_names)
+                            .map(|(&id, name)| task(id, name))
+                            .collect(),
+                        live: true,
+                    },
+                    cx,
+                );
+                for &id in &ids {
+                    shell.attach_agent_tab(big_lead, id);
+                }
+                ids
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.update(|_, cx| cx.set_reduce_motion(true));
+        visual.refresh().unwrap();
+        visual.update(|_, cx| cx.set_reduce_motion(false));
+        visual.refresh().unwrap();
+
+        let width = |id: i64, visual: &mut gpui::VisualTestContext| {
+            visual
+                .debug_bounds(Box::leak(format!("title-tab-{id}").into_boxed_str()))
+                .unwrap()
+                .size
+                .width
+                .as_f32()
+        };
+
+        // Small group fits even alongside 8 folded agents from the big group.
+        assert!(width(api, visual) >= NAMED_MIN_WIDTH);
+        assert!(width(docs, visual) >= NAMED_MIN_WIDTH);
+        for &id in &big_agents {
+            assert_eq!(width(id, visual), FOLDED_WIDTH);
+        }
+
+        // Switching small_lead -> big_lead folds the small group smoothly while
+        // the big group stays folded throughout.
+        window
+            .update(visual, |shell, w, cx| shell.open(big_lead, w, cx))
+            .unwrap();
+        window
+            .update(visual, |shell, _, cx| {
+                shell.title_tab_selection = (
+                    Some(TitleTab::Session(small_lead)),
+                    Some(TitleTab::Session(big_lead)),
+                    std::time::Instant::now() - std::time::Duration::from_millis(80),
+                );
+                shell.tabs_frame.update(cx, |_, cx| cx.notify());
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let api_mid = width(api, visual);
+        assert!(
+            api_mid > FOLDED_WIDTH,
+            "api should still be mid-fold (> {FOLDED_WIDTH}), got {api_mid}"
+        );
+        let docs_mid = width(docs, visual);
+        assert!(
+            docs_mid > FOLDED_WIDTH,
+            "docs should still be mid-fold (> {FOLDED_WIDTH}), got {docs_mid}"
+        );
+        for &id in &big_agents {
+            assert_eq!(
+                width(id, visual),
+                FOLDED_WIDTH,
+                "crowded group agent {id} must stay folded during cross-group switch"
+            );
+        }
+
+        // Switching big_lead -> small_lead unfolds the small group while the
+        // big group stays folded throughout.
+        window
+            .update(visual, |shell, w, cx| shell.open(small_lead, w, cx))
+            .unwrap();
+        window
+            .update(visual, |shell, _, cx| {
+                shell.title_tab_selection = (
+                    Some(TitleTab::Session(big_lead)),
+                    Some(TitleTab::Session(small_lead)),
+                    std::time::Instant::now() - std::time::Duration::from_millis(80),
+                );
+                shell.tabs_frame.update(cx, |_, cx| cx.notify());
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        let api_mid = width(api, visual);
+        assert!(
+            api_mid > FOLDED_WIDTH,
+            "api should be mid-unfold (> {FOLDED_WIDTH}), got {api_mid}"
+        );
+        let docs_mid = width(docs, visual);
+        assert!(
+            docs_mid > FOLDED_WIDTH,
+            "docs should be mid-unfold (> {FOLDED_WIDTH}), got {docs_mid}"
+        );
+        for &id in &big_agents {
+            assert_eq!(
+                width(id, visual),
+                FOLDED_WIDTH,
+                "crowded group agent {id} must stay folded while leaving"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn pinned_lead_with_only_crowded_agents_folds_instead_of_overflowing(cx: &mut TestAppContext) {
+        let names = [
+            "durum-agent-01",
+            "durum-agent-02",
+            "durum-agent-03",
+            "durum-agent-04",
+            "durum-agent-05",
+            "durum-agent-06",
+            "durum-agent-07",
+            "durum-agent-08",
+            "durum-agent-09",
+            "durum-agent-10",
+        ];
+        let (window, lead, agents, left_other, right_other) = group_with_agents(cx, &names);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open(lead, w, cx);
+                shell.toggle_pin_tab(TitleTab::Session(lead), cx);
+                shell.close(left_other, w, cx);
+                shell.close(right_other, w, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        for &agent in &agents {
+            let w = visual
+                .debug_bounds(Box::leak(format!("title-tab-{agent}").into_boxed_str()))
+                .unwrap()
+                .size
+                .width
+                .as_f32();
+            assert_eq!(
+                w, FOLDED_WIDTH,
+                "with pinned lead and 0 plain tabs, overflowing agent {agent} should fold"
+            );
+        }
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.tab_scroll.max_offset().x, px(0.));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn spawning_crowded_agents_into_active_lead_stays_folded_while_opening(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _, lead) = window(cx);
+        let other = window
+            .update(cx, |shell, w, cx| {
+                let other = add_session(shell, cx);
+                shell.open(other, w, cx);
+                shell.open(lead, w, cx);
+                other
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.update(|_, cx| cx.set_reduce_motion(true));
+        visual.refresh().unwrap();
+        visual.update(|_, cx| cx.set_reduce_motion(false));
+        visual.refresh().unwrap();
+        let settled_other_left = visual
+            .debug_bounds(Box::leak(format!("title-tab-{other}").into_boxed_str()))
+            .unwrap()
+            .left()
+            .as_f32();
+        let names = [
+            "durum-no-mcp-1",
+            "durum-no-mcp-2",
+            "durum-before-1",
+            "durum-before-2",
+            "durum-after-1",
+            "durum-after-2",
+            "durum-after-v2-editorial",
+            "durum-after-v3-dark",
+        ];
+        let agents: Vec<i64> = window
+            .update(visual, |shell, _, cx| {
+                let ids: Vec<i64> = names.iter().map(|_| add_session(shell, cx)).collect();
+                shell.save_summary(
+                    lead,
+                    Summary {
+                        tasks: ids
+                            .iter()
+                            .zip(names)
+                            .map(|(&id, name)| task(id, name))
+                            .collect(),
+                        live: true,
+                    },
+                    cx,
+                );
+                for &id in &ids {
+                    shell.attach_agent_tab(lead, id);
+                }
+                ids
+            })
+            .unwrap();
+        // Advance past t=0 so TabMotion is mid-entrance (~51% open) while the
+        // 8 agents are still animating in.
+        visual.refresh().unwrap();
+        window
+            .update(visual, |shell, _, cx| {
+                shell
+                    .title_tab_motion
+                    .rewind_opening(std::time::Duration::from_millis(60));
+                shell.tabs_frame.update(cx, |_, cx| cx.notify());
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        for &agent in &agents {
+            let w = visual
+                .debug_bounds(Box::leak(format!("title-tab-{agent}").into_boxed_str()))
+                .unwrap()
+                .size
+                .width
+                .as_f32();
+            assert!(
+                w <= FOLDED_WIDTH,
+                "newly spawned crowded agent {agent} should stay at folded width while opening, got {w}"
+            );
+        }
+        let other_left = visual
+            .debug_bounds(Box::leak(format!("title-tab-{other}").into_boxed_str()))
+            .unwrap()
+            .left()
+            .as_f32();
+        // Once the lead gains agents, it also picks up the orchestrator badge
+        // slot (+(BADGED_TAB_CHROME - SINGLE_TAB_CHROME)) and group margins.
+        let max_folded_shift = agents.len() as f32 * (FOLDED_WIDTH + TITLE_TAB_GAP)
+            + (BADGED_TAB_CHROME - SINGLE_TAB_CHROME)
+            + FRAME_PAD
+            + 2. * FRAME_MARGIN;
+        assert!(
+            other_left <= settled_other_left + max_folded_shift + 2.,
+            "neighbour tab overshot past folded group width while spawning agents: {other_left} > {}",
+            settled_other_left + max_folded_shift
+        );
+    }
 }
