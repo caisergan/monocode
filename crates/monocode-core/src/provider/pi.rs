@@ -14,6 +14,9 @@ pub(super) struct State {
     retrying: bool,
     compacting: bool,
     finishing: bool,
+    settled_pending: bool,
+    prompt_sent: bool,
+    compact_sent: bool,
     error: Option<String>,
     deadlines: HashMap<&'static str, Instant>,
     cancelling: bool,
@@ -80,6 +83,15 @@ pub(super) fn configure(command: &mut Command, request: &Request, probe: bool) {
     }
 }
 impl Protocol {
+    pub(super) fn pi_compacting(&self) -> bool {
+        self.pi.compacting || self.active_compaction.is_some()
+    }
+    pub(super) fn pi_turn_active(&self) -> bool {
+        self.pi.generation == 0 || self.pi.prompt_sent
+    }
+    fn pi_request_active(&self) -> bool {
+        self.pi.generation == 0 || self.pi.prompt_sent || self.pi.compact_sent
+    }
     fn pi_send(
         &mut self,
         id: &'static str,
@@ -205,6 +217,7 @@ impl Protocol {
                 })
             }
             // Stats improve the context meter, but cannot fail a completed turn.
+            "native-stats" if self.pi.compacting => Ok(Vec::new()),
             "native-stats" | "native-abort" => self.pi_finish(),
             _ => Err(format!("{}: {error}", self.request.kind.label())),
         }
@@ -244,6 +257,7 @@ impl Protocol {
     }
     fn pi_prompt(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         if self.compact {
+            self.pi.compact_sent = true;
             return self.pi_send(
                 "native-compact",
                 json!({"type":"compact"}),
@@ -251,6 +265,7 @@ impl Protocol {
                 stdin,
             );
         }
+        self.pi.prompt_sent = true;
         // OMP keeps its prompt RPC open for the entire turn, whereas Pi only
         // acknowledges prompt acceptance before streaming turn events.
         let timeout = (self.request.kind != Kind::Omp).then_some(15);
@@ -465,11 +480,15 @@ impl Protocol {
                         used: usage["tokens"].as_u64(),
                         window: usage["contextWindow"].as_u64().or(self.pi.window),
                     });
-                    events.extend(self.pi_finish()?);
+                    if !self.pi.compacting {
+                        events.extend(self.pi_finish()?);
+                    }
                 }
                 "native-abort" => events.extend(self.pi_finish()?),
                 "native-prompt"
-                    if self.request.kind == Kind::Omp && v["data"]["agentInvoked"] == false =>
+                    if (self.request.kind == Kind::Omp && v["data"]["agentInvoked"] == false)
+                        || (self.request.kind == Kind::Pi
+                            && v["data"]["disposition"] == "handled") =>
                 {
                     events.extend(self.pi_finish()?)
                 }
@@ -694,25 +713,55 @@ impl Protocol {
                 events.push(Event::Status("Retrying…".into()));
             }
             "auto_retry_end" => self.pi.retrying = false,
-            "compaction_start" => {
+            "compaction_start" if self.pi_request_active() => {
                 self.pi.compacting = true;
+                self.pi.finishing = false;
+                // Pre-run compaction can run before Pi acknowledges prompt acceptance,
+                // and post-run compaction must supersede any in-flight settle request.
+                self.pi.deadlines.remove("native-prompt");
+                self.pi.deadlines.remove("native-stats");
+                self.pi
+                    .pending
+                    .retain(|_, pending| *pending != "native-stats");
                 self.compaction(None, ToolState::Running, &mut events);
             }
-            "compaction_end" => {
+            "compaction_end" if self.pi_request_active() => {
                 self.pi.compacting = false;
                 let state = if v["aborted"] == true {
                     ToolState::Cancelled
-                } else if v["error"].is_string() || v["isError"] == true {
+                } else if v["error"].as_str().is_some_and(|s| !s.is_empty())
+                    || v["errorMessage"].as_str().is_some_and(|s| !s.is_empty())
+                    || v["isError"] == true
+                {
                     ToolState::Failed
                 } else {
                     ToolState::Completed
                 };
                 self.compaction(None, state, &mut events);
+                if self.pi.settled_pending
+                    && !self.compact
+                    && self.pi_turn_active()
+                    && !self.pi.finishing
+                {
+                    self.pi.settled_pending = false;
+                    self.pi_settle(stdin)?;
+                }
             }
             "agent_end" if v["willRetry"] == true => self.pi.error = None,
-            "agent_settled" if !self.pi.finishing => self.pi_settle(stdin)?,
+            // Pi emits agent_end before post-run compaction, overflow recovery,
+            // retries, and follow-up boundaries; wait for agent_settled there.
+            "agent_settled" if !self.compact && self.pi_turn_active() && !self.pi.finishing => {
+                if self.pi.compacting {
+                    self.pi.settled_pending = true;
+                } else {
+                    self.pi_settle(stdin)?;
+                }
+            }
             "agent_end"
-                if !self.pi.finishing
+                if self.request.kind == Kind::Omp
+                    && !self.compact
+                    && self.pi_turn_active()
+                    && !self.pi.finishing
                     && !self.pi.retrying
                     && !self.pi.compacting
                     && v["isTerminal"] != false =>
@@ -837,6 +886,13 @@ mod tests {
             let mut out = Vec::new();
             p.pi_start(&mut out).unwrap();
             assert!(p.frame(json!({"type":"response","id":"native-state","success":true,"data":{"sessionId":"saved","model":{"provider":"openai","id":"model","contextWindow":200000}}}),&mut out).unwrap().contains(&Event::SessionId("saved".into())));
+            if kind == Kind::Omp {
+                p.frame(
+                    json!({"type":"response","id":"native-fast","success":true}),
+                    &mut out,
+                )
+                .unwrap();
+            }
             p.frame(
                 json!({"type":"response","id":"native-prompt","success":true}),
                 &mut out,
@@ -850,6 +906,11 @@ mod tests {
             assert!(!p.pi.finishing);
             p.frame(json!({"type":"auto_retry_end"}), &mut out).unwrap();
             p.frame(json!({"type":"agent_end"}), &mut out).unwrap();
+            if kind == Kind::Pi {
+                assert!(!p.pi.finishing);
+                assert!(!p.done);
+                p.frame(json!({"type":"agent_settled"}), &mut out).unwrap();
+            }
             assert!(p.pi.finishing);
             assert!(!p.done);
             let events = p.frame(json!({"type":"response","id":"native-stats","success":true,"data":{"contextUsage":{"tokens":50,"contextWindow":200000}}}),&mut out).unwrap();
@@ -859,6 +920,200 @@ mod tests {
                 window: Some(200000)
             }));
         }
+    }
+    #[test]
+    fn pi_waits_for_post_agent_end_compaction_and_agent_settled() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        p.frame(
+            json!({"type":"response","id":"native-state","success":true,"data":{"sessionId":"saved","model":{"provider":"openai","id":"model","contextWindow":200000}}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"response","id":"native-prompt","success":true,"data":{"disposition":"started"}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"message_start","message":{"role":"assistant"}}),
+            &mut out,
+        )
+        .unwrap();
+        p.frame(
+            json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Done."}]}}),
+            &mut out,
+        )
+        .unwrap();
+
+        // Pi emits agent_end before post-run threshold compaction begins.
+        out.clear();
+        p.frame(
+            json!({"type":"agent_end","messages":[],"willRetry":false}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.pi.finishing);
+        assert!(!p.done);
+        assert!(
+            out.is_empty(),
+            "must not request get_session_stats on Pi agent_end"
+        );
+
+        let started = p
+            .frame(
+                json!({"type":"compaction_start","reason":"threshold"}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(p.pi_compacting());
+        assert!(matches!(
+            started.as_slice(),
+            [Event::Tool(tool)] if tool.name == "contextCompaction" && tool.state == ToolState::Running
+        ));
+
+        let ended = p
+            .frame(
+                json!({"type":"compaction_end","reason":"threshold","aborted":false,"willRetry":false}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(!p.pi_compacting());
+        assert!(!p.pi.finishing);
+        assert!(matches!(
+            ended.as_slice(),
+            [Event::Tool(tool)] if tool.name == "contextCompaction" && tool.state == ToolState::Completed
+        ));
+
+        p.frame(json!({"type":"agent_settled","aborted":false}), &mut out)
+            .unwrap();
+        assert!(p.pi.finishing);
+        let done = p
+            .frame(
+                json!({"type":"response","id":"native-stats","success":true,"data":{"contextUsage":{"tokens":4000,"contextWindow":200000}}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(done.contains(&Event::Done));
+        assert!(p.done);
+    }
+    #[test]
+    fn pi_compaction_end_recognizes_error_message_and_aborted() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.frame(
+            json!({"type":"compaction_start","reason":"threshold"}),
+            &mut out,
+        )
+        .unwrap();
+        let failed = p
+            .frame(
+                json!({"type":"compaction_end","reason":"threshold","aborted":false,"willRetry":false,"errorMessage":"Auto-compaction failed: upstream timeout"}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(matches!(
+            failed.as_slice(),
+            [Event::Tool(tool)] if tool.name == "contextCompaction" && tool.state == ToolState::Failed
+        ));
+
+        p.frame(
+            json!({"type":"compaction_start","reason":"manual"}),
+            &mut out,
+        )
+        .unwrap();
+        let cancelled = p
+            .frame(
+                json!({"type":"compaction_end","reason":"manual","aborted":true,"willRetry":false}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(matches!(
+            cancelled.as_slice(),
+            [Event::Tool(tool)] if tool.name == "contextCompaction" && tool.state == ToolState::Cancelled
+        ));
+    }
+    #[test]
+    fn pi_ignores_stale_compaction_and_settled_frames_before_prompt_is_sent() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.pi.generation = 1;
+        p.pi_start(&mut out).unwrap();
+        assert_eq!(p.pi.generation, 2);
+
+        // Stale frames from a previous turn arrive before native-state / native-prompt.
+        let stale_compact = p
+            .frame(
+                json!({"type":"compaction_end","reason":"threshold","aborted":false,"willRetry":false}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(stale_compact.is_empty());
+        assert!(p.tools.is_empty());
+
+        let stale_settled = p
+            .frame(json!({"type":"agent_settled","aborted":false}), &mut out)
+            .unwrap();
+        assert!(stale_settled.is_empty());
+        assert!(!p.pi.finishing);
+        assert!(!p.done);
+
+        // Once native-state completes and native-prompt is sent, agent_settled works normally.
+        p.frame(
+            json!({"type":"response","id":"native-state:2","success":true,"data":{"sessionId":"saved"}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.pi.prompt_sent);
+        p.frame(json!({"type":"agent_settled","aborted":false}), &mut out)
+            .unwrap();
+        assert!(p.pi.finishing);
+        let done = p
+            .frame(
+                json!({"type":"response","id":"native-stats:2","success":true,"data":{}}),
+                &mut out,
+            )
+            .unwrap();
+        assert!(done.contains(&Event::Done));
+    }
+    #[test]
+    fn pi_prompt_disposition_handled_finishes_without_waiting_for_agent_settled() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        p.frame(
+            json!({"type":"response","id":"native-state","success":true,"data":{}}),
+            &mut out,
+        )
+        .unwrap();
+        let events = p
+            .frame(
+                json!({"type":"response","id":"native-prompt","success":true,"data":{"disposition":"handled"}}),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(events, vec![Event::Done]);
+        assert!(p.done);
+    }
+    #[test]
+    fn pi_pre_run_compaction_clears_prompt_ack_deadline() {
+        let mut p = protocol(Kind::Pi);
+        let mut out = Vec::new();
+        p.pi_start(&mut out).unwrap();
+        p.frame(
+            json!({"type":"response","id":"native-state","success":true,"data":{}}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(p.pi.deadlines.contains_key("native-prompt"));
+        p.frame(
+            json!({"type":"compaction_start","reason":"threshold"}),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!p.pi.deadlines.contains_key("native-prompt"));
+        assert!(p.pi_tick(&mut out).unwrap().is_empty());
     }
     #[test]
     fn streamed_text_and_completed_snapshots_do_not_duplicate_or_count_usage_twice() {
