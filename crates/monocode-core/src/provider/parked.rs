@@ -352,8 +352,19 @@ pub(super) fn take(key: &str) -> Option<Parked> {
                     }
                 }
                 // Its pipe closed while it waited: start another.
-                Ok(Err(_)) => return None,
-                Err(_) => break,
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => return None,
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+    } else if parked.protocol.request.kind.is_pi() {
+        // Discard any unread notifications or late tail frames buffered on
+        // stdout while the Pi/OMP child sat idle so they cannot settle or
+        // corrupt the next turn.
+        loop {
+            match parked.wire.rx.try_recv() {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => return None,
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
     }
@@ -365,6 +376,11 @@ pub(super) fn put(wire: Wire, mut protocol: Protocol) {
     }
     // Stopped while its session was still opening: it has none to prompt.
     if protocol.request.kind.is_acp() && protocol.acp_unopened() {
+        return;
+    }
+    // Never park a Pi/OMP child that is still compacting; its late
+    // compaction_end/agent_settled frames would poison the next turn.
+    if protocol.request.kind.is_pi() && protocol.pi_compacting() {
         return;
     }
     let key = key(&protocol.request);
@@ -751,6 +767,170 @@ for line in sys.stdin:
         request.settings.account = Default::default();
         request.cwd = dir.path().join("other");
         assert_ne!(original, key(&request));
+        configure(0);
+        idle_pool().lock().unwrap().clear();
+    }
+
+    #[test]
+    fn parked_pi_waits_for_post_agent_end_compaction_and_drains_stale_frames_on_reuse() {
+        const CHILD: &str = "MONOCODE_PARKED_PI_REUSE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::parked::tests::parked_pi_waits_for_post_agent_end_compaction_and_drains_stale_frames_on_reuse",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fake-pi");
+        let trace = dir.path().join("starts");
+        std::fs::write(
+            &binary,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+with open({:?}, 'a') as f:
+    f.write(str(os.getpid()) + '\n')
+lock = threading.Lock()
+def send(v):
+    with lock:
+        print(json.dumps(v), flush=True)
+prompts = 0
+for line in sys.stdin:
+    v = json.loads(line)
+    t = v.get('type')
+    rid = v.get('id')
+    if t == 'get_state':
+        send({{'type': 'response', 'id': rid, 'command': 'get_state', 'success': True, 'data': {{'sessionId': 'pi-warm', 'model': {{'provider': 'openai', 'id': 'gpt', 'contextWindow': 200000}}}}}})
+    elif t == 'get_commands':
+        send({{'type': 'response', 'id': rid, 'command': 'get_commands', 'success': True, 'data': {{'commands': []}}}})
+    elif t == 'get_session_stats':
+        send({{'type': 'response', 'id': rid, 'command': 'get_session_stats', 'success': True, 'data': {{'contextUsage': {{'tokens': 1200, 'contextWindow': 200000}}}}}})
+        if prompts == 1:
+            def emit_stale():
+                time.sleep(0.02)
+                send({{'type': 'compaction_end', 'reason': 'threshold', 'aborted': False, 'willRetry': False}})
+                send({{'type': 'agent_settled', 'aborted': False}})
+            threading.Thread(target=emit_stale, daemon=True).start()
+    elif t == 'prompt':
+        prompts += 1
+        send({{'type': 'response', 'id': rid, 'command': 'prompt', 'success': True, 'data': {{'disposition': 'started'}}}})
+        if prompts == 1:
+            send({{'type': 'agent_start'}})
+            send({{'type': 'message_start', 'message': {{'role': 'assistant'}}}})
+            send({{'type': 'message_end', 'message': {{'role': 'assistant', 'stopReason': 'stop', 'content': [{{'type': 'text', 'text': 'Turn 1 ok'}}]}}}})
+            send({{'type': 'agent_end', 'messages': [], 'willRetry': False}})
+            time.sleep(0.03)
+            send({{'type': 'compaction_start', 'reason': 'threshold'}})
+            time.sleep(0.03)
+            send({{'type': 'compaction_end', 'reason': 'threshold', 'aborted': False, 'willRetry': False}})
+            send({{'type': 'agent_settled', 'aborted': False}})
+        else:
+            send({{'type': 'agent_start'}})
+            send({{'type': 'message_start', 'message': {{'role': 'assistant'}}}})
+            send({{'type': 'message_end', 'message': {{'role': 'assistant', 'stopReason': 'stop', 'content': [{{'type': 'text', 'text': 'Turn 2 ok'}}]}}}})
+            send({{'type': 'agent_end', 'messages': [], 'willRetry': False}})
+            send({{'type': 'agent_settled', 'aborted': False}})
+"#,
+                trace.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        configure(1);
+        let mut request = Request {
+            kind: Kind::Pi,
+            binary,
+            cwd: dir.path().into(),
+            prompt: "first".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings::default(),
+        };
+
+        let mut turn1_text = String::new();
+        let mut turn1_compactions = Vec::new();
+        run(
+            request.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |events| {
+                for event in events {
+                    match event {
+                        Event::Text(text) => turn1_text.push_str(&text),
+                        Event::Tool(tool) if tool.name == "contextCompaction" => {
+                            turn1_compactions.push(tool.state);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(turn1_text, "Turn 1 ok");
+        assert_eq!(
+            turn1_compactions,
+            vec![ToolState::Running, ToolState::Completed]
+        );
+
+        // Let the parked child flush its stale idle frames into wire.rx before Turn 2.
+        thread::sleep(Duration::from_millis(80));
+
+        request.provider_id = Some("pi-warm".into());
+        request.prompt = "second".into();
+        let mut turn2_text = String::new();
+        let mut turn2_compactions = Vec::new();
+        run(
+            request.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |events| {
+                for event in events {
+                    match event {
+                        Event::Text(text) => turn2_text.push_str(&text),
+                        Event::Tool(tool) if tool.name == "contextCompaction" => {
+                            turn2_compactions.push(tool.state);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(turn2_text, "Turn 2 ok");
+        assert!(turn2_compactions.is_empty());
+        assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 1);
+
+        // Refuse to park a Pi child that is still compacting.
+        let mut compacting_protocol = Protocol::new(request.clone());
+        compacting_protocol
+            .frame(
+                json!({"type":"compaction_start","reason":"threshold"}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(compacting_protocol.pi_compacting());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let wire = Wire::spawn(&mut cmd, &request).unwrap();
+        idle_pool().lock().unwrap().clear();
+        put(wire, compacting_protocol);
+        assert!(take(&key(&request)).is_none());
+
         configure(0);
         idle_pool().lock().unwrap().clear();
     }

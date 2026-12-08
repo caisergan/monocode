@@ -110,6 +110,7 @@ type Live = {
   compacting: boolean;
   retrying: boolean;
   settling: boolean;
+  settledPending: boolean;
   settleToken: number;
   turns: Promise<void>;
   turnDone: (() => void) | null;
@@ -646,6 +647,7 @@ async function startLive(
     compacting: false,
     retrying: false,
     settling: false,
+    settledPending: false,
     settleToken: 0,
     turns: Promise.resolve(),
     turnDone: null,
@@ -750,6 +752,7 @@ async function runTurn(
   live.retrying = false;
   live.settleToken += 1;
   live.settling = false;
+  live.settledPending = false;
   const promptId = `mc_turn_${crypto.randomUUID()}`;
   live.promptId = promptId;
 
@@ -778,8 +781,10 @@ async function runTurn(
     ]);
     input.onAccepted?.();
     if (
-      flavor.id === "omp" &&
-      asRecord(response?.data)?.agentInvoked === false
+      (flavor.id === "omp" &&
+        asRecord(response?.data)?.agentInvoked === false) ||
+      (flavor.id === "pi" &&
+        asRecord(response?.data)?.disposition === "handled")
     ) {
       finishActiveTurn(live, [
         { type: "message.completed" },
@@ -1009,8 +1014,21 @@ function handleFrame(
     }
     if (type === "agent_end" && rec.isTerminal === false) return;
   }
-  if (type === "compaction_start") live.compacting = true;
-  if (type === "compaction_end") live.compacting = false;
+  if (type === "compaction_start") {
+    live.compacting = true;
+    if (live.settling) {
+      live.settleToken += 1;
+      live.settling = false;
+    }
+  }
+  if (type === "compaction_end") {
+    live.compacting = false;
+    if (live.settledPending) {
+      live.settledPending = false;
+      flushTurnError(flavor, live);
+      void settleTurn(live);
+    }
+  }
   if (type === "auto_retry_start") live.retrying = true;
   if (type === "auto_retry_end") live.retrying = false;
 
@@ -1131,6 +1149,10 @@ function handleFrame(
   }
 
   if (isAgentSettled(rec)) {
+    if (live.compacting) {
+      live.settledPending = true;
+      return;
+    }
     flushTurnError(flavor, live);
     void settleTurn(live);
     return;
@@ -1138,7 +1160,14 @@ function handleFrame(
   const willRetry = agentEndWillRetry(rec);
   // The retry carries the real answer, so the attempt it replaces stays quiet.
   if (willRetry === true) live.turnError = null;
-  if (willRetry === false && !live.compacting && !live.retrying) {
+  // Pi emits agent_end before post-run compaction, retries, and follow-ups;
+  // only OMP settles on agent_end.
+  if (
+    flavor.id === "omp" &&
+    willRetry === false &&
+    !live.compacting &&
+    !live.retrying
+  ) {
     flushTurnError(flavor, live);
     void settleTurn(live);
   }
@@ -1155,7 +1184,8 @@ function flushTurnError(flavor: PiFlavor, live: Live): void {
 }
 
 async function settleTurn(live: Live): Promise<void> {
-  if (live.settling || live.cancelled || live.muteUpdates) return;
+  if (live.settling || live.cancelled || live.muteUpdates || live.compacting)
+    return;
   if (!live.activeTurn && !live.turnDone) return;
   live.settling = true;
   wakeQueueWaiters(live);
@@ -1168,14 +1198,14 @@ async function settleTurn(live: Live): Promise<void> {
       { type: "get_session_stats" },
       STATS_TIMEOUT_MS,
     );
-    if (live.settleToken === token && !live.cancelled) {
+    if (live.settleToken === token && !live.cancelled && !live.compacting) {
       const context = contextFromSessionStats(stats.data);
       if (context) live.onEvent({ type: "context", ...context });
     }
   } catch {
     // meter stays on the last streamed usage
   }
-  if (live.settleToken === token && !live.cancelled) {
+  if (live.settleToken === token && !live.cancelled && !live.compacting) {
     finishActiveTurn(live, [
       { type: "message.completed" },
       { type: "reasoning.completed" },

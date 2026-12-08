@@ -669,4 +669,91 @@ describe("Pi live session", () => {
     await turn;
     await stopPiSession("pi-readonly");
   });
+
+  it("keeps a Pi turn open across agent_end and post-run compaction until agent_settled", async () => {
+    const events: HarnessEvent[] = [];
+    let finished = false;
+    const turn = sendPiTurn({
+      sessionId: "pi-post-end-compact",
+      cwd: "/repo",
+      model: "pi:default",
+      runtimeMode: "supervised",
+      text: "Keep working",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    }).then(() => {
+      finished = true;
+    });
+    await vi.waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "prompt" }),
+        15_000,
+      ),
+    );
+    const frame = mocks.frames[0]!;
+
+    frame({ type: "agent_end", willRetry: false });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(finished).toBe(false);
+    expect(mocks.request).not.toHaveBeenCalledWith(
+      { type: "get_session_stats" },
+      4_000,
+    );
+
+    frame({ type: "compaction_start", reason: "threshold" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(finished).toBe(false);
+    expect(events).toContainEqual({
+      type: "status",
+      text: "Compacting context…",
+    });
+
+    frame({
+      type: "compaction_end",
+      reason: "threshold",
+      aborted: false,
+      willRetry: false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(finished).toBe(false);
+
+    frame({ type: "agent_settled", aborted: false });
+    await turn;
+    expect(finished).toBe(true);
+    expect(mocks.request).toHaveBeenCalledWith(
+      { type: "get_session_stats" },
+      4_000,
+    );
+    await stopPiSession("pi-post-end-compact");
+  });
+
+  it("finishes a Pi turn immediately when prompt returns disposition handled", async () => {
+    mocks.request.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "get_state") {
+        return {
+          data: {
+            sessionId: "pi_handled",
+            model: { contextWindow: 200_000 },
+          },
+        };
+      }
+      if (command.type === "prompt") {
+        return { data: { disposition: "handled" } };
+      }
+      return { data: {} };
+    });
+
+    const events: HarnessEvent[] = [];
+    await sendPiTurn({
+      sessionId: "pi-handled",
+      cwd: "/repo",
+      model: "pi:default",
+      runtimeMode: "supervised",
+      text: "/custom-command",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+    expect(events).toContainEqual({ type: "message.completed" });
+    await stopPiSession("pi-handled");
+  });
 });
