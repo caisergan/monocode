@@ -196,7 +196,22 @@ impl Shell {
 
     /// An agent's width with its name showing, plain and selected.
     pub(super) fn agent_tab_widths(&self, name: &SharedString, window: &Window) -> (f32, f32) {
-        let text = title_tab_text_width(name, window);
+        let font_size = px(TITLE_TAB_TEXT_SIZE);
+        let style = window.text_style();
+        let run = gpui::TextRun {
+            len: name.len(),
+            font: style.font(),
+            color: style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let text = window
+            .text_system()
+            .shape_line(name.clone(), font_size, &[run], None)
+            .width()
+            .as_f32()
+            .ceil();
         (
             (text + NAME_CHROME).clamp(NAMED_MIN_WIDTH, NAMED_MAX_WIDTH),
             (text + SELECTED_NAME_CHROME).clamp(TAB_CLOSE_MIN_WIDTH, NAMED_MAX_WIDTH),
@@ -661,19 +676,17 @@ mod tests {
     }
 
     #[gpui::test]
-    fn orchestrator_lead_tabs_fit_their_titles_plus_badge_slot(cx: &mut TestAppContext) {
+    fn orchestrator_lead_tabs_keep_uniform_max_width_when_uncrowded(cx: &mut TestAppContext) {
         let (window, lead, [api, docs], other) = group(cx);
         cx.update(|cx| cx.set_reduce_motion(true));
         window
             .update(cx, |shell, w, cx| {
-                // Close the second agent so this matches a single folded agent,
-                // and give the lead and single tab the same short title.
                 shell.close(docs, w, cx);
                 shell.sessions[&lead].update(cx, |chat, cx| {
                     chat.rename("Enlarge UI Icons".into(), cx);
                 });
                 shell.sessions[&other].update(cx, |chat, cx| {
-                    chat.rename("Enlarge UI Icons".into(), cx);
+                    chat.rename("New session".into(), cx);
                 });
                 shell.open(other, w, cx);
             })
@@ -689,30 +702,8 @@ mod tests {
                 .width
                 .as_f32()
         };
-        let lead_w = width(lead, visual);
-        let single_w = width(other, visual);
-        let agent_w = width(api, visual);
-        assert_eq!(agent_w, FOLDED_WIDTH);
-        assert!(
-            lead_w < TITLE_TAB_MAX_WIDTH,
-            "a short-titled orchestrator lead ({lead_w}) should not stretch to max width"
-        );
-        assert!(
-            (lead_w - single_w - (BADGED_TAB_CHROME - SINGLE_TAB_CHROME)).abs() <= 1.,
-            "lead tab ({lead_w}) should exceed the same single tab ({single_w}) only by the share badge slot"
-        );
-
-        // A long-titled orchestrator lead still caps cleanly at TITLE_TAB_MAX_WIDTH.
-        window
-            .update(visual, |shell, _, cx| {
-                shell.sessions[&lead].update(cx, |chat, cx| {
-                    chat.rename("Antigravity Account Switcher Research".into(), cx);
-                });
-            })
-            .unwrap();
-        visual.run_until_parked();
-        visual.refresh().unwrap();
         assert_eq!(width(lead, visual), TITLE_TAB_MAX_WIDTH);
+        assert_eq!(width(other, visual), TITLE_TAB_MAX_WIDTH);
         assert_eq!(width(api, visual), FOLDED_WIDTH);
     }
 
@@ -1153,12 +1144,10 @@ mod tests {
             .unwrap()
             .left()
             .as_f32();
-        // Once the lead gains agents, it also picks up the orchestrator badge
-        // slot (+(BADGED_TAB_CHROME - SINGLE_TAB_CHROME)) and group margins.
-        let max_folded_shift = agents.len() as f32 * (FOLDED_WIDTH + TITLE_TAB_GAP)
-            + (BADGED_TAB_CHROME - SINGLE_TAB_CHROME)
-            + FRAME_PAD
-            + 2. * FRAME_MARGIN;
+        // Once the lead gains agents, the group adds its frame margins around
+        // the uniform-width lead and the folded agents.
+        let max_folded_shift =
+            agents.len() as f32 * (FOLDED_WIDTH + TITLE_TAB_GAP) + FRAME_PAD + 2. * FRAME_MARGIN;
         assert!(
             other_left <= settled_other_left + max_folded_shift + 2.,
             "neighbour tab overshot past folded group width while spawning agents: {other_left} > {}",

@@ -339,92 +339,6 @@ pub(crate) fn corner_controls_width(window: &Window) -> f32 {
 /// Client-decorated Linux windows also need explicit native drag requests.
 /// Windows hit-tests the drag area as the caption, which drags, snaps and
 /// maximizes on double-click natively.
-/// Measured single-line width of a title-bar tab label in logical pixels.
-pub(super) fn title_tab_text_width(text: &SharedString, window: &Window) -> f32 {
-    if text.is_empty() {
-        return 0.;
-    }
-    let font_size = px(TITLE_TAB_TEXT_SIZE);
-    let style = window.text_style();
-    let mut font = style.font();
-    font.family = crate::fonts::UI.into();
-    let run = gpui::TextRun {
-        len: text.len(),
-        font,
-        color: style.color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_line(text.clone(), font_size, &[run], None)
-        .width()
-        .as_f32()
-        .ceil()
-}
-
-/// Distributes `avail` width across plain (non-agent) title-tab slots. Each
-/// slot asks for its content-fit `cap` (in `[SELECTED_TAB_MIN_WIDTH,
-/// TITLE_TAB_MAX_WIDTH]`) and holds `open` (0..=1) while animating in or out.
-///
-/// When every natural width fits (`sum(cap * open) <= avail`), each tab keeps
-/// its exact `cap` (`crowded = false`). Otherwise, the widest tabs shrink down
-/// to a shared water-filling ceiling first so shorter titles stay readable
-/// until the strip narrows below them; once the ceiling falls below
-/// `SELECTED_TAB_MIN_WIDTH`, the selected tab holds that floor while the
-/// others split what remains.
-fn allocate_plain_tab_widths(slots: &[(f32, f32, f32)], avail: f32) -> (Vec<f32>, bool) {
-    if slots.is_empty() {
-        return (Vec::new(), false);
-    }
-    let avail = avail.max(0.);
-    let natural_total: f32 = slots.iter().map(|&(cap, open, _)| cap * open).sum();
-    if natural_total <= avail {
-        return (slots.iter().map(|&(cap, _, _)| cap).collect(), false);
-    }
-    let plain_share: f32 = slots.iter().map(|&(_, open, _)| open).sum();
-    if plain_share <= 0. {
-        return (slots.iter().map(|&(cap, _, _)| cap).collect(), false);
-    }
-    let mut ordered: Vec<(f32, f32)> = slots
-        .iter()
-        .filter(|&&(_, open, _)| open > 0.)
-        .map(|&(cap, open, _)| (cap, open))
-        .collect();
-    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut fixed = 0.;
-    let mut remaining_open = plain_share;
-    let mut ceiling = 0.;
-    for (cap, open) in ordered {
-        if remaining_open <= 0. {
-            break;
-        }
-        let candidate = ((avail - fixed) / remaining_open).max(0.);
-        if candidate <= cap {
-            ceiling = candidate;
-            break;
-        }
-        fixed += cap * open;
-        remaining_open -= open;
-        ceiling = cap;
-    }
-    let held: f32 = slots.iter().map(|&(_, open, weight)| weight * open).sum();
-    // Every `cap >= SELECTED_TAB_MIN_WIDTH`, so below that floor every plain
-    // tab is compressed past its cap and shares what remains equally.
-    if ceiling < SELECTED_TAB_MIN_WIDTH && held > 0. && plain_share - held > 0. {
-        let floor = SELECTED_TAB_MIN_WIDTH.min(avail);
-        let rest = ((avail - floor * held) / (plain_share - held)).max(0.);
-        let widths = slots
-            .iter()
-            .map(|&(_, _, weight)| rest + (floor - rest) * weight)
-            .collect();
-        return (widths, true);
-    }
-    let widths = slots.iter().map(|&(cap, _, _)| cap.min(ceiling)).collect();
-    (widths, true)
-}
-
 pub(crate) fn titlebar_drag_area() -> gpui::Div {
     let bounds = AnchorSlot::default();
     div()
@@ -520,15 +434,6 @@ const STRIP_PAD: f32 = STRIP_LEAD + STRIP_TRAIL;
 const SELECTED_TAB_MIN_WIDTH: f32 = 112.;
 /// Narrower tabs drop their close button.
 const TAB_CLOSE_MIN_WIDTH: f32 = 72.;
-/// Left padding (8), mark (14), gap (6) and unhovered right padding (12) of a
-/// single-pane title tab.
-const SINGLE_TAB_CHROME: f32 = 40.;
-/// The same with the permanent right slot (`pr_7` = 28) for a lead mark,
-/// split-pane count badge, or fixed close-button reserve.
-const BADGED_TAB_CHROME: f32 = 56.;
-/// Left padding (8), 16px mascot avatar, gap (6) and close-button room (28) of
-/// a Mono title tab.
-const MONO_TAB_CHROME: f32 = 58.;
 /// Gap between adjacent tabs in the title strip (and before the new-tab button).
 pub(super) const TITLE_TAB_GAP: f32 = 4.;
 /// The new-tab button (the strip's `TITLE_TAB_GAP` separates it from the last tab).
@@ -8127,72 +8032,6 @@ impl Shell {
             - (client_controls_width(window) - self.window_controls))
             .max(0.)
     }
-    /// Natural (uncrowded) width for a non-agent title tab: sized to its
-    /// title text plus chrome, clamped between `SELECTED_TAB_MIN_WIDTH` and
-    /// `TITLE_TAB_MAX_WIDTH` so short titles never leave dead trailing space.
-    fn plain_tab_cap(
-        &self,
-        tab: &TitleTab,
-        copies: &HashMap<i64, (TabCopy, (Option<usize>, f32, f32))>,
-        groups: &HashMap<TitleTab, agent_tabs::GroupTab>,
-        window: &Window,
-        cx: &App,
-    ) -> f32 {
-        let copy_width = |copy: &TabCopy, lead_tab: bool| {
-            let text = if copy.panes.is_empty() {
-                title_tab_text_width(&SharedString::from(copy.headline.clone()), window)
-            } else {
-                copy.panes
-                    .iter()
-                    .map(|pane| {
-                        title_tab_text_width(&SharedString::from(pane.title.clone()), window)
-                    })
-                    .fold(0.0f32, f32::max)
-            };
-            let chrome = if lead_tab || copy.panes.len() > 1 {
-                BADGED_TAB_CHROME
-            } else {
-                SINGLE_TAB_CHROME
-            };
-            (text + chrome).clamp(SELECTED_TAB_MIN_WIDTH, TITLE_TAB_MAX_WIDTH)
-        };
-        match tab {
-            TitleTab::Session(id) => {
-                let lead_tab = groups.get(tab).is_some_and(|g| g.agent.is_none());
-                if let Some((copy, _)) = copies.get(id) {
-                    copy_width(copy, lead_tab)
-                } else if self
-                    .session_summaries
-                    .contains_key(&self.workspace.session_for_pane(*id))
-                {
-                    let copy = self.tab_copy(*id, cx);
-                    copy_width(&copy, lead_tab)
-                } else {
-                    TITLE_TAB_MAX_WIDTH
-                }
-            }
-            TitleTab::App(view) => {
-                let text = title_tab_text_width(&SharedString::from(view.label()), window);
-                (text + BADGED_TAB_CHROME).clamp(SELECTED_TAB_MIN_WIDTH, TITLE_TAB_MAX_WIDTH)
-            }
-            TitleTab::Search => {
-                let text = title_tab_text_width(&SharedString::from("Search"), window);
-                (text + BADGED_TAB_CHROME).clamp(SELECTED_TAB_MIN_WIDTH, TITLE_TAB_MAX_WIDTH)
-            }
-            TitleTab::Mono { id, .. } => {
-                let Some(label) = self
-                    .monos
-                    .as_ref()
-                    .and_then(|m| m.read(cx).roster.get(id).map(|mono| mono.label()))
-                else {
-                    return TITLE_TAB_MAX_WIDTH;
-                };
-                let text = title_tab_text_width(&SharedString::from(label), window);
-                (text + MONO_TAB_CHROME).clamp(SELECTED_TAB_MIN_WIDTH, TITLE_TAB_MAX_WIDTH)
-            }
-        }
-    }
-
     fn tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let strip_width = self.tabs_width(window, cx);
         let tabs = self.strip_tabs(cx);
@@ -8267,30 +8106,6 @@ impl Shell {
             (true, false) => 1. - switch,
             (false, false) => 0.,
         };
-        let mut moving = false;
-        // Keep inactive headlines on their last pane. Only an in-tab focus
-        // change rolls the title; selecting a tab settles it in the same frame.
-        self.pane_ticks
-            .retain(|id, _| self.workspace.tabs.contains(id));
-        let mut copies = HashMap::new();
-        for id in tabs.iter().filter_map(|tab| tab.session()) {
-            if self
-                .session_summaries
-                .contains_key(&self.workspace.session_for_pane(id))
-            {
-                let copy = self.tab_copy(id, cx);
-                // Moving focus inside a tab rolls its title whatever the
-                // open/close Tab animations setting says; only Reduce Motion or
-                // a drag holds it still.
-                let tick = self.pane_tick(
-                    id,
-                    &copy,
-                    pane_motion && !selection_changed && selected == Some(TitleTab::Session(id)),
-                );
-                moving |= tick.0.is_some();
-                copies.insert(id, (copy, tick));
-            }
-        }
         let agent_widths: HashMap<TitleTab, (f32, f32)> = groups
             .iter()
             .filter_map(|(tab, group)| {
@@ -8301,8 +8116,7 @@ impl Shell {
         // Every tab fits: they share the strip, however many there are. A tab
         // easing in or out holds its share of a slot, so the others give way
         // to it gradually, as flex-shrink does in TitleBar.tsx. Agents take
-        // what they need first; plain tabs fit their titles up to
-        // `TITLE_TAB_MAX_WIDTH`, and water-fill down when crowded.
+        // what they need first; the rest split what remains.
         let slot_open = |s: &crate::tab_motion::Slot<TitleTab, ()>| match s {
             crate::tab_motion::Slot::Live { key, open }
             | crate::tab_motion::Slot::Closing { key, open, .. } => (key.clone(), *open),
@@ -8361,52 +8175,48 @@ impl Shell {
             })
             .sum();
         let avail = room - agents_taking;
-        let plain_slots: Vec<(TitleTab, f32, f32, f32)> = slots
+        let plain_share: f32 = slots
             .iter()
-            .filter_map(|s| match s {
+            .map(slot_open)
+            .filter(|(key, _)| !agent_widths.contains_key(key))
+            .map(|(_, open)| open)
+            .sum();
+        let width = if plain_share <= 0. {
+            TITLE_TAB_MAX_WIDTH
+        } else {
+            (avail / plain_share).clamp(0., TITLE_TAB_MAX_WIDTH)
+        };
+        let held: f32 = slots
+            .iter()
+            .map(|s| match s {
                 crate::tab_motion::Slot::Live { key, open } if !agent_widths.contains_key(key) => {
-                    Some((
-                        key.clone(),
-                        self.plain_tab_cap(key, &copies, &groups, window, cx),
-                        *open,
-                        weight(key),
-                    ))
+                    weight(key) * open
                 }
-                crate::tab_motion::Slot::Closing { key, open, .. }
-                    if !agent_widths.contains_key(key) =>
-                {
-                    Some((
-                        key.clone(),
-                        self.plain_tab_cap(key, &copies, &groups, window, cx),
-                        *open,
-                        0.,
-                    ))
-                }
-                _ => None,
+                _ => 0.,
             })
-            .collect();
-        let plain_inputs: Vec<(f32, f32, f32)> = plain_slots
-            .iter()
-            .map(|&(_, cap, open, w)| (cap, open, w))
-            .collect();
-        let (allocated, crowded) = allocate_plain_tab_widths(&plain_inputs, avail);
+            .sum();
+        // The selected tab shrinks with the rest down to a floor, then holds
+        // there while the others keep giving way.
+        let (width, floor) =
+            if width < SELECTED_TAB_MIN_WIDTH && held > 0. && plain_share - held > 0. {
+                let floor = SELECTED_TAB_MIN_WIDTH.min(avail.max(0.));
+                (
+                    ((avail - floor * held) / (plain_share - held)).max(0.),
+                    floor,
+                )
+            } else {
+                (width, width)
+            };
         // Fractional widths round differently from tab to tab and the error
         // adds up along the strip, so a full strip's new-tab button would
         // wander as tabs come and go. Every slot snaps to device pixels and
         // the button's margin takes what is left, keeping it still.
         let scale = window.scale_factor();
         let snap = |x: f32| (x * scale).floor() / scale;
-        let plain_widths: HashMap<TitleTab, f32> = plain_slots
-            .into_iter()
-            .zip(allocated)
-            .map(|((key, _, _, _), w)| (key, snap(w)))
-            .collect();
+        let crowded = width < TITLE_TAB_MAX_WIDTH;
         let base_width = |tab: &TitleTab| match agent_widths.get(tab) {
             Some(widths) => snap(agent_width(tab, *widths)),
-            None => plain_widths
-                .get(tab)
-                .copied()
-                .unwrap_or(TITLE_TAB_MAX_WIDTH),
+            None => snap(width + (floor - width) * weight(tab)),
         };
         let slot_size = |tab: &TitleTab, open: f32| {
             (
@@ -8462,6 +8272,7 @@ impl Shell {
             .as_ref()
             .filter(|d| d.active && !d.armed)
             .map_or(0..0, |d| d.block.clone());
+        let mut moving = false;
         let shifts: Vec<Pixels> = tabs
             .clone()
             .into_iter()
@@ -8474,6 +8285,29 @@ impl Shell {
                 px(value)
             })
             .collect();
+        // Keep inactive headlines on their last pane. Only an in-tab focus
+        // change rolls the title; selecting a tab settles it in the same frame.
+        self.pane_ticks
+            .retain(|id, _| self.workspace.tabs.contains(id));
+        let mut copies = HashMap::new();
+        for id in tabs.iter().filter_map(|tab| tab.session()) {
+            if self
+                .session_summaries
+                .contains_key(&self.workspace.session_for_pane(id))
+            {
+                let copy = self.tab_copy(id, cx);
+                // Moving focus inside a tab rolls its title whatever the
+                // open/close Tab animations setting says; only Reduce Motion or
+                // a drag holds it still.
+                let tick = self.pane_tick(
+                    id,
+                    &copy,
+                    pane_motion && !selection_changed && selected == Some(TitleTab::Session(id)),
+                );
+                moving |= tick.0.is_some();
+                copies.insert(id, (copy, tick));
+            }
+        }
         let mut session_elements: HashMap<i64, AnyElement> = tabs
             .iter()
             .enumerate()
@@ -8518,11 +8352,6 @@ impl Shell {
                 let group = groups.get(&TitleTab::Session(id)).cloned();
                 let group_member = group.is_some();
                 let lead_tab = group.as_ref().is_some_and(|g| g.agent.is_none());
-                let is_agent_tab = group.as_ref().is_some_and(|g| g.agent.is_some());
-                let has_right_badge = (lead_tab && copy.panes.len() <= 1) || copy.panes.len() > 1;
-                let tab_w = tab_width(&TitleTab::Session(id));
-                let reserve_right_slot =
-                    close && tab_w >= TAB_CLOSE_MIN_WIDTH && (hovered || has_right_badge);
                 let tip = copy.headline.clone();
                 let plate = match &group {
                     Some(group) => group.plate(active, hovered),
@@ -8539,7 +8368,7 @@ impl Shell {
                     })
                     .aria_selected(active)
                     .cursor_pointer()
-                    .w(px(tab_w))
+                    .w(px(tab_width(&TitleTab::Session(id))))
                     .flex_shrink_0()
                     .h(px(TITLE_BAR_HEIGHT))
                     .relative()
@@ -8552,15 +8381,16 @@ impl Shell {
                             .id(("tab-plate", id as usize))
                             .w_full()
                             .min_w_0()
-                            // Reserve the close-button slot only when a badge is
-                            // permanently shown or the tab is hovered; plain
-                            // single tabs stay snug against their title text.
-                            .when(reserve_right_slot, |d| d.pr_7())
-                            .when(!is_agent_tab && tab_w >= 30. && !reserve_right_slot, |d| {
-                                d.pr_3()
-                            })
+                            // A narrow tab keeps its mark; the close button
+                            // overlays it on hover instead of taking room.
+                            .when(
+                                close && tab_width(&TitleTab::Session(id)) >= TAB_CLOSE_MIN_WIDTH,
+                                |d| d.pr_7(),
+                            )
                             // Too narrow for the plate's padding: the mark sits centred.
-                            .when(tab_w < 30., |d| d.px(px(((tab_w - 14.) / 2.).max(0.))))
+                            .when(tab_width(&TitleTab::Session(id)) < 30., |d| {
+                                d.px(px(((tab_width(&TitleTab::Session(id)) - 14.) / 2.).max(0.)))
+                            })
                             .gap(px(6.))
                             .group_hover("title-tab", move |s| {
                                 s.bg(if group_member {
@@ -11399,14 +11229,13 @@ mod tests {
         let second = cx
             .debug_bounds(Box::leak(format!("title-tab-{b}").into_boxed_str()))
             .unwrap();
+        let new_tab = cx.debug_bounds("new-tab").unwrap();
         assert_eq!(mono.left() - second.right(), px(TITLE_TAB_GAP));
         assert_eq!(second.left() - first.right(), px(TITLE_TAB_GAP));
-        assert_eq!(mono.size.height, first.size.height);
+        assert_eq!(new_tab.left() - mono.right(), px(TITLE_TAB_GAP));
+        assert_eq!(mono.size, first.size);
         assert_eq!(first.size, second.size);
-        assert!(
-            mono.size.width >= px(SELECTED_TAB_MIN_WIDTH)
-                && mono.size.width <= px(TITLE_TAB_MAX_WIDTH)
-        );
+        assert_eq!(first.size.width, px(TITLE_TAB_MAX_WIDTH));
         window
             .update(cx, |shell, _, cx| {
                 assert_eq!(shell.visible_tabs(cx).len(), 3);
@@ -11542,52 +11371,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn allocate_plain_tab_widths_fits_content_water_fills_and_holds_selected_floor() {
-        // Uncrowded: every tab keeps its exact content-fit cap.
-        let (widths, crowded) =
-            allocate_plain_tab_widths(&[(138., 1., 0.), (190., 1., 1.), (224., 1., 0.)], 700.);
-        assert!(!crowded);
-        assert_eq!(widths, vec![138., 190., 224.]);
-
-        // Moderately crowded: only the widest tabs shrink down to a shared
-        // ceiling while shorter tabs keep their natural width intact.
-        let (widths, crowded) =
-            allocate_plain_tab_widths(&[(138., 1., 0.), (190., 1., 0.), (224., 1., 1.)], 498.);
-        assert!(crowded);
-        assert!((widths[0] - 138.).abs() < 1e-3);
-        assert!((widths[1] - 180.).abs() < 1e-3);
-        assert!((widths[2] - 180.).abs() < 1e-3);
-        assert!((widths.iter().sum::<f32>() - 498.).abs() < 1e-3);
-
-        // Heavily crowded: ceiling falls below SELECTED_TAB_MIN_WIDTH so the
-        // selected tab holds the floor while the rest split what remains.
-        let (widths, crowded) =
-            allocate_plain_tab_widths(&[(138., 1., 0.), (190., 1., 1.), (224., 1., 0.)], 252.);
-        assert!(crowded);
-        assert!((widths[0] - 70.).abs() < 1e-3);
-        assert!((widths[1] - SELECTED_TAB_MIN_WIDTH).abs() < 1e-3);
-        assert!((widths[2] - 70.).abs() < 1e-3);
-        assert!((widths.iter().sum::<f32>() - 252.).abs() < 1e-3);
-
-        // Partial `open` animation preserves exact total budget.
-        let (widths, crowded) =
-            allocate_plain_tab_widths(&[(140., 1., 0.), (224., 1., 0.), (200., 0.5, 1.)], 410.);
-        assert!(crowded);
-        let used = widths[0] * 1. + widths[1] * 1. + widths[2] * 0.5;
-        assert!((used - 410.).abs() < 1e-3);
-    }
-
     #[gpui::test]
-    fn single_tabs_fit_their_titles_without_shifting_on_hover_and_drag_cleanly(
-        cx: &mut TestAppContext,
-    ) {
+    fn plain_tabs_keep_uniform_max_width_regardless_of_title_length(cx: &mut TestAppContext) {
         let (window, _, first) = window(cx);
         cx.update(|cx| cx.set_reduce_motion(true));
         let (medium, long) = window
             .update(cx, |shell, w, cx| {
                 shell.sessions[&first].update(cx, |chat, cx| {
-                    chat.rename("Enlarge UI Icons".into(), cx);
+                    chat.rename("New session".into(), cx);
                 });
                 let add_named =
                     |shell: &mut Shell, title: &str, w: &mut Window, cx: &mut Context<Shell>| {
@@ -11601,7 +11392,7 @@ mod tests {
                         shell.open(id, w, cx);
                         id
                     };
-                let medium = add_named(shell, "Enlarge UI Icons Bug", w, cx);
+                let medium = add_named(shell, "Tab Selector Bug Review", w, cx);
                 let long = add_named(
                     shell,
                     "Antigravity Account Switcher Research And Follow Up",
@@ -11626,28 +11417,11 @@ mod tests {
         assert_eq!(medium_b.left() - short_b.right(), px(TITLE_TAB_GAP));
         assert_eq!(long_b.left() - medium_b.right(), px(TITLE_TAB_GAP));
         assert_eq!(new_tab_b.left() - long_b.right(), px(TITLE_TAB_GAP));
-        let short_w = short_b.size.width.as_f32();
-        let medium_w = medium_b.size.width.as_f32();
-        let long_w = long_b.size.width.as_f32();
-        assert!(
-            short_w >= SELECTED_TAB_MIN_WIDTH && short_w < medium_w,
-            "short tab ({short_w}) should be snugger than medium tab ({medium_w})"
-        );
-        assert!(
-            medium_w < long_w,
-            "medium tab ({medium_w}) should be narrower than capped long tab ({long_w})"
-        );
-        assert_eq!(long_w, TITLE_TAB_MAX_WIDTH);
+        assert_eq!(short_b.size.width, px(TITLE_TAB_MAX_WIDTH));
+        assert_eq!(medium_b.size.width, px(TITLE_TAB_MAX_WIDTH));
+        assert_eq!(long_b.size.width, px(TITLE_TAB_MAX_WIDTH));
 
-        // Hovering a single tab reserves close-button padding inside the plate
-        // without changing the tab's width.
-        let medium_center = bounds(visual, medium).center();
-        visual.simulate_mouse_move(medium_center, None, gpui::Modifiers::default());
-        visual.run_until_parked();
-        visual.refresh().unwrap();
-        assert_eq!(bounds(visual, medium).size.width.as_f32(), medium_w);
-
-        // Dragging the narrow tab past both wider tabs reorders cleanly.
+        // Dragging reorders cleanly with the restored uniform slot width.
         let from = bounds(visual, first).center();
         let to = bounds(visual, long).right();
         visual.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::default());
