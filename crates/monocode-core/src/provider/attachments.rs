@@ -7,26 +7,22 @@ impl Request {
             self.settings
                 .attachments
                 .iter()
-                .filter(|p| crate::composer::image_mime(p).is_some())
+                .filter(|p| crate::composer::detected_image_mime(p).is_some())
                 .map(|p| json!({"type":"localImage","path":p})),
         );
         json!(blocks)
     }
     pub(super) fn claude_content(&self, prompt: &str) -> Result<Value, String> {
-        if !self
-            .settings
-            .attachments
-            .iter()
-            .any(|p| crate::composer::image_mime(p).is_some())
-        {
-            return Ok(json!(prompt));
-        }
-        let mut blocks = vec![json!({"type":"text","text":prompt})];
+        let mut blocks = Vec::new();
         for path in &self.settings.attachments {
-            if let Some(mime) = crate::composer::image_mime(path) {
-                blocks.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":crate::composer::image_data(path)?}}));
+            if let Some((mime, data)) = crate::composer::read_image(path)? {
+                blocks.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
             }
         }
+        if blocks.is_empty() {
+            return Ok(json!(prompt));
+        }
+        blocks.insert(0, json!({"type":"text","text":prompt}));
         Ok(json!(blocks))
     }
     pub(super) fn acp_content(&self) -> Result<Value, String> {
@@ -37,9 +33,9 @@ impl Request {
     pub(super) fn acp_prompt(&self, inline_images: bool) -> Result<Value, String> {
         let mut blocks = vec![json!({"type":"text","text":self.prompt})];
         for path in &self.settings.attachments {
-            if let Some(mime) = crate::composer::image_mime(path) {
-                // Its model opens a linked file with its own tools.
-                if !inline_images && self.kind == Kind::Dsh {
+            // Its model opens a linked file with its own tools.
+            if !inline_images && self.kind == Kind::Dsh {
+                if let Some(mime) = crate::composer::detected_image_mime(path) {
                     let file = Path::new(path);
                     blocks.push(json!({
                         "type":"resource_link",
@@ -47,9 +43,11 @@ impl Request {
                         "uri":format!("file://{}", file.display()),
                         "mimeType":mime,
                     }));
-                    continue;
                 }
-                blocks.push(json!({"type":"image","mimeType":mime,"data":crate::composer::image_data(path)?}));
+                continue;
+            }
+            if let Some((mime, data)) = crate::composer::read_image(path)? {
+                blocks.push(json!({"type":"image","mimeType":mime,"data":data}));
             }
         }
         Ok(json!(blocks))
@@ -57,8 +55,8 @@ impl Request {
     pub(super) fn pi_images(&self) -> Result<Value, String> {
         let mut blocks = Vec::new();
         for path in &self.settings.attachments {
-            if let Some(mime) = crate::composer::image_mime(path) {
-                blocks.push(json!({"type":"image","mimeType":mime,"data":crate::composer::image_data(path)?}));
+            if let Some((mime, data)) = crate::composer::read_image(path)? {
+                blocks.push(json!({"type":"image","mimeType":mime,"data":data}));
             }
         }
         Ok(json!(blocks))
@@ -94,5 +92,31 @@ mod tests {
         );
         assert_eq!(request.acp_content().unwrap()[1]["mimeType"], "image/png");
         assert_eq!(request.pi_images().unwrap()[0]["type"], "image");
+    }
+    #[test]
+    fn mislabeled_jpg_with_png_bytes_sends_image_png_mime_type() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pasted.jpg");
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let mut request = Request {
+            kind: Kind::Antigravity,
+            binary: "unused".into(),
+            cwd: temp.path().into(),
+            prompt: "Inspect".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings::default(),
+        };
+        request.settings.attachments.push(path);
+        assert_eq!(request.acp_content().unwrap()[1]["mimeType"], "image/png");
+        assert_eq!(
+            request.claude_content("Inspect").unwrap()[1]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(request.pi_images().unwrap()[0]["mimeType"], "image/png");
     }
 }

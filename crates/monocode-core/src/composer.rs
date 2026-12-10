@@ -175,6 +175,92 @@ pub fn image_mime(path: &Path) -> Option<&'static str> {
         _ => None,
     }
 }
+fn vision_image_mime(format: image::ImageFormat) -> Option<&'static str> {
+    match format {
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        image::ImageFormat::WebP => Some("image/webp"),
+        _ => None,
+    }
+}
+/// Sniff a vision-supported image MIME type from file magic bytes.
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    vision_image_mime(image::guess_format(bytes).ok()?)
+}
+/// Sniff a file extension from image magic bytes, for naming pasted images.
+pub fn sniff_image_extension(bytes: &[u8]) -> Option<&'static str> {
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::Gif => Some("gif"),
+        image::ImageFormat::WebP => Some("webp"),
+        image::ImageFormat::Bmp => Some("bmp"),
+        image::ImageFormat::Tiff => Some("tiff"),
+        image::ImageFormat::Ico => Some("ico"),
+        _ => None,
+    }
+}
+fn read_header(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut read = 0;
+    while read < buf.len() {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(read)
+}
+fn mime_from_header_or_path(header: &[u8], path: &Path) -> Option<&'static str> {
+    match image::guess_format(header) {
+        Ok(format) => vision_image_mime(format),
+        Err(_) => image_mime(path),
+    }
+}
+/// Detect a vision-supported image MIME type by sniffing the file's magic bytes,
+/// falling back to the path extension when the header is unavailable or unknown.
+pub fn detected_image_mime(path: &Path) -> Option<&'static str> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return image_mime(path);
+    };
+    let mut header = [0u8; 64];
+    let Ok(n) = read_header(&mut file, &mut header) else {
+        return image_mime(path);
+    };
+    mime_from_header_or_path(&header[..n], path)
+}
+/// Read and base64-encode a vision-supported image, sniffing its MIME type from
+/// the exact bytes being sent so mislabeled extensions never mismatch headers.
+pub fn read_image(path: &Path) -> Result<Option<(&'static str, String)>, String> {
+    use base64::Engine;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            if image_mime(path).is_some() {
+                return Err(error.to_string());
+            }
+            return Ok(None);
+        }
+    };
+    let mut header = [0u8; 64];
+    let n = read_header(&mut file, &mut header).map_err(|e| e.to_string())?;
+    let Some(mime) = mime_from_header_or_path(&header[..n], path) else {
+        return Ok(None);
+    };
+    let mut data = Vec::from(&header[..n]);
+    file.take(MAX_EMBED_BYTES + 1 - n as u64)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() as u64 > MAX_EMBED_BYTES {
+        return Err("Image is larger than 20 MB.".into());
+    }
+    Ok(Some((
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(data),
+    )))
+}
 pub fn image_data(path: &Path) -> Result<String, String> {
     use base64::Engine;
     let mut data = Vec::new();
@@ -271,7 +357,7 @@ pub fn prepare_prompt(text: &str, cwd: &str, attachments: &[PathBuf]) -> Result<
     }
     for path in attachments {
         let mut block = format!("Attached file: {}", path.display());
-        if image_mime(path).is_none() {
+        if detected_image_mime(path).is_none() {
             if let Ok(body) = read_text(path, 128 * 1024) {
                 if !body.contains('\0') {
                     context_bytes += body.len();
@@ -454,5 +540,50 @@ mod tests {
         assert!(prompt.contains("Inspect before edits."));
         assert!(prompt.contains("useful context"));
         assert!(prompt.ends_with("/native-test-skill do it"));
+    }
+    #[test]
+    fn sniffs_actual_image_format_over_mislabeled_extensions() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let webp = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00";
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        let bmp = b"BM\x00\x00\x00\x00\x00\x00\x00\x00";
+
+        assert_eq!(sniff_image_mime(&png), Some("image/png"));
+        assert_eq!(sniff_image_extension(&png), Some("png"));
+        assert_eq!(sniff_image_mime(&jpeg), Some("image/jpeg"));
+        assert_eq!(sniff_image_extension(&jpeg), Some("jpg"));
+        assert_eq!(sniff_image_mime(webp), Some("image/webp"));
+        assert_eq!(sniff_image_extension(webp), Some("webp"));
+        assert_eq!(sniff_image_mime(gif), Some("image/gif"));
+        assert_eq!(sniff_image_extension(gif), Some("gif"));
+        assert_eq!(sniff_image_mime(bmp), None);
+        assert_eq!(sniff_image_extension(bmp), Some("bmp"));
+
+        let png_as_jpg = temp.path().join("pasted.jpg");
+        std::fs::write(&png_as_jpg, &png).unwrap();
+        assert_eq!(detected_image_mime(&png_as_jpg), Some("image/png"));
+        let (mime, _) = read_image(&png_as_jpg).unwrap().unwrap();
+        assert_eq!(mime, "image/png");
+
+        let jpg_as_png = temp.path().join("photo.png");
+        std::fs::write(&jpg_as_png, &jpeg).unwrap();
+        assert_eq!(detected_image_mime(&jpg_as_png), Some("image/jpeg"));
+
+        let extensionless = temp.path().join("screenshot");
+        std::fs::write(&extensionless, &png).unwrap();
+        assert_eq!(detected_image_mime(&extensionless), Some("image/png"));
+
+        let bmp_as_png = temp.path().join("wrong.png");
+        std::fs::write(&bmp_as_png, bmp).unwrap();
+        assert_eq!(detected_image_mime(&bmp_as_png), None);
+        assert!(read_image(&bmp_as_png).unwrap().is_none());
     }
 }
