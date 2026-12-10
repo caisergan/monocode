@@ -9,7 +9,10 @@ import {
 } from "../src/integrations/harness/core/apply";
 import { TurnSpeedTracker } from "../src/integrations/harness/core/streamSpeed";
 import { resolveModel } from "../src/features/sessions/model/models";
-import { isVisionImage } from "../src/features/sessions/model/attachments";
+import {
+  isVisionImage,
+  sniffImageMime,
+} from "../src/features/sessions/model/attachments";
 import {
   TurnNotReadyError,
   type AppMcpServerSpec,
@@ -415,14 +418,19 @@ function turnModel(
 function providerAttachments(
   attachments: Session["blocks"][number]["attachments"] = [],
 ): Session["blocks"][number]["attachments"] {
-  return attachments.map((file) =>
-    isVisionImage(file.mimeType) && file.path && file.size <= 20 * 1024 * 1024
-      ? {
-          ...file,
-          data: readFileSync(file.path).toString("base64"),
-        }
-      : file,
-  );
+  return attachments.map((file) => {
+    if (
+      !(isVisionImage(file.mimeType) && file.path && file.size <= 20 * 1024 * 1024)
+    ) {
+      return file;
+    }
+    const bytes = readFileSync(file.path);
+    return {
+      ...file,
+      mimeType: sniffImageMime(bytes) ?? file.mimeType,
+      data: bytes.toString("base64"),
+    };
+  });
 }
 
 export type PrepareSendResult = {

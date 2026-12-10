@@ -228,11 +228,9 @@ impl Conversation {
                 .unwrap_or_else(|| std::env::temp_dir().join("monocode-attachments"));
             std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
             for image in images {
-                let path = root.join(format!(
-                    "pasted-{}.{}",
-                    monocode_core::mono::new_id(),
-                    image.format().extension()
-                ));
+                let ext = monocode_core::composer::sniff_image_extension(image.bytes())
+                    .unwrap_or_else(|| image.format().extension());
+                let path = root.join(format!("pasted-{}.{ext}", monocode_core::mono::new_id()));
                 std::fs::write(&path, image.bytes()).map_err(|e| e.to_string())?;
                 all.push(path);
             }

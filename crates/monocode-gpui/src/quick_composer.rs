@@ -770,11 +770,9 @@ impl QuickComposer {
         }
         for image in images {
             let dir = paste_staging_dir();
-            let path = dir.join(format!(
-                "pasted-{}.{}",
-                monocode_core::mono::new_id(),
-                image.format().extension()
-            ));
+            let ext = monocode_core::composer::sniff_image_extension(image.bytes())
+                .unwrap_or_else(|| image.format().extension());
+            let path = dir.join(format!("pasted-{}.{ext}", monocode_core::mono::new_id()));
             match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, image.bytes())) {
                 Ok(()) => {
                     self.staged_attachments.push(path.clone());

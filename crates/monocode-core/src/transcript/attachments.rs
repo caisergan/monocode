@@ -6,11 +6,18 @@ use std::path::{Path, PathBuf};
 pub const ROLE: &str = "user-attachments";
 
 pub fn from_paths(paths: &[PathBuf]) -> serde_json::Value {
+    entries(paths, crate::composer::image_mime)
+}
+
+fn entries(
+    paths: &[PathBuf],
+    mime_for: fn(&Path) -> Option<&'static str>,
+) -> serde_json::Value {
     serde_json::Value::Array(
         paths
             .iter()
             .map(|path| {
-                let mime = crate::composer::image_mime(path);
+                let mime = mime_for(path);
                 serde_json::json!({
                     "id":path.to_string_lossy(), "path":path,
                     "name":path.file_name().unwrap_or_default().to_string_lossy(),
@@ -67,8 +74,8 @@ pub fn legacy_tail(text: &str) -> (&str, Vec<PathBuf>) {
 impl Transcript {
     pub fn attach_files(&mut self, paths: &[PathBuf]) {
         if !paths.is_empty() {
-            let mut files = from_paths(paths);
             // Runs with provider preparation, off the UI thread.
+            let mut files = entries(paths, crate::composer::detected_image_mime);
             for (file, path) in files.as_array_mut().unwrap().iter_mut().zip(paths) {
                 if let Ok(metadata) = path.metadata() {
                     file["size"] = serde_json::json!(metadata.len());

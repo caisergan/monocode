@@ -343,7 +343,9 @@ function contentBlockFor(file: Attachment): PromptContentBlock {
   if (file.data && isVisionImage(file.mimeType)) {
     return {
       type: "image",
-      mimeType: normalizeImageMime(file.mimeType),
+      mimeType:
+        sniffImageMimeFromBase64(file.data) ??
+        normalizeImageMime(file.mimeType),
       data: file.data,
       ...(file.path ? { uri: fileUri(file.path) } : {}),
     };
@@ -378,6 +380,8 @@ async function attachmentFromPath(info: PathInfo): Promise<Attachment | null> {
   ) {
     try {
       file.data = await invoke<string>("read_file_base64", { path: info.path });
+      const sniffed = sniffImageMimeFromBase64(file.data);
+      if (sniffed) file.mimeType = sniffed;
     } catch {
       // Fall back to a resource_link so the agent can still read the file.
     }
@@ -396,7 +400,7 @@ async function attachmentFromBlob(file: File): Promise<Attachment | null> {
     return {
       id: crypto.randomUUID(),
       name,
-      mimeType: normalizeImageMime(mimeType),
+      mimeType: sniffImageMimeFromBase64(data) ?? normalizeImageMime(mimeType),
       kind,
       size: file.size,
       data,
@@ -494,6 +498,75 @@ export function normalizeImageMime(mimeType: string): string {
   const mime = mimeType.toLowerCase();
   if (mime === "image/jpg") return "image/jpeg";
   return mime;
+}
+
+export function sniffImageMime(bytes: Uint8Array): string | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+export function sniffImageMimeFromBase64(data: string): string | null {
+  const payload = data.startsWith("data:")
+    ? data.slice(data.indexOf(",") + 1)
+    : data;
+  const cleaned = payload.slice(0, 64).replace(/\s+/g, "").slice(0, 24);
+  if (cleaned.length < 4) return null;
+  const padded = cleaned.slice(0, cleaned.length - (cleaned.length % 4));
+  if (!padded) return null;
+  try {
+    const raw = atob(padded);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      bytes[i] = raw.charCodeAt(i);
+    }
+    return sniffImageMime(bytes);
+  } catch {
+    return null;
+  }
 }
 
 function extension(name: string): string {

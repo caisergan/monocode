@@ -404,6 +404,9 @@ const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 const ATTACHMENT_CHUNK_BYTES: usize = 512 * 1024;
 
 fn attachment_type(path: &std::path::Path) -> (&'static str, &'static str) {
+    if let Some(mime) = monocode_core::composer::detected_image_mime(path) {
+        return (mime, "image");
+    }
     match path
         .extension()
         .and_then(|s| s.to_str())

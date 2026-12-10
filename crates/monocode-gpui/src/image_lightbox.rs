@@ -119,6 +119,9 @@ impl ImageLightbox {
             let renderer = cx.svg_renderer();
             let work = cx.background_executor().spawn(async move {
                 let bytes = monocode_core::composer::decode_image_data(&data).ok()?;
+                let format = monocode_core::composer::sniff_image_mime(&bytes)
+                    .and_then(ImageFormat::from_mime_type)
+                    .unwrap_or(format);
                 Image::from_bytes(format, bytes)
                     .to_image_data(renderer)
                     .ok()
