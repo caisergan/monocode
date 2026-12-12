@@ -1013,10 +1013,29 @@ mod tests {
                 .unwrap();
             visual.run_until_parked();
             visual.refresh().unwrap();
-            assert_eq!(
-                visual.debug_bounds("project-chat-background").is_some(),
-                fullscreen
-            );
+            assert!(visual.debug_bounds("project-chat-background").is_none());
+            let wallpaper = visual.debug_bounds("window-photo");
+            assert_eq!(wallpaper.is_some(), fullscreen);
+            if let Some(bounds) = wallpaper {
+                window
+                    .update(visual, |shell, w, cx| {
+                        assert_eq!(bounds.origin, gpui::point(px(0.), px(0.)));
+                        assert_eq!(bounds.size, w.viewport_size());
+                        assert!(
+                            shell
+                                .wallpaper
+                                .as_ref()
+                                .unwrap()
+                                .read(cx)
+                                .prepared_image()
+                                .is_some()
+                        );
+                        assert_eq!(inset_chrome_wash().a, 0.);
+                        assert_eq!(inset_pane_fill().a, 0.);
+                        assert_eq!(pane_fill().a, 0.);
+                    })
+                    .unwrap();
+            }
         }
     }
 

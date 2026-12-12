@@ -41,6 +41,7 @@ pub(crate) fn attachment_thumbnail(source: impl Into<gpui::ImageSource>) -> gpui
 
 #[derive(Clone, Copy, PartialEq)]
 struct Tokens {
+    photo: bool,
     light: bool,
     ink: Hsla,
     accent: Hsla,
@@ -61,9 +62,15 @@ thread_local! {
 /// Switching to a project with other colors blends into them over this long.
 const TWEEN_LENGTH: std::time::Duration = std::time::Duration::from_millis(360);
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WindowSurface {
+    pub glass: bool,
+    pub photo: bool,
+}
+
 #[cfg(test)]
 pub(crate) fn configure(p: &crate::settings::Preferences, system_light: bool) -> bool {
-    configure_project(p, None, system_light, true, false)
+    configure_project(p, None, system_light, WindowSurface::default(), false)
 }
 /// Paint with `project`'s colors in place of the app-wide ones. With
 /// `animate`, a change of colors blends from what is on screen; call again
@@ -73,7 +80,7 @@ pub(crate) fn configure_project(
     p: &crate::settings::Preferences,
     project: Option<&monocode_core::project_appearance::ProjectTheme>,
     system_light: bool,
-    fullscreen: bool,
+    surface: WindowSurface,
     animate: bool,
 ) -> bool {
     let light = p.theme == "light" || (p.theme == "system" && system_light);
@@ -94,7 +101,7 @@ pub(crate) fn configure_project(
         ),
     };
     let palette = crate::settings::palette(workspace_theme, light);
-    let glass = window_glass(p, system_light, fullscreen);
+    let glass = surface.glass;
     // Both layouts derive their surface roles from the same saved settings.
     let shell = gpui::hsla(
         hue.min(360) as f32 / 360.,
@@ -113,13 +120,14 @@ pub(crate) fn configure_project(
     let mut pane = shell;
     // The photo is inside the opaque window. Reveal it through both layouts
     // without enabling native transparency or changing the saved glass options.
-    let reveal = (glass && p.body_glass)
-        || fullscreen
-            && matches!(
-                p.window_background,
-                crate::settings::WindowBackground::Photo(_)
-            );
-    pane.a = if reveal { 0.28 } else { 1. };
+    let reveal = (glass && p.body_glass) || surface.photo;
+    pane.a = if surface.photo {
+        0.
+    } else if reveal {
+        0.28
+    } else {
+        1.
+    };
     // Composite the same wash as the tab strip over the solid base.
     // The current tokens may still belong to a different project.
     let ink: Hsla = rgb(palette.content).into();
@@ -133,6 +141,7 @@ pub(crate) fn configure_project(
         .filter(|s| s.len() == 7)
         .and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok());
     let tokens = Tokens {
+        photo: surface.photo,
         light,
         ink,
         accent: rgb(custom.unwrap_or(palette.accent)).into(),
@@ -434,7 +443,8 @@ pub(crate) fn rail_color() -> Hsla {
 const CHROME_WASH: f32 = 0.05;
 /// Apply to surrounding chrome, leaving the content on the window's glass.
 pub(crate) fn inset_chrome_wash() -> Hsla {
-    content(CHROME_WASH)
+    let photo = TOKENS.with(|t| t.borrow().is_some_and(|tokens| tokens.photo));
+    content(if photo { 0. } else { CHROME_WASH })
 }
 pub(crate) fn inset_pane_fill() -> Hsla {
     TOKENS
@@ -678,20 +688,32 @@ mod composer_tests {
             &preferences,
             Some(&theme),
             false,
-            true,
+            WindowSurface::default(),
             true
         ));
         assert!(tweening());
         // The blend starts from the colors on screen.
         assert_eq!(accent_color(), app_accent);
         std::thread::sleep(TWEEN_LENGTH);
-        configure_project(&preferences, Some(&theme), false, true, true);
+        configure_project(
+            &preferences,
+            Some(&theme),
+            false,
+            WindowSurface::default(),
+            true,
+        );
         assert!(!tweening());
         assert_eq!(accent_color(), rgb(0xef4444).into());
         assert_eq!(picked_accent(), rgb(0xef4444).into());
         assert_eq!(shell_fill().h, 20. / 360.);
         // Without animation the app colors return at once.
-        assert!(configure_project(&preferences, None, false, true, false));
+        assert!(configure_project(
+            &preferences,
+            None,
+            false,
+            WindowSurface::default(),
+            false
+        ));
         assert!(!tweening());
         assert_eq!(accent_color(), app_accent);
     }

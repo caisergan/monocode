@@ -842,6 +842,7 @@ pub(crate) struct Shell {
     quit_guard: Option<quit_guard::QuitGuardState>,
     pub(crate) menu: Option<ShellMenu>,
     background_dialog: Option<project_settings::OpenBackground>,
+    wallpaper: Option<Entity<crate::project_background::ProjectBackground>>,
     backgrounds: HashMap<i64, Entity<crate::project_background::ProjectBackground>>,
     /// The last active chat and whether it drew a background, so arriving
     /// from one without fades the next one in.
@@ -1280,6 +1281,7 @@ impl Shell {
             quit_guard: None,
             menu: None,
             background_dialog: None,
+            wallpaper: None,
             backgrounds: HashMap::new(),
             backdrop: None,
             background_card: AnchorSlot::default(),
@@ -8923,8 +8925,13 @@ impl Render for Shell {
             self.review_slide = None;
             self.sync_right_panel(cx);
         }
+        let wallpaper = self.fullscreen_artwork(cx);
         let p = &self.workspace.preferences;
         let system_light = system_is_light(cx);
+        let surface = WindowSurface {
+            glass: window_glass(p, system_light, self.fullscreen),
+            photo: wallpaper.is_some(),
+        };
         let project = &self.workspace.project;
         let animate = !cx.reduce_motion()
             && self
@@ -8937,7 +8944,7 @@ impl Render for Shell {
             .get(project)
             .and_then(|a| a.theme.as_ref());
         // Repainting bypasses cached views, so every surface follows the blend.
-        if configure_project(p, project_theme, system_light, self.fullscreen, animate) {
+        if configure_project(p, project_theme, system_light, surface, animate) {
             cx.refresh_windows();
         }
         if tweening() {
@@ -8946,7 +8953,7 @@ impl Render for Shell {
         if self.theme_project.as_ref() != Some(project) {
             self.theme_project = Some(project.clone());
         }
-        let glass = window_glass(p, system_light, self.fullscreen);
+        let glass = surface.glass;
         if self.window_glass != Some(glass) {
             self.window_glass = Some(glass);
             window.set_background_appearance(crate::theme::window_backdrop(glass));
@@ -9151,25 +9158,8 @@ impl Render for Shell {
             .flex_col()
             .size_full()
             .bg(shell_fill())
-            .when(self.fullscreen, |root| {
-                let prefs = &self.workspace.preferences;
-                let crate::settings::WindowBackground::Photo(path) = &prefs.window_background
-                else {
-                    return root;
-                };
-                root.child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .overflow_hidden()
-                        .debug_selector(|| "window-photo".into())
-                        .child(
-                            crate::image_memory::image(std::path::PathBuf::from(path))
-                                .size_full()
-                                .object_fit(gpui::ObjectFit::Cover)
-                                .opacity(prefs.photo_visibility.clamp(5, 40) as f32 / 100.),
-                        ),
-                )
+            .when_some(wallpaper, |root, view| {
+                root.child(view.cached(StyleRefinement::default().absolute().size_full()))
             })
             .text_color(content(1.))
             .font_family(crate::fonts::UI)

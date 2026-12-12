@@ -730,7 +730,7 @@ impl SettingsView {
             Some("chat-background"),
             false,
             "Chat background",
-            Some("An image behind chats in full screen. It stays on this device.".into()),
+            Some("Fills the entire window in full screen unless you choose a separate photo above.".into()),
             None,
             rows,
         )
