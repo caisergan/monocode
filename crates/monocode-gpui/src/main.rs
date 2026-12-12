@@ -544,6 +544,7 @@ fn main() {
                     window_background: theme::window_backdrop(theme::window_glass(
                         &workspace.preferences,
                         theme::system_is_light(cx),
+                        matches!(bounds, gpui::WindowBounds::Fullscreen(_)),
                     )),
                     // GPUI owns the custom chrome. AppKit must not reinterpret
                     // its controls as native titlebar double-click/drag gestures.

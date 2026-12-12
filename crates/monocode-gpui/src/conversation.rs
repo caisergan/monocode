@@ -3984,7 +3984,10 @@ impl Conversation {
         let fill = cx
             .try_global::<crate::settings::Preferences>()
             .map_or("ink", |p| {
-                if p.chat_background.is_some() {
+                if (window.is_fullscreen() || window.is_simple_fullscreen())
+                    && (p.chat_background.is_some()
+                        || matches!(p.window_background, crate::settings::WindowBackground::Photo(_)))
+                {
                     "none"
                 } else {
                     p.empty_session.as_str()

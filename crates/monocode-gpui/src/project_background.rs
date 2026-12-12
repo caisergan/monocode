@@ -320,6 +320,11 @@ impl Render for ProjectBackground {
         if self.key.as_ref() != Some(&key) || self.loading {
             self.prepare(key, window, cx);
         }
+        // Plain artwork in full screen should cover the pane all the way
+        // to the composer. The surrounding card already clips its corners.
+        let plain = !self.preview
+            && settings.effect == Effect::None
+            && (window.is_fullscreen() || window.is_simple_fullscreen());
         let opacity = settings.opacity(self.empty) * self.faded(window);
         div()
             .id("project-chat-background")
@@ -330,6 +335,14 @@ impl Render for ProjectBackground {
             .size_full()
             .overflow_hidden()
             .when_some(self.image.clone(), |d, image| {
+                if plain {
+                    return d.child(
+                        img(image)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .opacity(opacity),
+                    );
+                }
                 d.child(self.mask(true, &settings, opacity))
                     .child(img(image).size_full().object_fit(ObjectFit::Cover).when(
                         cfg!(not(target_os = "macos")),

@@ -4,7 +4,7 @@ use monocode_core::provider::Kind;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Missing in older workspaces, which always enabled glass in dark mode.
+/// Full-screen preference. Windowed mode retains the native glass treatment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum WindowBackground {
@@ -353,7 +353,11 @@ mod background_tests {
         )
         .unwrap();
         assert_eq!(p.window_background, WindowBackground::Solid);
-        assert!(!crate::theme::window_glass(&p, false));
+        assert!(!crate::theme::window_glass(&p, false, true));
+        assert_eq!(
+            crate::theme::window_glass(&p, false, false),
+            crate::theme::GLASS_PLATFORM
+        );
         p.window_background = WindowBackground::Photo("photo.png".into());
         p.photo_visibility = 25;
         let mut restored: Preferences =

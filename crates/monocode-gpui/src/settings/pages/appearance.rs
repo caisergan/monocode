@@ -475,7 +475,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// ChatBackgroundCard: the global image behind every chat pane.
     fn window_background_card(&self, light: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.prefs;
         let options = [("solid", "Solid"), ("photo", "Photo"), ("glass", "Glass")];
@@ -497,11 +496,11 @@ impl SettingsView {
         let mut rows = vec![self.row(
             Some("window-background"),
             true,
-            "Window background",
+            "Full-screen background",
             Some(description.into()),
             vec![self.segmented(
                 "window-background",
-                "Window background",
+                "Full-screen background",
                 selected,
                 if GLASS_PLATFORM {
                     &options
@@ -552,7 +551,7 @@ impl SettingsView {
                 )],
             ));
         }
-        if GLASS_PLATFORM && selected == "glass" {
+        if GLASS_PLATFORM {
             rows.push(self.row(
                 Some("sidebar-opacity"),
                 false,
@@ -580,7 +579,16 @@ impl SettingsView {
                 )],
             ));
         }
-        self.group(None, false, "Background", None, None, rows)
+        self.group(
+            None,
+            false,
+            "Background",
+            GLASS_PLATFORM.then(|| {
+                "Windowed mode uses glass in dark mode. Choose what appears in full screen.".into()
+            }),
+            None,
+            rows,
+        )
     }
 
     fn chat_background_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -722,7 +730,7 @@ impl SettingsView {
             Some("chat-background"),
             false,
             "Chat background",
-            Some("An image behind your chat panes. It stays on this device.".into()),
+            Some("An image behind chats in full screen. It stays on this device.".into()),
             None,
             rows,
         )

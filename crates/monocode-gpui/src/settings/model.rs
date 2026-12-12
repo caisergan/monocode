@@ -377,7 +377,7 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "window-background",
         Section::Appearance,
         "Window background",
-        "photo image wallpaper solid opaque transparency glass desktop photo visibility sidebar opacity main pane glass translucent vibrancy",
+        "full-screen background full screen fullscreen photo image wallpaper solid opaque transparency glass desktop photo visibility sidebar opacity main pane glass translucent vibrancy",
     ),
     (
         "inset-layout",

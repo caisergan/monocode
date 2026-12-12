@@ -946,10 +946,11 @@ mod tests {
                 );
             })
             .unwrap();
-        assert!(
+        assert_eq!(
             visual
                 .debug_bounds("settings-toggle-main-pane-glass")
-                .is_none()
+                .is_some(),
+            GLASS_PLATFORM
         );
         let photo = visual
             .debug_bounds("settings-window-background-photo")
@@ -991,10 +992,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn global_chat_photo_follows_fullscreen_transitions(cx: &mut TestAppContext) {
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.workspace.preferences.chat_background =
+                    Some(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/monocode.png").into());
+                cx.notify();
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        for fullscreen in [false, true, false] {
+            window
+                .update(visual, |_, w, cx| {
+                    if w.is_fullscreen() != fullscreen {
+                        w.toggle_fullscreen();
+                        cx.notify();
+                    }
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.refresh().unwrap();
+            assert_eq!(
+                visual.debug_bounds("project-chat-background").is_some(),
+                fullscreen
+            );
+        }
+    }
+
+    #[gpui::test]
     fn window_photo_stays_opaque_and_can_be_removed(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, w, cx| {
+                shell.workspace.preferences.theme = "dark".into();
+                shell.workspace.preferences.theme_dark_lightness = 5;
                 shell.workspace.preferences.window_background = WindowBackground::Photo(
                     concat!(
                         env!("CARGO_MANIFEST_DIR"),
@@ -1006,6 +1038,15 @@ mod tests {
             })
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("window-photo").is_none());
+        window
+            .update(visual, |shell, w, cx| {
+                assert_eq!(shell.window_glass, Some(GLASS_PLATFORM));
+                w.toggle_fullscreen();
+                cx.notify();
+            })
+            .unwrap();
         visual.run_until_parked();
         let photo = visual.debug_bounds("window-photo").unwrap();
         window
@@ -1032,6 +1073,19 @@ mod tests {
                 );
                 assert_eq!(pane_fill().a, 1.);
                 assert_eq!(inset_pane_fill().a, 1.);
+                assert_eq!(inset_pane_fill(), shell_fill().blend(inset_chrome_wash()));
+            })
+            .unwrap();
+        window
+            .update(visual, |_, w, cx| {
+                w.toggle_fullscreen();
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.window_glass, Some(GLASS_PLATFORM));
             })
             .unwrap();
     }
