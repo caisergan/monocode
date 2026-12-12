@@ -374,16 +374,10 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "black brightness contrast background",
     ),
     (
-        "sidebar-opacity",
+        "window-background",
         Section::Appearance,
-        "Sidebar opacity",
-        "glass translucent transparency vibrancy",
-    ),
-    (
-        "main-pane-glass",
-        Section::Appearance,
-        "Main pane glass",
-        "translucent transparency body window",
+        "Window background",
+        "photo image wallpaper solid opaque transparency glass desktop photo visibility sidebar opacity main pane glass translucent vibrancy",
     ),
     (
         "inset-layout",
@@ -708,6 +702,18 @@ mod tests {
                 .iter()
                 .any(|r| r.setting == Some("workspace-theme"))
         );
+        for query in [
+            "wallpaper",
+            "photo visibility",
+            "sidebar opacity",
+            "main pane glass",
+        ] {
+            assert!(
+                search(query, "")
+                    .iter()
+                    .any(|r| r.setting == Some("window-background"))
+            );
+        }
         let pages = search("archive", "Wayland");
         assert!(
             pages

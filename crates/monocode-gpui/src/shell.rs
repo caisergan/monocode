@@ -8924,10 +8924,7 @@ impl Render for Shell {
             self.sync_right_panel(cx);
         }
         let p = &self.workspace.preferences;
-        let system_light = matches!(
-            cx.window_appearance(),
-            gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-        );
+        let system_light = system_is_light(cx);
         let project = &self.workspace.project;
         let animate = !cx.reduce_motion()
             && self
@@ -9154,6 +9151,26 @@ impl Render for Shell {
             .flex_col()
             .size_full()
             .bg(shell_fill())
+            .map(|root| {
+                let prefs = &self.workspace.preferences;
+                let crate::settings::WindowBackground::Photo(path) = &prefs.window_background
+                else {
+                    return root;
+                };
+                root.child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .overflow_hidden()
+                        .debug_selector(|| "window-photo".into())
+                        .child(
+                            crate::image_memory::image(std::path::PathBuf::from(path))
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Cover)
+                                .opacity(prefs.photo_visibility.clamp(5, 40) as f32 / 100.),
+                        ),
+                )
+            })
             .text_color(content(1.))
             .font_family(crate::fonts::UI)
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
