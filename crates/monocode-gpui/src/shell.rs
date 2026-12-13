@@ -8945,9 +8945,11 @@ impl Render for Shell {
             .project_appearance
             .get(project)
             .and_then(|a| a.theme.as_ref());
+        use crate::settings::WindowBackground;
+        let expanded = self.fullscreen || window.is_maximized();
+        let opaque = expanded && p.window_background != WindowBackground::Glass;
         // Repainting bypasses cached views, so every surface follows the blend.
-        let expanded = cfg!(target_os = "macos") && (self.fullscreen || window.is_maximized());
-        if configure_project(p, project_theme, system_light, animate, expanded) {
+        if configure_project(p, project_theme, system_light, animate, opaque) {
             cx.refresh_windows();
         }
         if tweening() {
@@ -8957,15 +8959,34 @@ impl Render for Shell {
             self.theme_project = Some(project.clone());
         }
         // Never expose the desktop while the wallpaper is loading or unavailable.
-        let glass = !expanded && window_glass(p, system_light);
+        let glass = !opaque && window_glass(p, system_light);
         if self.window_glass != Some(glass) {
             self.window_glass = Some(glass);
             window.set_background_appearance(crate::theme::window_backdrop(glass));
         }
-        #[cfg(target_os = "macos")]
-        let wallpaper = self.wallpaper.layer(expanded, window, cx);
-        #[cfg(not(target_os = "macos"))]
-        let wallpaper: Option<gpui::Div> = None;
+        let wallpaper = match &p.window_background {
+            #[cfg(target_os = "macos")]
+            WindowBackground::Wallpaper => self.wallpaper.image(expanded, window, cx),
+            WindowBackground::Photo(path) if expanded => {
+                Some(crate::image_memory::image(std::path::PathBuf::from(path)))
+            }
+            _ => None,
+        }
+        .map(|image| {
+            div()
+                .debug_selector(|| "window-wallpaper".into())
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .overflow_hidden()
+                .child(
+                    image
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .opacity(p.photo_visibility.clamp(5, 40) as f32 / 100.),
+                )
+        });
         self.sync_settings(cx);
         self.sidebar_fraction = match &self.sidebar_slide {
             Some(slide) => {

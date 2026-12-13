@@ -1,6 +1,7 @@
 //! Paint the display's picture inside an opaque window. No screen capture.
-use gpui::{Context, DisplayId, Div, ObjectFit, Resource, Window, div, img, prelude::*};
+use gpui::{Context, DisplayId, ImageCacheError, Img, RenderImage, Resource, Window, img};
 use objc2_app_kit::NSWorkspace;
+use std::{path::Path, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct Wallpaper {
@@ -24,12 +25,12 @@ impl Wallpaper {
         self.expanded = Some(expanded);
     }
 
-    pub(super) fn layer(
+    pub(super) fn image(
         &mut self,
         expanded: bool,
         window: &mut Window,
         cx: &mut Context<super::Shell>,
-    ) -> Option<Div> {
+    ) -> Option<Img> {
         let refresh = self.expanded != Some(expanded);
         if refresh {
             let display = window.display(cx).map(|d| d.id());
@@ -40,40 +41,42 @@ impl Wallpaper {
                 .map(Resource::from);
             self.remember(display, source, expanded);
         }
-        if !expanded {
-            return None;
-        }
+        // Warm the image while still windowed, but only after explicit opt-in.
         let source = self.source.as_ref()?;
+        let Resource::Path(path) = source else {
+            return None;
+        };
+        let key = gpui::hash(&("desktop-wallpaper", source));
         let view = cx.entity_id();
         let image = crate::image_memory::images(cx)
             .update(cx, |cache, cx| {
                 if refresh {
-                    cache.retry_failed(source);
+                    cache.retry_failed(key);
                 }
-                cache.load_for_view(source, view, cx)
+                cache.request(key, view, |_| load(path.clone()), cx)
             })?
             .ok()?;
-        Some(
-            div()
-                .debug_selector(|| "desktop-wallpaper".into())
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .overflow_hidden()
-                .child(
-                    img(image)
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(0.24),
-                ),
-        )
+        expanded.then(|| img(image))
     }
+}
+
+async fn load(path: Arc<Path>) -> Result<Arc<RenderImage>, ImageCacheError> {
+    // The test backend uses fixture images and must never replace a user's cache.
+    let cache = if cfg!(test) {
+        None
+    } else {
+        std::env::var_os("HOME")
+            .map(|home| Path::new(&home).join("Library/Caches/dev.usemono.gpui/desktop-v1.bgra"))
+    };
+    let pixels = monocode_core::project_appearance::wallpaper::load_bgra(&path, cache.as_deref())
+        .map_err(|error| ImageCacheError::Asset(error.into()))?;
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::WindowBackground;
     use crate::theme::{inset_chrome_wash, inset_pane_fill, pane_fill, shell_fill};
 
     fn fixture() -> Resource {
@@ -101,7 +104,8 @@ mod tests {
         let (window, _, _) = super::super::tests::window(cx);
         for expanded in [true, false] {
             window
-                .update(cx, |_, window, cx| {
+                .update(cx, |shell, window, cx| {
+                    shell.workspace.preferences.window_background = WindowBackground::Wallpaper;
                     window.toggle_fullscreen();
                     cx.notify();
                 })
@@ -120,6 +124,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn solid_photo_and_glass_do_not_request_the_system_wallpaper(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = super::super::tests::window(cx);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/monocode.png");
+        window
+            .update(cx, |_, window, _| window.toggle_fullscreen())
+            .unwrap();
+        for mode in [
+            WindowBackground::Solid,
+            WindowBackground::Photo(path.to_string_lossy().into_owned()),
+            WindowBackground::Glass,
+        ] {
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.workspace.preferences.window_background = mode.clone();
+                    cx.notify();
+                })
+                .unwrap();
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, _, _| {
+                    assert!(shell.wallpaper.expanded.is_none());
+                    assert_eq!(shell.window_glass, Some(mode == WindowBackground::Glass));
+                })
+                .unwrap();
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            assert_eq!(
+                visual.debug_bounds("window-wallpaper").is_some(),
+                matches!(mode, WindowBackground::Photo(_))
+            );
+        }
+    }
+
+    #[gpui::test]
     fn wallpaper_covers_chrome_and_replaces_pane_artwork(cx: &mut gpui::TestAppContext) {
         let (window, _, _) = super::super::tests::window(cx);
         let size = window
@@ -127,6 +165,7 @@ mod tests {
                 window.toggle_fullscreen();
                 shell.wallpaper.remember(None, Some(fixture()), true);
                 let p = &mut shell.workspace.preferences;
+                p.window_background = WindowBackground::Wallpaper;
                 p.chat_background = Some("ignored.png".into());
                 p.sidebar_opacity = 100;
                 p.body_glass = false;
@@ -147,7 +186,7 @@ mod tests {
             })
             .unwrap();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-        let bounds = visual.debug_bounds("desktop-wallpaper").unwrap();
+        let bounds = visual.debug_bounds("window-wallpaper").unwrap();
         assert_eq!(bounds.origin, gpui::Point::default());
         assert_eq!(bounds.size, size);
     }

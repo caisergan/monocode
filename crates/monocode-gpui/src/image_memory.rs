@@ -221,8 +221,7 @@ impl ImageCache for BoundedImages {
 impl BoundedImages {
     // A failed file read may succeed after the user grants folder access.
     #[cfg(target_os = "macos")]
-    pub(crate) fn retry_failed(&mut self, resource: &Resource) {
-        let key = gpui::hash(resource);
+    pub(crate) fn retry_failed(&mut self, key: u64) {
         if matches!(
             self.entries.get(&key),
             Some(Entry::Ready { result: Err(_), .. })
@@ -318,7 +317,7 @@ mod tests {
         });
         cx.run_until_parked();
         cache.update(cx, |cache, cx| {
-            cache.retry_failed(&resource);
+            cache.retry_failed(key);
             assert!(
                 cache
                     .request(key, view, |_| async { Ok(solid(8, 8)) }, cx)
@@ -327,7 +326,7 @@ mod tests {
         });
         cx.run_until_parked();
         cache.update(cx, |cache, cx| {
-            cache.retry_failed(&resource);
+            cache.retry_failed(key);
             assert!(cache.load_for_view(&resource, view, cx).unwrap().is_ok());
         });
     }

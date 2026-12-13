@@ -1,4 +1,5 @@
 //! Project appearance and the image treatments from React's background worker.
+pub mod wallpaper;
 use image::{imageops, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{

@@ -18,7 +18,7 @@ pub(crate) mod widgets;
 pub(crate) use keymap::apply as apply_keybindings;
 pub(crate) use model::Section;
 pub(crate) use pages::{ACCENTS, command_shortcut, swatch};
-pub(crate) use preferences::{ModelChoice, Preferences, UI_SCALE_PERCENTS};
+pub(crate) use preferences::{ModelChoice, Preferences, UI_SCALE_PERCENTS, WindowBackground};
 
 use crate::{
     input::{self, Input},
@@ -31,6 +31,12 @@ use gpui::{
     px,
 };
 use std::{cell::RefCell, collections::HashMap, time::Duration};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BackgroundTarget {
+    Window,
+    Chat,
+}
 
 /// A session the Archive page lists.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,7 +121,7 @@ pub(crate) enum SettingsEvent {
     Delete(i64),
     UnarchiveProject(String),
     DeleteProject(String),
-    ChooseBackground,
+    ChooseBackground(BackgroundTarget),
     RemoveWorktree {
         cwd: String,
         path: String,
@@ -141,6 +147,7 @@ pub(crate) enum SliderKind {
     Hue,
     Saturation,
     DarkLightness,
+    PhotoVisibility,
     SidebarOpacity,
     BackgroundEmpty,
     BackgroundSession,
@@ -151,6 +158,7 @@ impl SliderKind {
             SliderKind::Hue => "hue",
             SliderKind::Saturation => "saturation",
             SliderKind::DarkLightness => "dark-lightness",
+            SliderKind::PhotoVisibility => "photo-visibility",
             SliderKind::SidebarOpacity => "sidebar-opacity",
             SliderKind::BackgroundEmpty => "background-empty",
             SliderKind::BackgroundSession => "background-session",
@@ -161,6 +169,7 @@ impl SliderKind {
             SliderKind::Hue => "Hue",
             SliderKind::Saturation => "Saturation",
             SliderKind::DarkLightness => "Dark-mode lightness",
+            SliderKind::PhotoVisibility => "Photo visibility",
             SliderKind::SidebarOpacity => "Sidebar opacity",
             SliderKind::BackgroundEmpty => "Empty chat background visibility",
             SliderKind::BackgroundSession => "Session background visibility",
@@ -171,6 +180,7 @@ impl SliderKind {
             SliderKind::Hue => (0, 360),
             SliderKind::Saturation => (0, 100),
             SliderKind::DarkLightness => (0, 30),
+            SliderKind::PhotoVisibility => (5, 40),
             SliderKind::SidebarOpacity => (15, 100),
             SliderKind::BackgroundEmpty | SliderKind::BackgroundSession => (5, 65),
         }
@@ -180,6 +190,7 @@ impl SliderKind {
             SliderKind::Hue => p.theme_hue,
             SliderKind::Saturation => p.theme_saturation,
             SliderKind::DarkLightness => p.theme_dark_lightness,
+            SliderKind::PhotoVisibility => p.photo_visibility,
             SliderKind::SidebarOpacity => p.sidebar_opacity,
             SliderKind::BackgroundEmpty => p.chat_background_empty,
             SliderKind::BackgroundSession => p.chat_background_session,
@@ -190,6 +201,7 @@ impl SliderKind {
             SliderKind::Hue => p.theme_hue = value,
             SliderKind::Saturation => p.theme_saturation = value,
             SliderKind::DarkLightness => p.theme_dark_lightness = value,
+            SliderKind::PhotoVisibility => p.photo_visibility = value,
             SliderKind::SidebarOpacity => p.sidebar_opacity = value,
             SliderKind::BackgroundEmpty => p.chat_background_empty = value,
             SliderKind::BackgroundSession => p.chat_background_session = value,

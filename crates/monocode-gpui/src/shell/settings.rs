@@ -1,7 +1,10 @@
 //! The settings surface replaces the rail body and the workspace, preserving
 //! open conversations. Its breadcrumb/actions occupy the inset title bar.
 use super::*;
-use crate::settings::{ArchivedSession, Section, SettingsContext, SettingsEvent, SettingsView};
+use crate::settings::{
+    ArchivedSession, BackgroundTarget, Section, SettingsContext, SettingsEvent, SettingsView,
+    WindowBackground,
+};
 use std::path::Path;
 impl Shell {
     fn settings_context(&self, cx: &App) -> SettingsContext {
@@ -230,7 +233,7 @@ impl Shell {
                     window,
                     cx,
                 ),
-                SettingsEvent::ChooseBackground => this.choose_chat_background(cx),
+                SettingsEvent::ChooseBackground(target) => this.choose_background(*target, cx),
                 SettingsEvent::ResetMono(id) => {
                     if let Some(m) = this.monos.clone() {
                         let reset = m.update(cx, |m, cx| m.reset_defaults(id, cx));
@@ -417,7 +420,7 @@ impl Shell {
             footer.set_preferences(&self.workspace.preferences, cx)
         });
     }
-    fn choose_chat_background(&mut self, cx: &mut Context<Self>) {
+    fn choose_background(&mut self, target: BackgroundTarget, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -438,7 +441,14 @@ impl Shell {
                 let result = work.await;
                 let _ = this.update_in(cx, |this, window, cx| match result {
                     Ok(path) => {
-                        this.workspace.preferences.chat_background = Some(path);
+                        let prefs = &mut this.workspace.preferences;
+                        match target {
+                            BackgroundTarget::Chat => prefs.chat_background = Some(path),
+                            BackgroundTarget::Window => {
+                                prefs.window_background = WindowBackground::Photo(path)
+                            }
+                        }
+                        this.apply_preferences(cx);
                         this.persist(cx);
                         this.sync_settings(cx);
                         cx.notify();
@@ -936,13 +946,67 @@ mod tests {
                 );
             })
             .unwrap();
-        let glass = visual
-            .debug_bounds("settings-toggle-main-pane-glass")
+        assert_eq!(
+            visual
+                .debug_bounds("settings-toggle-main-pane-glass")
+                .is_some(),
+            GLASS_PLATFORM
+        );
+        let photo = visual
+            .debug_bounds("settings-window-background-photo")
             .unwrap();
-        assert!(glass.size.width > px(0.));
+        visual.simulate_click(photo.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual.did_prompt_for_paths());
+        visual.simulate_path_prompt_response(|_| None);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(
+                    shell.workspace.preferences.window_background,
+                    WindowBackground::Solid
+                );
+                assert_eq!(shell.window_glass, Some(false));
+            })
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let wallpaper = visual
+                .debug_bounds("settings-window-background-wallpaper")
+                .unwrap();
+            visual.simulate_click(wallpaper.center(), Default::default());
+            visual.run_until_parked();
+            window
+                .update(visual, |shell, _, _| {
+                    let saved = shell.latest_state.lock().unwrap().clone();
+                    let restored: Workspace = serde_json::from_str(&saved).unwrap();
+                    assert_eq!(
+                        restored.preferences.window_background,
+                        WindowBackground::Wallpaper
+                    );
+                })
+                .unwrap();
+        }
+        if GLASS_PLATFORM {
+            let glass = visual
+                .debug_bounds("settings-window-background-glass")
+                .unwrap();
+            visual.simulate_click(glass.center(), Default::default());
+            visual.run_until_parked();
+            assert!(
+                visual
+                    .debug_bounds("settings-toggle-main-pane-glass")
+                    .is_some()
+            );
+        }
         let dark = visual.debug_bounds("settings-theme-dark").unwrap();
         visual.simulate_click(dark.center(), Default::default());
         visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.window_glass, Some(GLASS_PLATFORM));
+            })
+            .unwrap();
     }
 
     #[gpui::test]
