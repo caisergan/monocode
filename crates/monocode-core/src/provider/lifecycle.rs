@@ -71,6 +71,13 @@ impl Protocol {
             events.extend(self.acp_tick(stdin)?);
         } else if self.request.kind.is_pi() {
             events.extend(self.pi_tick(stdin)?);
+        } else if self.request.kind == Kind::Codex
+            && self
+                .codex_resume_retry
+                .is_some_and(|at| Instant::now() >= at)
+        {
+            self.codex_resume_retry = None;
+            self.codex_open_thread(stdin)?;
         } else if self.request.kind == Kind::Claude {
             // The desktop adapter proceeds after eight seconds even when older
             // CLIs never acknowledge the initialize control request.
@@ -164,7 +171,8 @@ impl Protocol {
         let (policy, sandbox, mut sandbox_policy, reviewer) = self.request.settings.access.codex();
         if (self.request.settings.operator
             || self.request.settings.operator_enabled
-            || self.request.settings.orchestrator)
+            || self.request.settings.orchestrator
+            || self.request.settings.orchestrator_enabled)
             && sandbox_policy["type"] != "dangerFullAccess"
         {
             sandbox_policy["networkAccess"] = true.into();
@@ -246,6 +254,16 @@ fn mcp_confirmation(request: &Value) -> Option<(String, Value)> {
         title.push_str(&detail);
     }
     Some((title, content.into()))
+}
+
+pub(super) const CODEX_RESUME_RETRY: Duration = Duration::from_millis(250);
+pub(super) const CODEX_RESUME_WAIT: Duration = Duration::from_secs(5);
+pub(super) const CODEX_SESSION_HELD: &str = "This Codex thread is open in another process (another MonoCode window, the Codex app, or a CLI session). Close it there, then send again.";
+
+pub(super) fn codex_active_writer(error: &str) -> bool {
+    let message = error.to_lowercase();
+    message.contains("already has an active writer")
+        || (message.contains("active writer") && message.contains("thread"))
 }
 
 pub(super) fn recoverable_codex_resume(error: &str) -> bool {
