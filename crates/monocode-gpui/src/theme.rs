@@ -41,6 +41,7 @@ pub(crate) fn attachment_thumbnail(source: impl Into<gpui::ImageSource>) -> gpui
 
 #[derive(Clone, Copy, PartialEq)]
 struct Tokens {
+    photo: bool,
     light: bool,
     ink: Hsla,
     accent: Hsla,
@@ -61,9 +62,15 @@ thread_local! {
 /// Switching to a project with other colors blends into them over this long.
 const TWEEN_LENGTH: std::time::Duration = std::time::Duration::from_millis(360);
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WindowSurface {
+    pub glass: bool,
+    pub photo: bool,
+}
+
 #[cfg(test)]
 pub(crate) fn configure(p: &crate::settings::Preferences, system_light: bool) -> bool {
-    configure_project(p, None, system_light, false)
+    configure_project(p, None, system_light, WindowSurface::default(), false)
 }
 /// Paint with `project`'s colors in place of the app-wide ones. With
 /// `animate`, a change of colors blends from what is on screen; call again
@@ -73,6 +80,7 @@ pub(crate) fn configure_project(
     p: &crate::settings::Preferences,
     project: Option<&monocode_core::project_appearance::ProjectTheme>,
     system_light: bool,
+    surface: WindowSurface,
     animate: bool,
 ) -> bool {
     let light = p.theme == "light" || (p.theme == "system" && system_light);
@@ -93,7 +101,7 @@ pub(crate) fn configure_project(
         ),
     };
     let palette = crate::settings::palette(workspace_theme, light);
-    let glass = window_glass(p, system_light);
+    let glass = surface.glass;
     // Both layouts derive their surface roles from the same saved settings.
     let shell = gpui::hsla(
         hue.min(360) as f32 / 360.,
@@ -110,19 +118,32 @@ pub(crate) fn configure_project(
         },
     );
     let mut pane = shell;
-    pane.a = if glass && p.body_glass { 0.28 } else { 1. };
-    // The window already paints its glass tint. A glass content card reveals
-    // that layer directly; adding another tint would hide the desktop twice.
-    // Solid content keeps its deeper dark tone or white light appearance.
-    let mut inset_pane = shell;
-    inset_pane.l = if light { 1. } else { shell.l * 0.45 };
-    inset_pane.a = if glass && p.body_glass { 0. } else { 1. };
+    // The photo is inside the opaque window. Reveal it through both layouts
+    // without enabling native transparency or changing the saved glass options.
+    let reveal = (glass && p.body_glass) || surface.photo;
+    pane.a = if surface.photo {
+        0.
+    } else if reveal {
+        0.28
+    } else {
+        1.
+    };
+    // Composite the same wash as the tab strip over the solid base.
+    // The current tokens may still belong to a different project.
+    let ink: Hsla = rgb(palette.content).into();
+    let mut inset_pane = if light {
+        gpui::white()
+    } else {
+        shell.blend(ink.opacity(CHROME_WASH))
+    };
+    inset_pane.a = if reveal { 0. } else { 1. };
     let custom = accent_color
         .filter(|s| s.len() == 7)
         .and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok());
     let tokens = Tokens {
+        photo: surface.photo,
         light,
-        ink: rgb(palette.content).into(),
+        ink,
         accent: rgb(custom.unwrap_or(palette.accent)).into(),
         user_accent: custom.map(|c| rgb(c).into()),
         shell,
@@ -200,12 +221,26 @@ impl Tokens {
     }
 }
 
+pub(crate) fn system_is_light(cx: &gpui::App) -> bool {
+    matches!(
+        cx.window_appearance(),
+        gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+    )
+}
+
 /// Platforms whose compositor blurs the desktop behind the window: macOS
 /// vibrancy and Windows Acrylic. Linux blur is compositor-dependent, so it
 /// stays opaque rather than exposing the raw desktop.
 pub(crate) const GLASS_PLATFORM: bool = cfg!(any(target_os = "macos", target_os = "windows"));
-pub(crate) fn window_glass(p: &crate::settings::Preferences, system_light: bool) -> bool {
-    GLASS_PLATFORM && p.theme != "light" && !(p.theme == "system" && system_light)
+pub(crate) fn window_glass(
+    p: &crate::settings::Preferences,
+    system_light: bool,
+    fullscreen: bool,
+) -> bool {
+    GLASS_PLATFORM
+        && (!fullscreen || p.window_background == crate::settings::WindowBackground::Glass)
+        && p.theme != "light"
+        && !(p.theme == "system" && system_light)
 }
 /// What the compositor puts behind a window that does or doesn't paint glass.
 pub(crate) fn window_backdrop(glass: bool) -> gpui::WindowBackgroundAppearance {
@@ -405,9 +440,11 @@ pub(crate) fn rail_color() -> Hsla {
     }
     .into()
 }
+const CHROME_WASH: f32 = 0.05;
 /// Apply to surrounding chrome, leaving the content on the window's glass.
 pub(crate) fn inset_chrome_wash() -> Hsla {
-    content(0.05)
+    let photo = TOKENS.with(|t| t.borrow().is_some_and(|tokens| tokens.photo));
+    content(if photo { 0. } else { CHROME_WASH })
 }
 pub(crate) fn inset_pane_fill() -> Hsla {
     TOKENS
@@ -647,18 +684,36 @@ mod composer_tests {
             saturation: 40,
             ..Default::default()
         };
-        assert!(configure_project(&preferences, Some(&theme), false, true));
+        assert!(configure_project(
+            &preferences,
+            Some(&theme),
+            false,
+            WindowSurface::default(),
+            true
+        ));
         assert!(tweening());
         // The blend starts from the colors on screen.
         assert_eq!(accent_color(), app_accent);
         std::thread::sleep(TWEEN_LENGTH);
-        configure_project(&preferences, Some(&theme), false, true);
+        configure_project(
+            &preferences,
+            Some(&theme),
+            false,
+            WindowSurface::default(),
+            true,
+        );
         assert!(!tweening());
         assert_eq!(accent_color(), rgb(0xef4444).into());
         assert_eq!(picked_accent(), rgb(0xef4444).into());
         assert_eq!(shell_fill().h, 20. / 360.);
         // Without animation the app colors return at once.
-        assert!(configure_project(&preferences, None, false, false));
+        assert!(configure_project(
+            &preferences,
+            None,
+            false,
+            WindowSurface::default(),
+            false
+        ));
         assert!(!tweening());
         assert_eq!(accent_color(), app_accent);
     }

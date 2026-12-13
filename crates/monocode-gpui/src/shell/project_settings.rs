@@ -288,24 +288,39 @@ impl Shell {
                 .into_any_element(),
         )
     }
-    pub(super) fn chat_with_background(
+    /// Resolve one image for the whole window. The focused conversation
+    /// supplies the scope and opacity even when several panes are visible.
+    pub(super) fn fullscreen_artwork(
         &mut self,
-        id: i64,
-        chat: Option<Entity<Conversation>>,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let Some(chat) = chat else {
-            return div().flex_1().min_h_0();
-        };
-        let (path, empty) = {
-            let session = chat.read(cx);
-            (session.summary.cwd.clone(), !session.summary.has_messages)
-        };
-        let mut appearance = self.appearance(&path);
-        if appearance.background.is_none() {
+    ) -> Option<Entity<ProjectBackground>> {
+        let p = &self.workspace.preferences;
+        let active = self
+            .workspace
+            .active
+            .and_then(|id| self.sessions.get(&id))
+            .map(|chat| chat.read(cx));
+        let empty = active.is_none_or(|chat| !chat.summary.has_messages);
+        let artwork = if !self.fullscreen {
+            None
+        } else if let crate::settings::WindowBackground::Photo(path) = &p.window_background {
+            let opacity = p.photo_visibility.clamp(5, 40) as f32 / 100.;
+            Some(monocode_core::project_appearance::Background {
+                path: path.clone(),
+                empty_opacity: opacity,
+                session_opacity: opacity,
+                ..Default::default()
+            })
+        } else if p.chat_background.is_some()
+            && !active.is_some_and(|chat| {
+                self.workspace
+                    .project_appearance
+                    .get(&chat.summary.cwd)
+                    .is_some_and(|a| a.background.is_some())
+            })
+        {
             use monocode_core::project_appearance::{Background, Effect, Scope};
-            let p = &self.workspace.preferences;
-            appearance.background = p.chat_background.as_ref().map(|path| Background {
+            p.chat_background.as_ref().map(|path| Background {
                 path: path.clone(),
                 effect: match p.chat_background_effect.as_str() {
                     "dither" => Effect::Dither,
@@ -322,8 +337,37 @@ impl Shell {
                 },
                 empty_opacity: p.chat_background_empty.clamp(5, 65) as f32 / 100.,
                 session_opacity: p.chat_background_session.clamp(5, 65) as f32 / 100.,
-            });
-        }
+            })
+        } else {
+            None
+        };
+        let Some(artwork) = artwork.filter(|b| b.opacity(empty) > 0.) else {
+            self.wallpaper = None;
+            return None;
+        };
+        let view = self
+            .wallpaper
+            .get_or_insert_with(|| cx.new(|_| ProjectBackground::wallpaper()));
+        view.update(cx, |view, cx| {
+            view.configure(Some(artwork), empty, None, cx)
+        });
+        Some(view.clone())
+    }
+
+    pub(super) fn chat_with_background(
+        &mut self,
+        id: i64,
+        chat: Option<Entity<Conversation>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Some(chat) = chat else {
+            return div().flex_1().min_h_0();
+        };
+        let (path, empty) = {
+            let session = chat.read(cx);
+            (session.summary.cwd.clone(), !session.summary.has_messages)
+        };
+        let appearance = self.appearance(&path);
         let classic = self.workspace.boxy_layout();
         chat.update(cx, |session, cx| {
             session.set_project_appearance(appearance.clone(), cx);

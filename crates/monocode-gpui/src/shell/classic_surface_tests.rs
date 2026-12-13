@@ -673,6 +673,8 @@ fn original_app_surfaces_keep_icon_rail_and_remember_closed_sessions(cx: &mut Te
             shell.workspace.project_rail_open = false;
             shell.workspace.sidebar_visible = false;
             shell.workspace.preferences.theme = "dark".into();
+            shell.workspace.preferences.window_background =
+                crate::settings::WindowBackground::Glass;
             shell.workspace.preferences.sidebar_opacity = 80;
             shell.workspace.preferences.body_glass = true;
             shell.layout_changed(cx);

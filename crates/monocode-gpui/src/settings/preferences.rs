@@ -4,6 +4,16 @@ use monocode_core::provider::Kind;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Full-screen preference. Windowed mode retains the native glass treatment.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum WindowBackground {
+    #[default]
+    Solid,
+    Photo(String),
+    Glass,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
@@ -46,13 +56,14 @@ pub(crate) struct Preferences {
     /// Gentle winter snowfall, accumulating snowdrift, and corner frost around the composer.
     pub composer_snow: bool,
     // Retain the legacy inset-only key when reading and saving preferences.
-    // Window materials now use the shared opacity and main-pane glass values.
     pub inset_glass: bool,
     pub accent_color: Option<String>,
     pub diff_palette: String,
     pub theme_hue: u32,
     pub theme_saturation: u32,
     pub theme_dark_lightness: u32,
+    pub window_background: WindowBackground,
+    pub photo_visibility: u32,
     pub sidebar_opacity: u32,
     // Retain the saved value for compatibility; native window blur is fixed.
     pub sidebar_blur: u32,
@@ -167,6 +178,8 @@ impl Default for Preferences {
             theme_hue: 240,
             theme_saturation: 0,
             theme_dark_lightness: 9,
+            window_background: WindowBackground::Solid,
+            photo_visibility: 18,
             sidebar_opacity: 85,
             sidebar_blur: 24,
             body_glass: true,
@@ -276,6 +289,8 @@ impl Preferences {
         self.accent_color = d.accent_color;
         self.workspace_theme = d.workspace_theme;
         self.composer_snow = d.composer_snow;
+        self.window_background = d.window_background;
+        self.photo_visibility = d.photo_visibility;
         self.sidebar_opacity = d.sidebar_opacity;
         self.sidebar_blur = d.sidebar_blur;
         self.theme_hue = d.theme_hue;
@@ -324,6 +339,36 @@ impl Preferences {
         hidden.sort();
         hidden.dedup();
         hidden
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::{Preferences, WindowBackground};
+
+    #[test]
+    fn legacy_glass_is_opt_in_and_photo_round_trips() {
+        let mut p: Preferences = serde_json::from_str(
+            r#"{"theme":"dark","sidebar_opacity":50,"body_glass":true,"inset_glass":true}"#,
+        )
+        .unwrap();
+        assert_eq!(p.window_background, WindowBackground::Solid);
+        assert!(!crate::theme::window_glass(&p, false, true));
+        assert_eq!(
+            crate::theme::window_glass(&p, false, false),
+            crate::theme::GLASS_PLATFORM
+        );
+        p.window_background = WindowBackground::Photo("photo.png".into());
+        p.photo_visibility = 25;
+        let mut restored: Preferences =
+            serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(restored, p);
+        restored.restore_appearance();
+        assert_eq!(restored.window_background, WindowBackground::Solid);
+        assert_eq!(
+            restored.photo_visibility,
+            Preferences::default().photo_visibility
+        );
     }
 }
 

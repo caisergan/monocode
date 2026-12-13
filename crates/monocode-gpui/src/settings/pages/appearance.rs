@@ -1,8 +1,8 @@
 //! AppearancePage, ChatBackgroundCard, workspace themes and AccentColorPicker.
 use crate::popover::{Align, Anchor, Side, popover};
 use crate::settings::{
-    SettingsEvent, SettingsView, SliderKind, preferences::UI_SCALE_PERCENTS,
-    widgets::secondary_button,
+    BackgroundTarget, SettingsEvent, SettingsView, SliderKind, WindowBackground,
+    preferences::UI_SCALE_PERCENTS, widgets::secondary_button,
 };
 use crate::theme::*;
 use gpui::{
@@ -88,12 +88,7 @@ impl SettingsView {
     ) -> Vec<AnyElement> {
         let p = self.prefs.clone();
         let inset = !self.ctx.classic;
-        let light = p.theme == "light"
-            || (p.theme == "system"
-                && matches!(
-                    cx.window_appearance(),
-                    gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-                ));
+        let light = p.theme == "light" || (p.theme == "system" && system_is_light(cx));
         let mut theme = vec![self.row(
             Some("theme"),
             true,
@@ -197,6 +192,7 @@ impl SettingsView {
             )],
         ));
         let mut page = vec![self.group(None, true, "Theme", None, None, theme)];
+        page.push(self.window_background_card(light, cx));
         let color = vec![
                 self.row(
                     Some("hue"),
@@ -235,46 +231,6 @@ impl SettingsView {
                 ),
             ];
         page.push(self.group(None, false, "Color", None, None, color));
-        let translucency = vec![
-                self.row(
-                    Some("sidebar-opacity"),
-                    true,
-                    "Sidebar opacity",
-                    Some("Applies to the project rail and the other glass panes.".into()),
-                    vec![self.slider(
-                        SliderKind::SidebarOpacity,
-                        format!("{}%", p.sidebar_opacity),
-                        light,
-                        cx,
-                    )],
-                ),
-                self.row(
-                    Some("main-pane-glass"),
-                    false,
-                    "Main pane glass",
-                    Some("Extend the translucent treatment to the main pane behind sessions and editors.".into()),
-                    vec![self.toggle(
-                        "main-pane-glass",
-                        "Main pane glass",
-                        p.body_glass,
-                        light,
-                        cx,
-                        |this, on, cx| this.update(cx, |p| p.body_glass = on),
-                    )],
-                ),
-            ];
-        page.push(self.group(
-            None,
-            false,
-            "Translucency",
-            Some(if light {
-                "Translucency is available in dark mode.".into()
-            } else {
-                "How much of the desktop shows through MonoCode.".into()
-            }),
-            None,
-            translucency,
-        ));
         page.push(self.chat_background_card(cx));
         let scale_options = UI_SCALE_PERCENTS
             .iter()
@@ -519,7 +475,122 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// ChatBackgroundCard: the global image behind every chat pane.
+    fn window_background_card(&self, light: bool, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.prefs;
+        let options = [("solid", "Solid"), ("photo", "Photo"), ("glass", "Glass")];
+        let (selected, description) = match &p.window_background {
+            WindowBackground::Solid => ("solid", "The theme color hides your desktop."),
+            WindowBackground::Photo(_) => (
+                "photo",
+                "The photo fills the window and stays on this device.",
+            ),
+            WindowBackground::Glass if !GLASS_PLATFORM => {
+                ("solid", "Glass is unavailable on this platform.")
+            }
+            WindowBackground::Glass if light => (
+                "glass",
+                "Glass applies in dark mode. Light mode stays solid.",
+            ),
+            WindowBackground::Glass => ("glass", "Show the desktop through the window."),
+        };
+        let mut rows = vec![self.row(
+            Some("window-background"),
+            true,
+            "Full-screen background",
+            Some(description.into()),
+            vec![self.segmented(
+                "window-background",
+                "Full-screen background",
+                selected,
+                if GLASS_PLATFORM {
+                    &options
+                } else {
+                    &options[..2]
+                },
+                cx,
+                |this, value, cx| match value {
+                    "photo" => cx.emit(SettingsEvent::ChooseBackground(BackgroundTarget::Window)),
+                    "glass" => this.update(cx, |p| p.window_background = WindowBackground::Glass),
+                    _ => this.update(cx, |p| p.window_background = WindowBackground::Solid),
+                },
+            )],
+        )];
+        if let WindowBackground::Photo(path) = &p.window_background {
+            let preview = crate::image_memory::preview(std::path::PathBuf::from(path))
+                .w(px(84.))
+                .h(px(48.))
+                .rounded_md()
+                .object_fit(gpui::ObjectFit::Cover)
+                .with_fallback(|| {
+                    div()
+                        .text_size(px(12.))
+                        .child("Unavailable")
+                        .into_any_element()
+                });
+            rows.push(self.row(
+                None,
+                false,
+                preview,
+                None,
+                vec![secondary_button("change-window-photo", "Change photo", false, false)
+                    .child("Change photo")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(SettingsEvent::ChooseBackground(BackgroundTarget::Window))
+                    })).into_any_element()],
+            ));
+            rows.push(self.row(
+                None,
+                false,
+                "Photo visibility",
+                None,
+                vec![self.slider(
+                    SliderKind::PhotoVisibility,
+                    format!("{}%", p.photo_visibility),
+                    false,
+                    cx,
+                )],
+            ));
+        }
+        if GLASS_PLATFORM {
+            rows.push(self.row(
+                Some("sidebar-opacity"),
+                false,
+                "Sidebar opacity",
+                Some("Applies to the project rail and the other glass panes.".into()),
+                vec![self.slider(
+                    SliderKind::SidebarOpacity,
+                    format!("{}%", p.sidebar_opacity),
+                    light,
+                    cx,
+                )],
+            ));
+            rows.push(self.row(
+                Some("main-pane-glass"),
+                false,
+                "Main pane glass",
+                Some("Show the desktop behind sessions and editors.".into()),
+                vec![self.toggle(
+                    "main-pane-glass",
+                    "Main pane glass",
+                    p.body_glass,
+                    light,
+                    cx,
+                    |this, on, cx| this.update(cx, |p| p.body_glass = on),
+                )],
+            ));
+        }
+        self.group(
+            None,
+            false,
+            "Background",
+            GLASS_PLATFORM.then(|| {
+                "Windowed mode uses glass in dark mode. Choose what appears in full screen.".into()
+            }),
+            None,
+            rows,
+        )
+    }
+
     fn chat_background_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.prefs.clone();
         let image = p
@@ -575,7 +646,7 @@ impl SettingsView {
                                 .child(icon("image-add", 20.).text_color(content(0.4)))
                                 .child(div().text_size(px(12.)).child("Choose an image"))
                                 .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(SettingsEvent::ChooseBackground)
+                                    cx.emit(SettingsEvent::ChooseBackground(BackgroundTarget::Chat))
                                 })),
                         ),
                     }),
@@ -592,7 +663,7 @@ impl SettingsView {
                             secondary_button("change-chat-background", "Change", false, false)
                                 .child("Change")
                                 .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(SettingsEvent::ChooseBackground)
+                                    cx.emit(SettingsEvent::ChooseBackground(BackgroundTarget::Chat))
                                 })),
                         )
                         .child(
@@ -659,7 +730,7 @@ impl SettingsView {
             Some("chat-background"),
             false,
             "Chat background",
-            Some("An image behind your chat panes. It stays on this device.".into()),
+            Some("Fills the entire window in full screen unless you choose a separate photo above.".into()),
             None,
             rows,
         )

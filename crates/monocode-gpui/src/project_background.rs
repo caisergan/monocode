@@ -118,6 +118,7 @@ async fn prepare_texture(
 }
 #[derive(Default)]
 pub(crate) struct ProjectBackground {
+    wallpaper: bool,
     preview: bool,
     settings: Option<Background>,
     empty: bool,
@@ -135,6 +136,12 @@ impl ProjectBackground {
     #[cfg(test)]
     pub(crate) fn prepared_image(&self) -> Option<Arc<RenderImage>> {
         self.image.clone()
+    }
+    pub(crate) fn wallpaper() -> Self {
+        Self {
+            wallpaper: true,
+            ..Self::default()
+        }
     }
     pub(crate) fn preview() -> Self {
         Self {
@@ -320,16 +327,35 @@ impl Render for ProjectBackground {
         if self.key.as_ref() != Some(&key) || self.loading {
             self.prepare(key, window, cx);
         }
+        // A window image has no card edges. Only Haze needs the gradient compositor.
+        let unmasked = self.wallpaper && settings.effect != Effect::GradientBlur;
+        let id = if self.wallpaper {
+            "window-photo"
+        } else {
+            "project-chat-background"
+        };
         let opacity = settings.opacity(self.empty) * self.faded(window);
         div()
-            .id("project-chat-background")
-            .debug_selector(|| "project-chat-background".into())
+            .id(id)
+            .debug_selector(move || id.into())
             .role(Role::Image)
-            .aria_label("Project background")
+            .aria_label(if self.wallpaper {
+                "Window background"
+            } else {
+                "Project background"
+            })
             .absolute()
             .size_full()
             .overflow_hidden()
             .when_some(self.image.clone(), |d, image| {
+                if unmasked {
+                    return d.child(
+                        img(image)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .opacity(opacity),
+                    );
+                }
                 d.child(self.mask(true, &settings, opacity))
                     .child(img(image).size_full().object_fit(ObjectFit::Cover).when(
                         cfg!(not(target_os = "macos")),
