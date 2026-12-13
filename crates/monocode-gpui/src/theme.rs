@@ -118,7 +118,7 @@ pub(crate) fn configure_project(
         },
     );
     let mut pane = shell;
-    // The photo is inside the opaque window. Reveal it through both layouts
+    // The photo or wallpaper is inside the opaque window. Reveal it through both layouts
     // without enabling native transparency or changing the saved glass options.
     let reveal = (glass && p.body_glass) || surface.photo;
     pane.a = if surface.photo {
@@ -159,7 +159,7 @@ pub(crate) fn configure_project(
         // A light/dark flip repaints too much at once to blend well.
         TWEEN.set(
             shown
-                .filter(|shown| animate && shown.light == light)
+                .filter(|shown| animate && shown.light == light && shown.photo == surface.photo)
                 .map(|shown| (shown, now)),
         );
     }
@@ -235,10 +235,10 @@ pub(crate) const GLASS_PLATFORM: bool = cfg!(any(target_os = "macos", target_os 
 pub(crate) fn window_glass(
     p: &crate::settings::Preferences,
     system_light: bool,
-    fullscreen: bool,
+    expanded: bool,
 ) -> bool {
     GLASS_PLATFORM
-        && (!fullscreen || p.window_background == crate::settings::WindowBackground::Glass)
+        && (!expanded || p.window_background == crate::settings::WindowBackground::Glass)
         && p.theme != "light"
         && !(p.theme == "system" && system_light)
 }
@@ -441,10 +441,12 @@ pub(crate) fn rail_color() -> Hsla {
     .into()
 }
 const CHROME_WASH: f32 = 0.05;
+pub(crate) fn wallpaper_active() -> bool {
+    TOKENS.with(|tokens| tokens.borrow().is_some_and(|t| t.photo))
+}
 /// Apply to surrounding chrome, leaving the content on the window's glass.
 pub(crate) fn inset_chrome_wash() -> Hsla {
-    let photo = TOKENS.with(|t| t.borrow().is_some_and(|tokens| tokens.photo));
-    content(if photo { 0. } else { CHROME_WASH })
+    content(if wallpaper_active() { 0. } else { CHROME_WASH })
 }
 pub(crate) fn inset_pane_fill() -> Hsla {
     TOKENS

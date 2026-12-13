@@ -4006,9 +4006,15 @@ impl Conversation {
         let fill = cx
             .try_global::<crate::settings::Preferences>()
             .map_or("ink", |p| {
-                if (window.is_fullscreen() || window.is_simple_fullscreen())
-                    && (p.chat_background.is_some()
-                        || matches!(p.window_background, crate::settings::WindowBackground::Photo(_)))
+                if crate::theme::wallpaper_active()
+                    || ((window.is_fullscreen()
+                        || window.is_simple_fullscreen()
+                        || window.is_maximized())
+                        && (p.chat_background.is_some()
+                            || matches!(
+                                p.window_background,
+                                crate::settings::WindowBackground::Photo(_)
+                            )))
                 {
                     "none"
                 } else {

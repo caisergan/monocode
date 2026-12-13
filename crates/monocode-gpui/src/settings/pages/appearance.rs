@@ -477,9 +477,20 @@ impl SettingsView {
 
     fn window_background_card(&self, light: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.prefs;
-        let options = [("solid", "Solid"), ("photo", "Photo"), ("glass", "Glass")];
+        let mut options = vec![("solid", "Solid"), ("photo", "Photo")];
+        if cfg!(target_os = "macos") {
+            options.push(("wallpaper", "Wallpaper"));
+        }
+        if GLASS_PLATFORM {
+            options.push(("glass", "Glass"));
+        }
         let (selected, description) = match &p.window_background {
             WindowBackground::Solid => ("solid", "The theme color hides your desktop."),
+            WindowBackground::Wallpaper if cfg!(target_os = "macos") => (
+                "wallpaper",
+                "Caches your macOS wallpaper without icons. The first load may require folder access.",
+            ),
+            WindowBackground::Wallpaper => ("solid", "System wallpaper is available on macOS."),
             WindowBackground::Photo(_) => (
                 "photo",
                 "The photo fills the window and stays on this device.",
@@ -502,14 +513,13 @@ impl SettingsView {
                 "window-background",
                 "Full-screen background",
                 selected,
-                if GLASS_PLATFORM {
-                    &options
-                } else {
-                    &options[..2]
-                },
+                &options,
                 cx,
                 |this, value, cx| match value {
                     "photo" => cx.emit(SettingsEvent::ChooseBackground(BackgroundTarget::Window)),
+                    "wallpaper" => {
+                        this.update(cx, |p| p.window_background = WindowBackground::Wallpaper)
+                    }
                     "glass" => this.update(cx, |p| p.window_background = WindowBackground::Glass),
                     _ => this.update(cx, |p| p.window_background = WindowBackground::Solid),
                 },
@@ -538,6 +548,11 @@ impl SettingsView {
                         cx.emit(SettingsEvent::ChooseBackground(BackgroundTarget::Window))
                     })).into_any_element()],
             ));
+        }
+        if matches!(
+            p.window_background,
+            WindowBackground::Photo(_) | WindowBackground::Wallpaper
+        ) {
             rows.push(self.row(
                 None,
                 false,
@@ -584,13 +599,12 @@ impl SettingsView {
             false,
             "Background",
             GLASS_PLATFORM.then(|| {
-                "Windowed mode uses glass in dark mode. Choose what appears in full screen.".into()
+                "Applies to full-screen and maximized windows. Smaller windows keep their usual appearance.".into()
             }),
             None,
             rows,
         )
     }
-
     fn chat_background_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.prefs.clone();
         let image = p
@@ -730,7 +744,14 @@ impl SettingsView {
             Some("chat-background"),
             false,
             "Chat background",
-            Some("Fills the entire window in full screen unless you choose a separate photo above.".into()),
+            Some(
+                if cfg!(target_os = "macos") {
+                    "Fills the entire window when expanded unless you choose Photo or Wallpaper above."
+                } else {
+                    "Fills the entire window when expanded unless you choose a separate photo above."
+                }
+                .into(),
+            ),
             None,
             rows,
         )

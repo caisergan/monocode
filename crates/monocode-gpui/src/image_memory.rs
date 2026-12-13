@@ -214,10 +214,32 @@ impl BoundedImages {
 
 impl ImageCache for BoundedImages {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Loaded> {
+        self.load_for_view(resource, window.current_view(), cx)
+    }
+}
+
+impl BoundedImages {
+    // A failed file read may succeed after the user grants folder access.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retry_failed(&mut self, key: u64) {
+        if matches!(
+            self.entries.get(&key),
+            Some(Entry::Ready { result: Err(_), .. })
+        ) {
+            self.entries.remove(&key);
+        }
+    }
+
+    pub(crate) fn load_for_view(
+        &mut self,
+        resource: &Resource,
+        view: EntityId,
+        cx: &mut App,
+    ) -> Option<Loaded> {
         let source = resource.clone();
         self.request(
             gpui::hash(resource),
-            window.current_view(),
+            view,
             // Boxed: the loader's future borrows `cx` in its type, though not in fact.
             move |cx| -> Pin<Box<dyn Future<Output = Loaded> + Send>> {
                 Box::pin(ImageAssetLoader::load(source, cx))
@@ -274,6 +296,39 @@ mod tests {
         Arc::new(RenderImage::new(vec![image::Frame::new(
             image::RgbaImage::from_pixel(width, height, image::Rgba([1, 2, 3, 255])),
         )]))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn retry_after_folder_access_changes_keeps_successful_images(cx: &mut gpui::TestAppContext) {
+        let cache = cx.update(|cx| BoundedImages::new(128, 1024, cx));
+        let view = cache.entity_id();
+        let resource = Resource::from(std::path::PathBuf::from("wallpaper.jpg"));
+        let key = gpui::hash(&resource);
+        cache.update(cx, |cache, cx| {
+            cache.request(
+                key,
+                view,
+                |_| async {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cache.update(cx, |cache, cx| {
+            cache.retry_failed(key);
+            assert!(
+                cache
+                    .request(key, view, |_| async { Ok(solid(8, 8)) }, cx)
+                    .is_none()
+            );
+        });
+        cx.run_until_parked();
+        cache.update(cx, |cache, cx| {
+            cache.retry_failed(key);
+            assert!(cache.load_for_view(&resource, view, cx).unwrap().is_ok());
+        });
     }
 
     #[test]

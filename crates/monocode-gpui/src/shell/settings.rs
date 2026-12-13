@@ -952,6 +952,11 @@ mod tests {
                 .is_some(),
             GLASS_PLATFORM
         );
+        let solid = visual
+            .debug_bounds("settings-window-background-solid")
+            .unwrap();
+        visual.simulate_click(solid.center(), Default::default());
+        visual.run_until_parked();
         let photo = visual
             .debug_bounds("settings-window-background-photo")
             .unwrap();
@@ -969,6 +974,24 @@ mod tests {
                 assert_eq!(shell.window_glass, Some(false));
             })
             .unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let wallpaper = visual
+                .debug_bounds("settings-window-background-wallpaper")
+                .unwrap();
+            visual.simulate_click(wallpaper.center(), Default::default());
+            visual.run_until_parked();
+            window
+                .update(visual, |shell, _, _| {
+                    let saved = shell.latest_state.lock().unwrap().clone();
+                    let restored: Workspace = serde_json::from_str(&saved).unwrap();
+                    assert_eq!(
+                        restored.preferences.window_background,
+                        WindowBackground::Wallpaper
+                    );
+                })
+                .unwrap();
+        }
         if GLASS_PLATFORM {
             let glass = visual
                 .debug_bounds("settings-window-background-glass")
@@ -996,6 +1019,7 @@ mod tests {
         let (window, _, _) = window(cx);
         window
             .update(cx, |shell, _, cx| {
+                shell.workspace.preferences.window_background = WindowBackground::Solid;
                 shell.workspace.preferences.chat_background =
                     Some(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/monocode.png").into());
                 cx.notify();
@@ -1014,16 +1038,16 @@ mod tests {
             visual.run_until_parked();
             visual.refresh().unwrap();
             assert!(visual.debug_bounds("project-chat-background").is_none());
-            let wallpaper = visual.debug_bounds("window-photo");
-            assert_eq!(wallpaper.is_some(), fullscreen);
-            if let Some(bounds) = wallpaper {
+            let photo = visual.debug_bounds("window-photo");
+            assert_eq!(photo.is_some(), fullscreen);
+            if let Some(bounds) = photo {
                 window
                     .update(visual, |shell, w, cx| {
                         assert_eq!(bounds.origin, gpui::point(px(0.), px(0.)));
                         assert_eq!(bounds.size, w.viewport_size());
                         assert!(
                             shell
-                                .wallpaper
+                                .window_photo
                                 .as_ref()
                                 .unwrap()
                                 .read(cx)

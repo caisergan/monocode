@@ -292,6 +292,7 @@ impl Shell {
     /// supplies the scope and opacity even when several panes are visible.
     pub(super) fn fullscreen_artwork(
         &mut self,
+        expanded: bool,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ProjectBackground>> {
         let p = &self.workspace.preferences;
@@ -301,7 +302,7 @@ impl Shell {
             .and_then(|id| self.sessions.get(&id))
             .map(|chat| chat.read(cx));
         let empty = active.is_none_or(|chat| !chat.summary.has_messages);
-        let artwork = if !self.fullscreen {
+        let artwork = if !expanded {
             None
         } else if let crate::settings::WindowBackground::Photo(path) = &p.window_background {
             let opacity = p.photo_visibility.clamp(5, 40) as f32 / 100.;
@@ -311,6 +312,10 @@ impl Shell {
                 session_opacity: opacity,
                 ..Default::default()
             })
+        } else if cfg!(target_os = "macos")
+            && p.window_background == crate::settings::WindowBackground::Wallpaper
+        {
+            None
         } else if p.chat_background.is_some()
             && !active.is_some_and(|chat| {
                 self.workspace
@@ -342,11 +347,11 @@ impl Shell {
             None
         };
         let Some(artwork) = artwork.filter(|b| b.opacity(empty) > 0.) else {
-            self.wallpaper = None;
+            self.window_photo = None;
             return None;
         };
         let view = self
-            .wallpaper
+            .window_photo
             .get_or_insert_with(|| cx.new(|_| ProjectBackground::wallpaper()));
         view.update(cx, |view, cx| {
             view.configure(Some(artwork), empty, None, cx)
