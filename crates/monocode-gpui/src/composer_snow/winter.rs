@@ -8,6 +8,10 @@ const MIN_WIDTH: f32 = 300.;
 const HOME: f32 = 66.;
 const BLADE: f32 = 21.;
 const SWEEP: f32 = 54.;
+// Blade limits include the outer pines and a margin for the snowbank slope.
+const OUTER: f32 = 16.;
+const CABIN_EDGE: f32 = 110.;
+const PINES_EDGE: f32 = 62.;
 const MAX_TRIPS_WITHOUT_SKIS: u8 = 2;
 // Leave room to collect snow between the cabin and the runway in split panes.
 fn runway(width: f32) -> f32 {
@@ -82,8 +86,8 @@ impl Winter {
 
     fn target(&self, width: f32) -> f32 {
         match self.route {
-            Route::Left => 44.,
-            Route::Right => width - 44.,
+            Route::Left => OUTER + BLADE,
+            Route::Right => width - OUTER - BLADE,
             Route::Center => width * 0.5 - runway(width) * 0.5 - BLADE - 12.,
             Route::Stroll | Route::Ski => width - 72.,
         }
@@ -92,7 +96,8 @@ impl Winter {
     fn segment(&self, width: f32) -> (f32, f32) {
         let end = self.target(width);
         let start = match self.route {
-            Route::Left | Route::Right => end - self.direction() * SWEEP,
+            Route::Left => CABIN_EDGE + BLADE,
+            Route::Right => width - PINES_EDGE - BLADE,
             Route::Center => (end - SWEEP).max(HOME),
             _ => end,
         };
@@ -132,6 +137,24 @@ impl Winter {
             return Route::Ski;
         }
         self.trips_without_skis += 1;
+        // A local bank can cover the scenery even when the center is bare.
+        let width = sim.cap_width;
+        let peak = |a: f32, b: f32| {
+            let dx = sim.bin_w();
+            sim.drift[(a / dx).ceil() as usize..(b / dx).ceil() as usize]
+                .iter()
+                .copied()
+                .fold(0., f32::max)
+        };
+        let left = peak(OUTER, CABIN_EDGE);
+        let right = peak(width - PINES_EDGE, width - OUTER);
+        if left.max(right) >= 4. {
+            return if left >= right {
+                Route::Left
+            } else {
+                Route::Right
+            };
+        }
         let fill = sim.fill_ratio();
         if fill < 0.22 {
             return if self.route == Route::Stroll {
@@ -143,13 +166,10 @@ impl Winter {
         }
         // Favor the snowier edge. A freshly cleared strip is a poor
         // place to shovel again, even if the rest of the cap is full.
-        let width = sim.cap_width;
         let takeoff = (width - runway(width)) * 0.5 - 12.;
         if self.rng.next_f32() < 0.24 && sim.drift_at(takeoff - 15.) > 1. {
             return Route::Center;
         }
-        let left = sim.drift_at(50.);
-        let right = sim.drift_at(width - 50.);
         if left.max(right) < 1. {
             Route::Stroll
         } else if self.rng.range(0., left + right) < left {
@@ -341,6 +361,27 @@ mod tests {
             assert_eq!(winter.route, Route::Ski);
             advance_to(&mut winter, &mut sim, Leg::Home);
             assert!(!winter.ski_next);
+        }
+    }
+
+    #[test]
+    fn isolated_bank_at_last_pine_gets_cleared_before_center_work() {
+        let mut sim = SnowSimulation::new(8, 12.);
+        sim.drift.fill(0.);
+        let dx = sim.bin_w();
+        for (i, height) in sim.drift.iter_mut().enumerate() {
+            if (60.0..104.0).contains(&(i as f32 * dx)) {
+                *height = 8.;
+            }
+        }
+        let mut winter = Winter::new(8);
+        winter.configure(CRAB, true);
+        winter.trips_without_skis = 0;
+        advance_to(&mut winter, &mut sim, Leg::Out);
+        assert_eq!(winter.route, Route::Left);
+        advance_to(&mut winter, &mut sim, Leg::Throw);
+        for x in [HOME, 83., 96.] {
+            assert!(sim.drift_at(x) < 3.);
         }
     }
 
