@@ -41,7 +41,11 @@ impl Wallpaper {
                 .map(Resource::from);
             self.remember(display, source, expanded);
         }
-        // Warm the image while still windowed, but only after explicit opt-in.
+        // Remember the URL before entering a full-screen Space, but defer any
+        // folder permission prompt until the window actually needs the image.
+        if !expanded {
+            return None;
+        }
         let source = self.source.as_ref()?;
         let Resource::Path(path) = source else {
             return None;
@@ -56,7 +60,7 @@ impl Wallpaper {
                 cache.request(key, view, |_| load(path.clone()), cx)
             })?
             .ok()?;
-        expanded.then(|| img(image))
+        Some(img(image))
     }
 }
 
@@ -105,7 +109,10 @@ mod tests {
         for expanded in [true, false] {
             window
                 .update(cx, |shell, window, cx| {
-                    shell.workspace.preferences.window_background = WindowBackground::Wallpaper;
+                    assert_eq!(
+                        shell.workspace.preferences.window_background,
+                        WindowBackground::Wallpaper
+                    );
                     window.toggle_fullscreen();
                     cx.notify();
                 })
@@ -128,7 +135,11 @@ mod tests {
         let (window, _, _) = super::super::tests::window(cx);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/monocode.png");
         window
-            .update(cx, |_, window, _| window.toggle_fullscreen())
+            .update(cx, |shell, window, _| {
+                shell.workspace.preferences.window_background = WindowBackground::Solid;
+                shell.wallpaper = Wallpaper::default();
+                window.toggle_fullscreen();
+            })
             .unwrap();
         for mode in [
             WindowBackground::Solid,
@@ -165,7 +176,6 @@ mod tests {
                 window.toggle_fullscreen();
                 shell.wallpaper.remember(None, Some(fixture()), true);
                 let p = &mut shell.workspace.preferences;
-                p.window_background = WindowBackground::Wallpaper;
                 p.chat_background = Some("ignored.png".into());
                 p.sidebar_opacity = 100;
                 p.body_glass = false;

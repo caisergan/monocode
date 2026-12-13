@@ -8,8 +8,9 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum WindowBackground {
-    #[default]
+    #[cfg_attr(not(target_os = "macos"), default)]
     Solid,
+    #[cfg_attr(target_os = "macos", default)]
     Wallpaper,
     Photo(String),
     Glass,
@@ -179,7 +180,7 @@ impl Default for Preferences {
             theme_hue: 240,
             theme_saturation: 0,
             theme_dark_lightness: 9,
-            window_background: WindowBackground::Solid,
+            window_background: WindowBackground::default(),
             photo_visibility: 24,
             sidebar_opacity: 85,
             sidebar_blur: 24,
@@ -348,12 +349,19 @@ mod background_tests {
     use super::{Preferences, WindowBackground};
 
     #[test]
-    fn legacy_glass_is_opt_in_and_photo_round_trips() {
+    fn platform_default_applies_to_legacy_settings_and_reset_but_preserves_saved_choices() {
         let mut p: Preferences = serde_json::from_str(
             r#"{"theme":"dark","sidebar_opacity":50,"body_glass":true,"inset_glass":true}"#,
         )
         .unwrap();
-        assert_eq!(p.window_background, WindowBackground::Solid);
+        let expected = if cfg!(target_os = "macos") {
+            WindowBackground::Wallpaper
+        } else {
+            WindowBackground::Solid
+        };
+        assert_eq!(p.window_background, expected);
+        let saved: Preferences = serde_json::from_str(r#"{"window_background":"solid"}"#).unwrap();
+        assert_eq!(saved.window_background, WindowBackground::Solid);
         p.window_background = WindowBackground::Wallpaper;
         assert_eq!(
             serde_json::from_value::<Preferences>(serde_json::to_value(&p).unwrap()).unwrap(),
@@ -365,7 +373,7 @@ mod background_tests {
             serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
         assert_eq!(restored, p);
         restored.restore_appearance();
-        assert_eq!(restored.window_background, WindowBackground::Solid);
+        assert_eq!(restored.window_background, expected);
         assert_eq!(
             restored.photo_visibility,
             Preferences::default().photo_visibility

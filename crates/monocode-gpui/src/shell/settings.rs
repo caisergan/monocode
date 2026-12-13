@@ -952,6 +952,11 @@ mod tests {
                 .is_some(),
             GLASS_PLATFORM
         );
+        let solid = visual
+            .debug_bounds("settings-window-background-solid")
+            .unwrap();
+        visual.simulate_click(solid.center(), Default::default());
+        visual.run_until_parked();
         let photo = visual
             .debug_bounds("settings-window-background-photo")
             .unwrap();
