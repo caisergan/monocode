@@ -1,5 +1,7 @@
 //! Winter snowfall, accumulating snowcap, crystalline corner rime, and
 //! send-to-shake snow physics around the composer.
+mod winter;
+
 use crate::{popover::AnchorSlot, theme};
 use gpui::{
     Bounds, BoxShadow, Context, Corners, Entity, Hsla, Path, PathBuilder, Pixels, Point, Render,
@@ -12,11 +14,15 @@ use std::{
     time::Instant,
 };
 
-/// Height of the localized snowfall strip above the composer when no full-pane
-/// empty-session backdrop is active.
-pub(crate) const SKY_HEIGHT: f32 = 148.;
+/// Reserve the tallest pose (16px drift + 20px sprite + 17px ski hop)
+/// even while the mascot is home, so buttons never jump between chores.
+pub(crate) const SCENE_HEIGHT: f32 = 56.;
+pub(crate) const STILL_HEIGHT: f32 = 16.;
+const SKY_HEIGHT: f32 = 148.;
 /// Extra height below `#composer-box` for falling shake chunks to fade out cleanly.
 const CHUNK_FALL_SLACK: f32 = 28.;
+/// Allow powder to fall outside the rim without shifting the ground or frost.
+const SIDE_SLACK: f32 = 18.;
 /// Composer outer border radius (`COMPOSER_RADIUS = 12`).
 const COMPOSER_RADIUS: f32 = 12.;
 /// Matches the shared pulse clock's 30fps tick.
@@ -707,6 +713,7 @@ impl SnowSimulation {
 /// Shared state driven at 30fps by whichever winter layer renders first on a
 /// pulse tick, keeping the backdrop snowfall, snowcap, and inner frost in lockstep.
 struct SnowEngine {
+    winter: winter::Winter,
     sim: SnowSimulation,
     settled: SnowSimulation,
     started: Instant,
@@ -721,6 +728,7 @@ struct SnowEngine {
 impl SnowEngine {
     fn new(seed: u64) -> Self {
         Self {
+            winter: winter::Winter::new(seed),
             sim: SnowSimulation::new(seed, COMPOSER_RADIUS),
             settled: SnowSimulation::settled(seed ^ 0x517c_c1b7_2722_0a95, COMPOSER_RADIUS),
             started: Instant::now(),
@@ -770,7 +778,9 @@ impl SnowEngine {
                 // never dumps a sudden wall of snow in one frame.
                 let steps = (tick - prev).min(3);
                 for _ in 0..steps {
-                    self.sim.step((TICK_MS / 1000.) as f32, sky);
+                    let dt = (TICK_MS / 1000.) as f32;
+                    self.sim.step(dt, sky);
+                    self.winter.step(dt, &mut self.sim);
                 }
                 self.stepped = Some(tick);
             }
@@ -818,8 +828,14 @@ impl ComposerSnow {
         self.backdrop.clone()
     }
 
-    pub(crate) fn set_has_backdrop(&mut self, has_backdrop: bool) {
+    pub(crate) fn configure(
+        &mut self,
+        has_backdrop: bool,
+        mascot: Option<(usize, u32)>,
+        busy: bool,
+    ) {
         if let Ok(mut engine) = self.engine.lock() {
+            engine.winter.configure(mascot, busy);
             engine.has_backdrop = has_backdrop;
             if !has_backdrop {
                 engine.backdrop_bounds = None;
@@ -843,10 +859,20 @@ impl ComposerSnow {
     pub(crate) fn placement() -> gpui::StyleRefinement {
         gpui::StyleRefinement::default()
             .absolute()
-            .left_0()
-            .right_0()
+            .left(px(-SIDE_SLACK))
+            .right(px(-SIDE_SLACK))
             .top(px(-SKY_HEIGHT))
             .bottom(px(-CHUNK_FALL_SLACK))
+    }
+
+    fn composer_bounds(overlay: Bounds<Pixels>) -> Bounds<Pixels> {
+        Bounds::new(
+            overlay.origin + point(px(SIDE_SLACK), px(SKY_HEIGHT)),
+            size(
+                (overlay.size.width - px(2. * SIDE_SLACK)).max(px(0.)),
+                (overlay.size.height - px(SKY_HEIGHT + CHUNK_FALL_SLACK)).max(px(44.)),
+            ),
+        )
     }
 
     pub(crate) fn frost_placement(radius: f32) -> gpui::StyleRefinement {
@@ -867,18 +893,10 @@ impl Render for ComposerSnow {
         let reduced = cx.reduce_motion();
         let visible = window.is_visible();
         if let Some(overlay_bounds) = self.anchor.get()
-            && overlay_bounds.size.width.as_f32() > 40.0
+            && overlay_bounds.size.width.as_f32() > 40. + 2. * SIDE_SLACK
+            && let Ok(mut engine) = self.engine.lock()
         {
-            let comp_bounds = Bounds::new(
-                overlay_bounds.origin + point(px(0.), px(SKY_HEIGHT)),
-                size(
-                    overlay_bounds.size.width,
-                    (overlay_bounds.size.height - px(SKY_HEIGHT + CHUNK_FALL_SLACK)).max(px(44.)),
-                ),
-            );
-            if let Ok(mut engine) = self.engine.lock() {
-                engine.composer_bounds = Some(comp_bounds);
-            }
+            engine.composer_bounds = Some(Self::composer_bounds(overlay_bounds));
         }
 
         if !reduced {
@@ -900,13 +918,7 @@ impl Render for ComposerSnow {
                     let Ok(mut engine) = engine.lock() else {
                         return;
                     };
-                    let comp_bounds = Bounds::new(
-                        bounds.origin + point(px(0.), px(SKY_HEIGHT)),
-                        size(
-                            bounds.size.width,
-                            (bounds.size.height - px(SKY_HEIGHT + CHUNK_FALL_SLACK)).max(px(44.)),
-                        ),
-                    );
+                    let comp_bounds = Self::composer_bounds(bounds);
                     engine.composer_bounds = Some(comp_bounds);
                     let draw_strip_flakes = !engine.has_backdrop && !reduced;
                     let sim = if reduced { &engine.settled } else { &engine.sim };
@@ -923,8 +935,12 @@ impl Render for ComposerSnow {
                             window,
                         );
                     }
+                    if !reduced {
+                        engine.winter.paint_landscape(comp_bounds, sim, light, window);
+                    }
                     paint_snowcap(comp_bounds, sim, !reduced, light, window);
                     if !reduced {
+                        engine.winter.paint_mascot(comp_bounds, sim, light, window);
                         paint_chunks(comp_bounds, sim, light, window);
                     }
                 },
@@ -1417,10 +1433,12 @@ fn paint_flakes(
     };
     let sky_w = sky.sky_width.max(1.0);
     let comp_right = sky.comp_left + sky.comp_width;
-    let fade_top_span = if sky.full_backdrop {
-        46.0
+    // Keep the full simulation height and landing rate, but fade in below
+    // transcript controls. Empty-session snow already paints behind content.
+    let (fade_start, fade_end) = if sky.full_backdrop {
+        (sky.sky_top_rel, sky.sky_top_rel + 46.)
     } else {
-        SKY_HEIGHT * 0.46
+        (-SCENE_HEIGHT + 4., -SCENE_HEIGHT + 20.)
     };
 
     for f in &sim.flakes {
@@ -1428,7 +1446,7 @@ fn paint_flakes(
         if x < -6.0 || x > sky_w + 6.0 {
             continue;
         }
-        let top_fade = smoothstep(sky.sky_top_rel, sky.sky_top_rel + fade_top_span, f.y_rel);
+        let top_fade = smoothstep(fade_start, fade_end, f.y_rel);
         let side_fade = if sky.full_backdrop {
             1.0
         } else {
@@ -2215,7 +2233,7 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(false));
         let (stage, cx) = cx.add_window_view(|_, cx| {
             let snow = cx.new(|cx| ComposerSnow::new(2026, cx));
-            snow.update(cx, |s, _| s.set_has_backdrop(true));
+            snow.update(cx, |s, _| s.configure(true, Some((5, 0x39c363)), true));
             Stage {
                 snow,
                 backdrop: true,
@@ -2228,7 +2246,9 @@ mod tests {
         let snow = stage.read_with(cx, |s, _| s.snow.clone());
         let before_shake: f32 = snow.read_with(cx, |s, _| {
             let engine = s.engine.lock().unwrap();
-            assert!(engine.composer_bounds.is_some());
+            let bounds = engine.composer_bounds.unwrap();
+            assert_eq!(bounds.size.width, px(680.));
+            assert_eq!(bounds.size.height, px(84.));
             assert!(engine.backdrop_bounds.is_some());
             assert!(engine.scattered_backdrop);
             engine.sim.drift.iter().sum()
@@ -2250,7 +2270,7 @@ mod tests {
         // Switch from empty-session backdrop to active-chat strip mode and render cleanly.
         stage.update(cx, |s, cx| {
             s.backdrop = false;
-            s.snow.update(cx, |snow, _| snow.set_has_backdrop(false));
+            s.snow.update(cx, |snow, _| snow.configure(false, Some((5, 0x39c363)), false));
             cx.notify();
         });
         cx.executor().advance_clock(std::time::Duration::from_millis(80));
