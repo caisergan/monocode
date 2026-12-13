@@ -57,9 +57,9 @@ pub fn rewind_last_turn(
         .as_deref()
         .filter(|id| !id.trim().is_empty())
         .ok_or("The conversation has no saved provider session to rewind")?;
-    // Remove the previous warm process before reverting its underlying session.
-    // It must not later resume with a pre-revert in-memory context.
-    parked::discard_session(&request);
+    // Remove the previous warm process before reverting its underlying session,
+    // and wait for any retiring single-writer child (Codex) to release its lock.
+    parked::discard_and_wait(&request, None);
     let mut command = Command::new(&request.binary);
     crate::scm::shell::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
@@ -76,6 +76,7 @@ pub fn rewind_last_turn(
         .stderr(Stdio::piped());
     process::isolate(&mut command);
     let mut wire = parked::Wire::spawn(&mut command, &request)?;
+    wire.bind_session(request.kind, session, &request.settings.account.id);
     let mut rpc = Rpc {
         wire: &mut wire,
         serial: 100,
@@ -100,10 +101,29 @@ pub fn rewind_last_turn(
     }
     rpc.call("initialize", json!({"clientInfo":{"name":"monocode_native","title":"MonoCode Native","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}))?;
     write_json(&mut rpc.wire.stdin, json!({"method":"initialized"}))?;
-    let resumed = rpc.call(
-        "thread/resume",
-        json!({"threadId":session,"cwd":request.cwd}),
-    )?;
+    let resumed = {
+        let deadline = Instant::now() + lifecycle::CODEX_RESUME_WAIT;
+        loop {
+            match rpc.call(
+                "thread/resume",
+                json!({"threadId":session,"cwd":request.cwd}),
+            ) {
+                Ok(resumed) => break resumed,
+                Err(error)
+                    if lifecycle::codex_active_writer(&error.message)
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(lifecycle::CODEX_RESUME_RETRY);
+                }
+                Err(error) if lifecycle::codex_active_writer(&error.message) => {
+                    return Err(
+                        format!("{} ({})", lifecycle::CODEX_SESSION_HELD, error.message).into(),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
     if resumed["thread"]["id"].as_str() != Some(session) {
         return Err("Codex resumed a different thread; history was preserved".into());
     }

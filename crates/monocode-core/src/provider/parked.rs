@@ -1,7 +1,112 @@
 //! Bounded, expiring provider processes. Each parked process belongs to one
 //! conversation, account, directory and launch configuration.
 use super::*;
-use std::sync::{atomic::AtomicUsize, OnceLock};
+use std::sync::{atomic::AtomicUsize, Condvar, OnceLock};
+
+/// How long a single-writer provider waits for a retiring child of the same
+/// thread/session to exit before spawning its replacement (`EXIT_GRACE` +
+/// `TERM_GRACE` plus a small margin for process-group cleanup).
+const RETIRE_WAIT: Duration = Duration::from_secs(5);
+
+fn single_writer(kind: Kind) -> bool {
+    matches!(kind, Kind::Codex | Kind::Dsh)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SessionLockKey {
+    kind: Kind,
+    session: String,
+    account: String,
+}
+impl SessionLockKey {
+    fn new(kind: Kind, session: &str, account: &str) -> Option<Self> {
+        let session = session.trim();
+        (single_writer(kind) && !session.is_empty()).then(|| Self {
+            kind,
+            session: session.to_owned(),
+            account: account.to_owned(),
+        })
+    }
+    fn request(request: &Request) -> Option<Self> {
+        Self::new(
+            request.kind,
+            request.provider_id.as_deref()?,
+            &request.settings.account.id,
+        )
+    }
+}
+
+struct RetireState {
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+impl RetireState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(false),
+            ready: Condvar::new(),
+        })
+    }
+    fn finish(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.ready.notify_all();
+    }
+    fn wait_until(&self, deadline: Instant, cancel: Option<&AtomicBool>) -> bool {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let slice = (deadline - now).min(Duration::from_millis(25));
+            let (guard, _) = self
+                .ready
+                .wait_timeout(done, slice)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+        }
+        true
+    }
+}
+
+fn retiring() -> &'static Mutex<HashMap<SessionLockKey, Vec<Arc<RetireState>>>> {
+    static RETIRING: OnceLock<Mutex<HashMap<SessionLockKey, Vec<Arc<RetireState>>>>> =
+        OnceLock::new();
+    RETIRING.get_or_init(Default::default)
+}
+
+struct RetireGuard {
+    key: SessionLockKey,
+    state: Arc<RetireState>,
+}
+impl RetireGuard {
+    fn register(key: SessionLockKey) -> Self {
+        let state = RetireState::new();
+        retiring()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.clone())
+            .or_default()
+            .push(state.clone());
+        Self { key, state }
+    }
+}
+impl Drop for RetireGuard {
+    fn drop(&mut self) {
+        self.state.finish();
+        let mut map = retiring().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = map.get_mut(&self.key) {
+            entries.retain(|entry| !Arc::ptr_eq(entry, &self.state));
+            if entries.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
 pub(super) struct Input {
     sender: Option<mpsc::Sender<WriteRequest>>,
@@ -44,6 +149,10 @@ pub(super) struct Wire {
     reader: Option<thread::JoinHandle<()>>,
     stderr_reader: Option<thread::JoinHandle<()>>,
     writer: Option<thread::JoinHandle<()>>,
+    // Single-writer session lock key (Codex / DSH) so retirement can be awaited
+    // before another process resumes the same thread or session.
+    session_lock: Option<SessionLockKey>,
+    retire_guard: Option<RetireGuard>,
     // Held until the child is gone, which may be after `Wire` is dropped.
     _registration: Option<process::Registration>,
     _account: Option<crate::accounts::Tracked>,
@@ -148,9 +257,17 @@ impl Wire {
             reader: Some(reader),
             stderr_reader: Some(stderr_reader),
             writer: Some(writer),
+            session_lock: SessionLockKey::request(request),
+            retire_guard: None,
             _registration: Some(registration),
             _account: Some(account),
         })
+    }
+
+    pub fn bind_session(&mut self, kind: Kind, session: &str, account: &str) {
+        if let Some(key) = SessionLockKey::new(kind, session, account) {
+            self.session_lock = Some(key);
+        }
     }
 }
 impl Drop for Wire {
@@ -159,6 +276,10 @@ impl Drop for Wire {
     /// sign Claude out. Pool locks and turn completion never wait on this.
     #[cfg(unix)]
     fn drop(&mut self) {
+        let retire_guard = self
+            .retire_guard
+            .take()
+            .or_else(|| self.session_lock.take().map(RetireGuard::register));
         self.stdin.sender.take();
         // Disconnect before joining so a bounded stdout sender cannot deadlock.
         let (_, empty) = mpsc::channel();
@@ -169,7 +290,11 @@ impl Drop for Wire {
             self.reader.take(),
             self.stderr_reader.take(),
         ];
-        let held = (self._registration.take(), self._account.take());
+        let held = (
+            self._registration.take(),
+            self._account.take(),
+            retire_guard,
+        );
         thread::spawn(move || {
             process::retire_pid(pid, || {
                 for t in threads.into_iter().flatten() {
@@ -181,6 +306,10 @@ impl Drop for Wire {
     }
     #[cfg(not(unix))]
     fn drop(&mut self) {
+        let _retire_guard = self
+            .retire_guard
+            .take()
+            .or_else(|| self.session_lock.take().map(RetireGuard::register));
         process::terminate(&mut self.child);
         self.stdin.sender.take();
         if let Some(writer) = self.writer.take() {
@@ -304,6 +433,16 @@ pub(super) fn key(request: &Request) -> String {
     settings.revision = 0;
     settings.handoff = None;
     settings.pending_provider_switch = None;
+    settings.usage_limit = None;
+    // `/operator` and `/orchestrator` are one-shot composer toggles that
+    // promote into the persistent `*_enabled` flags on submission. Keeping the
+    // transient toggle in the warm-process key would force a cold restart on
+    // the very next turn even though the launch configuration is unchanged.
+    settings.operator_enabled |=
+        settings.operator || settings.orchestrator || settings.orchestrator_enabled;
+    settings.orchestrator_enabled |= settings.orchestrator;
+    settings.operator = false;
+    settings.orchestrator = false;
     json!([
         process::owner(),
         request.kind.id(),
@@ -330,9 +469,11 @@ pub(super) fn take(key: &str) -> Option<Parked> {
     if LIMIT.load(Ordering::Relaxed) == 0 {
         return None;
     }
-    let mut pool = idle_pool().lock().unwrap();
-    let ix = pool.iter().position(|p| p.key == key)?;
-    let mut parked = pool.remove(ix);
+    let mut parked = {
+        let mut pool = idle_pool().lock().unwrap();
+        let ix = pool.iter().position(|p| p.key == key)?;
+        pool.remove(ix)
+    };
     if parked.at.elapsed() >= Duration::from_secs(180)
         || parked.wire.child.try_wait().ok().flatten().is_some()
     {
@@ -370,9 +511,16 @@ pub(super) fn take(key: &str) -> Option<Parked> {
     }
     Some(parked)
 }
-pub(super) fn put(wire: Wire, mut protocol: Protocol) {
+pub(super) fn put(mut wire: Wire, mut protocol: Protocol) {
     if LIMIT.load(Ordering::Relaxed) == 0 || protocol.request.provider_id.is_none() {
         return;
+    }
+    if let Some(id) = protocol.request.provider_id.as_deref() {
+        wire.bind_session(
+            protocol.request.kind,
+            id,
+            &protocol.request.settings.account.id,
+        );
     }
     // Stopped while its session was still opening: it has none to prompt.
     if protocol.request.kind.is_acp() && protocol.acp_unopened() {
@@ -408,20 +556,24 @@ pub(super) fn put(wire: Wire, mut protocol: Protocol) {
     WATCH.get_or_init(|| {
         thread::spawn(|| loop {
             thread::sleep(Duration::from_secs(1));
-            let mut pool = idle_pool().lock().unwrap();
-            let limit = LIMIT.load(Ordering::Relaxed);
-            let mut ix = 0;
-            while ix < pool.len() {
-                if limit == 0
-                    || pool[ix].at.elapsed() >= Duration::from_secs(180)
-                    || pool[ix].wire.child.try_wait().ok().flatten().is_some()
-                {
-                    pool.remove(ix);
-                } else {
-                    ix += 1;
+            let expired = {
+                let mut pool = idle_pool().lock().unwrap();
+                let limit = LIMIT.load(Ordering::Relaxed);
+                let mut expired = Vec::new();
+                let mut ix = 0;
+                while ix < pool.len() {
+                    if limit == 0
+                        || pool[ix].at.elapsed() >= Duration::from_secs(180)
+                        || pool[ix].wire.child.try_wait().ok().flatten().is_some()
+                    {
+                        expired.push(pool.remove(ix));
+                    } else {
+                        ix += 1;
+                    }
                 }
-            }
-            drop(pool);
+                expired
+            };
+            drop(expired);
             enforce_idle_limit();
         });
     });
@@ -440,6 +592,18 @@ pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
     let owner = process::owner();
     let binding = Binding::request(&protocol.request);
     let epoch = *epochs().lock().unwrap().entry(binding.clone()).or_default();
+    if let Some(id) = protocol.request.provider_id.as_deref() {
+        wire.bind_session(
+            protocol.request.kind,
+            id,
+            &protocol.request.settings.account.id,
+        );
+    }
+    if wire.retire_guard.is_none() {
+        if let Some(key) = wire.session_lock.clone() {
+            wire.retire_guard = Some(RetireGuard::register(key));
+        }
+    }
     process::mark_idle(wire.child.id(), true);
     thread::spawn(move || {
         let settle = move || {
@@ -456,7 +620,7 @@ pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
                     .unwrap_or_default()
                     == epoch
             {
-                match wire.rx.recv_timeout(Duration::from_millis(100)) {
+                match wire.rx.recv_timeout(Duration::from_millis(25)) {
                     Ok(Ok(bytes)) => {
                         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
                             continue;
@@ -545,25 +709,41 @@ pub(super) fn settle_cancelled(mut wire: Wire, mut protocol: Protocol) {
     });
 }
 
-fn park_cancelled(wire: Wire, protocol: Protocol, binding: &Binding, epoch: u64) {
+fn park_cancelled(mut wire: Wire, protocol: Protocol, binding: &Binding, epoch: u64) {
     // Hold the invalidation lock through insertion: a cold replacement or a
     // forgotten binding must not race an old retirement back into the pool.
     let epochs = epochs().lock().unwrap();
     if epochs.get(binding).copied().unwrap_or_default() == epoch {
+        let settling = wire.retire_guard.take();
         put(wire, protocol);
+        drop(settling);
     }
 }
 
 pub fn discard_worktree(path: &Path) {
     let root = path.to_string_lossy();
-    idle_pool().lock().unwrap().retain(|p| {
-        !crate::files::is_equal_or_inside(&p.protocol.request.cwd.to_string_lossy(), &root)
-    });
     for (binding, epoch) in epochs().lock().unwrap().iter_mut() {
         if crate::files::is_equal_or_inside(&binding.cwd.to_string_lossy(), &root) {
             *epoch += 1;
         }
     }
+    let retired = {
+        let mut pool = idle_pool().lock().unwrap();
+        let mut retired = Vec::new();
+        let mut ix = 0;
+        while ix < pool.len() {
+            if crate::files::is_equal_or_inside(
+                &pool[ix].protocol.request.cwd.to_string_lossy(),
+                &root,
+            ) {
+                retired.push(pool.remove(ix));
+            } else {
+                ix += 1;
+            }
+        }
+        retired
+    };
+    drop(retired);
 }
 
 pub(super) fn forget_session(kind: Kind, session: &str, account: &str, cwd: &Path) {
@@ -574,7 +754,7 @@ pub(super) fn forget_session(kind: Kind, session: &str, account: &str, cwd: &Pat
         cwd: cwd.into(),
     };
     *epochs().lock().unwrap().entry(binding.clone()).or_default() += 1;
-    let retired = {
+    let mut retired = {
         let mut pool = idle_pool().lock().unwrap();
         let mut retired = Vec::new();
         let mut ix = 0;
@@ -587,27 +767,97 @@ pub(super) fn forget_session(kind: Kind, session: &str, account: &str, cwd: &Pat
         }
         retired
     };
+    // Register single-writer retirement guards before handing drop off to a
+    // background thread so a concurrent resume sees them immediately.
+    for entry in &mut retired {
+        if entry.wire.retire_guard.is_none() {
+            if let Some(key) = entry.wire.session_lock.clone() {
+                entry.wire.retire_guard = Some(RetireGuard::register(key));
+            }
+        }
+    }
     if !retired.is_empty() {
         thread::spawn(move || drop(retired));
     }
 }
 
-/// A rewind changes provider context independently of the next launch options.
-/// Evict every warm configuration for that binding, including an older model
-/// or permission mode which the exact launch-key lookup would miss.
+fn matches_discard(old: &Request, request: &Request) -> bool {
+    if old.kind != request.kind
+        || old.provider_id != request.provider_id
+        || old.settings.account.id != request.settings.account.id
+    {
+        return false;
+    }
+    // Single-writer locks (Codex, DSH) follow the thread/session id and account
+    // even if the chat moved to another folder or worktree.
+    (single_writer(request.kind) && request.provider_id.is_some()) || old.cwd == request.cwd
+}
+
+/// A rewind or cold restart changes provider context independently of the next
+/// launch options. Evict every warm configuration for that binding, including
+/// an older model or permission mode which the exact launch-key lookup misses.
 pub(super) fn discard_session(request: &Request) {
-    *epochs()
-        .lock()
-        .unwrap()
-        .entry(Binding::request(request))
-        .or_default() += 1;
-    idle_pool().lock().unwrap().retain(|parked| {
-        let old = &parked.protocol.request;
-        !(old.kind == request.kind
-            && old.provider_id == request.provider_id
-            && old.cwd == request.cwd
-            && old.settings.account.id == request.settings.account.id)
-    });
+    let binding = Binding::request(request);
+    {
+        let mut map = epochs().lock().unwrap();
+        *map.entry(binding.clone()).or_default() += 1;
+        if single_writer(request.kind) && request.provider_id.is_some() {
+            for (entry, epoch) in map.iter_mut() {
+                if entry != &binding
+                    && entry.kind == request.kind
+                    && entry.session == request.provider_id
+                    && entry.account == request.settings.account.id
+                {
+                    *epoch += 1;
+                }
+            }
+        }
+    }
+    let retired = {
+        let mut pool = idle_pool().lock().unwrap();
+        let mut retired = Vec::new();
+        let mut ix = 0;
+        while ix < pool.len() {
+            if matches_discard(&pool[ix].protocol.request, request) {
+                retired.push(pool.remove(ix));
+            } else {
+                ix += 1;
+            }
+        }
+        retired
+    };
+    drop(retired);
+}
+
+/// Wait for any retiring child that still holds this single-writer session's
+/// exclusive lock (from eviction, TTL expiry, Stop draining, rewind, or a
+/// prior discard). Respects cancellation immediately.
+pub(super) fn wait_retired(request: &Request, cancel: Option<&AtomicBool>) {
+    let Some(key) = SessionLockKey::request(request) else {
+        return;
+    };
+    let deadline = Instant::now() + RETIRE_WAIT;
+    loop {
+        let pending: Vec<Arc<RetireState>> = retiring()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        for state in pending {
+            if !state.wait_until(deadline, cancel) {
+                return;
+            }
+        }
+    }
+}
+
+pub(super) fn discard_and_wait(request: &Request, cancel: Option<&AtomicBool>) {
+    discard_session(request);
+    wait_retired(request, cancel);
 }
 
 #[cfg(all(test, unix))]
@@ -930,6 +1180,327 @@ for line in sys.stdin:
         idle_pool().lock().unwrap().clear();
         put(wire, compacting_protocol);
         assert!(take(&key(&request)).is_none());
+
+        configure(0);
+        idle_pool().lock().unwrap().clear();
+    }
+
+    #[test]
+    fn parked_keys_normalize_one_shot_operator_and_orchestrator_toggles() {
+        let mut request = Request {
+            kind: Kind::Codex,
+            binary: PathBuf::from("codex"),
+            cwd: PathBuf::from("/project"),
+            prompt: "hello".into(),
+            provider_id: Some("thread-1".into()),
+            model: Some("gpt-6".into()),
+            settings: Settings::default(),
+        };
+        let plain = key(&request);
+
+        // First `/orchestrator` turn (`orchestrator=true, orchestrator_enabled=true`)
+        // must share a warm key with subsequent turns (`orchestrator=false, orchestrator_enabled=true`).
+        request.settings.orchestrator = true;
+        request.settings.orchestrator_enabled = true;
+        request.settings.operator_enabled = true;
+        let first_orchestrator = key(&request);
+        assert_ne!(plain, first_orchestrator);
+
+        request.settings.orchestrator = false;
+        assert_eq!(first_orchestrator, key(&request));
+
+        // Transient `/operator` toggle behaves identically.
+        request.settings = Settings::default();
+        request.settings.operator = true;
+        request.settings.operator_enabled = true;
+        let first_operator = key(&request);
+        assert_ne!(plain, first_operator);
+        request.settings.operator = false;
+        assert_eq!(first_operator, key(&request));
+
+        // Usage limit metadata never invalidates a warm process.
+        request.settings.usage_limit = Some(crate::usage::Limit::default());
+        assert_eq!(first_operator, key(&request));
+        request.settings.usage_limit = None;
+
+        // `/plan` still changes the launch configuration (MCP approval / sandbox).
+        request.settings.plan = true;
+        assert_ne!(first_operator, key(&request));
+    }
+
+    #[test]
+    fn codex_single_writer_reuses_across_orchestrator_toggle_and_waits_for_retiring_children() {
+        const CHILD: &str = "MONOCODE_CODEX_SINGLE_WRITER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::parked::tests::codex_single_writer_reuses_across_orchestrator_toggle_and_waits_for_retiring_children",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fake-codex-flock");
+        let trace = dir.path().join("starts");
+        let lock_path = dir.path().join("locked-thread.lock");
+        // Emulates Codex's exclusive OS file lock per thread plus a realistic
+        // 250ms shutdown delay after stdin closes (MCP / rollout teardown).
+        std::fs::write(
+            &binary,
+            format!(
+                r#"#!/usr/bin/env python3
+import fcntl, json, os, sys, time
+trace = {:?}
+lock_path = {:?}
+with open(trace, 'a') as f:
+    f.write(str(os.getpid()) + '\n')
+lock_fd = None
+turn_seq = 0
+def acquire_lock():
+    global lock_fd
+    if lock_fd is not None:
+        return True
+    fd = open(lock_path, 'a+')
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fd = fd
+        return True
+    except BlockingIOError:
+        fd.close()
+        return False
+def send(v):
+    print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    v = json.loads(line)
+    rid = v.get('id')
+    method = v.get('method')
+    if method == 'initialize':
+        send({{'id': rid, 'result': {{}}}})
+    elif method in ('thread/start', 'thread/resume'):
+        if not acquire_lock():
+            send({{'id': rid, 'error': {{'code': -32600, 'message': 'thread locked-thread already has an active writer'}}}})
+        else:
+            send({{'id': rid, 'result': {{'thread': {{'id': 'locked-thread', 'turns': [{{'id': 'turn-1', 'status': 'completed', 'items': [{{'type': 'userMessage'}}]}}]}}}}}})
+    elif method == 'turn/start':
+        turn_seq += 1
+        tid = f'turn-{{turn_seq}}'
+        send({{'id': rid, 'result': {{'turn': {{'id': tid}}}}}})
+        send({{'method': 'turn/started', 'params': {{'turn': {{'id': tid}}}}}})
+        send({{'method': 'item/agentMessage/delta', 'params': {{'itemId': 'msg', 'delta': 'ok'}}}})
+        send({{'method': 'turn/completed', 'params': {{'turn': {{'id': tid, 'status': 'completed'}}}}}})
+    elif method == 'thread/revert':
+        send({{'id': rid, 'result': {{}}}})
+# Hold the lock briefly on stdin EOF to reproduce the async Wire::drop race.
+time.sleep(0.25)
+if lock_fd is not None:
+    lock_fd.close()
+"#,
+                trace.to_str().unwrap(),
+                lock_path.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        configure(1);
+        let settings = Settings {
+            orchestrator: true,
+            orchestrator_enabled: true,
+            operator_enabled: true,
+            ..Default::default()
+        };
+        let mut request = Request {
+            kind: Kind::Codex,
+            binary,
+            cwd: dir.path().into(),
+            prompt: "turn 1".into(),
+            provider_id: None,
+            model: Some("model-a".into()),
+            settings,
+        };
+
+        // Turn 1: starts the thread with `/orchestrator` toggled on and parks.
+        run(
+            request.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 1);
+
+        // Turn 2: `/orchestrator` one-shot flag reset to false while
+        // `orchestrator_enabled` stays true -> warm hit on the exact same PID.
+        request.provider_id = Some("locked-thread".into());
+        request.settings.orchestrator = false;
+        run(
+            request.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 1);
+
+        // Turn 3: model change forces cold restart. Must wait for PID 1's 250ms
+        // EOF shutdown to release the flock instead of colliding with it.
+        request.model = Some("model-b".into());
+        run(
+            request.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 2);
+
+        // Rewind immediately after Turn 3 parks: must wait for PID 2 to release
+        // the flock, run revert, and then Turn 4 immediately after rewind must
+        // wait for the rewind child (PID 3) to release the flock too.
+        let rewound = rewind_last_turn(request.clone(), Some("turn-1")).unwrap();
+        assert_eq!(rewound, "locked-thread");
+        assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 3);
+
+        run(
+            request.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 4);
+
+        configure(0);
+        idle_pool().lock().unwrap().clear();
+    }
+
+    #[test]
+    fn codex_cold_restart_waits_for_cancelled_child_draining_in_background() {
+        const CHILD: &str = "MONOCODE_CODEX_CANCEL_SETTLE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::parked::tests::codex_cold_restart_waits_for_cancelled_child_draining_in_background",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fake-codex-cancel-flock");
+        let lock_path = dir.path().join("cancel-thread.lock");
+        // On interrupt, acknowledges `turn/interrupt` without sending
+        // `turn/completed`, so the child moves into `settle_cancelled` while
+        // still holding the thread's flock, then takes 200ms to exit on EOF.
+        std::fs::write(
+            &binary,
+            format!(
+                r#"#!/usr/bin/env python3
+import fcntl, json, sys, time
+lock_path = {:?}
+lock_fd = None
+def acquire_lock():
+    global lock_fd
+    if lock_fd is not None:
+        return True
+    fd = open(lock_path, 'a+')
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fd = fd
+        return True
+    except BlockingIOError:
+        fd.close()
+        return False
+def send(v):
+    print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    v = json.loads(line)
+    rid = v.get('id')
+    method = v.get('method')
+    if method == 'initialize':
+        send({{'id': rid, 'result': {{}}}})
+    elif method in ('thread/start', 'thread/resume'):
+        if not acquire_lock():
+            send({{'id': rid, 'error': {{'code': -32600, 'message': 'thread cancel-thread already has an active writer'}}}})
+        else:
+            send({{'id': rid, 'result': {{'thread': {{'id': 'cancel-thread'}}}}}})
+    elif method == 'turn/start':
+        send({{'id': rid, 'result': {{'turn': {{'id': 'turn-1'}}}}}})
+        send({{'method': 'turn/started', 'params': {{'turn': {{'id': 'turn-1'}}}}}})
+        prompt = v['params']['input'][0]['text']
+        if prompt == 'complete':
+            send({{'method': 'item/agentMessage/delta', 'params': {{'itemId': 'msg', 'delta': 'done'}}}})
+            send({{'method': 'turn/completed', 'params': {{'turn': {{'id': 'turn-1', 'status': 'completed'}}}}}})
+        else:
+            send({{'method': 'item/agentMessage/delta', 'params': {{'itemId': 'msg', 'delta': 'working'}}}})
+    elif method == 'turn/interrupt':
+        send({{'id': rid, 'result': {{}}}})
+time.sleep(0.2)
+if lock_fd is not None:
+    lock_fd.close()
+"#,
+                lock_path.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        configure(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let mut request = Request {
+            kind: Kind::Codex,
+            binary,
+            cwd: dir.path().into(),
+            prompt: "hang".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings::default(),
+        };
+
+        // Turn 1 cancels after receiving partial text, sending the child to
+        // `settle_cancelled` while it still holds the flock.
+        let err = run(request.clone(), cancel, move |events| {
+            if events.iter().any(|e| matches!(e, Event::Text(_))) {
+                trigger.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err, "Stopped");
+
+        // Immediately send Turn 2 while Turn 1's child is still in
+        // `settle_cancelled`: must wait for it to drain and release the flock.
+        request.provider_id = Some("cancel-thread".into());
+        request.prompt = "complete".into();
+        let mut text = String::new();
+        run(
+            request.clone(),
+            Arc::new(AtomicBool::new(false)),
+            |events| {
+                for event in events {
+                    if let Event::Text(delta) = event {
+                        text.push_str(&delta);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(text, "done");
 
         configure(0);
         idle_pool().lock().unwrap().clear();
