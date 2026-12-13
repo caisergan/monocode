@@ -3109,10 +3109,7 @@ impl Conversation {
     }
     // Composer.tsx in the inset layout: a frosted, rounded box holding the
     // field and its toolbar, with the workspace bar sitting under it.
-    fn composer_runner(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<Entity<crate::composer_runner::Runner>> {
+    fn composer_mascot(&self, cx: &Context<Self>) -> Option<(usize, u32)> {
         // A Mono already signs its turns with its own mascot.
         if self.settings.mono.is_some()
             || cx
@@ -3121,14 +3118,24 @@ impl Conversation {
         {
             return None;
         }
+        let project = &self.summary.cwd;
+        Some((
+            self.project_appearance.mascot(project),
+            self.project_appearance.color(project),
+        ))
+    }
+
+    fn composer_runner(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::composer_runner::Runner>> {
+        let (index, color) = self.composer_mascot(cx)?;
         if self.busy && self.runner.is_none() {
             let transcript = self.transcript.clone();
             self.runner = Some(cx.new(|cx| crate::composer_runner::Runner::new(transcript, cx)));
         }
         let runner = self.runner.clone()?;
-        let name = monocode_core::project_appearance::MASCOTS
-            [self.project_appearance.mascot(&self.summary.cwd)];
-        let color = self.project_appearance.color(&self.summary.cwd);
+        let name = monocode_core::project_appearance::MASCOTS[index];
         runner.update(cx, |r, cx| r.configure(self.busy, name, color, cx));
         Some(runner)
     }
@@ -3146,11 +3153,12 @@ impl Conversation {
             return None;
         }
         let has_backdrop = !self.summary.has_messages && self.settings.mono.is_none();
+        let mascot = self.composer_mascot(cx);
         let snow = self.snow.get_or_insert_with(|| {
             let seed = (self.summary.id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2026_1225;
             cx.new(|cx| crate::composer_snow::ComposerSnow::new(seed, cx))
         });
-        snow.update(cx, |snow, _| snow.set_has_backdrop(has_backdrop));
+        snow.update(cx, |snow, _| snow.configure(has_backdrop, mascot, self.busy));
         Some(snow.clone())
     }
     fn shake_snow(&mut self, cx: &mut Context<Self>) {
@@ -3231,8 +3239,19 @@ impl Conversation {
         };
         self.input
             .update(cx, |input, cx| input.selected_command(command, cx));
-        let runner = self.composer_runner(cx);
         let snow = self.composer_snow(cx);
+        // Winter owns the project sprite while snow is enabled.
+        let runner = if snow.is_some() {
+            self.runner = None;
+            None
+        } else {
+            self.composer_runner(cx)
+        };
+        let snow_clearance = if cx.reduce_motion() {
+            crate::composer_snow::STILL_HEIGHT
+        } else {
+            crate::composer_snow::SCENE_HEIGHT
+        };
         let snow_frost = snow.as_ref().map(|s| s.read(cx).frost_view());
         let hide_snow = snow.as_ref().and_then(|_| self.hide_snow_pill(cx));
         let beside = cx
@@ -3352,6 +3371,9 @@ impl Conversation {
             .child(
                 div()
                     .id("composer-box")
+                    // The winter overlay draws upward from the box. Reserve
+                    // its own space below all shelves and floating actions.
+                    .when(snow.is_some(), |d| d.mt(px(snow_clearance)))
                     .debug_selector(|| "composer-box".into())
                     .capture_action(cx.listener(|this, _: &input::Paste, _, cx| {
                         if this.paste_attachments(cx) {
@@ -3984,7 +4006,16 @@ impl Conversation {
         let fill = cx
             .try_global::<crate::settings::Preferences>()
             .map_or("ink", |p| {
-                if p.chat_background.is_some() || crate::theme::wallpaper_active() {
+                if crate::theme::wallpaper_active()
+                    || ((window.is_fullscreen()
+                        || window.is_simple_fullscreen()
+                        || window.is_maximized())
+                        && (p.chat_background.is_some()
+                            || matches!(
+                                p.window_background,
+                                crate::settings::WindowBackground::Photo(_)
+                            )))
+                {
                     "none"
                 } else {
                     p.empty_session.as_str()
@@ -4225,6 +4256,29 @@ mod composer_motion_tests {
         cx.run_until_parked();
         from
     }
+    #[gpui::test]
+    fn winter_replaces_the_runner_and_respects_project_preferences(cx: &mut TestAppContext) {
+        let window = window(cx, 900.);
+        window
+            .update(cx, |c, w, cx| {
+                c.busy = true;
+                c.project_appearance.mascot = Some("cat".into());
+                c.project_appearance.color = Some(0x39c363);
+                for (snow, mascot) in [(false, true), (true, true), (true, false), (false, true)] {
+                    cx.set_global(crate::settings::Preferences {
+                        composer_snow: snow,
+                        composer_mascot: mascot,
+                        ..Default::default()
+                    });
+                    let _ = c.composer(w, cx);
+                    assert_eq!(c.snow.is_some(), snow);
+                    assert_eq!(c.runner.is_some(), !snow && mascot);
+                    assert_eq!(c.composer_mascot(cx), mascot.then_some((3, 0x39c363)));
+                }
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn composer_placeholder_stays_still_at_fractional_scale(cx: &mut TestAppContext) {
         let window = window(cx, 1000.);

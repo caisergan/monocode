@@ -316,6 +316,10 @@ struct Protocol {
     active_turn: Option<String>,
     previous_turn: Option<String>,
     interrupt_id: Option<String>,
+    /// Another Codex process still holds this thread's writer lock: when to
+    /// retry `thread/resume`, and when to stop waiting.
+    codex_resume_retry: Option<Instant>,
+    codex_resume_until: Option<Instant>,
     claude_prompt_sent: bool,
     claude_result_seen: bool,
     claude_usage_limit: Option<crate::usage::Limit>,
@@ -373,6 +377,8 @@ impl Protocol {
             active_turn: None,
             previous_turn: None,
             interrupt_id: None,
+            codex_resume_retry: None,
+            codex_resume_until: None,
             claude_prompt_sent: false,
             claude_result_seen: false,
             claude_usage_limit: None,
@@ -404,6 +410,62 @@ impl Protocol {
             async_question_items: Default::default(),
             async_answers: HashMap::new(),
         }
+    }
+    fn codex_open_thread(&mut self, stdin: &mut impl Write) -> Result<(), String> {
+        let (policy, sandbox, sandbox_policy, reviewer) = self.codex_access();
+        let mut params = json!({"cwd":self.request.cwd,"approvalPolicy":policy,"sandbox":sandbox,"sandboxPolicy":sandbox_policy,"approvalsReviewer":reviewer,
+            "developerInstructions":format!("You are the coding agent in Monocode. Use the available tools to inspect and work in the supplied cwd. Do not ask the user to paste files or git output you can inspect yourself. Respect the selected access policy and request approval when required. {}", if self.request.settings.plan { "This is a planning turn: inspect and propose a plan without changing files." } else { "" })});
+        if let Some(instructions) =
+            crate::visual_bridge::instructions(&self.request.settings.environment, false)
+        {
+            params["developerInstructions"] = format!(
+                "{}\n\n{instructions}",
+                params["developerInstructions"].as_str().unwrap_or_default()
+            )
+            .into();
+        }
+        if let Some(mono) = self
+            .request
+            .settings
+            .mono
+            .as_ref()
+            .filter(|_| !self.request.settings.text_only)
+        {
+            params["developerInstructions"] = format!(
+                "{}\n\n{}",
+                params["developerInstructions"].as_str().unwrap_or_default(),
+                crate::mono::instructions(&mono.mono, &mono.executable)
+            )
+            .into();
+        }
+        if self.request.settings.text_only {
+            params["ephemeral"] = true.into();
+            params["developerInstructions"] =
+                "Answer the supplied text request directly. Do not call tools or inspect the workspace."
+                    .into();
+        }
+        if let Some(model) = &self.request.model {
+            params["model"] = model.clone().into();
+        }
+        if let Some(tier) = self
+            .request
+            .settings
+            .service_tier
+            .as_deref()
+            .filter(|tier| *tier != "default")
+        {
+            params["serviceTier"] = tier.into();
+        }
+        let method = if let Some(id) = &self.request.provider_id {
+            params["threadId"] = id.clone().into();
+            // The app already owns its transcript. Resume the
+            // provider context without serializing its history.
+            params["excludeTurns"] = true.into();
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        write_json(stdin, json!({"id":2,"method":method,"params":params}))
     }
     fn text(&mut self, key: &str, text: &str, snapshot: bool, events: &mut Vec<Event>) {
         let already = self.emitted.entry(key.to_owned()).or_default();
@@ -564,15 +626,34 @@ impl Protocol {
             Kind::Codex => {
                 if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
                     let message = codex_error(error, "RPC request failed");
-                    if v["id"] == 2
-                        && self.request.provider_id.is_some()
-                        && lifecycle::recoverable_codex_resume(&message)
-                    {
-                        if self.request.settings.mono.is_some() {
-                            return Err("The saved Mono Codex context could not be resumed. Retry to keep its saved context.".into());
+                    if v["id"] == 2 && self.request.provider_id.is_some() {
+                        // Codex enforces a single-writer lock per thread. A
+                        // retiring child of this chat releases it within
+                        // moments; one held past the wait belongs to another
+                        // live client.
+                        if lifecycle::codex_active_writer(&message) {
+                            let now = Instant::now();
+                            let until = *self
+                                .codex_resume_until
+                                .get_or_insert(now + lifecycle::CODEX_RESUME_WAIT);
+                            if now < until {
+                                self.codex_resume_retry = Some(now + lifecycle::CODEX_RESUME_RETRY);
+                                events.push(Event::Status(
+                                    "Waiting for previous Codex session to close…".into(),
+                                ));
+                                return Ok(events);
+                            }
+                            return Err(format!("{} ({message})", lifecycle::CODEX_SESSION_HELD));
                         }
-                        self.request.provider_id = None;
-                        return self.frame(json!({"id":1,"result":{}}), stdin);
+                        if lifecycle::recoverable_codex_resume(&message) {
+                            if self.request.settings.mono.is_some() {
+                                return Err("The saved Mono Codex context could not be resumed. Retry to keep its saved context.".into());
+                            }
+                            self.request.provider_id = None;
+                            self.codex_resume_retry = None;
+                            self.codex_resume_until = None;
+                            return self.frame(json!({"id":1,"result":{}}), stdin);
+                        }
                     }
                     return Err(message);
                 }
@@ -582,61 +663,11 @@ impl Protocol {
                             write_json(stdin, json!({"method":"initialized"}))?;
                             self.initialized = true;
                         }
-                        let (policy, sandbox, sandbox_policy, reviewer) = self.codex_access();
-                        let mut params = json!({"cwd":self.request.cwd,"approvalPolicy":policy,"sandbox":sandbox,"sandboxPolicy":sandbox_policy,"approvalsReviewer":reviewer,
-                            "developerInstructions":format!("You are the coding agent in Monocode. Use the available tools to inspect and work in the supplied cwd. Do not ask the user to paste files or git output you can inspect yourself. Respect the selected access policy and request approval when required. {}", if self.request.settings.plan { "This is a planning turn: inspect and propose a plan without changing files." } else { "" })});
-                        if let Some(instructions) = crate::visual_bridge::instructions(
-                            &self.request.settings.environment,
-                            false,
-                        ) {
-                            params["developerInstructions"] = format!(
-                                "{}\n\n{instructions}",
-                                params["developerInstructions"].as_str().unwrap_or_default()
-                            )
-                            .into();
-                        }
-                        if let Some(mono) = self
-                            .request
-                            .settings
-                            .mono
-                            .as_ref()
-                            .filter(|_| !self.request.settings.text_only)
-                        {
-                            params["developerInstructions"] = format!(
-                                "{}\n\n{}",
-                                params["developerInstructions"].as_str().unwrap_or_default(),
-                                crate::mono::instructions(&mono.mono, &mono.executable)
-                            )
-                            .into();
-                        }
-                        if self.request.settings.text_only {
-                            params["ephemeral"] = true.into();
-                            params["developerInstructions"] = "Answer the supplied text request directly. Do not call tools or inspect the workspace.".into();
-                        }
-                        if let Some(model) = &self.request.model {
-                            params["model"] = model.clone().into();
-                        }
-                        if let Some(tier) = self
-                            .request
-                            .settings
-                            .service_tier
-                            .as_deref()
-                            .filter(|tier| *tier != "default")
-                        {
-                            params["serviceTier"] = tier.into();
-                        }
-                        let method = if let Some(id) = &self.request.provider_id {
-                            params["threadId"] = id.clone().into();
-                            // The app already owns its transcript. Resume the
-                            // provider context without serializing its history.
-                            params["excludeTurns"] = true.into();
-                            "thread/resume"
-                        } else {
-                            "thread/start"
-                        };
-                        write_json(stdin, json!({"id":2,"method":method,"params":params}))?;
+                        self.codex_open_thread(stdin)?;
                     }
                     Some(2) if v.get("result").is_some() => {
+                        self.codex_resume_retry = None;
+                        self.codex_resume_until = None;
                         let id = v["result"]["thread"]["id"]
                             .as_str()
                             .ok_or("Codex returned no thread id")?;
@@ -674,6 +705,7 @@ impl Protocol {
                             if self.request.settings.operator
                                 || self.request.settings.operator_enabled
                                 || self.request.settings.orchestrator
+                                || self.request.settings.orchestrator_enabled
                             {
                                 params["sandboxPolicy"]["networkAccess"] = true.into();
                             }
@@ -1779,12 +1811,6 @@ fn run_operation(
     let cached = eligible
         .then(|| parked::take(&parked::key(&request)))
         .flatten();
-    // DSH lets one process at a time hold a session. A warm child of this
-    // chat under other settings (another access mode, model) still holds it:
-    // let it go, and the resume waits the moment it takes to exit.
-    if cached.is_none() && request.kind == Kind::Dsh && request.provider_id.is_some() {
-        parked::discard_session(&request);
-    }
     let (mut wire, mut protocol, warm) = if let Some(cached) = cached {
         let mut protocol = Protocol::new(request);
         protocol.acp = cached.protocol.acp;
@@ -1792,10 +1818,17 @@ fn run_operation(
         protocol.previous_turn = cached.protocol.active_turn;
         (cached.wire, protocol, true)
     } else {
-        if eligible {
+        if eligible
+            || (matches!(request.kind, Kind::Codex | Kind::Dsh) && request.provider_id.is_some())
+        {
             // A new process supersedes older warm launch configurations and
             // any cancelled process still draining for this provider binding.
-            parked::discard_session(&request);
+            // Single-writer providers (Codex, DSH) wait for any retiring child
+            // of the same thread/session to exit so its writer lock is freed.
+            parked::discard_and_wait(&request, Some(&cancel));
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Stopped".into());
+            }
         }
         let mut protocol = Protocol::new(request);
         protocol.acp.antigravity_tier_generation = antigravity_tier_generation;
@@ -2050,6 +2083,15 @@ fn run_operation(
             }
         }
     })();
+    // Record the resolved provider session id on the wire so dropping it (from
+    // an error, stop, or later eviction) tracks single-writer retirement.
+    if let Some(id) = protocol.request.provider_id.as_deref() {
+        wire.bind_session(
+            protocol.request.kind,
+            id,
+            &protocol.request.settings.account.id,
+        );
+    }
     // Cancellation can arrive while publishing an event batch. Its callback
     // then returns Stopped before the next receive-loop iteration can interrupt.
     if cancel.load(Ordering::Relaxed) && protocol.interrupt_id.is_none() {
@@ -2849,6 +2891,69 @@ mod tests {
         };
         assert_eq!(call.input, r#"{"command": "git status --short"}"#);
     }
+
+    #[test]
+    fn codex_waits_briefly_when_thread_has_an_active_writer() {
+        let mut p = protocol(Kind::Codex);
+        p.request.provider_id = Some("thr-locked".into());
+        let mut out = Vec::new();
+        p.frame(json!({"id":1,"result":{}}), &mut out).unwrap();
+        let first: Value = String::from_utf8_lossy(&out)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .next_back()
+            .unwrap();
+        assert_eq!(first["method"], "thread/resume");
+
+        // An active-writer error must schedule a retry without dropping the
+        // saved thread id (never silently start a fresh thread).
+        out.clear();
+        let held = json!({
+            "id": 2,
+            "error": {
+                "code": -32600,
+                "message": "thread thr-locked already has an active writer"
+            }
+        });
+        assert!(!lifecycle::recoverable_codex_resume(
+            "thread thr-locked already has an active writer"
+        ));
+        let events = p.frame(held.clone(), &mut out).unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::Status(_))));
+        assert!(out.is_empty());
+        assert_eq!(p.request.provider_id.as_deref(), Some("thr-locked"));
+        assert!(p.codex_resume_retry.is_some());
+
+        // When the retry timer fires, `lifecycle_tick` re-issues `thread/resume`.
+        p.codex_resume_retry = Some(Instant::now());
+        p.lifecycle_tick(Instant::now(), &mut out).unwrap();
+        let second: Value = serde_json::from_str(String::from_utf8_lossy(&out).trim()).unwrap();
+        assert_eq!(second["id"], 2);
+        assert_eq!(second["method"], "thread/resume");
+        assert_eq!(second["params"]["threadId"], "thr-locked");
+
+        // Once the lock clears, the turn proceeds and retry state resets.
+        out.clear();
+        p.frame(
+            json!({"id":2,"result":{"thread":{"id":"thr-locked"}}}),
+            &mut out,
+        )
+        .unwrap();
+        let turn_start: Value = serde_json::from_str(String::from_utf8_lossy(&out).trim()).unwrap();
+        assert_eq!(turn_start["method"], "turn/start");
+        assert!(p.codex_resume_retry.is_none());
+        assert!(p.codex_resume_until.is_none());
+
+        // A lock held past the wait window fails with a clear message and keeps
+        // the saved thread id intact.
+        let mut q = protocol(Kind::Codex);
+        q.request.provider_id = Some("thr-locked".into());
+        q.codex_resume_until = Some(Instant::now());
+        let error = q.frame(held, &mut Vec::new()).unwrap_err();
+        assert!(error.contains("open in another process"), "{error}");
+        assert!(error.contains("already has an active writer"), "{error}");
+        assert_eq!(q.request.provider_id.as_deref(), Some("thr-locked"));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -3223,5 +3328,48 @@ for line in sys.stdin:
         let (_tmp, request) = fixture("#!/bin/sh\nIFS= read -r init\nprintf '{invalid json\\n'\n");
         let error = run(request, Arc::new(AtomicBool::new(false)), |_| Ok(())).unwrap_err();
         assert!(error.starts_with("Invalid provider JSON:"), "{error}");
+    }
+
+    #[test]
+    fn codex_retries_transient_active_writer_end_to_end() {
+        // Simulates an external holder releasing the thread writer lock after
+        // the first `thread/resume` rejection.
+        let (_tmp, mut request) = fixture(
+            r#"#!/usr/bin/env python3
+import json, sys
+attempts = 0
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    value = json.loads(line)
+    rid = value.get('id')
+    method = value.get('method')
+    if method == 'initialize':
+        send({'id': rid, 'result': {}})
+    elif method == 'thread/resume':
+        attempts += 1
+        if attempts == 1:
+            send({'id': rid, 'error': {'code': -32600, 'message': 'thread thr-retry already has an active writer'}})
+        else:
+            send({'id': rid, 'result': {'thread': {'id': 'thr-retry'}}})
+    elif method == 'turn/start':
+        send({'id': rid, 'result': {'turn': {'id': 'turn-1'}}})
+        send({'method': 'turn/started', 'params': {'turn': {'id': 'turn-1'}}})
+        send({'method': 'item/agentMessage/delta', 'params': {'itemId': 'a', 'delta': 'recovered'}})
+        send({'method': 'turn/completed', 'params': {'turn': {'id': 'turn-1', 'status': 'completed'}}})
+"#,
+        );
+        request.provider_id = Some("thr-retry".into());
+        let mut text = String::new();
+        run(request, Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                if let Event::Text(delta) = event {
+                    text.push_str(&delta);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(text, "recovered");
     }
 }

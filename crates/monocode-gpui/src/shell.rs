@@ -846,6 +846,7 @@ pub(crate) struct Shell {
     quit_guard: Option<quit_guard::QuitGuardState>,
     pub(crate) menu: Option<ShellMenu>,
     background_dialog: Option<project_settings::OpenBackground>,
+    window_photo: Option<Entity<crate::project_background::ProjectBackground>>,
     backgrounds: HashMap<i64, Entity<crate::project_background::ProjectBackground>>,
     /// The last active chat and whether it drew a background, so arriving
     /// from one without fades the next one in.
@@ -1286,6 +1287,7 @@ impl Shell {
             quit_guard: None,
             menu: None,
             background_dialog: None,
+            window_photo: None,
             backgrounds: HashMap::new(),
             backdrop: None,
             background_card: AnchorSlot::default(),
@@ -8929,11 +8931,20 @@ impl Render for Shell {
             self.review_slide = None;
             self.sync_right_panel(cx);
         }
+        use crate::settings::WindowBackground;
+        let expanded = self.fullscreen || window.is_maximized();
+        let window_photo = self.fullscreen_artwork(expanded, cx);
         let p = &self.workspace.preferences;
-        let system_light = matches!(
-            cx.window_appearance(),
-            gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-        );
+        let system_light = system_is_light(cx);
+        #[cfg(target_os = "macos")]
+        let desktop_wallpaper_mode =
+            expanded && p.window_background == WindowBackground::Wallpaper;
+        #[cfg(not(target_os = "macos"))]
+        let desktop_wallpaper_mode = false;
+        let surface = WindowSurface {
+            glass: window_glass(p, system_light, expanded),
+            photo: window_photo.is_some() || desktop_wallpaper_mode,
+        };
         let project = &self.workspace.project;
         let animate = !cx.reduce_motion()
             && self
@@ -8945,11 +8956,8 @@ impl Render for Shell {
             .project_appearance
             .get(project)
             .and_then(|a| a.theme.as_ref());
-        use crate::settings::WindowBackground;
-        let expanded = self.fullscreen || window.is_maximized();
-        let opaque = expanded && p.window_background != WindowBackground::Glass;
         // Repainting bypasses cached views, so every surface follows the blend.
-        if configure_project(p, project_theme, system_light, animate, opaque) {
+        if configure_project(p, project_theme, system_light, surface, animate) {
             cx.refresh_windows();
         }
         if tweening() {
@@ -8959,34 +8967,32 @@ impl Render for Shell {
             self.theme_project = Some(project.clone());
         }
         // Never expose the desktop while the wallpaper is loading or unavailable.
-        let glass = !opaque && window_glass(p, system_light);
+        let glass = surface.glass;
         if self.window_glass != Some(glass) {
             self.window_glass = Some(glass);
             window.set_background_appearance(crate::theme::window_backdrop(glass));
         }
-        let wallpaper = match &p.window_background {
-            #[cfg(target_os = "macos")]
-            WindowBackground::Wallpaper => self.wallpaper.image(expanded, window, cx),
-            WindowBackground::Photo(path) if expanded => {
-                Some(crate::image_memory::image(std::path::PathBuf::from(path)))
-            }
-            _ => None,
-        }
-        .map(|image| {
-            div()
-                .debug_selector(|| "window-wallpaper".into())
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .overflow_hidden()
-                .child(
-                    image
-                        .size_full()
-                        .object_fit(gpui::ObjectFit::Cover)
-                        .opacity(p.photo_visibility.clamp(5, 40) as f32 / 100.),
-                )
-        });
+        #[cfg(target_os = "macos")]
+        let desktop_wallpaper = (p.window_background == WindowBackground::Wallpaper)
+            .then(|| self.wallpaper.image(expanded, window, cx))
+            .flatten()
+            .map(|image| {
+                div()
+                    .debug_selector(|| "window-wallpaper".into())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(
+                        image
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover)
+                            .opacity(p.photo_visibility.clamp(5, 40) as f32 / 100.),
+                    )
+            });
+        #[cfg(not(target_os = "macos"))]
+        let desktop_wallpaper: Option<gpui::Div> = None;
         self.sync_settings(cx);
         self.sidebar_fraction = match &self.sidebar_slide {
             Some(slide) => {
@@ -9195,7 +9201,10 @@ impl Render for Shell {
             .flex_col()
             .size_full()
             .bg(shell_fill())
-            .children(wallpaper)
+            .children(desktop_wallpaper)
+            .when_some(window_photo, |root, view| {
+                root.child(view.cached(StyleRefinement::default().absolute().size_full()))
+            })
             .text_color(content(1.))
             .font_family(crate::fonts::UI)
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {

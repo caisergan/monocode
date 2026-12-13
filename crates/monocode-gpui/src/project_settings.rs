@@ -129,9 +129,23 @@ pub(crate) fn paint_mascot(
     } else {
         &REST_SPRITES[index]
     };
+    let mut bounds = bounds;
+    if talk {
+        bounds.origin.y -= px(1.);
+    }
+    paint_sprite(bounds, rows, false, color, window);
+}
+
+/// A caller animating the entire character supplies the pose and ground offset.
+pub(crate) fn paint_sprite(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    rows: &SpriteFrame,
+    mirrored: bool,
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
     let unit = bounds.size.width / 8.;
-    let hop = if talk { px(-1.) } else { px(0.) };
-    let origin = bounds.origin + gpui::point(px(0.), hop);
+    let origin = bounds.origin;
     let scale = window.scale_factor();
     let snap = |position: gpui::Pixels| (position * scale).round() / scale;
     for (y, row) in rows.iter().enumerate() {
@@ -146,8 +160,9 @@ pub(crate) fn paint_mascot(
             while x < pixels.len() && pixels[x] == b'#' {
                 x += 1;
             }
-            let left = snap(origin.x + unit * begin as f32);
-            let right = snap(origin.x + unit * x as f32);
+            let (start, end) = if mirrored { (8 - x, 8 - begin) } else { (begin, x) };
+            let left = snap(origin.x + unit * start as f32);
+            let right = snap(origin.x + unit * end as f32);
             let top = snap(origin.y + unit * y as f32);
             let bottom = snap(origin.y + unit * (y + 1) as f32);
             window.paint_quad(gpui::fill(

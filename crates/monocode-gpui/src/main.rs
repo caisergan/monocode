@@ -543,7 +543,18 @@ fn main() {
                     app_id: Some("dev.usemono.gpui".into()),
                     // Start opaque on macOS. Shell enables blur only after it
                     // knows the window is not maximized or in full screen.
-                    window_background: theme::window_backdrop(!cfg!(target_os = "macos")),
+                    window_background: theme::window_backdrop(
+                        !cfg!(target_os = "macos")
+                            && theme::window_glass(
+                                &workspace.preferences,
+                                theme::system_is_light(cx),
+                                matches!(
+                                    bounds,
+                                    gpui::WindowBounds::Fullscreen(_)
+                                        | gpui::WindowBounds::Maximized(_)
+                                ),
+                            ),
+                    ),
                     // GPUI owns the custom chrome. AppKit must not reinterpret
                     // its controls as native titlebar double-click/drag gestures.
                     app_owns_titlebar_drag: cfg!(target_os = "macos"),

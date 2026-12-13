@@ -161,8 +161,9 @@ mod tests {
                 })
                 .unwrap();
             let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            assert!(visual.debug_bounds("window-wallpaper").is_none());
             assert_eq!(
-                visual.debug_bounds("window-wallpaper").is_some(),
+                visual.debug_bounds("window-photo").is_some(),
                 matches!(mode, WindowBackground::Photo(_))
             );
         }

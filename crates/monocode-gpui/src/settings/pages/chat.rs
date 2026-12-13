@@ -182,7 +182,7 @@ impl SettingsView {
                 Some("composer-mascot"),
                 true,
                 "Composer mascot",
-                Some("Show the project mascot while an agent works.".into()),
+                Some("Show the project mascot during runs. With snow on, it also visits occasionally while idle.".into()),
                 vec![self.toggle(
                     "composer-mascot",
                     "Composer mascot",

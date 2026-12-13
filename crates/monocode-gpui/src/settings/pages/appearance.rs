@@ -88,12 +88,7 @@ impl SettingsView {
     ) -> Vec<AnyElement> {
         let p = self.prefs.clone();
         let inset = !self.ctx.classic;
-        let light = p.theme == "light"
-            || (p.theme == "system"
-                && matches!(
-                    cx.window_appearance(),
-                    gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
-                ));
+        let light = p.theme == "light" || (p.theme == "system" && system_is_light(cx));
         let mut theme = vec![self.row(
             Some("theme"),
             true,
@@ -610,7 +605,6 @@ impl SettingsView {
             rows,
         )
     }
-
     fn chat_background_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.prefs.clone();
         let image = p
@@ -751,7 +745,12 @@ impl SettingsView {
             false,
             "Chat background",
             Some(
-                "An image behind your chat panes in windowed mode. It stays on this device.".into(),
+                if cfg!(target_os = "macos") {
+                    "Fills the entire window when expanded unless you choose Photo or Wallpaper above."
+                } else {
+                    "Fills the entire window when expanded unless you choose a separate photo above."
+                }
+                .into(),
             ),
             None,
             rows,

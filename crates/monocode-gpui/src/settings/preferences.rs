@@ -15,7 +15,6 @@ pub(crate) enum WindowBackground {
     Photo(String),
     Glass,
 }
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
@@ -360,6 +359,11 @@ mod background_tests {
             WindowBackground::Solid
         };
         assert_eq!(p.window_background, expected);
+        assert!(!crate::theme::window_glass(&p, false, true));
+        assert_eq!(
+            crate::theme::window_glass(&p, false, false),
+            crate::theme::GLASS_PLATFORM
+        );
         let saved: Preferences = serde_json::from_str(r#"{"window_background":"solid"}"#).unwrap();
         assert_eq!(saved.window_background, WindowBackground::Solid);
         p.window_background = WindowBackground::Wallpaper;

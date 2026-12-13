@@ -664,6 +664,11 @@ mod tests {
             )
             .unwrap();
         let window = cx.update(|cx| {
+            cx.set_reduce_motion(false);
+            cx.set_global(crate::settings::Preferences {
+                composer_snow: true,
+                ..Default::default()
+            });
             input::bind(cx);
             crate::popover::bind(cx);
             cx.open_window(Default::default(), |_, cx| {
@@ -700,6 +705,11 @@ mod tests {
             visual.debug_bounds("changes-pill").is_some(),
             "the changes pill sits beside it"
         );
+        let rim = visual.debug_bounds("composer-box").unwrap().top();
+        for id in ["git-actions", "changes-pill"] {
+            let bottom = visual.debug_bounds(id).unwrap().bottom();
+            assert!(rim - bottom >= px(crate::composer_snow::SCENE_HEIGHT), "{id} overlaps snow");
+        }
     }
 
     #[gpui::test]
