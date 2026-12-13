@@ -3984,7 +3984,7 @@ impl Conversation {
         let fill = cx
             .try_global::<crate::settings::Preferences>()
             .map_or("ink", |p| {
-                if p.chat_background.is_some() {
+                if p.chat_background.is_some() || crate::theme::wallpaper_active() {
                     "none"
                 } else {
                     p.empty_session.as_str()

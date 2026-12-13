@@ -41,6 +41,7 @@ pub(crate) fn attachment_thumbnail(source: impl Into<gpui::ImageSource>) -> gpui
 
 #[derive(Clone, Copy, PartialEq)]
 struct Tokens {
+    wallpaper: bool,
     light: bool,
     ink: Hsla,
     accent: Hsla,
@@ -63,7 +64,7 @@ const TWEEN_LENGTH: std::time::Duration = std::time::Duration::from_millis(360);
 
 #[cfg(test)]
 pub(crate) fn configure(p: &crate::settings::Preferences, system_light: bool) -> bool {
-    configure_project(p, None, system_light, false)
+    configure_project(p, None, system_light, false, false)
 }
 /// Paint with `project`'s colors in place of the app-wide ones. With
 /// `animate`, a change of colors blends from what is on screen; call again
@@ -74,6 +75,7 @@ pub(crate) fn configure_project(
     project: Option<&monocode_core::project_appearance::ProjectTheme>,
     system_light: bool,
     animate: bool,
+    wallpaper: bool,
 ) -> bool {
     let light = p.theme == "light" || (p.theme == "system" && system_light);
     let (workspace_theme, accent_color, hue, saturation, dark_lightness) = match project {
@@ -93,7 +95,7 @@ pub(crate) fn configure_project(
         ),
     };
     let palette = crate::settings::palette(workspace_theme, light);
-    let glass = window_glass(p, system_light);
+    let glass = !wallpaper && window_glass(p, system_light);
     // Both layouts derive their surface roles from the same saved settings.
     let shell = gpui::hsla(
         hue.min(360) as f32 / 360.,
@@ -117,10 +119,16 @@ pub(crate) fn configure_project(
     let mut inset_pane = shell;
     inset_pane.l = if light { 1. } else { shell.l * 0.45 };
     inset_pane.a = if glass && p.body_glass { 0. } else { 1. };
+    // The root is opaque. Only the surfaces inside the window reveal the image.
+    if wallpaper {
+        pane.a = 0.;
+        inset_pane.a = 0.;
+    }
     let custom = accent_color
         .filter(|s| s.len() == 7)
         .and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok());
     let tokens = Tokens {
+        wallpaper,
         light,
         ink: rgb(palette.content).into(),
         accent: rgb(custom.unwrap_or(palette.accent)).into(),
@@ -138,7 +146,7 @@ pub(crate) fn configure_project(
         // A light/dark flip repaints too much at once to blend well.
         TWEEN.set(
             shown
-                .filter(|shown| animate && shown.light == light)
+                .filter(|shown| animate && shown.light == light && shown.wallpaper == wallpaper)
                 .map(|shown| (shown, now)),
         );
     }
@@ -405,9 +413,13 @@ pub(crate) fn rail_color() -> Hsla {
     }
     .into()
 }
+pub(crate) fn wallpaper_active() -> bool {
+    TOKENS.with(|tokens| tokens.borrow().is_some_and(|t| t.wallpaper))
+}
+
 /// Apply to surrounding chrome, leaving the content on the window's glass.
 pub(crate) fn inset_chrome_wash() -> Hsla {
-    content(0.05)
+    content(if wallpaper_active() { 0. } else { 0.05 })
 }
 pub(crate) fn inset_pane_fill() -> Hsla {
     TOKENS
@@ -647,18 +659,24 @@ mod composer_tests {
             saturation: 40,
             ..Default::default()
         };
-        assert!(configure_project(&preferences, Some(&theme), false, true));
+        assert!(configure_project(
+            &preferences,
+            Some(&theme),
+            false,
+            true,
+            false
+        ));
         assert!(tweening());
         // The blend starts from the colors on screen.
         assert_eq!(accent_color(), app_accent);
         std::thread::sleep(TWEEN_LENGTH);
-        configure_project(&preferences, Some(&theme), false, true);
+        configure_project(&preferences, Some(&theme), false, true, false);
         assert!(!tweening());
         assert_eq!(accent_color(), rgb(0xef4444).into());
         assert_eq!(picked_accent(), rgb(0xef4444).into());
         assert_eq!(shell_fill().h, 20. / 360.);
         // Without animation the app colors return at once.
-        assert!(configure_project(&preferences, None, false, false));
+        assert!(configure_project(&preferences, None, false, false, false));
         assert!(!tweening());
         assert_eq!(accent_color(), app_accent);
     }

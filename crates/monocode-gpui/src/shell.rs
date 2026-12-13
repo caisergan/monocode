@@ -8897,7 +8897,7 @@ impl Render for Shell {
             self.open_review(tab, window, cx);
         }
         // Native fullscreen transitions resize the window, which redraws it.
-        self.fullscreen = window.is_fullscreen();
+        self.fullscreen = window.is_fullscreen() || window.is_simple_fullscreen();
         self.window_controls = corner_controls_width(window);
         // The corner's tools share the panel's header with client-drawn
         // window controls, so the panel keeps room for both. A Mono's icon
@@ -8946,7 +8946,8 @@ impl Render for Shell {
             .get(project)
             .and_then(|a| a.theme.as_ref());
         // Repainting bypasses cached views, so every surface follows the blend.
-        if configure_project(p, project_theme, system_light, animate) {
+        let expanded = cfg!(target_os = "macos") && (self.fullscreen || window.is_maximized());
+        if configure_project(p, project_theme, system_light, animate, expanded) {
             cx.refresh_windows();
         }
         if tweening() {
@@ -8955,28 +8956,16 @@ impl Render for Shell {
         if self.theme_project.as_ref() != Some(project) {
             self.theme_project = Some(project.clone());
         }
-        let glass = window_glass(p, system_light);
-        #[cfg(target_os = "macos")]
-        let wallpaper = self.wallpaper.layer(
-            glass
-                && shell_fill().a < 1.
-                && p.chat_background.is_none()
-                && self
-                    .workspace
-                    .project_appearance
-                    .get(project)
-                    .is_none_or(|a| a.background.is_none()),
-            window,
-            cx,
-        );
-        #[cfg(not(target_os = "macos"))]
-        let wallpaper: Option<gpui::Div> = None;
-        // A ready wallpaper replaces the compositor blur behind the glass tint.
-        let glass = glass && wallpaper.is_none();
+        // Never expose the desktop while the wallpaper is loading or unavailable.
+        let glass = !expanded && window_glass(p, system_light);
         if self.window_glass != Some(glass) {
             self.window_glass = Some(glass);
             window.set_background_appearance(crate::theme::window_backdrop(glass));
         }
+        #[cfg(target_os = "macos")]
+        let wallpaper = self.wallpaper.layer(expanded, window, cx);
+        #[cfg(not(target_os = "macos"))]
+        let wallpaper: Option<gpui::Div> = None;
         self.sync_settings(cx);
         self.sidebar_fraction = match &self.sidebar_slide {
             Some(slide) => {
@@ -9021,7 +9010,7 @@ impl Render for Shell {
                     this.window_active = window.is_window_active();
                     #[cfg(target_os = "macos")]
                     if this.window_active {
-                        this.wallpaper = Default::default();
+                        this.wallpaper.invalidate();
                     }
                     this.refresh_notification_permission();
                     cx.notify();
@@ -9069,7 +9058,7 @@ impl Render for Shell {
                 .push(cx.observe_window_bounds(window, |this, window, cx| {
                     #[cfg(target_os = "macos")]
                     {
-                        this.wallpaper = Default::default();
+                        this.wallpaper.invalidate();
                     }
                     this.save_window_state(window, cx);
                     this.close_preview(cx);

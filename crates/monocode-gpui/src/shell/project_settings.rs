@@ -302,7 +302,10 @@ impl Shell {
             (session.summary.cwd.clone(), !session.summary.has_messages)
         };
         let mut appearance = self.appearance(&path);
-        if appearance.background.is_none() {
+        if crate::theme::wallpaper_active() {
+            // Avoid a second, pane-sized picture and its bottom fade.
+            appearance.background = None;
+        } else if appearance.background.is_none() {
             use monocode_core::project_appearance::{Background, Effect, Scope};
             let p = &self.workspace.preferences;
             appearance.background = p.chat_background.as_ref().map(|path| Background {

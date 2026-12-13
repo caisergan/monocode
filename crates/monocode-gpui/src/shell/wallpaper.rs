@@ -1,67 +1,72 @@
-//! The current display's wallpaper, without capturing windows or Finder icons.
-use gpui::{Context, Div, ObjectFit, Resource, Window, div, img, prelude::*};
+//! Paint the display's picture inside an opaque window. No screen capture.
+use gpui::{Context, DisplayId, Div, ObjectFit, Resource, Window, div, img, prelude::*};
 use objc2_app_kit::NSWorkspace;
 
 #[derive(Default)]
-pub(super) enum Wallpaper {
-    #[default]
-    Unresolved,
-    Unavailable,
-    Image(Resource),
+pub(super) struct Wallpaper {
+    display: Option<DisplayId>,
+    source: Option<Resource>,
+    expanded: Option<bool>,
 }
 
 impl Wallpaper {
-    // Resolve once per window geometry or activation change, including negative
-    // results. NSWorkspace can return no file for a dynamic desktop.
-    fn resolve(
-        &mut self,
-        expanded: bool,
-        lookup: impl FnOnce() -> Option<Resource>,
-    ) -> Option<&Resource> {
-        if !expanded {
-            *self = Self::Unresolved;
-            return None;
+    pub(super) fn invalidate(&mut self) {
+        self.expanded = None;
+    }
+
+    fn remember(&mut self, display: Option<DisplayId>, source: Option<Resource>, expanded: bool) {
+        // A native full-screen Space may have no desktop of its own. Keep the
+        // URL obtained in windowed mode, but never borrow another screen's.
+        if source.is_some() || !expanded || self.display != display {
+            self.source = source;
         }
-        if matches!(self, Self::Unresolved) {
-            *self = lookup().map_or(Self::Unavailable, Self::Image);
-        }
-        match self {
-            Self::Image(resource) => Some(resource),
-            _ => None,
-        }
+        self.display = display;
+        self.expanded = Some(expanded);
     }
 
     pub(super) fn layer(
         &mut self,
-        enabled: bool,
+        expanded: bool,
         window: &mut Window,
         cx: &mut Context<super::Shell>,
     ) -> Option<Div> {
-        let expanded = enabled
-            && (window.is_fullscreen() || window.is_simple_fullscreen() || window.is_maximized());
-        let source = self.resolve(expanded, || {
-            let screen = crate::traffic_lights::ns_window(window)?.screen()?;
-            NSWorkspace::sharedWorkspace()
-                .desktopImageURLForScreen(&screen)?
-                .to_file_path()
-                .map(Resource::from)
-        })?;
+        let refresh = self.expanded != Some(expanded);
+        if refresh {
+            let display = window.display(cx).map(|d| d.id());
+            let source = crate::traffic_lights::ns_window(window)
+                .and_then(|w| w.screen())
+                .and_then(|screen| NSWorkspace::sharedWorkspace().desktopImageURLForScreen(&screen))
+                .and_then(|url| url.to_file_path())
+                .map(Resource::from);
+            self.remember(display, source, expanded);
+        }
+        if !expanded {
+            return None;
+        }
+        let source = self.source.as_ref()?;
         let view = cx.entity_id();
         let image = crate::image_memory::images(cx)
-            .update(cx, |cache, cx| cache.load_for_view(source, view, cx))?
+            .update(cx, |cache, cx| {
+                if refresh {
+                    cache.retry_failed(source);
+                }
+                cache.load_for_view(source, view, cx)
+            })?
             .ok()?;
         Some(
             div()
+                .debug_selector(|| "desktop-wallpaper".into())
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full()
                 .overflow_hidden()
                 .child(
                     img(image)
-                        .absolute()
                         .size_full()
-                        .object_fit(ObjectFit::Cover),
-                )
-                .child(div().absolute().size_full().bg(crate::theme::shell_fill())),
+                        .object_fit(ObjectFit::Cover)
+                        .opacity(0.24),
+                ),
         )
     }
 }
@@ -69,61 +74,81 @@ impl Wallpaper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{inset_chrome_wash, inset_pane_fill, pane_fill, shell_fill};
+
+    fn fixture() -> Resource {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/monocode.png")
+            .into()
+    }
 
     #[test]
-    fn resolves_once_until_restored_and_retries_unavailable_desktops() {
+    fn fullscreen_space_uses_only_its_own_displays_picture() {
         let mut wallpaper = Wallpaper::default();
-        assert!(wallpaper.resolve(false, || panic!()).is_none());
-        assert!(wallpaper.resolve(true, || None).is_none());
-        assert!(wallpaper.resolve(true, || panic!()).is_none());
-        assert!(wallpaper.resolve(false, || panic!()).is_none());
-        let file = Resource::from(std::path::PathBuf::from("desktop.jpg"));
-        assert_eq!(wallpaper.resolve(true, || Some(file.clone())), Some(&file));
-        assert_eq!(wallpaper.resolve(true, || panic!()), Some(&file));
-        assert!(wallpaper.resolve(false, || panic!()).is_none());
+        let display = Some(DisplayId::from(1u64));
+        wallpaper.remember(display, Some(fixture()), false);
+        wallpaper.invalidate();
+        wallpaper.remember(display, None, true);
+        assert_eq!(wallpaper.source, Some(fixture()));
+        wallpaper.remember(Some(DisplayId::from(2u64)), None, true);
+        assert!(wallpaper.source.is_none());
     }
 
     #[gpui::test]
-    fn fullscreen_replaces_blur_only_until_restore_or_custom_background(
+    fn unavailable_image_never_exposes_desktop_and_restore_returns_glass(
         cx: &mut gpui::TestAppContext,
     ) {
         let (window, _, _) = super::super::tests::window(cx);
-        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/monocode.png");
-        let refresh = |cx: &mut gpui::TestAppContext, glass: bool| {
+        for expanded in [true, false] {
+            window
+                .update(cx, |_, window, cx| {
+                    window.toggle_fullscreen();
+                    cx.notify();
+                })
+                .unwrap();
             cx.refresh().unwrap();
             cx.run_until_parked();
             window
                 .update(cx, |shell, _, _| {
-                    assert_eq!(shell.window_glass, Some(glass))
+                    assert_eq!(shell.window_glass, Some(!expanded));
+                    assert_eq!(shell_fill().a == 1., expanded);
+                    assert_eq!(crate::theme::wallpaper_active(), expanded);
+                    assert_eq!(inset_chrome_wash().a == 0., expanded);
                 })
                 .unwrap();
-        };
-        refresh(cx, true);
-        window
+        }
+    }
+
+    #[gpui::test]
+    fn wallpaper_covers_chrome_and_replaces_pane_artwork(cx: &mut gpui::TestAppContext) {
+        let (window, _, _) = super::super::tests::window(cx);
+        let size = window
             .update(cx, |shell, window, cx| {
                 window.toggle_fullscreen();
-                shell.wallpaper = Wallpaper::Image(file.clone().into());
+                shell.wallpaper.remember(None, Some(fixture()), true);
+                let p = &mut shell.workspace.preferences;
+                p.chat_background = Some("ignored.png".into());
+                p.sidebar_opacity = 100;
+                p.body_glass = false;
                 cx.notify();
+                window.viewport_size()
             })
             .unwrap();
-        refresh(cx, false);
+        cx.refresh().unwrap();
+        cx.run_until_parked();
         window
-            .update(cx, |shell, window, cx| {
-                window.toggle_fullscreen();
-                assert!(matches!(shell.wallpaper, Wallpaper::Image(_)));
-                cx.notify();
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.window_glass, Some(false));
+                assert!(shell.backgrounds.is_empty());
+                assert_eq!(shell_fill().a, 1.);
+                assert_eq!(pane_fill().a, 0.);
+                assert_eq!(inset_pane_fill().a, 0.);
+                assert_eq!(inset_chrome_wash().a, 0.);
             })
             .unwrap();
-        refresh(cx, true);
-        window
-            .update(cx, |shell, window, cx| {
-                window.toggle_fullscreen();
-                shell.wallpaper = Wallpaper::Image(file.clone().into());
-                shell.workspace.preferences.chat_background =
-                    Some(file.to_string_lossy().into_owned());
-                cx.notify();
-            })
-            .unwrap();
-        refresh(cx, true);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let bounds = visual.debug_bounds("desktop-wallpaper").unwrap();
+        assert_eq!(bounds.origin, gpui::Point::default());
+        assert_eq!(bounds.size, size);
     }
 }

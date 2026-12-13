@@ -541,7 +541,9 @@ fn main() {
                     // Linux desktops match this to the .desktop file's
                     // StartupWMClass to show the app icon.
                     app_id: Some("dev.usemono.gpui".into()),
-                    window_background: theme::window_backdrop(true),
+                    // Start opaque on macOS. Shell enables blur only after it
+                    // knows the window is not maximized or in full screen.
+                    window_background: theme::window_backdrop(!cfg!(target_os = "macos")),
                     // GPUI owns the custom chrome. AppKit must not reinterpret
                     // its controls as native titlebar double-click/drag gestures.
                     app_owns_titlebar_drag: cfg!(target_os = "macos"),
