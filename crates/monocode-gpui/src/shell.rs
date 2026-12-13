@@ -63,6 +63,8 @@ use close_confirm::CloseBy;
 pub(crate) use terminal_dock::footer_separator;
 use terminal_panes::terminal_drag_ghost;
 mod title_tabs;
+#[cfg(target_os = "macos")]
+mod wallpaper;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod window_chrome;
 mod worktrees;
@@ -835,6 +837,8 @@ pub(crate) struct Shell {
     shortcuts: Option<shortcuts::Shortcuts>,
     window_active: bool,
     window_glass: Option<bool>,
+    #[cfg(target_os = "macos")]
+    wallpaper: wallpaper::Wallpaper,
     /// The project whose colors were last painted; leaving it blends colors.
     theme_project: Option<String>,
     quit_prompted: bool,
@@ -1274,6 +1278,8 @@ impl Shell {
             shortcuts: None,
             window_active: false,
             window_glass: None,
+            #[cfg(target_os = "macos")]
+            wallpaper: Default::default(),
             theme_project: None,
             quit_prompted: false,
             quit_checking: false,
@@ -8950,6 +8956,23 @@ impl Render for Shell {
             self.theme_project = Some(project.clone());
         }
         let glass = window_glass(p, system_light);
+        #[cfg(target_os = "macos")]
+        let wallpaper = self.wallpaper.layer(
+            glass
+                && shell_fill().a < 1.
+                && p.chat_background.is_none()
+                && self
+                    .workspace
+                    .project_appearance
+                    .get(project)
+                    .is_none_or(|a| a.background.is_none()),
+            window,
+            cx,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let wallpaper: Option<gpui::Div> = None;
+        // A ready wallpaper replaces the compositor blur behind the glass tint.
+        let glass = glass && wallpaper.is_none();
         if self.window_glass != Some(glass) {
             self.window_glass = Some(glass);
             window.set_background_appearance(crate::theme::window_backdrop(glass));
@@ -8996,6 +9019,10 @@ impl Render for Shell {
             self.observations
                 .push(cx.observe_window_activation(window, |this, window, cx| {
                     this.window_active = window.is_window_active();
+                    #[cfg(target_os = "macos")]
+                    if this.window_active {
+                        this.wallpaper = Default::default();
+                    }
                     this.refresh_notification_permission();
                     cx.notify();
                 }));
@@ -9040,6 +9067,10 @@ impl Render for Shell {
                 }));
             self.observations
                 .push(cx.observe_window_bounds(window, |this, window, cx| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        this.wallpaper = Default::default();
+                    }
                     this.save_window_state(window, cx);
                     this.close_preview(cx);
                 }));
@@ -9154,6 +9185,7 @@ impl Render for Shell {
             .flex_col()
             .size_full()
             .bg(shell_fill())
+            .children(wallpaper)
             .text_color(content(1.))
             .font_family(crate::fonts::UI)
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {

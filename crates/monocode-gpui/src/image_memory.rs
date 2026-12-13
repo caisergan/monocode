@@ -214,10 +214,21 @@ impl BoundedImages {
 
 impl ImageCache for BoundedImages {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Loaded> {
+        self.load_for_view(resource, window.current_view(), cx)
+    }
+}
+
+impl BoundedImages {
+    pub(crate) fn load_for_view(
+        &mut self,
+        resource: &Resource,
+        view: EntityId,
+        cx: &mut App,
+    ) -> Option<Loaded> {
         let source = resource.clone();
         self.request(
             gpui::hash(resource),
-            window.current_view(),
+            view,
             // Boxed: the loader's future borrows `cx` in its type, though not in fact.
             move |cx| -> Pin<Box<dyn Future<Output = Loaded> + Send>> {
                 Box::pin(ImageAssetLoader::load(source, cx))
