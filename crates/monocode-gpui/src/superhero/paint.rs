@@ -3,7 +3,7 @@
 use super::{
     Power,
     choreography::{Frame, Stage},
-    effects, sprite,
+    departure, effects, sprite,
 };
 use crate::composer_snow::{ComposerSnow, Sweep};
 use gpui::{
@@ -15,7 +15,7 @@ pub(super) type Pt = (f32, f32);
 pub(super) const INK: u32 = 0x161831;
 pub(super) const WHITE: u32 = 0xfffaff;
 
-pub(super) struct Ink<'a> {
+pub(crate) struct Ink<'a> {
     pub window: &'a mut Window,
     pub origin: Point<Pixels>,
     pub dir: f32,
@@ -130,8 +130,9 @@ pub(crate) fn paint(
     frame: Frame,
     stage: Stage,
     rim: Point<Pixels>,
-    snow: Option<&ComposerSnow>,
+    snow: Option<&gpui::Entity<ComposerSnow>>,
     window: &mut Window,
+    cx: &mut gpui::App,
 ) {
     if frame.opacity <= 0. {
         return;
@@ -143,7 +144,16 @@ pub(crate) fn paint(
             hero.power
                 .sweep(frame.sweep_start(stage), pose.target, pose.dir)
         });
-    let (ground, depth) = snow.map_or((0., 0.), |snow| snow.contact(pose.x, pose.target, sweep));
+    let (ground, depth) = snow.map_or((0., 0.), |entity| {
+        let snow = entity.read(cx);
+        let light = frame.bay_light();
+        if let Some(home) = frame.tower(stage.width)
+            && light > 0.
+        {
+            snow.light_bay(rim, home, light, window);
+        }
+        snow.contact(pose.x, pose.target, sweep)
+    });
     let lift = pose.lift + ground * (1. - pose.flight);
     let mut ink = Ink {
         window,
@@ -211,4 +221,6 @@ pub(crate) fn paint(
     {
         effects::steam(&mut ink, target, frame.time, pose.attack);
     }
+    departure::flourish(&mut ink, frame);
+    departure::speech(frame, stage, pose.x, lift, rim, window, cx);
 }

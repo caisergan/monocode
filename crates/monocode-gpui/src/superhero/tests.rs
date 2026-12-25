@@ -147,7 +147,7 @@ fn every_power_sequence_paints_at_fractional_scale(cx: &mut gpui::TestAppContext
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             canvas(
                 |_, _, _| {},
-                |_, _, window, _| {
+                |_, _, window, cx| {
                     let stage = Stage {
                         width: 240.,
                         left: 0.,
@@ -157,9 +157,9 @@ fn every_power_sequence_paints_at_fractional_scale(cx: &mut gpui::TestAppContext
                     };
                     for (i, hero) in CAST.into_iter().enumerate() {
                         let mut patrol = Patrol::new(Filter::parse(hero.id), i, true, false);
-                        for dt in [3.7, 3.4] {
+                        for dt in [0.55, 3.15, 3.4] {
                             let frame = patrol.step(dt).unwrap();
-                            paint(frame, stage, point(px(0.), px(200.)), None, window);
+                            paint(frame, stage, point(px(0.), px(200.)), None, window, cx);
                         }
                     }
                 },
@@ -178,7 +178,22 @@ fn every_power_sequence_paints_at_fractional_scale(cx: &mut gpui::TestAppContext
             Gallery
         });
         visual.run_until_parked();
-        visual.update(|window, _| assert!(window.painted_quads().len() > 500));
+        visual.update(|window, _| {
+            let quads = window.painted_quads();
+            assert!(quads.len() > 500);
+            let cards: Vec<_> = quads
+                .iter()
+                .filter(|q| q.background.as_solid() == Some(gpui::rgb(0xfbfdff).into()))
+                .collect();
+            assert_eq!(cards.len(), CAST.len());
+            let scale = window.scale_factor();
+            for card in cards {
+                assert!(card.bounds.left().0 >= 8. * scale);
+                assert!(card.bounds.right().0 <= (240. - 8.) * scale);
+                assert!(card.bounds.top().0 >= (200. - 180. + 6.) * scale);
+                assert!(card.bounds.bottom().0 <= (200. - 36.) * scale);
+            }
+        });
     }
 }
 
@@ -293,4 +308,73 @@ fn mirrored_color_runs_share_snapped_edges(cx: &mut gpui::TestAppContext) {
         }
         assert_eq!(quads.len(), expected);
     });
+}
+
+#[test]
+fn greetings_rotate_per_appearance_independently_of_the_starting_seed() {
+    for hero in CAST {
+        assert!(hero.quotes.iter().all(|q| !q.trim().is_empty()));
+        assert_eq!(hero.quotes.into_iter().collect::<HashSet<_>>().len(), 3);
+    }
+    for (id, _) in choices() {
+        let filter = Filter::parse(id);
+        let mut patrol = Patrol::new(filter, 17, true, false);
+        for visit in 0..4 {
+            for _ in 0..filter.cycle_len() {
+                let frame = patrol.step(0.5).unwrap();
+                assert_eq!(frame.quote, frame.hero.quotes[visit % 3]);
+                if frame.hero.id == "cyclops" && visit == 0 {
+                    assert_eq!(frame.quote, "TO ME, MY X-MEN!");
+                }
+                assert!(patrol.step(choreography::END).is_none());
+            }
+        }
+    }
+    // Short non-snow runs exit early. Re-entering must still advance the line.
+    let filter = Filter::parse("cyclops");
+    let mut patrol = Patrol::new(filter, 11, true, false);
+    for quote in ["TO ME, MY X-MEN!", "OPTIC BLAST!", "HOLD THE LINE!"] {
+        patrol.configure(filter, true, false);
+        assert_eq!(patrol.step(0.5).unwrap().quote, quote);
+        patrol.configure(filter, false, false);
+        assert!(patrol.step(0.5).is_none());
+    }
+}
+
+#[test]
+fn winter_patrols_return_to_the_tower_on_either_departure_side() {
+    for hero in CAST {
+        for seed in [0, 2] {
+            for snow in [false, true] {
+                let mut patrol = Patrol::new(Filter::parse(hero.id), seed, true, snow);
+                let frame = patrol.step(0.1).unwrap();
+                for width in [240., 299., 300., 301., 680., 1800., 2400.] {
+                    let stage = Stage {
+                        width,
+                        left: 0.,
+                        right: width,
+                        height: 460.,
+                        obstacle: None,
+                    };
+                    let home = if snow && width >= 300. {
+                        66.
+                    } else if seed == 2 {
+                        width - 24.
+                    } else {
+                        24.
+                    };
+                    for t in [0., choreography::END] {
+                        let pose = frame.pose(stage, t);
+                        assert!((pose.x - home).abs() < 0.001, "{} at {width}", hero.id);
+                        assert_eq!(pose.lift, 0.);
+                    }
+                    for i in 0..=276 {
+                        let pose = frame.pose(stage, i as f32 / 30.);
+                        assert!((0. ..=width).contains(&pose.x));
+                        assert!((0. ..=stage.height).contains(&pose.lift));
+                    }
+                }
+            }
+        }
+    }
 }

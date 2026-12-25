@@ -4296,6 +4296,7 @@ mod composer_motion_tests {
         for (snow, reduced, enabled) in [(false, true, true), (true, false, false)] {
             window
                 .update(visual, |c, w, cx| {
+                    w.set_scale_factor(1.5);
                     c.busy = true;
                     c.summary.has_messages = true;
                     cx.set_reduce_motion(false);
@@ -4327,6 +4328,17 @@ mod composer_motion_tests {
             visual.simulate_visibility_change(gpui::WindowVisibility::Visible);
             visual.run_until_parked();
             visual.update(|_, cx| assert!(crate::pulse::leased(id, cx)));
+            // Click while the greeting is fully visible, after the overlay
+            // has resumed from a hidden window.
+            visual.executor().advance_clock(Duration::from_millis(600));
+            visual.run_until_parked();
+            visual.update(|w, _| {
+                assert!(
+                    w.painted_quads()
+                        .iter()
+                        .any(|q| q.background.as_solid() == Some(gpui::rgb(0xfbfdff).into()))
+                )
+            });
             let field = visual.debug_bounds("composer-text-field").unwrap();
             visual.simulate_click(field.center(), Default::default());
             window

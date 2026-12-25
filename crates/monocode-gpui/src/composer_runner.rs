@@ -122,13 +122,7 @@ impl Render for Runner {
                     return;
                 };
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    superhero::paint(
-                        frame,
-                        stage,
-                        rim.origin,
-                        snow.as_ref().map(|s| s.read(cx)),
-                        window,
-                    );
+                    superhero::paint(frame, stage, rim.origin, snow.as_ref(), window, cx);
                 });
             },
         )

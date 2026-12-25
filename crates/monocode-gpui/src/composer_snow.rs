@@ -1,7 +1,7 @@
 //! Winter snowfall, accumulating snowcap, crystalline corner rime, and
 //! send-to-shake snow physics around the composer.
 mod winter;
-pub(crate) use winter::Sweep;
+pub(crate) use winter::{Sweep, paint::tower_home};
 
 use crate::{popover::AnchorSlot, theme};
 use gpui::{

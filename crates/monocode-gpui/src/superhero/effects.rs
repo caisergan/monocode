@@ -11,7 +11,7 @@ fn beam(c: &mut Ink, a: Pt, b: Pt, color: u32, strength: f32) {
     }
 }
 
-fn arc(c: &mut Ink, a: Pt, b: Pt, t: f32, color: u32, strength: f32) {
+pub(super) fn arc(c: &mut Ink, a: Pt, b: Pt, t: f32, color: u32, strength: f32) {
     let path: [Pt; 17] = std::array::from_fn(|i| {
         let u = i as f32 / 16.;
         let jitter = (i as f32 * 37.7 + (t * 15.).floor() * 11.).sin() * 4. * u * (1. - u);
@@ -288,7 +288,7 @@ pub(super) fn behind(c: &mut Ink, frame: Frame, pose: Pose, target: Pt, (center,
     }
 }
 
-fn bat(c: &mut Ink, (x, y): Pt, angle: f32, scale: f32, alpha: f32) {
+pub(super) fn bat(c: &mut Ink, (x, y): Pt, angle: f32, scale: f32, alpha: f32) {
     let (sin, cos) = angle.sin_cos();
     let wings = [
         (-10., -3.),

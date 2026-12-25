@@ -1,11 +1,11 @@
 use super::{Filter, Hero, Power};
 use std::f32::consts::{PI, TAU};
 
-const LAUNCH: f32 = 1.6;
+pub(super) const LAUNCH: f32 = 2.35;
 const LAND: f32 = 5.8;
-const END: f32 = 9.2;
+pub(super) const END: f32 = 9.2;
 
-fn ease(x: f32) -> f32 {
+pub(super) fn ease(x: f32) -> f32 {
     let t = x.clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
@@ -33,6 +33,8 @@ pub(crate) struct Frame {
     pub(super) hero: Hero,
     pub(super) time: f32,
     pub(super) opacity: f32,
+    pub(super) quote: &'static str,
+    snow: bool,
     mirror: bool,
     previous: f32,
 }
@@ -55,13 +57,24 @@ impl Pose {
 }
 
 impl Frame {
+    pub(super) fn tower(self, width: f32) -> Option<f32> {
+        crate::composer_snow::tower_home(width).filter(|_| self.snow)
+    }
+
+    pub(super) fn bay_light(self) -> f32 {
+        let distance = self.time.min(END - self.time);
+        ease(1. - distance / 0.85)
+    }
+
     pub(super) fn pose(self, stage: Stage, time: f32) -> Pose {
         let w = stage.width;
         let p = self.hero.power;
         let u = ((time - LAUNCH) / (LAND - LAUNCH)).clamp(0., 1.);
-        let start = 24. + (w - 48.) * 0.2;
+        let tower = self.tower(w);
+        let home = tower.unwrap_or(24.);
+        let start = home + (w - home - 24.) * 0.2;
         let end = w - 24.;
-        let mut x = 24. + (start - 24.) * ease(time / LAUNCH);
+        let mut x = home + (start - home) * ease(time / LAUNCH);
         let mut lift = 0.;
         let mut dir = 1.;
         let ceiling = (stage.height - 54.).max(0.);
@@ -74,7 +87,7 @@ impl Frame {
                 Power::Grapple | Power::Lasso => v + (v * TAU).sin() * 0.06,
                 _ => ease(v),
             };
-            x = end - (end - 24.) * run;
+            x = end - (end - home) * run;
             dir = -1.;
             attack = ease(v * 12.) * ease((1. - v) * 9.);
         } else if time > LAUNCH {
@@ -129,7 +142,7 @@ impl Frame {
             x + reach * dir
         }
         .clamp(12., w - 12.);
-        if self.mirror {
+        if self.mirror && tower.is_none() {
             x = w - x;
             target = w - target;
             dir = -dir;
@@ -173,6 +186,7 @@ impl Frame {
 
 pub(crate) struct Patrol {
     filter: Filter,
+    seed: usize,
     ordinal: usize,
     time: f32,
     fade: f32,
@@ -185,7 +199,8 @@ impl Patrol {
     pub fn new(filter: Filter, seed: usize, busy: bool, snow: bool) -> Self {
         Self {
             filter,
-            ordinal: seed,
+            seed,
+            ordinal: 0,
             time: 0.,
             fade: 1.,
             busy,
@@ -198,9 +213,13 @@ impl Patrol {
         if (self.filter, self.busy, self.snow) == (filter, busy, snow) {
             return false;
         }
-        if filter != self.filter || (self.resting && (busy || snow)) {
-            *self = Self::new(filter, self.ordinal, busy, snow);
+        if filter != self.filter {
+            *self = Self::new(filter, self.seed, busy, snow);
         } else {
+            if self.resting && (busy || snow) {
+                self.resting = false;
+                self.time = 0.;
+            }
             self.busy = busy;
             self.snow = snow;
             if busy {
@@ -240,10 +259,17 @@ impl Patrol {
             self.resting = !self.busy && !self.snow;
             return None;
         }
+        let slot = self.seed.wrapping_add(self.ordinal);
+        let hero = self.filter.pick(slot);
+        // A full roster cycle is one visit per hero. A seeded starting
+        // position must never skip a hero's first line.
+        let visit = self.ordinal / self.filter.cycle_len();
         Some(Frame {
-            hero: self.filter.pick(self.ordinal),
+            hero,
+            quote: hero.quotes[visit % hero.quotes.len()],
+            snow: self.snow,
             // Both teams get a turn before switching departure sides.
-            mirror: self.ordinal % 4 >= 2,
+            mirror: slot % 4 >= 2,
             opacity: ease(self.time * 4.) * ease((END - self.time) * 4.) * self.fade,
             time: self.time,
             previous,
