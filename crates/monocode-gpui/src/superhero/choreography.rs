@@ -1,8 +1,8 @@
-use super::{Filter, Hero, Power};
+use super::{Filter, Hero, Power, thunder};
 use std::f32::consts::{PI, TAU};
 
 pub(super) const LAUNCH: f32 = 2.35;
-const LAND: f32 = 5.8;
+pub(super) const LAND: f32 = 5.8;
 pub(super) const END: f32 = 9.2;
 
 pub(super) fn ease(x: f32) -> f32 {
@@ -74,7 +74,13 @@ impl Frame {
         let home = tower.unwrap_or(24.);
         let start = home + (w - home - 24.) * 0.2;
         let end = w - 24.;
-        let mut x = home + (start - home) * ease(time / LAUNCH);
+        let mirror = self.mirror && tower.is_none();
+        let (start, end, brace) = if p == Power::Thunder {
+            thunder::pads(stage, home, start, mirror)
+        } else {
+            (start, end, LAUNCH)
+        };
+        let mut x = home + (start - home) * ease(time / brace);
         let mut lift = 0.;
         let mut dir = 1.;
         let ceiling = (stage.height - 54.).max(0.);
@@ -83,13 +89,20 @@ impl Frame {
         if time >= LAND {
             let v = ((time - LAND) / (END - LAND)).clamp(0., 1.);
             let run = match p {
+                Power::Thunder => {
+                    ease((time - LAND - thunder::HOLD) / (END - LAND - thunder::HOLD))
+                }
                 Power::Surge => ease((v - 0.22) * 1.85),
                 Power::Grapple | Power::Lasso => v + (v * TAU).sin() * 0.06,
                 _ => ease(v),
             };
             x = end - (end - home) * run;
             dir = -1.;
-            attack = ease(v * 12.) * ease((1. - v) * 9.);
+            attack = if p == Power::Thunder {
+                thunder::slam(time)
+            } else {
+                ease(v * 12.) * ease((1. - v) * 9.)
+            };
         } else if time > LAUNCH {
             // Launch, bank at the pane edge, then return to the rim.
             let left = stage.left + 32.;
@@ -101,7 +114,7 @@ impl Frame {
                 Power::Surge => (0.19, ease((u - 0.15) * 7.) * ease((0.8 - u) * 6.)),
                 Power::Flame => (0.42, arc * (0.78 + 0.2 * (TAU * u * 3.).sin())),
                 Power::Rift => (0.27, flight * (0.62 + 0.08 * (u * TAU * 2.).sin())),
-                Power::Thunder => (0.35, arc * (0.83 + 0.16 * wave)),
+                Power::Thunder => (0.33, thunder::altitude(u)),
                 Power::Magnet => (0.38, arc * (0.74 - 0.23 * wave)),
                 Power::Shockwave => (0.46, arc * (0.86 + 0.12 * (u * 3. * TAU).cos())),
                 Power::Grapple => (0.3, arc * (0.52 + 0.4 * wave.abs())),
@@ -111,7 +124,17 @@ impl Frame {
                 Power::Lasso => (0.33, arc * arc),
             };
             lift = ceiling * altitude;
-            let turn = if p == Power::Surge { 0.8 } else { 0.73 };
+            let turn = match p {
+                Power::Thunder => 0.58,
+                Power::Surge => 0.8,
+                _ => 0.73,
+            };
+            // Finish the horizontal lap before Thor starts his vertical dive.
+            let u = if p == Power::Thunder {
+                thunder::horizontal(u)
+            } else {
+                u
+            };
             let (a, b, t) = if u < bank {
                 (start, right, u / bank)
             } else if u < turn {
@@ -121,14 +144,13 @@ impl Frame {
                 (left, end, (u - turn) / (1. - turn))
             };
             x = a + (b - a) * ease(t);
-            if matches!(
-                p,
-                Power::Heat | Power::Rift | Power::Thunder | Power::Magnet | Power::Laser
-            ) {
+            if matches!(p, Power::Heat | Power::Rift | Power::Magnet | Power::Laser) {
                 attack = ease((u - 0.39) * 15.) * ease((0.72 - u) * 12.);
             }
         }
-        let mut target = if time < LAND {
+        let mut target = if p == Power::Thunder {
+            end
+        } else if time < LAND {
             20. + (w - 40.) * ease((u - 0.4) / 0.32)
         } else {
             let reach = match p {
@@ -142,7 +164,7 @@ impl Frame {
             x + reach * dir
         }
         .clamp(12., w - 12.);
-        if self.mirror && tower.is_none() {
+        if mirror {
             x = w - x;
             target = w - target;
             dir = -dir;

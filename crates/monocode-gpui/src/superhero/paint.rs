@@ -2,7 +2,7 @@
 //! forward, positive y points down and the origin rests on the snow.
 use super::{
     Power,
-    choreography::{Frame, Stage},
+    choreography::{Frame, Pose, Stage},
     departure, effects, sprite,
 };
 use crate::composer_snow::{ComposerSnow, Sweep};
@@ -99,30 +99,43 @@ impl Ink<'_> {
     }
 }
 
-impl Power {
-    pub(super) fn sweep(self, from: f32, to: f32, dir: f32) -> Sweep {
-        // Impact radius, residual snow depth and signed powder speed.
-        let (radius, remaining, spray) = match self {
-            Self::Heat => (12., 0., 0.),
-            Self::Surge => (9., 0.6, -155.),
-            Self::Flame => (17., 0.2, 0.),
-            Self::Rift => (15., 0., -50.),
-            Self::Thunder => (19., 0.1, 100.),
-            Self::Magnet => (13., 1., -80.),
-            Self::Shockwave => (21., 1.4, 120.),
-            Self::Grapple => (8., 0.7, -105.),
-            Self::Laser => (23., 1., 70.),
-            Self::Tide => (18., 0.3, 145.),
-            Self::Prism => (12., 0.4, 85.),
-            Self::Lasso => (10., 0.8, -120.),
+impl Frame {
+    pub(super) fn sweeps(self, stage: Stage, pose: Pose) -> impl Iterator<Item = Sweep> {
+        let active = self.advanced() && pose.attack > 0.1 && (pose.jump < 1. || pose.flight > 0.);
+        let sweeps = if active {
+            self.power_sweeps(stage, pose)
+        } else {
+            [None; 2]
         };
-        Sweep {
-            from,
-            to,
-            radius,
-            remaining,
-            spray: spray * dir,
-        }
+        sweeps.into_iter().flatten()
+    }
+
+    fn power_sweeps(self, stage: Stage, pose: Pose) -> [Option<Sweep>; 2] {
+        // Impact radius, residual snow depth and signed powder speed.
+        let (radius, remaining, spray) = match self.hero.power {
+            Power::Heat => (12., 0., 0.),
+            Power::Surge => (9., 0.6, -155.),
+            Power::Flame => (17., 0.2, 0.),
+            Power::Rift => (15., 0., -50.),
+            Power::Thunder => return super::thunder::sweeps(self.time, pose.target, stage.width),
+            Power::Magnet => (13., 1., -80.),
+            Power::Shockwave => (21., 1.4, 120.),
+            Power::Grapple => (8., 0.7, -105.),
+            Power::Laser => (23., 1., 70.),
+            Power::Tide => (18., 0.3, 145.),
+            Power::Prism => (12., 0.4, 85.),
+            Power::Lasso => (10., 0.8, -120.),
+        };
+        [
+            Some(Sweep {
+                from: self.sweep_start(stage),
+                to: pose.target,
+                radius,
+                remaining,
+                spray: spray * pose.dir,
+            }),
+            None,
+        ]
     }
 }
 
@@ -139,11 +152,6 @@ pub(crate) fn paint(
     }
     let pose = frame.pose(stage, frame.time);
     let hero = frame.hero;
-    let sweep = (frame.advanced() && pose.attack > 0.1 && (pose.jump < 1. || pose.flight > 0.))
-        .then(|| {
-            hero.power
-                .sweep(frame.sweep_start(stage), pose.target, pose.dir)
-        });
     let (ground, depth) = snow.map_or((0., 0.), |entity| {
         let snow = entity.read(cx);
         let light = frame.bay_light();
@@ -152,7 +160,7 @@ pub(crate) fn paint(
         {
             snow.light_bay(rim, home, light, window);
         }
-        snow.contact(pose.x, pose.target, sweep)
+        snow.contact(pose.x, pose.target, frame.sweeps(stage, pose))
     });
     let lift = pose.lift + ground * (1. - pose.flight);
     let mut ink = Ink {
@@ -211,7 +219,7 @@ pub(crate) fn paint(
         ((stage.left + stage.right) * 0.5 - pose.x) * pose.dir,
         lift - stage.height,
     );
-    effects::behind(&mut ink, frame, pose, target, anchor);
+    effects::behind(&mut ink, frame, pose, target, anchor, stage);
     sprite::body(&mut ink, hero, pose, frame.time);
     effects::foreground(&mut ink, frame, pose, target);
     if snow.is_some()

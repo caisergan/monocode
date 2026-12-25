@@ -6,6 +6,7 @@ mod effects;
 mod paint;
 mod roster;
 mod sprite;
+mod thunder;
 
 pub(crate) use choreography::{Obstacle, Patrol, Stage};
 pub(crate) use paint::{Ink, paint};

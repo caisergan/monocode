@@ -378,3 +378,158 @@ fn winter_patrols_return_to_the_tower_on_either_departure_side() {
         }
     }
 }
+
+#[test]
+fn thor_braces_stores_the_charge_then_dives_and_strikes_once() {
+    use choreography::{LAND, LAUNCH};
+    let sprite = artwork::sprite_for("thor");
+    for width in [240., 300., 680., 1800., 2400.] {
+        let stage = Stage {
+            width,
+            left: 0.,
+            right: width,
+            height: 480.,
+            obstacle: None,
+        };
+        for (seed, snow) in [(0, true), (2, false)] {
+            let mut patrol = Patrol::new(Filter::parse("thor"), seed, true, snow);
+            let frame = patrol.step(1.05).unwrap();
+            let at = |t| frame.pose(stage, t);
+            let start = at(1.05);
+            assert_eq!(thunder::charge(1.05), 0.);
+            assert_eq!(thunder::charge(LAUNCH), 1.);
+            for t in [1.55, 1.9, LAUNCH] {
+                let pose = at(t);
+                assert_eq!(pose.x, start.x);
+                assert_eq!((pose.lift, pose.attack), (0., 0.));
+                assert!(thunder::charge(t) > 0.2);
+                assert_eq!(sprite::rows(sprite, Power::Thunder, pose, t), &sprite.fly);
+            }
+            let flight = |u| LAUNCH + u * (LAND - LAUNCH);
+            assert!(at(flight(0.1)).lift > 300.);
+            let impact = at(LAND);
+            let mut height = stage.height;
+            for i in 1..100 {
+                let t = flight(i as f32 / 100.);
+                let pose = at(t);
+                assert_eq!(pose.attack, 0.);
+                assert_eq!(thunder::charge(t), 1.);
+                assert_eq!(sprite::rows(sprite, Power::Thunder, pose, t), &sprite.fly);
+                if i >= 80 {
+                    assert!((pose.x - impact.x).abs() < 0.001);
+                    assert!(pose.lift < height);
+                    height = pose.lift;
+                }
+            }
+            assert_eq!((impact.lift, impact.attack), (0., 1.));
+            assert_eq!(impact.target, impact.x);
+            assert_eq!(at(LAND + 0.44).x, impact.x);
+            assert!(at(LAND + 0.8).x != impact.x);
+            assert_eq!(at(LAND + 0.8).target, impact.x);
+            assert!(at(LAND + 0.1).attack > 0.95);
+            assert!(at(LAND + 0.8).attack < 0.5);
+            assert_eq!(at(LAND + 1.36).attack, 0.);
+        }
+    }
+}
+
+#[test]
+fn thor_blast_clears_both_sides_and_only_during_the_impact_window() {
+    use choreography::LAND;
+    for width in [240., 300., 680., 1800., 2400.] {
+        let stage = Stage {
+            width,
+            left: 0.,
+            right: width,
+            height: 480.,
+            obstacle: None,
+        };
+        let mut patrol = Patrol::new(Filter::parse("thor"), 0, true, true);
+        let mut sweeps = Vec::new();
+        let mut center = None;
+        for _ in 1..=225 {
+            let frame = patrol.step(1. / 30.).unwrap();
+            let pose = frame.pose(stage, frame.time);
+            let mut pass = frame.sweeps(stage, pose);
+            if (LAND..LAND + 0.55).contains(&frame.time) {
+                let x = *center.get_or_insert(pose.x);
+                for side in [-1., 1.] {
+                    let sweep = pass.next().unwrap();
+                    assert_eq!(sweep.from, x);
+                    assert!((0. ..=width).contains(&sweep.to));
+                    assert!((sweep.to - x) * side > 0.);
+                    assert!(sweep.spray * side > 0.);
+                    sweeps.push(sweep);
+                }
+                let duplicate = patrol.step(0.).unwrap();
+                assert!(duplicate.sweeps(stage, pose).next().is_none());
+            }
+            assert!(pass.next().is_none());
+        }
+        crate::composer_snow::ComposerSnow::assert_radial_clearance(
+            width,
+            center.unwrap(),
+            sweeps.into_iter(),
+        );
+    }
+}
+
+#[gpui::test]
+fn thor_paints_charge_dive_and_slam_at_fractional_scale(cx: &mut gpui::TestAppContext) {
+    use choreography::{LAND, LAUNCH};
+    use gpui::{Context, Render, Window, canvas, point, prelude::*, px};
+    struct Sequence;
+    impl Render for Sequence {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            canvas(
+                |_, _, _| {},
+                |_, _, window, cx| {
+                    let stage = Stage {
+                        width: 240.,
+                        left: 0.,
+                        right: 240.,
+                        height: 180.,
+                        obstacle: None,
+                    };
+                    for (i, t) in [1.9, LAUNCH, 3.7, LAND - 0.1, LAND, LAND + 0.3, LAND + 0.85]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut patrol = Patrol::new(Filter::parse("thor"), i, true, false);
+                        let frame = patrol.step(t).unwrap();
+                        let rim = point(px(240. * (i % 3) as f32), px(200. * (1 + i / 3) as f32));
+                        paint(frame, stage, rim, None, window, cx);
+                    }
+                },
+            )
+            .size_full()
+        }
+    }
+    for theme in ["light", "dark"] {
+        crate::theme::configure(
+            &crate::settings::Preferences {
+                theme: theme.into(),
+                ..Default::default()
+            },
+            false,
+        );
+        let (_, visual) = cx.add_window_view(|window, _| {
+            window.set_scale_factor(1.5);
+            Sequence
+        });
+        visual.run_until_parked();
+        visual.update(|window, _| {
+            let quads = window.painted_quads();
+            let scale = window.scale_factor();
+            // The charged flight frame has cyan eyes. At touchdown the steel
+            // hammer's white rim must instead be at the base of the sprite.
+            assert!(quads.iter().any(|q| q.background.as_solid()
+                == Some(gpui::rgb(0x67e8f9).into())
+                && q.bounds.left().0 < 240. * scale));
+            assert!(quads.iter().any(|q| q.background.as_solid()
+                == Some(gpui::rgb(paint::WHITE).into())
+                && (q.bounds.top().0 - 394. * scale).abs() < 1.
+                && (q.bounds.size.width.0 - 10. * scale).abs() < 1.));
+        });
+    }
+}

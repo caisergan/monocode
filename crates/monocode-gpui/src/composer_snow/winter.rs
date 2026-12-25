@@ -15,13 +15,46 @@ pub(crate) struct Sweep {
 }
 
 impl ComposerSnow {
-    pub(crate) fn contact(&self, x: f32, target: f32, sweep: Option<Sweep>) -> (f32, f32) {
+    #[cfg(test)]
+    pub(crate) fn assert_radial_clearance(
+        width: f32,
+        center: f32,
+        sweeps: impl Iterator<Item = Sweep>,
+    ) {
+        let mut sim = SnowSimulation::new(5, 12.);
+        sim.ensure_width(width);
+        sim.drift.clone_from(&sim.cap);
+        for sweep in sweeps {
+            sim.clear_path(sweep);
+            assert!(
+                sim.drift
+                    .iter()
+                    .zip(&sim.cap)
+                    .all(|(h, cap)| *h >= 0. && h <= cap)
+            );
+        }
+        for side in [-1., 1.] {
+            assert_eq!(sim.drift_at(center + side * 48.), 0.);
+            assert!(
+                sim.chunks
+                    .iter()
+                    .any(|chunk| chunk.vx * side > 0. && chunk.vy < 0.)
+            );
+        }
+    }
+
+    pub(crate) fn contact(
+        &self,
+        x: f32,
+        target: f32,
+        sweeps: impl Iterator<Item = Sweep>,
+    ) -> (f32, f32) {
         let Ok(mut engine) = self.engine.lock() else {
             return (0., 0.);
         };
         let sim = &mut engine.sim;
         let depth = sim.drift_at(target);
-        if let Some(sweep) = sweep {
+        for sweep in sweeps {
             sim.clear_path(sweep);
         }
         (sim.drift_at(x), depth)

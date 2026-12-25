@@ -1,6 +1,6 @@
 use super::{
     Power,
-    choreography::{Frame, Pose},
+    choreography::{Frame, Pose, Stage},
     paint::{INK, Ink, Pt, WHITE},
 };
 use std::f32::consts::TAU;
@@ -39,7 +39,14 @@ pub(super) fn steam(c: &mut Ink, (x, y): Pt, t: f32, alpha: f32) {
     }
 }
 
-pub(super) fn behind(c: &mut Ink, frame: Frame, pose: Pose, target: Pt, (center, top): Pt) {
+pub(super) fn behind(
+    c: &mut Ink,
+    frame: Frame,
+    pose: Pose,
+    target: Pt,
+    (center, top): Pt,
+    stage: Stage,
+) {
     let h = frame.hero;
     let t = frame.time;
     let air = pose.flight;
@@ -113,42 +120,7 @@ pub(super) fn behind(c: &mut Ink, frame: Frame, pose: Pose, target: Pt, (center,
                 arc(c, center, target, t, h.primary, hit);
             }
         }
-        Power::Thunder => {
-            if hit > 0. {
-                let flash = hit * (0.55 + 0.45 * (t * 10.).sin());
-                for (i, color) in [0xf46771, 0xffaa5e, 0xffec76, 0x6bffab, 0x63d5ff, 0x876cff]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let d = (i as f32 - 2.5) * 2.;
-                    c.line(&[(x + d, top), (x + d, y)], 2., color, flash * 0.32);
-                }
-                arc(c, (x, top), target, t, glow, flash);
-                arc(
-                    c,
-                    (x, top * 0.5),
-                    (x + 22., y - 14.),
-                    t + 3.,
-                    glow,
-                    flash * 0.55,
-                );
-                c.glow(target, 32., glow, flash);
-            }
-            if air > 0. {
-                // Crackles orbit the hammer already drawn in the flight frame.
-                let hammer = (11., -32.);
-                let a = t * 11.;
-                c.glow(hammer, 15., glow, air);
-                arc(
-                    c,
-                    hammer,
-                    (hammer.0 + 13. * a.cos(), hammer.1 + 9. * a.sin()),
-                    t,
-                    glow,
-                    air,
-                );
-            }
-        }
+        Power::Thunder => super::thunder::behind(c, frame.time, pose, stage, top),
         Power::Magnet => {
             for i in 0..7 {
                 let a = t * 3. + i as f32 * TAU / 7.;
@@ -351,6 +323,9 @@ pub(super) fn foreground(c: &mut Ink, frame: Frame, pose: Pose, target: Pt) {
     let hit = pose.attack;
     let (x, y) = target;
     let glow = h.glow;
+    if h.power == Power::Thunder {
+        return super::thunder::foreground(c, t);
+    }
     if hit <= 0. {
         return;
     }

@@ -10,7 +10,15 @@ use super::{
 const UNIT: f32 = 1.5;
 const SIDE: f32 = GRID as f32 * UNIT;
 
-fn rows(sprite: &HeroSprite, power: Power, pose: Pose, t: f32) -> &[&'static str; GRID] {
+pub(super) fn rows(sprite: &HeroSprite, power: Power, pose: Pose, t: f32) -> &[&'static str; GRID] {
+    if power == Power::Thunder {
+        if super::thunder::charge(t) > 0.2 {
+            return &sprite.fly;
+        }
+        if super::thunder::planted(t) {
+            return &sprite.run_a;
+        }
+    }
     if pose.airborne() || (power == Power::Laser && pose.attack > 0.25) {
         return &sprite.fly;
     }
@@ -36,7 +44,14 @@ pub(super) fn body(c: &mut Ink, hero: Hero, pose: Pose, t: f32) {
     } else {
         GRID
     };
+    let planted = hero.power == Power::Thunder && super::thunder::planted(t);
     for (y, row) in rows(sprite, hero.power, pose, t).iter().enumerate() {
+        // Detach the carried hammer while the planted one is at his feet.
+        let columns = if planted && (7..=14).contains(&y) {
+            16
+        } else {
+            columns
+        };
         let mut x = -SIDE / 2.;
         for run in row.as_bytes()[..columns].chunk_by(|a, b| a == b) {
             let width = run.len() as f32 * UNIT;
