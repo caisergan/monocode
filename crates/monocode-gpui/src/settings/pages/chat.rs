@@ -182,7 +182,10 @@ impl SettingsView {
                 Some("composer-mascot"),
                 true,
                 "Composer mascot",
-                Some("Show the project mascot during runs. With snow on, it also visits occasionally while idle.".into()),
+                Some(
+                    "Show animated superhero mascots during runs and occasionally while snow falls."
+                        .into(),
+                ),
                 vec![self.toggle(
                     "composer-mascot",
                     "Composer mascot",
@@ -191,6 +194,25 @@ impl SettingsView {
                     cx,
                     |this, on, cx| this.update(cx, |p| p.composer_mascot = on),
                 )],
+            ),
+            self.row(
+                Some("composer-hero"),
+                false,
+                "Superhero roster",
+                Some("Rotate through Avengers: Doomsday & Justice League, choose one team, or pin a hero.".into()),
+                vec![
+                    self.select(
+                        "composer-hero",
+                        "Superhero roster",
+                        crate::superhero::Filter::parse(&p.composer_hero).id(),
+                        crate::superhero::choices()
+                            .map(|(id, label)| (id.into(), label.into(), None))
+                            .collect(),
+                        Some(168.),
+                        cx,
+                        |this, value, cx| this.update(cx, |p| p.composer_hero = value),
+                    ),
+                ],
             ),
             self.row(
                 Some("empty-session"),

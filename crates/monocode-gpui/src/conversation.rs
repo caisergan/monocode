@@ -3109,35 +3109,43 @@ impl Conversation {
     }
     // Composer.tsx in the inset layout: a frosted, rounded box holding the
     // field and its toolbar, with the workspace bar sitting under it.
-    fn composer_mascot(&self, cx: &Context<Self>) -> Option<(usize, u32)> {
-        // A Mono already signs its turns with its own mascot.
+    fn composer_mascot(&self, cx: &Context<Self>) -> Option<crate::superhero::Filter> {
+        let prefs = cx.try_global::<crate::settings::Preferences>();
         if self.settings.mono.is_some()
-            || cx
-                .try_global::<crate::settings::Preferences>()
-                .is_some_and(|p| !p.composer_mascot)
+            || cx.reduce_motion()
+            || prefs.is_some_and(|p| !p.composer_mascot)
         {
             return None;
         }
-        let project = &self.summary.cwd;
-        Some((
-            self.project_appearance.mascot(project),
-            self.project_appearance.color(project),
+        Some(crate::superhero::Filter::parse(
+            prefs.map_or("all", |p| &p.composer_hero),
         ))
     }
 
-    fn composer_runner(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<Entity<crate::composer_runner::Runner>> {
-        let (index, color) = self.composer_mascot(cx)?;
-        if self.busy && self.runner.is_none() {
+    fn composer_runner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(filter) = self.composer_mascot(cx) else {
+            self.runner = None;
+            return None;
+        };
+        if self.runner.is_none() && (self.busy || self.snow.is_some()) {
+            // Share the box probe used for the side conversation's home.
+            // The outer composer anchor also includes shelves and notices.
+            let rim = self.btw_home.0.clone();
             let transcript = self.transcript.clone();
-            self.runner = Some(cx.new(|cx| crate::composer_runner::Runner::new(transcript, cx)));
+            let seed = self.summary.id as usize;
+            self.runner = Some(
+                cx.new(|_| crate::composer_runner::Runner::new(rim, transcript, filter, seed)),
+            );
         }
         let runner = self.runner.clone()?;
-        let name = monocode_core::project_appearance::MASCOTS[index];
-        runner.update(cx, |r, cx| r.configure(self.busy, name, color, cx));
-        Some(runner)
+        runner.update(cx, |r, cx| {
+            r.configure(self.busy, filter, self.snow.clone(), cx)
+        });
+        Some(
+            runner
+                .cached(StyleRefinement::default().absolute().inset_0())
+                .into_any_element(),
+        )
     }
     fn composer_snow(
         &mut self,
@@ -3153,12 +3161,14 @@ impl Conversation {
             return None;
         }
         let has_backdrop = !self.summary.has_messages && self.settings.mono.is_none();
-        let mascot = self.composer_mascot(cx);
+        let animate = cx
+            .try_global::<crate::settings::Preferences>()
+            .is_none_or(|p| p.composer_mascot);
         let snow = self.snow.get_or_insert_with(|| {
             let seed = (self.summary.id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2026_1225;
             cx.new(|cx| crate::composer_snow::ComposerSnow::new(seed, cx))
         });
-        snow.update(cx, |snow, _| snow.configure(has_backdrop, mascot, self.busy));
+        snow.update(cx, |snow, cx| snow.configure(has_backdrop, animate, cx));
         Some(snow.clone())
     }
     fn shake_snow(&mut self, cx: &mut Context<Self>) {
@@ -3240,14 +3250,11 @@ impl Conversation {
         self.input
             .update(cx, |input, cx| input.selected_command(command, cx));
         let snow = self.composer_snow(cx);
-        // Winter owns the project sprite while snow is enabled.
-        let runner = if snow.is_some() {
-            self.runner = None;
-            None
-        } else {
-            self.composer_runner(cx)
-        };
-        let snow_clearance = if cx.reduce_motion() {
+        let snow_clearance = if cx.reduce_motion()
+            || cx
+                .try_global::<crate::settings::Preferences>()
+                .is_some_and(|p| !p.composer_mascot)
+        {
             crate::composer_snow::STILL_HEIGHT
         } else {
             crate::composer_snow::SCENE_HEIGHT
@@ -3566,9 +3573,6 @@ impl Conversation {
                     }))
                     .children(hide_snow),
             )
-            .children(runner.map(|runner| {
-                runner.cached(crate::composer_runner::Runner::placement())
-            }))
             .children(self.remote_notice(cx))
             .child(self.workspace_bar(cx))
             .into_any_element()
@@ -4106,6 +4110,7 @@ impl Conversation {
                         d.child(div().flex_grow(1.).flex_shrink(1.).flex_basis(px(18.)))
                     }),
             )
+            .children(self.composer_runner(cx))
             .into_any()
     }
 }
@@ -4257,7 +4262,7 @@ mod composer_motion_tests {
         from
     }
     #[gpui::test]
-    fn winter_replaces_the_runner_and_respects_project_preferences(cx: &mut TestAppContext) {
+    fn one_hero_overlay_serves_both_modes_and_respects_preferences(cx: &mut TestAppContext) {
         let window = window(cx, 900.);
         window
             .update(cx, |c, w, cx| {
@@ -4271,12 +4276,97 @@ mod composer_motion_tests {
                         ..Default::default()
                     });
                     let _ = c.composer(w, cx);
+                    assert_eq!(c.composer_runner(cx).is_some(), mascot);
                     assert_eq!(c.snow.is_some(), snow);
-                    assert_eq!(c.runner.is_some(), !snow && mascot);
-                    assert_eq!(c.composer_mascot(cx), mascot.then_some((3, 0x39c363)));
+                    assert_eq!(c.runner.is_some(), mascot);
+                    assert_eq!(
+                        c.composer_mascot(cx).map(|f| f.id()),
+                        mascot.then_some("all")
+                    );
+                    assert_eq!(c.project_appearance.mascot(&c.summary.cwd), 3);
                 }
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn effects_pass_clicks_through_and_release_their_clock(cx: &mut TestAppContext) {
+        let window = window(cx, 900.);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        for (snow, reduced, enabled) in [(false, true, true), (true, false, false)] {
+            window
+                .update(visual, |c, w, cx| {
+                    w.set_scale_factor(1.5);
+                    c.busy = true;
+                    c.summary.has_messages = true;
+                    cx.set_reduce_motion(false);
+                    cx.set_global(crate::settings::Preferences {
+                        composer_snow: snow,
+                        composer_hero: "aquaman".into(),
+                        ..Default::default()
+                    });
+                    w.blur(cx);
+                    cx.notify();
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            let id = window
+                .update(visual, |c, w, cx| {
+                    let id = c.runner.as_ref().unwrap().entity_id();
+                    assert!(crate::pulse::leased(id, cx));
+                    assert!(!c.input.focus_handle(cx).is_focused(w));
+                    assert_eq!(c.composer_mascot(cx).unwrap().id(), "aquaman");
+                    id
+                })
+                .unwrap();
+            visual.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+            visual.run_until_parked();
+            visual.executor().advance_clock(Duration::from_secs(1));
+            visual.run_until_parked();
+            visual.update(|_, cx| assert!(!crate::pulse::leased(id, cx)));
+            visual.simulate_visibility_change(gpui::WindowVisibility::Visible);
+            visual.run_until_parked();
+            visual.update(|_, cx| assert!(crate::pulse::leased(id, cx)));
+            // Click while the greeting is fully visible, after the overlay
+            // has resumed from a hidden window.
+            visual.executor().advance_clock(Duration::from_millis(600));
+            visual.run_until_parked();
+            visual.update(|w, _| {
+                assert!(
+                    w.painted_quads()
+                        .iter()
+                        .any(|q| q.background.as_solid() == Some(gpui::rgb(0xfbfdff).into()))
+                )
+            });
+            let field = visual.debug_bounds("composer-text-field").unwrap();
+            visual.simulate_click(field.center(), Default::default());
+            window
+                .update(visual, |c, w, cx| {
+                    assert!(c.input.focus_handle(cx).is_focused(w));
+                    cx.set_reduce_motion(reduced);
+                    cx.set_global(crate::settings::Preferences {
+                        composer_snow: snow,
+                        composer_mascot: enabled,
+                        ..Default::default()
+                    });
+                    cx.notify();
+                })
+                .unwrap();
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            visual.executor().advance_clock(Duration::from_secs(1));
+            visual.run_until_parked();
+            window
+                .update(visual, |c, _, cx| {
+                    assert!(c.runner.is_none());
+                    assert!(!crate::pulse::leased(id, cx));
+                    if let Some(snow) = &c.snow {
+                        assert!(!crate::pulse::leased(snow.entity_id(), cx));
+                    }
+                })
+                .unwrap();
+        }
     }
 
     #[gpui::test]
@@ -4644,6 +4734,7 @@ impl Render for Conversation {
                             }),
                     ),
             )
+            .children(self.composer_runner(cx))
             .children(self.subagent_sheet(window, cx))
             .children(self.swarm_sheet(window, cx))
             .when_some(self.btw.as_ref(), |d, sheet| d.child(sheet.clone()))
