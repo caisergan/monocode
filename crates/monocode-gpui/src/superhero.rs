@@ -1,0 +1,15 @@
+//! The composer cast is independent of project, Mono and subagent artwork.
+mod artwork;
+mod choreography;
+mod effects;
+mod paint;
+mod roster;
+mod sprite;
+
+pub(crate) use choreography::{Obstacle, Patrol, Stage};
+pub(crate) use paint::paint;
+pub(crate) use roster::{Filter, choices};
+use roster::{Hero, Power};
+
+#[cfg(test)]
+mod tests;

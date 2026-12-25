@@ -1,6 +1,7 @@
 //! Winter snowfall, accumulating snowcap, crystalline corner rime, and
 //! send-to-shake snow physics around the composer.
 mod winter;
+pub(crate) use winter::Sweep;
 
 use crate::{popover::AnchorSlot, theme};
 use gpui::{
@@ -14,8 +15,7 @@ use std::{
     time::Instant,
 };
 
-/// Reserve the tallest pose (16px drift + 20px sprite + 17px ski hop)
-/// even while the mascot is home, so buttons never jump between chores.
+/// Reserve the drift and power effects even between patrols.
 pub(crate) const SCENE_HEIGHT: f32 = 56.;
 pub(crate) const STILL_HEIGHT: f32 = 16.;
 const SKY_HEIGHT: f32 = 148.;
@@ -328,7 +328,13 @@ impl SnowSimulation {
             self.drift
                 .iter()
                 .zip(self.cap.iter())
-                .map(|(&h, &c)| if c > 0.01 { (h / c).clamp(0.0, 1.0) } else { 0.0 })
+                .map(|(&h, &c)| {
+                    if c > 0.01 {
+                        (h / c).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
                 .collect()
         } else {
             Vec::new()
@@ -369,8 +375,7 @@ impl SnowSimulation {
 
         // Deterministic lobes and sparse ice fringe for this simulation.
         let mut geom_rng = Rng::new(
-            (self.noise_seed.to_bits() as u64)
-                .wrapping_mul(0x517c_c1b7_2722_0a95)
+            (self.noise_seed.to_bits() as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
                 ^ 0xa076_1d64_78bd_642f,
         );
         let lobe_count = ((width / 48.0).round() as usize).clamp(4, 24);
@@ -441,8 +446,8 @@ impl SnowSimulation {
             let q = (x_rel - center) / (lobe.width * 0.5);
             if q > -1.0 && q < 1.0 {
                 let local_cap = self.cap_at(center);
-                let deep = ((self.drift_at(center) / (local_cap + 0.01) - 0.45) / 0.45)
-                    .clamp(0.0, 1.0);
+                let deep =
+                    ((self.drift_at(center) / (local_cap + 0.01) - 0.45) / 0.45).clamp(0.0, 1.0);
                 if deep > 0.0 {
                     depth = depth.max(lobe.depth * (1.0 - q * q).max(0.0).sqrt() * deep);
                 }
@@ -574,8 +579,8 @@ impl SnowSimulation {
             let x_rel = x_sky - sky.comp_left;
 
             if layer == FlakeLayer::Mid && over_composer {
-                let surface_y = corner_base_y(x_rel, self.cap_width, self.radius)
-                    - self.drift_at(x_rel);
+                let surface_y =
+                    corner_base_y(x_rel, self.cap_width, self.radius) - self.drift_at(x_rel);
                 if y_rel >= surface_y {
                     landings.push((x_rel, radius * 0.30));
                     self.flakes[i] = self.spawn_flake(FlakeLayer::Mid, sky, false);
@@ -695,8 +700,8 @@ impl SnowSimulation {
                 }
                 let x = (i as f32 * bin_w + (self.rng.next_f32() - 0.5) * bin_w)
                     .clamp(0.0, self.cap_width);
-                let y = corner_base_y(x, self.cap_width, self.radius)
-                    - self.rng.next_f32() * removed;
+                let y =
+                    corner_base_y(x, self.cap_width, self.radius) - self.rng.next_f32() * removed;
                 self.chunks.push(Chunk {
                     x,
                     y,
@@ -713,7 +718,7 @@ impl SnowSimulation {
 /// Shared state driven at 30fps by whichever winter layer renders first on a
 /// pulse tick, keeping the backdrop snowfall, snowcap, and inner frost in lockstep.
 struct SnowEngine {
-    winter: winter::Winter,
+    animate: bool,
     sim: SnowSimulation,
     settled: SnowSimulation,
     started: Instant,
@@ -728,7 +733,7 @@ struct SnowEngine {
 impl SnowEngine {
     fn new(seed: u64) -> Self {
         Self {
-            winter: winter::Winter::new(seed),
+            animate: true,
             sim: SnowSimulation::new(seed, COMPOSER_RADIUS),
             settled: SnowSimulation::settled(seed ^ 0x517c_c1b7_2722_0a95, COMPOSER_RADIUS),
             started: Instant::now(),
@@ -780,7 +785,6 @@ impl SnowEngine {
                 for _ in 0..steps {
                     let dt = (TICK_MS / 1000.) as f32;
                     self.sim.step(dt, sky);
-                    self.winter.step(dt, &mut self.sim);
                 }
                 self.stepped = Some(tick);
             }
@@ -797,6 +801,7 @@ pub(crate) struct ComposerSnow {
     anchor: AnchorSlot,
     frost: Entity<ComposerFrost>,
     backdrop: Entity<SnowBackdrop>,
+    visibility: Option<gpui::Subscription>,
 }
 
 impl ComposerSnow {
@@ -817,6 +822,7 @@ impl ComposerSnow {
             anchor: AnchorSlot::default(),
             frost,
             backdrop,
+            visibility: None,
         }
     }
 
@@ -828,26 +834,33 @@ impl ComposerSnow {
         self.backdrop.clone()
     }
 
-    pub(crate) fn configure(
-        &mut self,
-        has_backdrop: bool,
-        mascot: Option<(usize, u32)>,
-        busy: bool,
-    ) {
-        if let Ok(mut engine) = self.engine.lock() {
-            engine.winter.configure(mascot, busy);
-            engine.has_backdrop = has_backdrop;
-            if !has_backdrop {
-                engine.backdrop_bounds = None;
-            }
+    pub(crate) fn configure(&mut self, has_backdrop: bool, animate: bool, cx: &mut Context<Self>) {
+        let Ok(mut engine) = self.engine.lock() else {
+            return;
+        };
+        if (engine.has_backdrop, engine.animate) == (has_backdrop, animate) {
+            return;
         }
+        engine.animate = animate;
+        engine.has_backdrop = has_backdrop;
+        if !has_backdrop {
+            engine.backdrop_bounds = None;
+        }
+        drop(engine);
+        self.notify_layers(cx);
+    }
+
+    fn notify_layers(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        self.frost.update(cx, |_, cx| cx.notify());
+        self.backdrop.update(cx, |_, cx| cx.notify());
     }
 
     /// Knocks snow off the composer's top edge when the user sends a message.
     pub(crate) fn shake(&mut self, cx: &mut Context<Self>) {
-        let reduced = cx.reduce_motion();
         if let Ok(mut engine) = self.engine.lock() {
-            engine.sim.shake(!reduced);
+            let animate = !cx.reduce_motion() && engine.animate;
+            engine.sim.shake(animate);
         }
         cx.notify_paint();
         self.frost.update(cx, |_, cx| cx.notify_paint());
@@ -890,7 +903,10 @@ impl ComposerSnow {
 
 impl Render for ComposerSnow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reduced = cx.reduce_motion();
+        self.visibility.get_or_insert_with(|| {
+            cx.observe_window_visibility(window, |this, _, _, cx| this.notify_layers(cx))
+        });
+        let reduced = cx.reduce_motion() || !self.engine.lock().is_ok_and(|e| e.animate);
         let visible = window.is_visible();
         if let Some(overlay_bounds) = self.anchor.get()
             && overlay_bounds.size.width.as_f32() > 40. + 2. * SIDE_SLACK
@@ -899,7 +915,7 @@ impl Render for ComposerSnow {
             engine.composer_bounds = Some(Self::composer_bounds(overlay_bounds));
         }
 
-        if !reduced {
+        if !reduced && visible {
             crate::pulse::request(crate::pulse::Rate::Smooth, window, cx);
         }
         if let Ok(mut engine) = self.engine.lock() {
@@ -921,26 +937,23 @@ impl Render for ComposerSnow {
                     let comp_bounds = Self::composer_bounds(bounds);
                     engine.composer_bounds = Some(comp_bounds);
                     let draw_strip_flakes = !engine.has_backdrop && !reduced;
-                    let sim = if reduced { &engine.settled } else { &engine.sim };
+                    let sim = if reduced {
+                        &engine.settled
+                    } else {
+                        &engine.sim
+                    };
                     if draw_strip_flakes {
                         let strip_sky = SkyGeometry::strip(
                             comp_bounds.size.width.as_f32(),
                             comp_bounds.size.height.as_f32(),
                         );
-                        paint_flakes(
-                            comp_bounds.origin,
-                            sim,
-                            strip_sky,
-                            light,
-                            window,
-                        );
+                        paint_flakes(comp_bounds.origin, sim, strip_sky, light, window);
                     }
                     if !reduced {
-                        engine.winter.paint_landscape(comp_bounds, sim, light, window);
+                        winter::paint::paint_landscape(comp_bounds, sim, light, window);
                     }
                     paint_snowcap(comp_bounds, sim, !reduced, light, window);
                     if !reduced {
-                        engine.winter.paint_mascot(comp_bounds, sim, light, window);
                         paint_chunks(comp_bounds, sim, light, window);
                     }
                 },
@@ -959,7 +972,7 @@ pub(crate) struct SnowBackdrop {
 
 impl Render for SnowBackdrop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reduced = cx.reduce_motion();
+        let reduced = cx.reduce_motion() || !self.engine.lock().is_ok_and(|e| e.animate);
         let visible = window.is_visible();
         if let Some(bounds) = self.anchor.get()
             && bounds.size.width.as_f32() > 40.0
@@ -968,7 +981,7 @@ impl Render for SnowBackdrop {
             engine.backdrop_bounds = Some(bounds);
         }
 
-        if !reduced {
+        if !reduced && visible {
             crate::pulse::request(crate::pulse::Rate::Smooth, window, cx);
         }
         if let Ok(mut engine) = self.engine.lock() {
@@ -995,8 +1008,7 @@ impl Render for SnowBackdrop {
                         return;
                     }
                     let sky = SkyGeometry::backdrop(bounds, comp_bounds);
-                    let sky_origin =
-                        point(bounds.origin.x, comp_bounds.origin.y);
+                    let sky_origin = point(bounds.origin.x, comp_bounds.origin.y);
                     paint_flakes(sky_origin, &engine.sim, sky, light, window);
                 },
             )
@@ -1014,9 +1026,9 @@ pub(crate) struct ComposerFrost {
 
 impl Render for ComposerFrost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reduced = cx.reduce_motion();
+        let reduced = cx.reduce_motion() || !self.engine.lock().is_ok_and(|e| e.animate);
         let visible = window.is_visible();
-        if !reduced {
+        if !reduced && visible {
             crate::pulse::request(crate::pulse::Rate::Smooth, window, cx);
         }
         if let Ok(mut engine) = self.engine.lock() {
@@ -1042,7 +1054,11 @@ impl Render for ComposerFrost {
                         return;
                     }
                     engine.rime_cache.ensure(w, h, inner_radius);
-                    let sim = if reduced { &engine.settled } else { &engine.sim };
+                    let sim = if reduced {
+                        &engine.settled
+                    } else {
+                        &engine.sim
+                    };
                     paint_frost_interior(
                         bounds,
                         inner_radius,
@@ -1171,14 +1187,7 @@ fn build_crystal_mesh(spec: &CrystalSpec) -> CrystalMesh {
 }
 
 /// Appends a line segment with beveled round caps as clean triangles.
-fn push_capsule(
-    tris: &mut Vec<[(f32, f32); 3]>,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    half_w: f32,
-) {
+fn push_capsule(tris: &mut Vec<[(f32, f32); 3]>, x0: f32, y0: f32, x1: f32, y1: f32, half_w: f32) {
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len = (dx * dx + dy * dy).sqrt();
@@ -1202,13 +1211,7 @@ fn push_capsule(
     tris.push([p1l, tip, p1r]);
 }
 
-fn push_regular_hex(
-    tris: &mut Vec<[(f32, f32); 3]>,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    rotation: f32,
-) {
+fn push_regular_hex(tris: &mut Vec<[(f32, f32); 3]>, cx: f32, cy: f32, radius: f32, rotation: f32) {
     let mut pts = [(0.0f32, 0.0f32); 6];
     for (k, pt) in pts.iter_mut().enumerate() {
         let a = rotation + k as f32 * TAU / 6.0 - PI * 0.5;
@@ -1375,7 +1378,14 @@ fn build_rime_segments(w: f32, h: f32, inner_radius: f32) -> Vec<RimeSegment> {
     // Bottom-left (54px reach) and bottom-right (44px reach) keep the central
     // input area and send button crisp and unobstructed.
     let corners = [
-        (0.0f32, h, 1.0f32, -1.0f32, 16usize, RIME_BL_REACH.min(w * 0.22)),
+        (
+            0.0f32,
+            h,
+            1.0f32,
+            -1.0f32,
+            16usize,
+            RIME_BL_REACH.min(w * 0.22),
+        ),
         (w, h, -1.0f32, -1.0f32, 12usize, RIME_BR_REACH.min(w * 0.18)),
     ];
     for (cx, cy, sx, sy, seeds, reach) in corners {
@@ -1879,10 +1889,7 @@ fn paint_frost_interior(
             }
             pb.close();
             if let Ok(path) = pb.build() {
-                window.paint_path(
-                    path,
-                    Hsla::black().opacity(shadow_alpha * alpha_mult),
-                );
+                window.paint_path(path, Hsla::black().opacity(shadow_alpha * alpha_mult));
             }
         }
     }
@@ -1900,8 +1907,28 @@ fn paint_frost_interior(
         rgb(0xd2e1f5).into()
     };
     let glow_peak = if light { 0.10 } else { 0.075 } * intensity;
-    paint_radial_corner_glow(origin, w, h, inner_radius, true, 88.0, glow_col, glow_peak, window);
-    paint_radial_corner_glow(origin, w, h, inner_radius, false, 68.0, glow_col, glow_peak, window);
+    paint_radial_corner_glow(
+        origin,
+        w,
+        h,
+        inner_radius,
+        true,
+        88.0,
+        glow_col,
+        glow_peak,
+        window,
+    );
+    paint_radial_corner_glow(
+        origin,
+        w,
+        h,
+        inner_radius,
+        false,
+        68.0,
+        glow_col,
+        glow_peak,
+        window,
+    );
 
     // 3. Cached 60-degree branching corner rime (4 batched draw calls total).
     let ice_col: Hsla = if light {
@@ -2233,14 +2260,15 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(false));
         let (stage, cx) = cx.add_window_view(|_, cx| {
             let snow = cx.new(|cx| ComposerSnow::new(2026, cx));
-            snow.update(cx, |s, _| s.configure(true, Some((5, 0x39c363)), true));
+            snow.update(cx, |s, cx| s.configure(true, true, cx));
             Stage {
                 snow,
                 backdrop: true,
             }
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(std::time::Duration::from_millis(120));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(120));
         cx.run_until_parked();
 
         let snow = stage.read_with(cx, |s, _| s.snow.clone());
@@ -2257,7 +2285,8 @@ mod tests {
 
         // Sending a message shakes ~70% of the snowcap off into falling chunks.
         snow.update(cx, |s, cx| s.shake(cx));
-        cx.executor().advance_clock(std::time::Duration::from_millis(80));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(80));
         cx.run_until_parked();
 
         snow.read_with(cx, |s, _| {
@@ -2270,17 +2299,20 @@ mod tests {
         // Switch from empty-session backdrop to active-chat strip mode and render cleanly.
         stage.update(cx, |s, cx| {
             s.backdrop = false;
-            s.snow.update(cx, |snow, _| snow.configure(false, Some((5, 0x39c363)), false));
+            s.snow
+                .update(cx, |snow, cx| snow.configure(false, true, cx));
             cx.notify();
         });
-        cx.executor().advance_clock(std::time::Duration::from_millis(80));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(80));
         cx.run_until_parked();
 
         // Reduced motion renders cleanly without leasing the pulse clock.
         cx.update(|_, cx| cx.set_reduce_motion(true));
         stage.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
-        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|_, cx| assert!(!crate::pulse::running(cx)));
     }

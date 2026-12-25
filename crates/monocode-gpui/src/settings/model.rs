@@ -473,7 +473,13 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "composer-mascot",
         Section::Chat,
         "Composer mascot",
-        "runner animation coin fun",
+        "runner animation heroes snow",
+    ),
+    (
+        "composer-hero",
+        Section::Chat,
+        "Superhero roster",
+        "composer mascot heroes avengers doomsday justice league rotate pin team",
     ),
     (
         "format-on-save",

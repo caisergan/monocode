@@ -1,0 +1,214 @@
+//! Local drawing coordinates follow the moving effect. Positive x faces
+//! forward, positive y points down and the origin rests on the snow.
+use super::{
+    Power,
+    choreography::{Frame, Stage},
+    effects, sprite,
+};
+use crate::composer_snow::{ComposerSnow, Sweep};
+use gpui::{
+    Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, linear_color_stop, linear_gradient,
+    point, px, rgb, size,
+};
+
+pub(super) type Pt = (f32, f32);
+pub(super) const INK: u32 = 0x161831;
+pub(super) const WHITE: u32 = 0xfffaff;
+
+pub(super) struct Ink<'a> {
+    pub window: &'a mut Window,
+    pub origin: Point<Pixels>,
+    pub dir: f32,
+    pub alpha: f32,
+    pub light: bool,
+}
+
+impl Ink<'_> {
+    fn point(&self, (x, y): Pt) -> Point<Pixels> {
+        self.origin + point(px(x * self.dir), px(y))
+    }
+
+    fn color(&self, color: u32, alpha: f32) -> Hsla {
+        Hsla::from(rgb(color)).opacity((alpha * self.alpha).clamp(0., 1.))
+    }
+
+    pub fn tile(&mut self, pos: Pt, extent: Pt, radius: f32, color: u32, alpha: f32) {
+        let a = self.point(pos);
+        let b = self.point((pos.0 + extent.0, pos.1 + extent.1));
+        let scale = self.window.scale_factor();
+        let snap = |v: Pixels| (v * scale).round() / scale;
+        let x = snap(a.x.min(b.x));
+        let y = snap(a.y);
+        let w = snap(a.x.max(b.x)) - x;
+        let h = snap(b.y) - y;
+        if w > px(0.) && h > px(0.) {
+            self.window.paint_quad(
+                fill(
+                    Bounds::new(point(x, y), size(w, h)),
+                    self.color(color, alpha),
+                )
+                .corner_radii(px(radius).min(w / 2.).min(h / 2.)),
+            );
+        }
+    }
+
+    pub fn dot(&mut self, (x, y): Pt, r: f32, color: u32, alpha: f32) {
+        self.tile((x - r, y - r), (r * 2., r * 2.), r, color, alpha);
+    }
+
+    pub fn glow(&mut self, pos: Pt, r: f32, color: u32, alpha: f32) {
+        for (s, a) in [(1., 0.06), (0.76, 0.09), (0.5, 0.16), (0.25, 0.26)] {
+            self.dot(pos, r * s, color, a * alpha);
+        }
+    }
+
+    pub fn shape(&mut self, points: &[Pt], top: u32, bottom: u32, alpha: f32) {
+        let mut path = PathBuilder::fill();
+        path.move_to(self.point(points[0]));
+        for &p in &points[1..] {
+            path.line_to(self.point(p));
+        }
+        path.close();
+        if let Ok(path) = path.build() {
+            let gradient = linear_gradient(
+                180.,
+                linear_color_stop(self.color(top, alpha), 0.),
+                linear_color_stop(self.color(bottom, alpha), 1.),
+            );
+            self.window.paint_path(path, gradient);
+        }
+    }
+
+    pub fn line(&mut self, points: &[Pt], width: f32, color: u32, alpha: f32) {
+        let mut path = PathBuilder::stroke(px(width));
+        path.move_to(self.point(points[0]));
+        for &p in &points[1..] {
+            path.line_to(self.point(p));
+        }
+        if let Ok(path) = path.build() {
+            self.window.paint_path(path, self.color(color, alpha));
+        }
+    }
+
+    pub fn ring(&mut self, (x, y): Pt, (rx, ry): Pt, width: f32, color: u32, alpha: f32) {
+        let pts: [Pt; 33] = std::array::from_fn(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 32.;
+            (x + rx * a.cos(), y + ry * a.sin())
+        });
+        self.line(&pts, width, color, alpha);
+    }
+}
+
+impl Power {
+    pub(super) fn sweep(self, from: f32, to: f32, dir: f32) -> Sweep {
+        // Impact radius, residual snow depth and signed powder speed.
+        let (radius, remaining, spray) = match self {
+            Self::Heat => (12., 0., 0.),
+            Self::Surge => (9., 0.6, -155.),
+            Self::Flame => (17., 0.2, 0.),
+            Self::Rift => (15., 0., -50.),
+            Self::Thunder => (19., 0.1, 100.),
+            Self::Magnet => (13., 1., -80.),
+            Self::Shockwave => (21., 1.4, 120.),
+            Self::Grapple => (8., 0.7, -105.),
+            Self::Laser => (23., 1., 70.),
+            Self::Tide => (18., 0.3, 145.),
+            Self::Prism => (12., 0.4, 85.),
+            Self::Lasso => (10., 0.8, -120.),
+        };
+        Sweep {
+            from,
+            to,
+            radius,
+            remaining,
+            spray: spray * dir,
+        }
+    }
+}
+
+pub(crate) fn paint(
+    frame: Frame,
+    stage: Stage,
+    rim: Point<Pixels>,
+    snow: Option<&ComposerSnow>,
+    window: &mut Window,
+) {
+    if frame.opacity <= 0. {
+        return;
+    }
+    let pose = frame.pose(stage, frame.time);
+    let hero = frame.hero;
+    let sweep = (frame.advanced() && pose.attack > 0.1 && (pose.jump < 1. || pose.flight > 0.))
+        .then(|| {
+            hero.power
+                .sweep(frame.sweep_start(stage), pose.target, pose.dir)
+        });
+    let (ground, depth) = snow.map_or((0., 0.), |snow| snow.contact(pose.x, pose.target, sweep));
+    let lift = pose.lift + ground * (1. - pose.flight);
+    let mut ink = Ink {
+        window,
+        origin: rim + point(px(pose.x), px(-lift)),
+        dir: pose.dir,
+        alpha: frame.opacity,
+        light: crate::theme::is_light(),
+    };
+    let target = ((pose.target - pose.x) * pose.dir, lift - depth);
+    if pose.lift < 16. {
+        ink.tile(
+            (-10., pose.lift - 2.),
+            (20., 3.),
+            1.5,
+            INK,
+            0.24 * (1. - pose.lift / 16.),
+        );
+    }
+    // Resample the path rather than retaining stale coordinates on resize.
+    // A stopped speedster shouldn't accumulate a stack of identical ghosts.
+    for i in (1..=4).rev() {
+        let past = (frame.time - i as f32 * 0.048).max(0.);
+        let old = frame.pose(stage, past);
+        let old_lift = old.lift + ground * (1. - old.flight);
+        let dx = old.x - pose.x;
+        let dy = lift - old_lift;
+        let strength = (1. - i as f32 / 5.) * (dx.hypot(dy) / 12.).min(1.);
+        if strength < 0.02 {
+            continue;
+        }
+        if hero.power == Power::Surge {
+            let mut ghost = Ink {
+                window: ink.window,
+                origin: rim + point(px(old.x), px(-old_lift)),
+                dir: old.dir,
+                alpha: frame.opacity * strength * 0.52,
+                light: ink.light,
+            };
+            ghost.glow((0., -17.), 20., hero.primary, 1.);
+            ghost.glow((3., -20.), 13., hero.glow, 1.);
+            sprite::body(&mut ghost, hero, old, past);
+        } else {
+            let x = dx * pose.dir;
+            let y = dy - 17. + (past * 12.).sin() * 3.;
+            ink.line(
+                &[(x, y), (x + 6., y - 1.)],
+                1.,
+                hero.primary,
+                strength * 0.3,
+            );
+        }
+    }
+    sprite::costume(&mut ink, hero, pose, frame.time);
+    let anchor = (
+        ((stage.left + stage.right) * 0.5 - pose.x) * pose.dir,
+        lift - stage.height,
+    );
+    effects::behind(&mut ink, frame, pose, target, anchor);
+    sprite::body(&mut ink, hero, pose, frame.time);
+    effects::foreground(&mut ink, frame, pose, target);
+    if snow.is_some()
+        && depth > 0.25
+        && pose.attack > 0.
+        && matches!(hero.power, Power::Heat | Power::Flame)
+    {
+        effects::steam(&mut ink, target, frame.time, pose.attack);
+    }
+}
