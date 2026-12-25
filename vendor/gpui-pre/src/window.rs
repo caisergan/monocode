@@ -5412,6 +5412,25 @@ impl Window {
         hitbox
     }
 
+    /// The bounds of the mouse-blocking hitboxes in front of `id` in the last
+    /// drawn frame, including those of reused views. Native subviews sit above
+    /// everything drawn here, so their owner uses this to cut them away.
+    pub fn occluders(&self, id: HitboxId) -> Vec<Bounds<Pixels>> {
+        let hitboxes = &self.rendered_frame.hitboxes;
+        let Some(ix) = hitboxes.iter().position(|hitbox| hitbox.id == id) else {
+            return Vec::new();
+        };
+        let area = hitboxes[ix]
+            .bounds
+            .intersect(&hitboxes[ix].content_mask.bounds);
+        hitboxes[ix + 1..]
+            .iter()
+            .filter(|hitbox| hitbox.behavior != HitboxBehavior::Normal)
+            .map(|hitbox| hitbox.bounds.intersect(&hitbox.content_mask.bounds))
+            .filter(|bounds| !bounds.intersect(&area).is_empty())
+            .collect()
+    }
+
     /// Set a hitbox which will act as a control area of the platform window.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

@@ -472,15 +472,10 @@ impl Render for ImageLightbox {
 }
 
 pub(crate) fn overlay(view: &Entity<ImageLightbox>) -> impl IntoElement {
-    gpui::deferred(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .child(view.clone()),
-    )
-    .with_priority(100)
+    let layer = div().absolute().top_0().left_0().size_full();
+    #[cfg(target_os = "macos")]
+    let layer = layer.child(crate::native_view::scrim_marker());
+    gpui::deferred(layer.child(view.clone())).with_priority(100)
 }
 
 #[cfg(test)]
