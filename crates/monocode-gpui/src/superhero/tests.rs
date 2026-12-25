@@ -30,10 +30,12 @@ fn every_palette_power_and_filter_is_distinct() {
     for (id, _) in choices() {
         let filter = Filter::parse(id);
         let count = match id {
-            "all" => 12,
-            "avengers-doomsday" | "justice-league" => 6,
+            "all" => 14,
+            "avengers-doomsday" => 8,
+            "justice-league" => 6,
             _ => 1,
         };
+        assert_eq!(filter.cycle_len(), count);
         let mut seen = HashSet::new();
         for i in 0..count {
             let hero = filter.pick(i);
@@ -114,7 +116,7 @@ fn runs_rotate_without_restarting_on_tokens_and_idle_snow_can_wake() {
     let all = Filter::parse("all");
     let mut patrol = Patrol::new(all, 0, true, false);
     let mut seen = HashSet::new();
-    for _ in 0..3400 {
+    for _ in 0..(CAST.len() * 280) {
         assert!(!patrol.configure(all, true, false));
         if let Some(frame) = patrol.step(1. / 30.) {
             seen.insert(frame.hero.id);
@@ -531,5 +533,210 @@ fn thor_paints_charge_dive_and_slam_at_fractional_scale(cx: &mut gpui::TestAppCo
                 && (q.bounds.top().0 - 394. * scale).abs() < 1.
                 && (q.bounds.size.width.0 - 10. * scale).abs() < 1.));
         });
+    }
+}
+
+#[test]
+fn every_rival_has_two_complete_frames_and_the_right_opponents() {
+    let pairs = [
+        ("doctor-doom", "thanos"),
+        ("thor", "thanos"),
+        ("captain-america", "red-hulk"),
+        ("human-torch", "doombot"),
+        ("cyclops", "sentinel"),
+        ("magneto", "sentinel"),
+        ("iron-man", "ultron"),
+        ("steve-rogers", "thanos"),
+        ("superman", "darkseid"),
+        ("batman", "joker"),
+        ("the-flash", "reverse-flash"),
+        ("wonder-woman", "ares"),
+        ("green-lantern", "sinestro"),
+        ("aquaman", "black-manta"),
+    ];
+    assert_eq!(pairs.len(), CAST.len());
+    let rivals = CAST.iter().map(|h| h.villain).collect::<HashSet<_>>();
+    assert_eq!(rivals.len(), 11);
+    assert_eq!(artwork::VILLAINS.len(), rivals.len());
+    for (id, rival) in pairs {
+        let hero = Filter::parse(id).pick(0);
+        assert_eq!((hero.id, hero.villain), (id, rival));
+        let art = artwork::villain_for(rival);
+        assert_eq!(art.id, rival);
+        assert_ne!(art.idle, art.hit);
+        let mut palette = HashSet::new();
+        for &(key, color) in art.palette {
+            assert!(key != b'.' && palette.insert(key) && color <= 0xffffff);
+        }
+        for rows in [&art.idle, &art.hit] {
+            assert_eq!(rows.len(), 24);
+            assert!(rows.iter().any(|row| row.bytes().any(|b| b != b'.')));
+            for row in rows {
+                assert_eq!(row.len(), 24);
+                for key in row.bytes().filter(|&b| b != b'.') {
+                    assert!(art.color(key).is_some(), "{rival} missing {key}");
+                }
+            }
+        }
+    }
+    let all = Filter::parse("all");
+    for i in 0..CAST.len() {
+        let team = all.pick(i).team;
+        assert!(all.pick(i + 1).team != team || all.pick(i + 2).team != team);
+    }
+}
+
+#[test]
+fn clashes_face_the_strike_recoil_inside_the_rim_and_leave_before_home() {
+    use choreography::LAND;
+    for hero in CAST {
+        for (seed, snow) in [(0, false), (2, false), (0, true), (2, true)] {
+            for width in [240., 299., 300., 301., 680., 1800., 2400.] {
+                let stage = Stage {
+                    width,
+                    left: -40.,
+                    right: width + 40.,
+                    height: 400.,
+                    obstacle: None,
+                };
+                let mut frame = Patrol::new(Filter::parse(hero.id), seed, true, snow)
+                    .step(0.01)
+                    .unwrap();
+                let strike = LAND + hero.power.impact_delay();
+                assert!(frame.clash(stage).is_none());
+                let landing = frame.pose(stage, LAND);
+                frame.time = strike;
+                let contact = frame.clash(stage).unwrap();
+                assert_eq!((contact.age, contact.alpha), (0., 1.));
+                assert_eq!(contact.dir, -landing.dir);
+                let pose = frame.pose(stage, strike);
+                assert!(pose.attack > 0.99, "{}", hero.id);
+                if hero.power == Power::Surge {
+                    assert!((pose.x - contact.x).abs() < 0.001);
+                } else {
+                    assert!((pose.x - contact.x) * contact.dir > 34.);
+                }
+                for i in 0..=80 {
+                    frame.time = LAND - 0.8 + i as f32 / 30.;
+                    if let Some(foe) = frame.clash(stage) {
+                        let min = if snow && width >= 300. { 112. } else { 20. };
+                        assert!((min..=width - 20.).contains(&foe.x));
+                        assert!((0. ..=1.).contains(&foe.alpha));
+                        if foe.age > 0.3 {
+                            assert!((foe.x - contact.x) * foe.dir < 0.);
+                        }
+                    }
+                }
+                frame.time = strike + 0.7;
+                assert!(frame.clash(stage).is_none());
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn duels_paint_idle_counter_and_recoil_in_both_themes(cx: &mut gpui::TestAppContext) {
+    use choreography::LAND;
+    use gpui::{Context, Render, Window, canvas, point, prelude::*, px};
+    struct Duel(Hero);
+    impl Render for Duel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let hero = self.0;
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    let stage = Stage {
+                        width: 240.,
+                        left: 0.,
+                        right: 240.,
+                        height: 160.,
+                        obstacle: None,
+                    };
+                    let impact = LAND + hero.power.impact_delay();
+                    for (i, t) in [LAND - 0.18, impact - 0.10, impact + 0.12]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut patrol = Patrol::new(Filter::parse(hero.id), 0, true, false);
+                        let frame = patrol.step(t).unwrap();
+                        let rim = point(px(240. * i as f32), px(170.));
+                        paint(frame, stage, rim, None, window, cx);
+                    }
+                },
+            )
+            .size_full()
+        }
+    }
+    for theme in ["light", "dark"] {
+        crate::theme::configure(
+            &crate::settings::Preferences {
+                theme: theme.into(),
+                ..Default::default()
+            },
+            false,
+        );
+        for hero in CAST {
+            let (_, visual) = cx.add_window_view(|w, _| {
+                w.set_scale_factor(1.5);
+                Duel(hero)
+            });
+            visual.run_until_parked();
+            visual.update(|w, _| {
+                let quads = w.painted_quads();
+                let scale = w.scale_factor();
+                let ink = artwork::villain_for(hero.villain).color(b'K').unwrap();
+                for i in 0..3 {
+                    let panel = (240. * i as f32 * scale)..(240. * (i + 1) as f32 * scale);
+                    assert!(
+                        quads.iter().any(|q| panel.contains(&q.bounds.left().0)
+                            && q.background.as_solid() == Some(gpui::rgb(ink).into())),
+                        "{} panel {i}",
+                        hero.id
+                    );
+                }
+                if matches!(hero.power, Power::Heat | Power::Prism) {
+                    // Gold collision halo only appears where the beams meet.
+                    assert!(quads.iter().any(|q| {
+                        (240. * scale..480. * scale).contains(&q.bounds.left().0)
+                            && q.background.as_solid().is_some_and(|color| {
+                                color.h == gpui::Hsla::from(gpui::rgb(0xffbd37)).h
+                            })
+                    }));
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn projectiles_and_opposing_beams_clear_snow_only_on_contact() {
+    let stage = Stage {
+        width: 680.,
+        left: 0.,
+        right: 680.,
+        height: 360.,
+        obstacle: None,
+    };
+    for id in [
+        "steve-rogers",
+        "iron-man",
+        "superman",
+        "green-lantern",
+        "batman",
+    ] {
+        let mut patrol = Patrol::new(Filter::parse(id), 0, true, true);
+        let mut frame = patrol.step(choreography::LAND).unwrap();
+        let impact = choreography::LAND + frame.hero.power.impact_delay();
+        frame.time = impact - 0.06;
+        let before = frame.pose(stage, frame.time);
+        assert!(before.attack > 0.);
+        assert!(frame.sweeps(stage, before).next().is_none());
+        frame.time = impact;
+        let hit = frame.pose(stage, frame.time);
+        let sweep = frame.sweeps(stage, hit).next().unwrap();
+        assert_eq!(sweep.to, frame.clash(stage).unwrap().x);
+        if id == "steve-rogers" {
+            assert_eq!(frame.pose(stage, impact + 0.44).attack, 0.);
+        }
     }
 }

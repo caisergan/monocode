@@ -3,7 +3,7 @@
 use super::{
     Hero, Power,
     artwork::{self, GRID, HeroSprite},
-    choreography::Pose,
+    choreography::{LAND, Pose, ease},
     paint::{INK, Ink, Pt, WHITE},
 };
 
@@ -11,6 +11,9 @@ const UNIT: f32 = 1.5;
 const SIDE: f32 = GRID as f32 * UNIT;
 
 pub(super) fn rows(sprite: &HeroSprite, power: Power, pose: Pose, t: f32) -> &[&'static str; GRID] {
+    if power == Power::Repulsor && pose.attack > 0. {
+        return &sprite.run_a;
+    }
     if power == Power::Thunder {
         if super::thunder::charge(t) > 0.2 {
             return &sprite.fly;
@@ -32,15 +35,18 @@ pub(super) fn rows(sprite: &HeroSprite, power: Power, pose: Pose, t: f32) -> &[&
 
 pub(super) fn body(c: &mut Ink, hero: Hero, pose: Pose, t: f32) {
     let sprite = artwork::sprite_for(hero.id);
-    // Sam's held shield occupies the rightmost eight columns in the
-    // running frames (seven in flight). Detach it for the spinning throw.
-    let throwing = hero.power == Power::Shockwave && pose.attack > 0.;
+    // Both captains carry the disc in the outermost sprite columns.
+    let throwing = matches!(hero.power, Power::Shockwave | Power::Shield) && pose.attack > 0.;
     let columns = if throwing {
         let arm_y = if pose.airborne() { -21. } else { -19.5 };
         c.tile((4.5, arm_y), (7.5, 4.5), 1., INK, 1.);
         c.tile((4.5, arm_y), (4.5, 3.), 0., 0x1d4ed8, 1.);
         c.tile((9., arm_y), (3., 3.), 0., 0xe11d2e, 1.);
-        if pose.airborne() { 17 } else { 16 }
+        if pose.airborne() && hero.power == Power::Shockwave {
+            17
+        } else {
+            16
+        }
     } else {
         GRID
     };
@@ -52,16 +58,28 @@ pub(super) fn body(c: &mut Ink, hero: Hero, pose: Pose, t: f32) {
         } else {
             columns
         };
-        let mut x = -SIDE / 2.;
-        for run in row.as_bytes()[..columns].chunk_by(|a, b| a == b) {
-            let width = run.len() as f32 * UNIT;
-            if run[0] != b'.'
-                && let Some(color) = sprite.color(run[0])
-            {
-                c.tile((x, y as f32 * UNIT - SIDE), (width, UNIT), 0., color, 1.);
-            }
-            x += width;
+        row_pixels(c, y, &row.as_bytes()[..columns], |key| sprite.color(key));
+    }
+}
+
+pub(super) fn villain(c: &mut Ink, id: &str, hit: bool) {
+    let sprite = artwork::villain_for(id);
+    let rows = if hit { &sprite.hit } else { &sprite.idle };
+    for (y, row) in rows.iter().enumerate() {
+        row_pixels(c, y, row.as_bytes(), |key| sprite.color(key));
+    }
+}
+
+fn row_pixels(c: &mut Ink, y: usize, row: &[u8], color_for: impl Fn(u8) -> Option<u32>) {
+    let mut x = -SIDE / 2.;
+    for run in row.chunk_by(|a, b| a == b) {
+        let width = run.len() as f32 * UNIT;
+        if run[0] != b'.'
+            && let Some(color) = color_for(run[0])
+        {
+            c.tile((x, y as f32 * UNIT - SIDE), (width, UNIT), 0., color, 1.);
         }
+        x += width;
     }
 }
 
@@ -75,7 +93,12 @@ pub(super) fn costume(c: &mut Ink, hero: Hero, pose: Pose, t: f32) {
         "doctor-doom" => cape(c, t, air, 0x1f8a4c, 0x125731, true),
         "magneto" => cape(c, t, air, 0x8b2ce0, 0x581c87, true),
         "batman" => bat_cape(c, t, air),
-        "captain-america" if air > 0. => wings(c, t, air),
+        "captain-america" => {
+            let spread = air.max(1. - ease((t - LAND).abs() / 0.48));
+            if spread > 0. {
+                wings(c, t, spread);
+            }
+        }
         _ => {}
     }
 }

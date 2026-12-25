@@ -114,6 +114,8 @@ impl Frame {
         // Impact radius, residual snow depth and signed powder speed.
         let (radius, remaining, spray) = match self.hero.power {
             Power::Heat => (12., 0., 0.),
+            Power::Repulsor => (21., 0., 0.),
+            Power::Shield => (17., 0.5, 120.),
             Power::Surge => (9., 0.6, -155.),
             Power::Flame => (17., 0.2, 0.),
             Power::Rift => (15., 0., -50.),
@@ -126,6 +128,27 @@ impl Frame {
             Power::Prism => (12., 0.4, 85.),
             Power::Lasso => (10., 0.8, -120.),
         };
+        // Don't punch a hole in the snow while a projectile is outbound
+        // or the counter-beams are still locked. Flash carves continuously.
+        if self.hero.power != Power::Surge
+            && let Some(foe) = self.clash(stage)
+        {
+            if foe.age < 0. {
+                return [None; 2];
+            }
+            if foe.age < 0.22 {
+                return [
+                    Some(Sweep {
+                        from: foe.x,
+                        to: foe.x,
+                        radius,
+                        remaining,
+                        spray: spray * pose.dir,
+                    }),
+                    None,
+                ];
+            }
+        }
         [
             Some(Sweep {
                 from: self.sweep_start(stage),
@@ -152,7 +175,9 @@ pub(crate) fn paint(
     }
     let pose = frame.pose(stage, frame.time);
     let hero = frame.hero;
-    let (ground, depth) = snow.map_or((0., 0.), |entity| {
+    let clash = frame.clash(stage);
+    let impact_x = clash.filter(|foe| foe.age < 0.22).map(|foe| foe.x);
+    let (ground, depth, foe_ground) = snow.map_or((0., 0., 0.), |entity| {
         let snow = entity.read(cx);
         let light = frame.bay_light();
         if let Some(home) = frame.tower(stage.width)
@@ -160,7 +185,12 @@ pub(crate) fn paint(
         {
             snow.light_bay(rim, home, light, window);
         }
-        snow.contact(pose.x, pose.target, frame.sweeps(stage, pose))
+        snow.contact(
+            pose.x,
+            impact_x.unwrap_or(pose.target),
+            clash.map(|foe| foe.x),
+            frame.sweeps(stage, pose),
+        )
     });
     let lift = pose.lift + ground * (1. - pose.flight);
     let mut ink = Ink {
@@ -170,7 +200,13 @@ pub(crate) fn paint(
         alpha: frame.opacity,
         light: crate::theme::is_light(),
     };
-    let target = ((pose.target - pose.x) * pose.dir, lift - depth);
+    let snow_target = ((pose.target - pose.x) * pose.dir, lift - depth);
+    let target = if let Some(foe) = clash {
+        foe.paint(&mut ink, frame, pose, lift, foe_ground);
+        foe.aim(&mut ink, frame, pose, lift - foe_ground, snow_target)
+    } else {
+        snow_target
+    };
     if pose.lift < 16. {
         ink.tile(
             (-10., pose.lift - 2.),
@@ -223,11 +259,13 @@ pub(crate) fn paint(
     sprite::body(&mut ink, hero, pose, frame.time);
     effects::foreground(&mut ink, frame, pose, target);
     if snow.is_some()
+        && !clash.is_some_and(|foe| foe.age < 0.)
         && depth > 0.25
         && pose.attack > 0.
-        && matches!(hero.power, Power::Heat | Power::Flame)
+        && matches!(hero.power, Power::Heat | Power::Flame | Power::Repulsor)
     {
-        effects::steam(&mut ink, target, frame.time, pose.attack);
+        let source = impact_x.map_or(snow_target, |x| ((x - pose.x) * pose.dir, lift - depth));
+        effects::steam(&mut ink, source, frame.time, pose.attack);
     }
     departure::flourish(&mut ink, frame);
     departure::speech(frame, stage, pose.x, lift, rim, window, cx);

@@ -1,6 +1,7 @@
 //! The composer cast is independent of project, Mono and subagent artwork.
 mod artwork;
 mod choreography;
+mod clash;
 mod departure;
 mod effects;
 mod paint;

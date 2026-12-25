@@ -47,17 +47,22 @@ impl ComposerSnow {
         &self,
         x: f32,
         target: f32,
+        opponent: Option<f32>,
         sweeps: impl Iterator<Item = Sweep>,
-    ) -> (f32, f32) {
+    ) -> (f32, f32, f32) {
         let Ok(mut engine) = self.engine.lock() else {
-            return (0., 0.);
+            return (0., 0., 0.);
         };
         let sim = &mut engine.sim;
         let depth = sim.drift_at(target);
         for sweep in sweeps {
             sim.clear_path(sweep);
         }
-        (sim.drift_at(x), depth)
+        (
+            sim.drift_at(x),
+            depth,
+            opponent.map_or(0., |vx| sim.drift_at(vx)),
+        )
     }
 }
 

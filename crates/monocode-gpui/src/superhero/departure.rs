@@ -157,7 +157,11 @@ pub(super) fn flourish(c: &mut Ink, frame: Frame) {
                 );
             }
         }
-        Power::Shockwave => glint(
+        Power::Repulsor => {
+            glint(c, (-3., -20.), r, glow, alpha);
+            glint(c, (11., -17.), r * 0.6, WHITE, alpha);
+        }
+        Power::Shockwave | Power::Shield => glint(
             c,
             (7. + 10. * u, -19. - 5. * (u * TAU).sin()),
             r,

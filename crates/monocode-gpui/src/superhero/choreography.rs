@@ -87,21 +87,35 @@ impl Frame {
         let flight = ease(u * 7.) * ease((1. - u) * 7.);
         let mut attack = 0.;
         if time >= LAND {
-            let v = ((time - LAND) / (END - LAND)).clamp(0., 1.);
+            let elapsed = time - LAND;
+            // Leave enough room for the counterattack and ricochet before
+            // walking back. Each duel finishes at the same patrol deadline.
+            let hold = match p {
+                Power::Thunder => thunder::HOLD,
+                Power::Surge => 0.18,
+                Power::Heat | Power::Prism | Power::Shield | Power::Repulsor => 1.05,
+                _ => 0.74,
+            };
+            let v = ((elapsed - hold) / (END - LAND - hold)).clamp(0., 1.);
             let run = match p {
-                Power::Thunder => {
-                    ease((time - LAND - thunder::HOLD) / (END - LAND - thunder::HOLD))
-                }
-                Power::Surge => ease((v - 0.22) * 1.85),
+                // Blitz through the rival, then coast home over the powder.
+                Power::Surge => 0.72 * ease((elapsed - hold) / 0.8) + 0.28 * ease(v),
                 Power::Grapple | Power::Lasso => v + (v * TAU).sin() * 0.06,
                 _ => ease(v),
             };
             x = end - (end - home) * run;
             dir = -1.;
-            attack = if p == Power::Thunder {
-                thunder::slam(time)
-            } else {
-                ease(v * 12.) * ease((1. - v) * 9.)
+            attack = match p {
+                Power::Thunder => thunder::slam(time),
+                Power::Shield => {
+                    ease(elapsed / p.impact_delay())
+                        * (1. - ease((elapsed - p.impact_delay()) / 0.42))
+                }
+                Power::Repulsor => {
+                    ease((elapsed - 0.12) / 0.16) * (1. - ease((elapsed - 0.72) / 0.28))
+                }
+                Power::Surge => ease(elapsed / 0.2) * ease((1. - v) * 9.),
+                _ => ease(elapsed / p.impact_delay().min(0.26)) * ease((1. - v) * 9.),
             };
         } else if time > LAUNCH {
             // Launch, bank at the pane edge, then return to the rim.
@@ -111,6 +125,8 @@ impl Frame {
             let wave = (TAU * u).sin();
             let (bank, altitude) = match p {
                 Power::Heat => (0.32, arc),
+                Power::Repulsor => (0.29, flight * (0.73 + 0.2 * wave)),
+                Power::Shield => (0.36, arc * (0.74 + 0.16 * wave)),
                 Power::Surge => (0.19, ease((u - 0.15) * 7.) * ease((0.8 - u) * 6.)),
                 Power::Flame => (0.42, arc * (0.78 + 0.2 * (TAU * u * 3.).sin())),
                 Power::Rift => (0.27, flight * (0.62 + 0.08 * (u * TAU * 2.).sin())),
@@ -158,6 +174,7 @@ impl Frame {
                 Power::Lasso | Power::Grapple => 24. + 32. * (time * 5.).sin().abs(),
                 Power::Heat | Power::Rift => 40.,
                 Power::Laser => 75.,
+                Power::Repulsor | Power::Shield => (w * 0.3).min(140.),
                 Power::Shockwave => 26. + 40. * (((time - LAND) / (END - LAND)) * PI).sin(),
                 _ => 22.,
             };

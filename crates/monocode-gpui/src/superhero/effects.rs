@@ -1,11 +1,11 @@
 use super::{
     Power,
-    choreography::{Frame, Pose, Stage},
+    choreography::{Frame, LAND, Pose, Stage, ease},
     paint::{INK, Ink, Pt, WHITE},
 };
 use std::f32::consts::TAU;
 
-fn beam(c: &mut Ink, a: Pt, b: Pt, color: u32, strength: f32) {
+pub(super) fn beam(c: &mut Ink, a: Pt, b: Pt, color: u32, strength: f32) {
     for (w, ink, alpha) in [(6., color, 0.14), (2.5, color, 0.8), (0.9, WHITE, 0.92)] {
         c.line(&[a, b], w, ink, strength * alpha);
     }
@@ -172,6 +172,9 @@ pub(super) fn behind(
                 c.line(&[hand, hook], 1.8, INK, air * 0.65);
                 c.line(&[hand, hook], 0.8, glow, air);
                 c.ring(hook, (3., 3.), 1.4, glow, air);
+            }
+            let signal_alpha = air.max(1. - ease((t - LAND).abs() / 0.93));
+            if signal_alpha > 0. {
                 let signal = (center, top + 26.);
                 c.shape(
                     &[
@@ -181,20 +184,32 @@ pub(super) fn behind(
                     ],
                     glow,
                     WHITE,
-                    air * 0.055,
+                    signal_alpha * 0.055,
                 );
-                c.glow(signal, 32., glow, air);
+                c.glow(signal, 32., glow, signal_alpha);
                 c.tile(
                     (center - 18., signal.1 - 10.),
                     (36., 20.),
                     10.,
                     glow,
-                    air * 0.38,
+                    signal_alpha * 0.38,
                 );
-                bat(c, signal, 0., 1.35, air * 0.75);
+                bat(c, signal, 0., 1.35, signal_alpha * 0.75);
             }
         }
-        Power::Laser => {}
+        Power::Laser | Power::Shield => {}
+        Power::Repulsor => {
+            if pose.airborne() {
+                for (x, y, scale) in [(-15., -16., 1.), (15., -18., 0.54), (-6., -12., 0.7)] {
+                    let tail = (x - (24. + 6. * pulse) * scale, y + 3.);
+                    c.glow((x, y), 11., glow, air);
+                    c.line(&[(x, y), tail], 6., h.shade, air * 0.45);
+                    beam(c, (x, y), tail, glow, air);
+                }
+            } else {
+                c.glow((-3., -20.), 12., glow, 0.5 + hit * 0.5);
+            }
+        }
         Power::Tide => {
             for i in 0..10 {
                 let v = (t * 1.8 + i as f32 / 10.).fract();
@@ -358,15 +373,52 @@ pub(super) fn foreground(c: &mut Ink, frame: Frame, pose: Pose, target: Pt) {
                 );
             }
         }
+        Power::Repulsor => {
+            let reactor = (-3., -20.);
+            c.glow(reactor, 16., glow, hit);
+            c.line(&[reactor, target], 12., 0x20bcff, 0.38 * hit);
+            c.line(&[reactor, target], 6., glow, hit);
+            c.line(&[reactor, target], 3., WHITE, hit);
+            for (palm, dy) in [((-11., -15.), 7.), ((11., -17.), -7.)] {
+                c.glow(palm, 8., glow, hit);
+                beam(c, palm, (x, y + dy), 0x32dfff, hit);
+            }
+        }
+        Power::Shield => {
+            let returning = t > LAND + h.power.impact_delay();
+            let arc_height = if returning { 26. } else { -38. };
+            let disc = (
+                11. + (x - 11.) * hit,
+                -19. + (y + 19.) * hit + arc_height * hit * (1. - hit),
+            );
+            c.glow(disc, 13., glow, hit);
+            shield(c, disc, t * 20., 1.);
+            if hit > 0.84 {
+                for i in 0..5 {
+                    let a = TAU * i as f32 / 5.;
+                    arc(
+                        c,
+                        disc,
+                        (disc.0 + 21. * a.cos(), disc.1 + 20. * a.sin()),
+                        t + i as f32,
+                        0x4faaff,
+                        hit,
+                    );
+                }
+            }
+            return;
+        }
         Power::Shockwave => {
+            let contact = 1. - ease((t - LAND - 0.5) / 0.42);
             let disc = (
                 12. + (x - 12.) * hit,
-                -20. + (y + 11.) * hit - 22. * hit * (1. - hit),
+                -20. + (y + 11. + 9. * contact) * hit - 22. * hit * (1. - hit),
             );
             shield(c, disc, t * 11., 1.);
         }
         Power::Grapple => {
-            bat(c, (x, y - 7.), t * 15., 0.9, hit);
+            let projectile = (9. + (x - 9.) * hit, -18. + (y + 18.) * hit);
+            bat(c, projectile, t * 15., 0.9, hit);
         }
         Power::Prism => {
             let fist = (12., -20.);
