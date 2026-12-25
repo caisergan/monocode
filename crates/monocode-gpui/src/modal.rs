@@ -45,7 +45,10 @@ pub(crate) fn backdrop<E: Styled + IntoElement + 'static>(
 /// A full-window scrim layer, for a modal parent that is already
 /// `absolute().inset_0()`. Add it before the card so the card paints above.
 pub(crate) fn scrim(id: impl Into<ElementId>) -> AnimationElement<Div> {
-    backdrop(id, div().absolute().inset_0())
+    let scrim = div().absolute().inset_0();
+    #[cfg(target_os = "macos")]
+    let scrim = scrim.child(crate::native_view::scrim_marker());
+    backdrop(id, scrim)
 }
 
 /// Lifts a modal overlay out of the pane that renders it, so its scrim covers

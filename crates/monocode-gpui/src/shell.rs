@@ -3048,8 +3048,8 @@ impl Shell {
                 .into_any_element();
         };
         let state = review.read(cx).state.clone();
-        // A native HTML preview moves and shows its web view as it paints;
-        // replaying the cached frame would leave it hidden.
+        // A native HTML or video preview moves and shows its view as it
+        // paints; replaying the cached frame would leave it hidden.
         let native_preview = review.read(cx).shows_native_preview(cx);
         let (ratio, deferred) = match sliding {
             Some((width, _, opening, _)) => {
@@ -8886,9 +8886,9 @@ impl Render for Shell {
             self.review_focused = false;
             window.focus(&view.read(cx).input.focus_handle(cx), cx);
         }
-        crate::monos::html::hide_all();
+        #[cfg(target_os = "macos")]
+        crate::native_view::begin_frame(window, cx);
         if let Some(m) = &self.monos {
-            m.read(cx).hide_html(cx);
             m.update(cx, |m, cx| m.bind_window(window, cx));
         }
         self.render_passes += 1;
@@ -13191,6 +13191,71 @@ mod tests {
             frames[frames.len() * 95 / 100],
             frames.last().unwrap()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn native_previews_leave_the_screen_with_their_tab(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let dir =
+            std::env::temp_dir().join(format!("monocode-native-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (window, other, id) = window(cx);
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        for name in ["clip.mp4", "clip.mov", "clip.webm", "clip.m4v", "page.html"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "<h1>Preview</h1>").unwrap();
+            window
+                .update(cx, |shell, w, cx| {
+                    shell.open(id, w, cx);
+                    shell.open_review(
+                        crate::review::ReviewTab::File {
+                            cwd: dir.to_string_lossy().into_owned(),
+                            path: path.to_string_lossy().into_owned(),
+                        },
+                        w,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let editor = window
+                .update(cx, |shell, _, cx| {
+                    shell.reviews[&id].read(cx).active_editor().unwrap()
+                })
+                .unwrap();
+            let painted =
+                |cx: &mut TestAppContext| editor.read_with(cx, |e, cx| e.native_preview_painted(cx));
+            assert!(painted(cx), "{name} shows");
+            // The chat beside it streams: the preview must join every frame.
+            for _ in 0..3 {
+                window.update(cx, |_, _, cx| cx.notify()).unwrap();
+                cx.run_until_parked();
+                assert!(painted(cx), "{name} stays");
+            }
+            // Another conversation takes the window.
+            window
+                .update(cx, |shell, w, cx| shell.open(other, w, cx))
+                .unwrap();
+            cx.run_until_parked();
+            assert!(!painted(cx), "{name} leaves with its conversation");
+            window
+                .update(cx, |shell, w, cx| shell.open(id, w, cx))
+                .unwrap();
+            cx.run_until_parked();
+            assert!(painted(cx), "{name} returns");
+            // Its own tab closes, which also frees the native view.
+            let weak = editor.downgrade();
+            drop(editor);
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.reviews[&id].update(cx, |pane, cx| pane.close_active(cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(weak.upgrade().is_none(), "{name} is released");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
