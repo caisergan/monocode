@@ -1,7 +1,8 @@
 use super::{
     Power,
-    choreography::{Frame, LAND, Pose, Stage, ease},
+    choreography::{Frame, LAND, LAUNCH, Pose, Stage, ease},
     paint::{INK, Ink, Pt, WHITE},
+    traversal::{HAND, HOOK_INSET},
 };
 use std::f32::consts::TAU;
 
@@ -70,6 +71,11 @@ pub(super) fn behind(
             }
         }
         Power::Surge => {
+            let speed = if (LAUNCH..LAND).contains(&t) {
+                1.
+            } else {
+                energy
+            };
             for i in 0..3 {
                 let z = i as f32;
                 arc(
@@ -78,7 +84,7 @@ pub(super) fn behind(
                     (-54. - z * 11., -2. - 6. * z),
                     t + z,
                     if i == 1 { 0xffd973 } else { glow },
-                    energy * 0.78,
+                    speed * 0.78,
                 );
             }
         }
@@ -166,14 +172,13 @@ pub(super) fn behind(
             }
         }
         Power::Grapple => {
-            if air > 0. {
-                let hook = (center, top + 8.);
-                let hand = (8., -21.);
-                c.line(&[hand, hook], 1.8, INK, air * 0.65);
-                c.line(&[hand, hook], 0.8, glow, air);
-                c.ring(hook, (3., 3.), 1.4, glow, air);
+            if let Some(x) = pose.hook {
+                let hook = ((x - pose.x) * pose.dir, top + HOOK_INSET);
+                c.line(&[HAND, hook], 2.1, INK, 0.9);
+                c.line(&[HAND, hook], 0.8, glow, 1.);
+                c.ring(hook, (3., 3.), 1.4, glow, 1.);
             }
-            let signal_alpha = air.max(1. - ease((t - LAND).abs() / 0.93));
+            let signal_alpha = ease(pose.lift / 65.).max(1. - ease((t - LAND).abs() / 0.93));
             if signal_alpha > 0. {
                 let signal = (center, top + 26.);
                 c.shape(
@@ -209,6 +214,9 @@ pub(super) fn behind(
             } else {
                 c.glow((-3., -20.), 12., glow, 0.5 + hit * 0.5);
             }
+        }
+        Power::Tide if (LAUNCH..LAND).contains(&t) && pose.lift > 0.5 => {
+            surf(c, pose.lift, t);
         }
         Power::Tide => {
             for i in 0..10 {
@@ -272,6 +280,38 @@ pub(super) fn behind(
                 c.line(&dome, 1.5, h.primary, (1. - u) * hit);
             }
         }
+    }
+}
+
+/// Draw a filled wave all the way down to the rim, with a level break
+/// under both boots and a trailing sheet of white water.
+fn surf(c: &mut Ink, height: f32, t: f32) {
+    let foam: [Pt; 33] = std::array::from_fn(|i| {
+        let x = i as f32 * 2. - 46.;
+        let slope = if x < 0. {
+            (-x - 9.) / 37.
+        } else {
+            (x - 7.) / 11.
+        };
+        let fall = ease(slope);
+        let ripple = (t * 14. + x * 0.34).sin() * 0.22 * fall * (1. - fall);
+        (x, height * (fall + ripple))
+    });
+    c.shape(&foam, 0x44eaff, 0x077ac9, 0.92);
+    let undertow = foam.map(|(x, y)| (x, y + 0.54 * (height - y)));
+    c.line(&undertow, 1.4, 0x8df7ff, 0.85);
+    c.line(&foam, 3.5, 0x12b9f5, 0.95);
+    c.line(&foam, 1.7, WHITE, 1.);
+    for i in 0..10 {
+        let v = (t * 2. + i as f32 * 0.1).fract();
+        let side = if i % 3 == 0 { 1. } else { -1. };
+        let drop = (side * (9. + 17. * v), height * v * v - 32. * v * (1. - v));
+        c.dot(
+            drop,
+            1.8 - v,
+            if i % 2 == 0 { WHITE } else { 0x56dcff },
+            1. - v,
+        );
     }
 }
 
@@ -357,7 +397,15 @@ pub(super) fn foreground(c: &mut Ink, frame: Frame, pose: Pose, target: Pt) {
             }
         }
         Power::Laser => {
-            let source = (7., -27.);
+            let source = (7., -26.);
+            if t < LAND {
+                // The short propulsion burst points back at the rim. Keep
+                // the full visor flare and rings for the Sentinel duel.
+                beam(c, source, target, h.primary, hit);
+                c.glow(source, 8., h.primary, hit);
+                c.ring(target, (8. + 9. * hit, 3.), 1.4, glow, hit);
+                return;
+            }
             c.glow(source, 10., h.primary, hit);
             c.line(&[source, target], 9., h.primary, hit * 0.22);
             c.line(&[source, target], 5., 0xef1537, hit);

@@ -47,7 +47,7 @@ fn every_palette_power_and_filter_is_distinct() {
 }
 
 #[test]
-fn patrols_clear_obstacles_bank_across_the_pane_and_land_at_every_width() {
+fn patrols_clear_obstacles_and_only_flyers_and_flash_cover_the_whole_pane() {
     for hero in CAST {
         for width in [240_f32, 300., 680., 1800., 2400.] {
             let w = width.min(680.) - 20.;
@@ -86,7 +86,7 @@ fn patrols_clear_obstacles_bank_across_the_pane_and_land_at_every_width() {
                     high = high.max(pose.lift);
                     left = left.min(pose.x);
                     right = right.max(pose.x);
-                    landed |= high > 200. && pose.lift < 1.;
+                    landed |= high >= obstacle.height && pose.lift < 1.;
                     swept |= pose.attack > 0.9 && pose.flight == 0.;
                     let resized = frame.pose(
                         Stage {
@@ -100,11 +100,16 @@ fn patrols_clear_obstacles_bank_across_the_pane_and_land_at_every_width() {
                     );
                     assert!((0. ..=220.).contains(&resized.x) && resized.lift == 0.);
                 }
-                assert!(
-                    high > 200. && left < stage.left + 36. && right > stage.right - 36.,
-                    "{}",
-                    hero.id
-                );
+                match hero.power {
+                    Power::Shield | Power::Laser | Power::Tide => assert!(high <= 60.),
+                    Power::Lasso => assert!((90. ..=93.).contains(&high)),
+                    Power::Grapple => assert!(high > 200.),
+                    _ => assert!(
+                        high > 200. && left < stage.left + 36. && right > stage.right - 36.,
+                        "{}",
+                        hero.id
+                    ),
+                }
                 assert!(jumped && landed && swept, "{} {width}", hero.id);
             }
         }
@@ -159,7 +164,7 @@ fn every_power_sequence_paints_at_fractional_scale(cx: &mut gpui::TestAppContext
                     };
                     for (i, hero) in CAST.into_iter().enumerate() {
                         let mut patrol = Patrol::new(Filter::parse(hero.id), i, true, false);
-                        for dt in [0.55, 3.15, 3.4] {
+                        for dt in [0.55, 2.1, 1.19, 1., 2.26] {
                             let frame = patrol.step(dt).unwrap();
                             paint(frame, stage, point(px(0.), px(200.)), None, window, cx);
                         }
@@ -263,6 +268,7 @@ fn mirrored_color_runs_share_snapped_edges(cx: &mut gpui::TestAppContext) {
                             attack: 0.,
                             target: 0.,
                             jump: 0.,
+                            hook: None,
                         };
                         sprite::body(&mut ink, hero, pose, 0.);
                     }
@@ -737,6 +743,232 @@ fn projectiles_and_opposing_beams_clear_snow_only_on_contact() {
         assert_eq!(sweep.to, frame.clash(stage).unwrap().x);
         if id == "steve-rogers" {
             assert_eq!(frame.pose(stage, impact + 0.44).attack, 0.);
+        }
+    }
+}
+
+fn outbound_time(u: f32) -> f32 {
+    choreography::LAUNCH + u * (choreography::LAND - choreography::LAUNCH)
+}
+
+fn traversal_stage(width: f32) -> Stage {
+    Stage {
+        width,
+        left: -120.,
+        right: width + 120.,
+        height: 480.,
+        obstacle: None,
+    }
+}
+
+#[test]
+fn eight_flyers_bank_in_the_pane_while_flash_runs_the_edges() {
+    let flyers = [
+        "superman",
+        "iron-man",
+        "thor",
+        "doctor-doom",
+        "magneto",
+        "human-torch",
+        "captain-america",
+        "green-lantern",
+    ];
+    for width in [240., 300., 680., 1800., 2400.] {
+        let stage = traversal_stage(width);
+        let ceiling = stage.height - 54.;
+        for id in flyers.into_iter().chain(["the-flash"]) {
+            for seed in [0, 2] {
+                let frame = Patrol::new(Filter::parse(id), seed, true, false)
+                    .step(0.)
+                    .unwrap();
+                let (mut left, mut right, mut high) = (width, 0_f32, 0_f32);
+                for i in 0..=400 {
+                    let pose = frame.pose(stage, outbound_time(i as f32 / 400.));
+                    left = left.min(pose.x);
+                    right = right.max(pose.x);
+                    high = high.max(pose.lift);
+                    if id == "the-flash" {
+                        assert_eq!(pose.flight, 0.);
+                        if pose.lift > 0.01 && pose.lift < ceiling - 0.01 {
+                            assert!(pose.x <= stage.left + 32.1 || pose.x >= stage.right - 32.1);
+                        }
+                    } else if i == 200 {
+                        assert_eq!(pose.flight, 1., "{id}");
+                    }
+                }
+                assert!(
+                    left < stage.left + 33. && right > stage.right - 33. && high > 200.,
+                    "{id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rim_patrols_land_between_leaps_and_never_use_flight() {
+    for width in [240., 300., 680., 1800., 2400.] {
+        let stage = traversal_stage(width);
+        for (id, peak, leaps) in [
+            ("steve-rogers", 38., 2),
+            ("cyclops", 42., 1),
+            ("aquaman", 28., 0),
+            ("wonder-woman", 92., 2),
+        ] {
+            let sprite = artwork::sprite_for(id);
+            for (seed, snow) in [(0, false), (2, false), (2, true)] {
+                let frame = Patrol::new(Filter::parse(id), seed, true, snow)
+                    .step(0.)
+                    .unwrap();
+                let at = |u| frame.pose(stage, outbound_time(u));
+                let landing = at(1.);
+                let home = frame.pose(stage, 0.).x;
+                let (mut count, mut peak_seen, mut previous) = (0, 0_f32, at(0.));
+                for i in 1..=400 {
+                    let u = i as f32 / 400.;
+                    let pose = at(u);
+                    assert_eq!(pose.flight, 0.);
+                    assert!(
+                        (home.min(landing.x) - 0.001..=home.max(landing.x) + 0.001)
+                            .contains(&pose.x)
+                    );
+                    assert!((pose.x - previous.x) * landing.dir <= 0.001);
+                    assert!((0. ..=peak + 0.001).contains(&pose.lift), "{id} at {u}");
+                    peak_seen = peak_seen.max(pose.lift);
+                    count += usize::from(pose.jump > 0.1 && previous.jump <= 0.1);
+                    let rows = sprite::rows(sprite, frame.hero.power, pose, outbound_time(u));
+                    if pose.lift > 1. {
+                        assert_eq!(rows, &sprite.fly);
+                    } else if pose.lift == 0. {
+                        assert_ne!(rows, &sprite.fly);
+                    }
+                    if id == "aquaman" {
+                        assert_eq!(pose.jump, 0.);
+                        if (0.12..=0.88).contains(&u) {
+                            assert!(pose.lift >= 9.99);
+                        }
+                    } else {
+                        assert_eq!(pose.jump, pose.lift);
+                    }
+                    if pose.attack > 0. {
+                        assert_eq!(id, "cyclops");
+                        assert!((0.379..=0.541).contains(&u));
+                        assert!((pose.target - pose.x) * landing.dir > 0.);
+                        assert_eq!(pose.dir, landing.dir);
+                    }
+                    previous = pose;
+                }
+                assert_eq!(count, leaps, "{id}");
+                assert!((peak_seen - peak).abs() < 0.01);
+                assert_eq!(landing.lift, 0.);
+                if leaps == 2 {
+                    assert_eq!(at(0.5).lift, 0.);
+                }
+                if id == "cyclops" {
+                    assert!(at(0.45).attack > 0.95);
+                    assert_eq!(at(0.6).attack, 0.);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn batman_reels_swings_on_a_fixed_cable_and_only_descends_after_release() {
+    use traversal::{HAND, HOOK_INSET};
+    for width in [240., 300., 680., 1800., 2400.] {
+        for height in [50., 160., 480., 900.] {
+            for obstacle in [
+                None,
+                Some(Obstacle {
+                    left: width * 0.5 - 18.,
+                    right: width * 0.5 + 18.,
+                    height: 64.,
+                }),
+            ] {
+                let stage = Stage {
+                    height,
+                    obstacle,
+                    ..traversal_stage(width)
+                };
+                for seed in [0, 2] {
+                    let frame = Patrol::new(Filter::parse("batman"), seed, true, false)
+                        .step(0.)
+                        .unwrap();
+                    let at = |u| frame.pose(stage, outbound_time(u));
+                    let start = at(0.);
+                    let hook = start.hook.unwrap();
+                    assert!((hook - start.x - start.dir * HAND.0).abs() < 0.001);
+                    let mut previous = start;
+                    let mut length = None;
+                    for i in 1..=400 {
+                        let u = i as f32 / 400.;
+                        let pose = at(u);
+                        assert_eq!(pose.flight, 0.);
+                        if u < 0.6 {
+                            assert_eq!(pose.hook, Some(hook));
+                            if u < 0.16 {
+                                assert_eq!(pose.x, start.x);
+                            } else {
+                                let dx = hook - (pose.x + HAND.0 * pose.dir);
+                                let dy = height - HOOK_INSET + HAND.1 - pose.lift;
+                                let radius = dx.hypot(dy);
+                                assert!((radius - *length.get_or_insert(radius)).abs() < 0.001);
+                            }
+                        } else {
+                            assert!(pose.hook.is_none());
+                            if previous.hook.is_some() {
+                                assert!(
+                                    (pose.lift - previous.lift).abs() < 0.5,
+                                    "discontinuity at release {u} on {width}x{height}"
+                                );
+                            } else {
+                                assert!(
+                                    pose.lift <= previous.lift + 0.001,
+                                    "unexpected climb at {u} on {width}x{height}"
+                                );
+                            }
+                        }
+                        previous = pose;
+                    }
+                    assert_eq!(previous.lift, 0.);
+                    assert!(previous.hook.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn double_leaps_find_footing_beyond_a_tall_jump_button() {
+    for id in ["steve-rogers", "wonder-woman"] {
+        for width in [240., 300., 680., 1800., 2400.] {
+            let button = Obstacle {
+                left: width * 0.5 - 18.,
+                right: width * 0.5 + 18.,
+                height: 70.,
+            };
+            let stage = Stage {
+                obstacle: Some(button),
+                ..traversal_stage(width)
+            };
+            for (seed, snow) in [(0, false), (2, false), (2, true)] {
+                let frame = Patrol::new(Filter::parse(id), seed, true, snow)
+                    .step(0.)
+                    .unwrap();
+                let mut crossed = false;
+                for i in 0..=400 {
+                    let pose = frame.pose(stage, outbound_time(i as f32 / 400.));
+                    if (button.left..=button.right).contains(&pose.x) {
+                        assert!(pose.lift >= button.height);
+                        crossed = true;
+                    }
+                    if i == 200 {
+                        assert!(pose.lift < 1.);
+                    }
+                }
+                assert!(crossed);
+            }
         }
     }
 }

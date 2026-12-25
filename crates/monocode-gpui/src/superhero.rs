@@ -8,6 +8,7 @@ mod paint;
 mod roster;
 mod sprite;
 mod thunder;
+mod traversal;
 
 pub(crate) use choreography::{Obstacle, Patrol, Stage};
 pub(crate) use paint::{Ink, paint};

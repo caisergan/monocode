@@ -2,7 +2,7 @@
 //! forward, positive y points down and the origin rests on the snow.
 use super::{
     Power,
-    choreography::{Frame, Pose, Stage},
+    choreography::{Frame, LAND, Pose, Stage, ease},
     departure, effects, sprite,
 };
 use crate::composer_snow::{ComposerSnow, Sweep};
@@ -101,7 +101,9 @@ impl Ink<'_> {
 
 impl Frame {
     pub(super) fn sweeps(self, stage: Stage, pose: Pose) -> impl Iterator<Item = Sweep> {
-        let active = self.advanced() && pose.attack > 0.1 && (pose.jump < 1. || pose.flight > 0.);
+        let recoil = self.hero.power == Power::Laser && self.time < LAND;
+        let active =
+            self.advanced() && pose.attack > 0.1 && (recoil || pose.jump < 1. || pose.flight > 0.);
         let sweeps = if active {
             self.power_sweeps(stage, pose)
         } else {
@@ -192,7 +194,16 @@ pub(crate) fn paint(
             frame.sweeps(stage, pose),
         )
     });
-    let lift = pose.lift + ground * (1. - pose.flight);
+    let height = |sample: Pose| {
+        // An elevated tether or a wall run follows pane geometry. Surfing
+        // and athletic leaps retain the drift as their local ground level.
+        let off_rim = match hero.power {
+            Power::Grapple | Power::Surge => ease(sample.lift / 48.),
+            _ => sample.flight,
+        };
+        sample.lift + ground * (1. - off_rim)
+    };
+    let lift = height(pose);
     let mut ink = Ink {
         window,
         origin: rim + point(px(pose.x), px(-lift)),
@@ -221,7 +232,7 @@ pub(crate) fn paint(
     for i in (1..=4).rev() {
         let past = (frame.time - i as f32 * 0.048).max(0.);
         let old = frame.pose(stage, past);
-        let old_lift = old.lift + ground * (1. - old.flight);
+        let old_lift = height(old);
         let dx = old.x - pose.x;
         let dy = lift - old_lift;
         let strength = (1. - i as f32 / 5.) * (dx.hypot(dy) / 12.).min(1.);

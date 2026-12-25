@@ -1,3 +1,4 @@
+use super::traversal::RELEASE;
 use super::{Filter, Hero, Power, thunder};
 use std::f32::consts::{PI, TAU};
 
@@ -39,7 +40,7 @@ pub(crate) struct Frame {
     previous: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Pose {
     pub x: f32,
     pub lift: f32,
@@ -48,11 +49,39 @@ pub(super) struct Pose {
     pub attack: f32,
     pub target: f32,
     pub jump: f32,
+    /// Fixed pane x of an attached grapple. Mirrored with the hand.
+    pub hook: Option<f32>,
 }
 
 impl Pose {
     pub fn airborne(self) -> bool {
         self.flight > 0.15 || self.jump > 8.
+    }
+}
+
+impl Power {
+    pub(super) fn hold(self) -> f32 {
+        match self {
+            Power::Thunder => thunder::HOLD,
+            Power::Surge => 0.18,
+            Power::Heat | Power::Prism | Power::Shield | Power::Repulsor => 1.05,
+            _ => 0.74,
+        }
+    }
+}
+
+impl Stage {
+    fn mirrored(self) -> Self {
+        Self {
+            left: self.width - self.right,
+            right: self.width - self.left,
+            obstacle: self.obstacle.map(|o| Obstacle {
+                left: self.width - o.right,
+                right: self.width - o.left,
+                ..o
+            }),
+            ..self
+        }
     }
 }
 
@@ -80,22 +109,17 @@ impl Frame {
         } else {
             (start, end, LAUNCH)
         };
-        let mut x = home + (start - home) * ease(time / brace);
-        let mut lift = 0.;
-        let mut dir = 1.;
         let ceiling = (stage.height - 54.).max(0.);
-        let flight = ease(u * 7.) * ease((1. - u) * 7.);
-        let mut attack = 0.;
+        let mut pose = Pose {
+            x: home + (start - home) * ease(time / brace),
+            dir: 1.,
+            ..Pose::default()
+        };
         if time >= LAND {
             let elapsed = time - LAND;
             // Leave enough room for the counterattack and ricochet before
             // walking back. Each duel finishes at the same patrol deadline.
-            let hold = match p {
-                Power::Thunder => thunder::HOLD,
-                Power::Surge => 0.18,
-                Power::Heat | Power::Prism | Power::Shield | Power::Repulsor => 1.05,
-                _ => 0.74,
-            };
+            let hold = p.hold();
             let v = ((elapsed - hold) / (END - LAND - hold)).clamp(0., 1.);
             let run = match p {
                 // Blitz through the rival, then coast home over the powder.
@@ -103,9 +127,9 @@ impl Frame {
                 Power::Grapple | Power::Lasso => v + (v * TAU).sin() * 0.06,
                 _ => ease(v),
             };
-            x = end - (end - home) * run;
-            dir = -1.;
-            attack = match p {
+            pose.x = end - (end - home) * run;
+            pose.dir = -1.;
+            pose.attack = match p {
                 Power::Thunder => thunder::slam(time),
                 Power::Shield => {
                     ease(elapsed / p.impact_delay())
@@ -117,55 +141,14 @@ impl Frame {
                 Power::Surge => ease(elapsed / 0.2) * ease((1. - v) * 9.),
                 _ => ease(elapsed / p.impact_delay().min(0.26)) * ease((1. - v) * 9.),
             };
-        } else if time > LAUNCH {
-            // Launch, bank at the pane edge, then return to the rim.
-            let left = stage.left + 32.;
-            let right = stage.right - 32.;
-            let arc = (PI * u).sin().max(0.);
-            let wave = (TAU * u).sin();
-            let (bank, altitude) = match p {
-                Power::Heat => (0.32, arc),
-                Power::Repulsor => (0.29, flight * (0.73 + 0.2 * wave)),
-                Power::Shield => (0.36, arc * (0.74 + 0.16 * wave)),
-                Power::Surge => (0.19, ease((u - 0.15) * 7.) * ease((0.8 - u) * 6.)),
-                Power::Flame => (0.42, arc * (0.78 + 0.2 * (TAU * u * 3.).sin())),
-                Power::Rift => (0.27, flight * (0.62 + 0.08 * (u * TAU * 2.).sin())),
-                Power::Thunder => (0.33, thunder::altitude(u)),
-                Power::Magnet => (0.38, arc * (0.74 - 0.23 * wave)),
-                Power::Shockwave => (0.46, arc * (0.86 + 0.12 * (u * 3. * TAU).cos())),
-                Power::Grapple => (0.3, arc * (0.52 + 0.4 * wave.abs())),
-                Power::Laser => (0.25, arc * (0.5 + 0.44 * (u * 3. * PI).sin().abs())),
-                Power::Tide => (0.4, arc * (0.64 + 0.3 * (u * TAU * 2.).sin())),
-                Power::Prism => (0.24, flight * (0.45 + 0.4 * ease((u - 0.3) * 5.))),
-                Power::Lasso => (0.33, arc * arc),
-            };
-            lift = ceiling * altitude;
-            let turn = match p {
-                Power::Thunder => 0.58,
-                Power::Surge => 0.8,
-                _ => 0.73,
-            };
-            // Finish the horizontal lap before Thor starts his vertical dive.
-            let u = if p == Power::Thunder {
-                thunder::horizontal(u)
-            } else {
-                u
-            };
-            let (a, b, t) = if u < bank {
-                (start, right, u / bank)
-            } else if u < turn {
-                dir = -1.;
-                (right, left, (u - bank) / (turn - bank))
-            } else {
-                (left, end, (u - turn) / (1. - turn))
-            };
-            x = a + (b - a) * ease(t);
-            if matches!(p, Power::Heat | Power::Rift | Power::Magnet | Power::Laser) {
-                attack = ease((u - 0.39) * 15.) * ease((0.72 - u) * 12.);
-            }
+        } else if time >= LAUNCH {
+            let path = if mirror { stage.mirrored() } else { stage };
+            pose.traverse(p, path, start, end, ceiling, u);
         }
-        let mut target = if p == Power::Thunder {
+        pose.target = if p == Power::Thunder {
             end
+        } else if p == Power::Laser && time < LAND {
+            pose.x - 46.
         } else if time < LAND {
             20. + (w - 40.) * ease((u - 0.4) / 0.32)
         } else {
@@ -178,35 +161,46 @@ impl Frame {
                 Power::Shockwave => 26. + 40. * (((time - LAND) / (END - LAND)) * PI).sin(),
                 _ => 22.,
             };
-            x + reach * dir
+            pose.x + reach * pose.dir
         }
         .clamp(12., w - 12.);
         if mirror {
-            x = w - x;
-            target = w - target;
-            dir = -dir;
+            pose.x = w - pose.x;
+            pose.target = w - pose.target;
+            pose.dir = -pose.dir;
+            pose.hook = pose.hook.map(|hook| w - hook);
         }
-        x = x.clamp(stage.left + 20., stage.right - 20.);
+        pose.x = pose.x.clamp(stage.left + 20., stage.right - 20.);
         // Aim airborne beams at the moving impact point even as the
         // flight path crosses it. Keep the running pose facing forward.
-        if flight > 0.15 && attack > 0. && matches!(p, Power::Heat | Power::Laser | Power::Rift) {
-            dir = (target - x).signum();
+        if pose.flight > 0.15 && pose.attack > 0. && matches!(p, Power::Heat | Power::Rift) {
+            pose.dir = (pose.target - pose.x).signum();
         }
-        let mut jump = 0.;
         if let Some(o) = stage.obstacle {
-            let dist = (o.left - x).max(x - o.right);
-            jump = (o.height + 6.) * ease((65. - dist) / 50.);
-            lift = lift.max(jump);
+            let past = if mirror {
+                o.left - pose.x
+            } else {
+                pose.x - o.right
+            };
+            let dist = (o.left - pose.x).max(pose.x - o.right);
+            let margin = if matches!(p, Power::Shield | Power::Lasso) {
+                super::traversal::FOOTING
+            } else {
+                65.
+            };
+            let clearance = |d: f32| (o.height + 6.) * ease((margin - d) / (margin - 15.));
+            if p == Power::Grapple && u >= RELEASE && time < LAND {
+                // Stay high until clear. A late jump would make an untethered
+                // glide gain height on approach to the transcript button.
+                pose.lift = pose.lift.max(clearance(past));
+            } else {
+                pose.jump = pose.jump.max(clearance(dist));
+                pose.lift = pose.lift.max(pose.jump);
+            }
         }
-        Pose {
-            x,
-            lift: lift.min(ceiling),
-            dir,
-            flight,
-            attack,
-            target,
-            jump,
-        }
+        pose.lift = pose.lift.min(ceiling);
+        pose.jump = pose.jump.min(ceiling);
+        pose
     }
 
     pub(super) fn sweep_start(self, stage: Stage) -> f32 {

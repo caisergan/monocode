@@ -3,7 +3,7 @@
 use super::{
     Hero, Power,
     artwork::{self, GRID, HeroSprite},
-    choreography::{LAND, Pose, ease},
+    choreography::{LAND, LAUNCH, Pose, ease},
     paint::{INK, Ink, Pt, WHITE},
 };
 
@@ -11,7 +11,9 @@ const UNIT: f32 = 1.5;
 const SIDE: f32 = GRID as f32 * UNIT;
 
 pub(super) fn rows(sprite: &HeroSprite, power: Power, pose: Pose, t: f32) -> &[&'static str; GRID] {
-    if power == Power::Repulsor && pose.attack > 0. {
+    if (power == Power::Repulsor && pose.attack > 0.)
+        || (power == Power::Shield && (LAND..LAND + power.hold()).contains(&t))
+    {
         return &sprite.run_a;
     }
     if power == Power::Thunder {
@@ -22,7 +24,13 @@ pub(super) fn rows(sprite: &HeroSprite, power: Power, pose: Pose, t: f32) -> &[&
             return &sprite.run_a;
         }
     }
-    if pose.airborne() || (power == Power::Laser && pose.attack > 0.25) {
+    let action = match power {
+        Power::Tide | Power::Grapple => pose.lift > 0.5 && (LAUNCH..LAND).contains(&t),
+        Power::Shield | Power::Lasso => pose.jump > 0.5,
+        Power::Laser => (pose.attack > 0.25 && t < LAND + power.hold()) || pose.jump > 0.5,
+        _ => false,
+    };
+    if pose.airborne() || action {
         return &sprite.fly;
     }
     let speed = if power == Power::Surge { 32. } else { 16. };
@@ -51,14 +59,31 @@ pub(super) fn body(c: &mut Ink, hero: Hero, pose: Pose, t: f32) {
         GRID
     };
     let planted = hero.power == Power::Thunder && super::thunder::planted(t);
-    for (y, row) in rows(sprite, hero.power, pose, t).iter().enumerate() {
+    let frame = rows(sprite, hero.power, pose, t);
+    // The action frames have transparent padding under the boots. Keep
+    // the feet aligned with the ballistic path or the surf crest.
+    let padding = if matches!(
+        hero.power,
+        Power::Tide | Power::Shield | Power::Lasso | Power::Laser
+    ) {
+        frame
+            .iter()
+            .rev()
+            .take_while(|row| row.bytes().all(|key| key == b'.'))
+            .count()
+    } else {
+        0
+    };
+    for (y, row) in frame.iter().enumerate() {
         // Detach the carried hammer while the planted one is at his feet.
         let columns = if planted && (7..=14).contains(&y) {
             16
         } else {
             columns
         };
-        row_pixels(c, y, &row.as_bytes()[..columns], |key| sprite.color(key));
+        row_pixels(c, y + padding, &row.as_bytes()[..columns], |key| {
+            sprite.color(key)
+        });
     }
 }
 
@@ -92,7 +117,10 @@ pub(super) fn costume(c: &mut Ink, hero: Hero, pose: Pose, t: f32) {
         "thor" => cape(c, t, air, 0xc82333, 0x8a1420, false),
         "doctor-doom" => cape(c, t, air, 0x1f8a4c, 0x125731, true),
         "magneto" => cape(c, t, air, 0x8b2ce0, 0x581c87, true),
-        "batman" => bat_cape(c, t, air),
+        "batman" => {
+            let spread = if pose.hook.is_some() { 0.24 } else { 1. };
+            bat_cape(c, t, spread * ease(pose.lift / 18.));
+        }
         "captain-america" => {
             let spread = air.max(1. - ease((t - LAND).abs() / 0.48));
             if spread > 0. {
@@ -207,6 +235,7 @@ mod tests {
             attack: 0.,
             target: 0.,
             jump: 0.,
+            hook: None,
         };
         let art = artwork::sprite_for("the-flash");
         assert_eq!(rows(art, Power::Surge, pose, 0.), &art.run_a);
