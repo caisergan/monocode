@@ -97,6 +97,7 @@ pub(crate) struct Preferences {
     pub autosave: bool,
     pub diff_view: String,
     pub composer_mascot: bool,
+    pub composer_hero: String,
     /// What fills an empty session: "ink", "games" or "none".
     pub empty_session: String,
     // Providers
@@ -206,6 +207,7 @@ impl Default for Preferences {
             autosave: false,
             diff_view: "editor".into(),
             composer_mascot: true,
+            composer_hero: "all".into(),
             empty_session: "ink".into(),
             show_remaining_usage: false,
             footer_usage_providers: None,
@@ -430,5 +432,22 @@ mod decoration_tests {
         let saved = serde_json::to_string(&prefs).unwrap();
         let restored: Preferences = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored.antigravity_auto_compact.as_deref(), Some("85%"));
+    }
+}
+
+#[cfg(test)]
+mod hero_tests {
+    use super::Preferences;
+
+    #[test]
+    fn legacy_toggle_and_all_roster_selections_round_trip() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"composer_mascot":false}"#).unwrap();
+        assert_eq!(prefs.composer_hero, "all");
+        assert!(!prefs.composer_mascot);
+        for (id, _) in crate::superhero::choices() {
+            prefs.composer_hero = id.into();
+            let saved = serde_json::to_string(&prefs).unwrap();
+            assert_eq!(serde_json::from_str::<Preferences>(&saved).unwrap(), prefs);
+        }
     }
 }

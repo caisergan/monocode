@@ -46,6 +46,11 @@ impl DesktopPreferences {
                 json!(self.flag(key).unwrap_or(default)),
             );
         }
+        // The hero roster is native-only. Importing the desktop runner toggle
+        // must leave a previously selected team or hero intact.
+        target
+            .entry("composer_hero")
+            .or_insert_with(|| json!("all"));
         // Store reconciliation runs before Workspace::restore. Migrate the
         // native choice here too, before a new desktop field can replace it.
         let games = target
@@ -677,6 +682,17 @@ mod tests {
                 .map(|(key, value)| ((*key).into(), (*value).into()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn desktop_runner_toggle_preserves_native_hero_selection() {
+        let mut workspace = json!({"preferences":{}});
+        source(&[]).apply_workspace(&mut workspace);
+        assert_eq!(workspace["preferences"]["composer_hero"], "all");
+        workspace["preferences"]["composer_hero"] = json!("thor");
+        source(&[("monocode.composerRunner", "0")]).apply_workspace(&mut workspace);
+        assert_eq!(workspace["preferences"]["composer_mascot"], false);
+        assert_eq!(workspace["preferences"]["composer_hero"], "thor");
     }
 
     #[test]

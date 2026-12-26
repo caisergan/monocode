@@ -83,6 +83,7 @@ mod session_review;
 mod settings;
 mod shell;
 mod sound;
+mod superhero;
 mod syntax;
 mod tab_label;
 mod tab_motion;
@@ -491,47 +492,47 @@ fn main() {
     let app = gpui::Application::with_platform(platform).with_assets(assets::Assets);
     app.on_quit_requested(request_app_quit);
     app.run(move |cx: &mut App| {
-            #[cfg(debug_assertions)]
-            dev_reload::install(cx);
-            cx.set_global(title_raster);
-            image_memory::init(cx);
-            #[cfg(target_os = "macos")]
-            memory_log::start(cx);
-            frame_log::start(cx);
-            gpu_trim::start(cx);
-            #[cfg(target_os = "macos")]
-            hang_watchdog::start(database.with_file_name("gpui-hangs"), cx);
-            input::bind(cx);
-            image_lightbox::bind(cx);
-            composer_completion::bind(cx);
-            file_editor::bind(cx);
-            popover::bind(cx);
-            cx.set_prompt_builder(modal::prompt_builder);
-            explorer::bind(cx);
-            history::bind(cx);
-            diff_view::bind(cx);
-            fonts::init(cx);
-            terminal::bind(cx);
-            let modifier = if cfg!(target_os = "macos") {
-                "cmd"
-            } else {
-                "ctrl"
-            };
-            cx.bind_keys([KeyBinding::new(&format!("{modifier}-q"), Quit, None)]);
-            cx.on_action(|_: &Quit, cx| request_app_quit(cx));
-            shell::bind_keys(cx);
-            app_menu::bind(cx);
-            usage_footer::bind(cx);
-            keep_awake::bind(cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    quit(cx)
-                }
-            })
-            .detach();
-            let bounds = workspace.window.bounds(cx);
-            let main_window = cx
-                .open_window(
+        #[cfg(debug_assertions)]
+        dev_reload::install(cx);
+        cx.set_global(title_raster);
+        image_memory::init(cx);
+        #[cfg(target_os = "macos")]
+        memory_log::start(cx);
+        frame_log::start(cx);
+        gpu_trim::start(cx);
+        #[cfg(target_os = "macos")]
+        hang_watchdog::start(database.with_file_name("gpui-hangs"), cx);
+        input::bind(cx);
+        image_lightbox::bind(cx);
+        composer_completion::bind(cx);
+        file_editor::bind(cx);
+        popover::bind(cx);
+        cx.set_prompt_builder(modal::prompt_builder);
+        explorer::bind(cx);
+        history::bind(cx);
+        diff_view::bind(cx);
+        fonts::init(cx);
+        terminal::bind(cx);
+        let modifier = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        cx.bind_keys([KeyBinding::new(&format!("{modifier}-q"), Quit, None)]);
+        cx.on_action(|_: &Quit, cx| request_app_quit(cx));
+        shell::bind_keys(cx);
+        app_menu::bind(cx);
+        usage_footer::bind(cx);
+        keep_awake::bind(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                quit(cx)
+            }
+        })
+        .detach();
+        let bounds = workspace.window.bounds(cx);
+        let main_window = cx
+            .open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
                     window_min_size: Some(size(px(820.), px(520.))),
@@ -622,9 +623,9 @@ fn main() {
                 },
             )
             .expect("open GPUI window");
-            cx.set_global(MainWindow(main_window));
-            cx.activate(true);
-        });
+        cx.set_global(MainWindow(main_window));
+        cx.activate(true);
+    });
 }
 
 #[cfg(test)]
