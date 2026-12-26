@@ -53,6 +53,8 @@ mod metal_tests;
 mod mobile;
 mod modal;
 mod monos;
+#[cfg(target_os = "macos")]
+mod native_view;
 mod notes;
 mod notifications;
 mod pane_layout;

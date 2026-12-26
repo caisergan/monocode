@@ -797,6 +797,20 @@ impl FileEditor {
             .and_then(|s| s.to_str())
             .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
     }
+    /// Whether the pane shows a native view: an HTML page or a video.
+    pub(crate) fn shows_native_preview(&self, cx: &gpui::App) -> bool {
+        self.shows_html_preview() || self.media.as_ref().is_some_and(|m| m.read(cx).is_video())
+    }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn native_preview_painted(&self, cx: &gpui::App) -> bool {
+        self.media
+            .as_ref()
+            .is_some_and(|m| m.read(cx).video_painted())
+            || self
+                .html_preview
+                .as_ref()
+                .is_some_and(|(_, page)| page.read(cx).painted())
+    }
     /// Whether the pane shows an HTML file's native page preview.
     pub(crate) fn shows_html_preview(&self) -> bool {
         self.preview && self.is_html() && self.html_preview.is_some()

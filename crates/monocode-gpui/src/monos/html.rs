@@ -3,16 +3,14 @@
 //! would, so its stylesheets, scripts and images load from beside it.
 #[cfg(not(target_os = "macos"))]
 use gpui::div;
-use gpui::{Context, Window, canvas, prelude::*};
+use gpui::{Context, Window, prelude::*};
 #[cfg(target_os = "macos")]
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::ProtocolObject,
 };
 #[cfg(target_os = "macos")]
-use objc2_app_kit::{NSView, NSWindowOrderingMode};
-#[cfg(target_os = "macos")]
-use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{NSError, NSRect, NSString, NSURL};
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSObject, NSObjectProtocol};
 #[cfg(target_os = "macos")]
@@ -20,8 +18,6 @@ use objc2_web_kit::{
     WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
     WKNavigationType, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
-#[cfg(target_os = "macos")]
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(target_os = "macos")]
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 #[cfg(target_os = "macos")]
@@ -42,28 +38,6 @@ impl GuardState {
         }
     }
 }
-#[cfg(target_os = "macos")]
-define_class!(
-    #[unsafe(super(NSView))]
-    #[name = "MonocodeArtifactClip"]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = std::cell::Cell<bool>]
-    struct ArtifactClip;
-    unsafe impl NSObjectProtocol for ArtifactClip {}
-    impl ArtifactClip {
-        #[unsafe(method(isFlipped))]
-        fn flipped(&self) -> bool { true }
-
-        #[unsafe(method_id(hitTest:))]
-        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
-            if !self.ivars().get() {
-                None
-            } else {
-                unsafe { msg_send![super(self), hitTest: point] }
-            }
-        }
-    }
-);
 #[cfg(target_os = "macos")]
 define_class!(
     #[unsafe(super(NSObject))]
@@ -122,8 +96,7 @@ define_class!(
     }
 );
 #[cfg(target_os = "macos")]
-struct Hosted {
-    clip: Retained<ArtifactClip>,
+struct Page {
     web: Retained<WKWebView>,
     _guard: Retained<NavigationGuard>,
     markup: Arc<str>,
@@ -150,7 +123,9 @@ pub(crate) struct Html {
     #[cfg(target_os = "macos")]
     markup: Option<Markup>,
     #[cfg(target_os = "macos")]
-    view: Rc<RefCell<Option<Hosted>>>,
+    view: crate::native_view::NativeView,
+    #[cfg(target_os = "macos")]
+    page: Rc<RefCell<Option<Page>>>,
 }
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -187,10 +162,6 @@ fn sandbox(body: &str) -> String {
 }
 impl Html {
     pub(crate) fn new(body: String) -> Self {
-        #[cfg(target_os = "macos")]
-        let view = Rc::new(RefCell::new(None));
-        #[cfg(target_os = "macos")]
-        LIVE.with(|live| live.borrow_mut().push(Rc::downgrade(&view)));
         Self {
             body,
             file: None,
@@ -198,7 +169,9 @@ impl Html {
             #[cfg(target_os = "macos")]
             markup: None,
             #[cfg(target_os = "macos")]
-            view,
+            view: crate::native_view::NativeView::new(),
+            #[cfg(target_os = "macos")]
+            page: Rc::default(),
         }
     }
     /// A file's preview: the page as written, without the generated
@@ -244,42 +217,25 @@ impl Html {
             self.interactive = interactive;
         }
     }
-    pub(super) fn hide(&self) {
-        #[cfg(target_os = "macos")]
-        if let Some(view) = self.view.borrow().as_ref() {
-            view.clip.setHidden(true);
-        }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn painted(&self) -> bool {
+        self.view.painted()
     }
 }
+/// Pauses the page's video and audio; it cannot be seen or stopped otherwise.
 #[cfg(target_os = "macos")]
-thread_local! {
-    /// Every hosted document, so a frame can hide the ones it no longer paints.
-    static LIVE: RefCell<Vec<std::rc::Weak<RefCell<Option<Hosted>>>>> =
-        const { RefCell::new(Vec::new()) };
-}
-/// Hide every hosted document; the ones still on screen show again as they
-/// paint. Native views otherwise stay where their last frame put them.
-pub(crate) fn hide_all() {
-    #[cfg(target_os = "macos")]
-    LIVE.with(|live| {
-        live.borrow_mut().retain(|view| {
-            let Some(view) = view.upgrade() else {
-                return false;
-            };
-            if let Ok(view) = view.try_borrow()
-                && let Some(hosted) = view.as_ref()
-            {
-                hosted.clip.setHidden(true);
-            }
-            true
-        });
-    });
+fn pause_media(web: &WKWebView) {
+    unsafe {
+        if web.respondsToSelector(objc2::sel!(pauseAllMediaPlaybackWithCompletionHandler:)) {
+            let done: Option<&block2::Block<dyn Fn()>> = None;
+            let _: () = msg_send![web, pauseAllMediaPlaybackWithCompletionHandler: done];
+        }
+    }
 }
 impl gpui::Render for Html {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "macos")]
         {
-            let view = self.view.clone();
             let html = self.markup();
             let file = self.file.as_ref().map(|file| {
                 (
@@ -289,141 +245,26 @@ impl gpui::Render for Html {
                 )
             });
             let app = cx.to_async();
-            let interactive = self.interactive;
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-                        return;
-                    };
-                    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-                        return;
-                    };
-                    // GPUI keeps its AppKit content view alive throughout paint.
-                    let parent = unsafe { &*handle.ns_view.as_ptr().cast::<NSView>() };
-                    // AppKit frames are in window points; GPUI's are divided
-                    // by the interface zoom.
-                    let zoom = window.content_zoom();
-                    let clipped = bounds
-                        .intersect(&window.content_mask().bounds)
-                        .map(|v| v * zoom);
-                    let bounds = bounds.map(|v| v * zoom);
-                    let mut view = view.borrow_mut();
-                    if clipped.size.width <= gpui::px(0.) || clipped.size.height <= gpui::px(0.) {
-                        if let Some(view) = view.as_ref() {
-                            view.clip.setHidden(true);
-                        }
-                        return;
+            let page = self.page.clone();
+            let built = page.clone();
+            let markup = html.clone();
+            self.view.element(
+                self.interactive,
+                move |mtm| {
+                    let page = Page::open(&markup, file, app, mtm);
+                    let web = page.web.clone();
+                    built.replace(Some(page));
+                    crate::native_view::Content {
+                        view: Retained::into_super(web.clone()),
+                        stop: Box::new(move || pause_media(&web)),
                     }
-                    let x = f64::from(clipped.origin.x);
-                    let y = f64::from(clipped.origin.y);
-                    let clip_width = f64::from(clipped.size.width);
-                    let clip_height = f64::from(clipped.size.height);
-                    let width = f64::from(bounds.size.width);
-                    let height = f64::from(bounds.size.height);
-                    let y = if parent.isFlipped() {
-                        y
-                    } else {
-                        parent.bounds().size.height - y - clip_height
-                    };
-                    let rect =
-                        NSRect::new(NSPoint::new(x, y), NSSize::new(clip_width, clip_height));
-                    // Keep the document at its full layout size while its
-                    // native host follows GPUI's moving content mask.
-                    let web_rect = NSRect::new(
-                        NSPoint::new(
-                            f64::from(bounds.left() - clipped.left()),
-                            f64::from(bounds.top() - clipped.top()),
-                        ),
-                        NSSize::new(width, height),
-                    );
-                    if view.is_none() {
-                        let Some(mtm) = MainThreadMarker::new() else {
-                            return;
-                        };
-                        // No message handlers, file base URL,
-                        // app credentials or persistent website data are installed.
-                        let hosted = unsafe {
-                            let clip = ArtifactClip::alloc(mtm)
-                                .set_ivars(std::cell::Cell::new(interactive));
-                            let clip: Retained<ArtifactClip> =
-                                msg_send![super(clip), initWithFrame: rect];
-                            clip.setWantsLayer(true);
-                            clip.setClipsToBounds(true);
-                            let config = WKWebViewConfiguration::new(mtm);
-                            config
-                                .preferences()
-                                .setJavaScriptCanOpenWindowsAutomatically(false);
-                            config.setWebsiteDataStore(
-                                &WKWebsiteDataStore::nonPersistentDataStore(mtm),
-                            );
-                            let web = WKWebView::initWithFrame_configuration(
-                                WKWebView::alloc(mtm),
-                                web_rect,
-                                &config,
-                            );
-                            let urls = file.as_ref().map(|(path, root, unsaved)| {
-                                let path = NSURL::fileURLWithPath_isDirectory(
-                                    &NSString::from_str(path),
-                                    false,
-                                );
-                                let root = NSURL::fileURLWithPath_isDirectory(
-                                    &NSString::from_str(root),
-                                    true,
-                                );
-                                (path, root, *unsaved)
-                            });
-                            let guard = NavigationGuard::alloc(mtm).set_ivars(GuardState {
-                                app: app.clone(),
-                                root: urls.as_ref().and_then(|(_, root, _)| {
-                                    root.absoluteString().map(|root| root.to_string())
-                                }),
-                                pending: RefCell::new(urls.as_ref().and_then(
-                                    |(path, _, unsaved)| {
-                                        unsaved.then(|| (NSString::from_str(&html), path.clone()))
-                                    },
-                                )),
-                            });
-                            let guard: Retained<NavigationGuard> = msg_send![super(guard), init];
-                            web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*guard)));
-                            if let Some((path, root, _)) = &urls {
-                                web.loadFileURL_allowingReadAccessToURL(path, root);
-                            } else {
-                                web.loadHTMLString_baseURL(&NSString::from_str(&html), None);
-                            }
-                            clip.addSubview(&web);
-                            Hosted {
-                                clip,
-                                web,
-                                _guard: guard,
-                                markup: html.clone(),
-                            }
-                        };
-                        *view = Some(hosted);
-                    }
-                    if let Some(view) = view.as_mut() {
-                        if !Arc::ptr_eq(&view.markup, &html) {
-                            unsafe {
-                                view.web
-                                    .loadHTMLString_baseURL(&NSString::from_str(&html), None);
-                            }
-                            view.markup = html.clone();
-                        }
-                        parent.addSubview_positioned_relativeTo(
-                            &view.clip,
-                            NSWindowOrderingMode::Above,
-                            None,
-                        );
-                        view.clip.ivars().set(interactive);
-                        view.clip.setFrame(rect);
-                        view.web.setFrame(web_rect);
-                        unsafe { view.web.setPageZoom(f64::from(zoom)) };
-                        view.clip.setHidden(false);
+                },
+                move |zoom| {
+                    if let Some(page) = page.borrow_mut().as_mut() {
+                        page.update(&html, zoom);
                     }
                 },
             )
-            .size_full()
-            .into_any_element()
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -433,10 +274,64 @@ impl gpui::Render for Html {
     }
 }
 #[cfg(target_os = "macos")]
-impl Drop for Html {
-    fn drop(&mut self) {
-        if let Some(view) = self.view.borrow_mut().take() {
-            view.clip.removeFromSuperview();
+impl Page {
+    fn open(
+        html: &Arc<str>,
+        file: Option<(String, String, bool)>,
+        app: gpui::AsyncApp,
+        mtm: MainThreadMarker,
+    ) -> Self {
+        // No message handlers, file base URL,
+        // app credentials or persistent website data are installed.
+        unsafe {
+            let config = WKWebViewConfiguration::new(mtm);
+            config
+                .preferences()
+                .setJavaScriptCanOpenWindowsAutomatically(false);
+            config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+            let web = WKWebView::initWithFrame_configuration(
+                WKWebView::alloc(mtm),
+                NSRect::ZERO,
+                &config,
+            );
+            let urls = file.map(|(path, root, unsaved)| {
+                let path = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path), false);
+                let root = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&root), true);
+                (path, root, unsaved)
+            });
+            let guard = NavigationGuard::alloc(mtm).set_ivars(GuardState {
+                app,
+                root: urls
+                    .as_ref()
+                    .and_then(|(_, root, _)| root.absoluteString().map(|root| root.to_string())),
+                pending: RefCell::new(urls.as_ref().and_then(|(path, _, unsaved)| {
+                    unsaved.then(|| (NSString::from_str(html), path.clone()))
+                })),
+            });
+            let guard: Retained<NavigationGuard> = msg_send![super(guard), init];
+            web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*guard)));
+            if let Some((path, root, _)) = &urls {
+                web.loadFileURL_allowingReadAccessToURL(path, root);
+            } else {
+                web.loadHTMLString_baseURL(&NSString::from_str(html), None);
+            }
+            Self {
+                web,
+                _guard: guard,
+                markup: html.clone(),
+            }
+        }
+    }
+    fn update(&mut self, html: &Arc<str>, zoom: f32) {
+        unsafe {
+            if !Arc::ptr_eq(&self.markup, html) {
+                self.web
+                    .loadHTMLString_baseURL(&NSString::from_str(html), None);
+                self.markup = html.clone();
+            }
+            if self.web.pageZoom() != f64::from(zoom) {
+                self.web.setPageZoom(f64::from(zoom));
+            }
         }
     }
 }

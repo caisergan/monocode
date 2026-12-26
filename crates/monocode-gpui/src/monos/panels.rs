@@ -1537,14 +1537,7 @@ impl Monos {
                         }))
                         .into_any_element();
                 };
-                let view: AnyElement = if document.kind == "html"
-                    && (self.settings.is_some()
-                        || self.menu.is_some()
-                        || self.picker.is_some()
-                        || self.background.is_some())
-                {
-                    div().into_any_element()
-                } else if document.kind == "html" {
+                let view: AnyElement = if document.kind == "html" {
                     let html = self
                         .html_documents
                         .entry(id.clone())

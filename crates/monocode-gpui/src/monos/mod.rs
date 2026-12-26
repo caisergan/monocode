@@ -299,11 +299,6 @@ impl Monos {
             }
         }
     }
-    pub(crate) fn hide_html(&self, cx: &App) {
-        for view in self.html_documents.values() {
-            view.read(cx).hide();
-        }
-    }
     pub(crate) fn sidebar_preferences(
         &mut self,
         id: &str,
@@ -1183,7 +1178,6 @@ impl Monos {
     pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
         self.save_open_file(cx);
         self.pause_changes(cx);
-        self.hide_html(cx);
         self.remember_panel_view();
         if self.active.take().is_some() {
             self.details.update(cx, |details, cx| details.reset(cx));
@@ -1658,7 +1652,6 @@ impl Monos {
 }
 impl gpui::Render for Monos {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.hide_html(cx);
         let Some(mono) = self.current().cloned() else {
             return div().into_any_element();
         };

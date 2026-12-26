@@ -58,6 +58,7 @@ pub(super) struct MediaPreview {
     scroll: ScrollHandle,
     pointer: Option<Point<gpui::Pixels>>,
     visible: bool,
+    window_active: bool,
     copied: bool,
     modified: Option<std::time::SystemTime>,
     duration: Option<f64>,
@@ -128,6 +129,7 @@ impl MediaPreview {
             scroll: Default::default(),
             pointer: None,
             visible: true,
+            window_active: true,
             copied: false,
             modified: None,
             duration: None,
@@ -163,6 +165,7 @@ impl MediaPreview {
             scroll: Default::default(),
             pointer: None,
             visible: true,
+            window_active: true,
             copied: false,
             modified,
             duration: None,
@@ -209,15 +212,19 @@ impl MediaPreview {
         }));
         this
     }
+    /// Whether this is a video, whose native player follows each painted frame.
+    pub(super) fn is_video(&self) -> bool {
+        self.image.is_none()
+    }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn video_painted(&self) -> bool {
+        self.video.as_ref().is_some_and(video::Video::painted)
+    }
     pub(super) fn same_video(&self, size: u64, modified: Option<std::time::SystemTime>) -> bool {
         self.image.is_none() && self.size == size && self.modified == modified
     }
     pub(super) fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
-        #[cfg(target_os = "macos")]
-        if !visible && let Some(video) = &self.video {
-            video.hide();
-        }
     }
     fn scale(&self) -> f32 {
         self.zoom.unwrap_or_else(|| {
@@ -336,18 +343,17 @@ impl MediaPreview {
 impl gpui::Render for MediaPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_image = self.image.is_some();
+        // Only as the window loses focus: this renders with every frame of the
+        // shell, and fullscreen playback runs while the window is inactive.
+        let window_active = window.is_window_active();
+        let deactivated = self.window_active && !window_active;
+        self.window_active = window_active;
         #[cfg(target_os = "macos")]
-        if self.failed
-            && let Some(video) = &self.video
-        {
-            video.hide();
-        }
-        #[cfg(target_os = "macos")]
-        if !window.is_window_active()
-            && let Some(video) = &self.video
-        {
+        if deactivated && let Some(video) = &self.video {
             video.pause();
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = deactivated;
         let body = if self.image.is_some() {
             let source = match &self.decoded {
                 Some(decoded) => ImageSource::Render(decoded.clone()),
